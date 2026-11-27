@@ -7,7 +7,7 @@ Describe 'Healthcheck routing over HTTP/1.1'
         return "$result"
     }
 
-    It 'serves three exact GET responses on one connection and preserves health path, query, and method behavior'
+    It 'serves three exact GET responses on one connection and rejects unregistered paths and unsupported methods'
         When call check_health
         The status should be success
     End

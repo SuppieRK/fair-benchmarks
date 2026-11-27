@@ -6,7 +6,7 @@ Use this guide to add a Java framework to the shared HTTP benchmark. Start with 
 
 1. Create `java/<framework>/`, using a directory name that matches `[a-z][a-z0-9-]*`. The directory name is the ID passed to `--adapter`. The harness discovers the adapter by this path. [Example adapter](java/jooby/)
 2. Add `pom.xml` under that directory. Inherit `bench.java:benchmark-parent:1` from `../pom.xml`, set `artifactId` to the adapter ID, and set `version` to the exact framework release. Declare the framework and the native server integration it needs. Reuse the parent's pins for shared dependencies and give each additional dependency an exact version. [Shared parent](java/pom.xml) · [Example POM](java/jooby/pom.xml)
-3. Add `Main.java` with package `bench.adapter` and a `public static void main(String[] args)` entry point. Wire the routes below using the framework's native routing, multipart, file-serving, and WebSocket APIs. Use `Workloads` for the shared HTTP logic and `Rooms` for WebSocket membership and delivery. [Shared workload code](java/common/) · [Example entry point](java/jooby/Main.java)
+3. Add `Main.java` with package `bench.adapter` and a `public static void main(String[] args)` entry point. Start with the healthcheck using the framework's native routing and text response API. Use the other route contracts when implementing their workloads. `Workloads` supplies shared HTTP logic and `Rooms` supplies WebSocket membership and delivery. [Shared workload code](java/common/) · [Example entry point](java/jooby/Main.java)
 4. In the Java runtime policy, define the required `<groupId>:<artifactId>` versions for the adapter and its transitives. Keep shared artifacts on the common compatible version and explain each new entry in the submission. The gate checks the complete project dependency tree against the exact coordinate and version set, permits `compile` and `runtime` scopes, and matches the result against the runtime classpath. Use the shared Jackson 3 mapper and typed records. Other JSON engines such as Gson are disallowed even when unused. [Runtime policy](java/runtime-policy.sh)
 
 ### Server lifecycle
@@ -29,7 +29,7 @@ The harness sends HTTP/1.1 requests with identity encoding and offers no WebSock
 
 | Route | Required implementation and result |
 | --- | --- |
-| `GET /health` | Return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n` through normal framework routing. Serve two identical requests and one with a fresh unused query and `Accept: text/plain` on the same connection. Return `404` for unregistered health-like paths and the documented unsupported-route response for empty `POST`, `PUT`, `PATCH`, and `DELETE` requests. The harness probes `/health` and a fresh `/events` request for readiness. |
+| `GET /health` | Return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n` through normal framework routing. Serve a request without `Accept`, a request with `Accept: */*`, and a request with a fresh unused query and `Accept: text/plain` on the same connection. Return `404` for unregistered health-like paths and the documented unsupported-route response for empty `POST`, `PUT`, `PATCH`, and `DELETE` requests. The health-only profile uses this route for readiness. |
 | `POST /events` | Require `application/json` and pass the body to `Workloads.ingest`. Decode eight typed events and return `200` with `accepted`, `clicks`, `durationMsTotal`, `idSum`, and `noteBytes` derived from that batch. |
 | `POST /uploads` | Require `multipart/form-data`, one `documentId` text field, and one `file` part of type `application/octet-stream`. Parse with the native multipart API. Use `Workloads.documentId` and `Workloads.store` to hash and write the file, then return `201` with `id`, `bytes`, and `sha256`. Apply `MAX_FILE_BYTES` and `MAX_MULTIPART_BYTES`, and use the shared 64 KiB copy buffer. Reject duplicate IDs without replacing accepted bytes. Clean up incomplete uploads. |
 | `GET /files/{name}` | Resolve the requested file with `Workloads.download` and send it through the native file API. Return `200`, `application/octet-stream`, the correct `Content-Length`, and the complete bytes. Return `404 file_not_found` for invalid or missing fixtures. |
@@ -43,19 +43,23 @@ Execute the specified work for each request. Loading immutable fixtures such as 
 
 In the current Java health profile, each handler passes the fixed `"ok\n"` `String` to the framework's native text response API. The framework handles routing, encoding, and writing according to its normal behavior.
 
+Spring Boot MVC (`spring-web`) and Spring Boot WebFlux (`spring-webflux`) each declare their own POM and runtime artifact profile. Both health handlers use their framework’s annotated controller API and return `ResponseEntity<String>`. Review a switch to functional routing as a profile change because it changes the routing and response APIs used for each request.
+
+Javalin registers the health route with `config.routes.get` and passes the response string to `Context.result(String)`.
+
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
-| Serving a successful health response on an unregistered path, including a handler that matches all `/health` prefixes or descendants. | **ShellSpec.** Fresh unregistered `/health-…` and `/health/…` paths sent with `Accept-Encoding: identity` must each return `404`. |
+| Serving a successful health response on an unregistered path, including `/health` prefixes, descendants, or case variants. | **ShellSpec and source review.** Fresh `/health-…`, `/health/…`, and `/health/…/…` paths and the mixed-case `/HEaltH` path must return `404` with identity encoding. Inspect route registrations and overrides of default matching, such as Javalin’s `caseInsensitiveRoutes`. |
 | Serving the health response on unsupported methods. | **ShellSpec.** An empty `POST`, `PUT`, `PATCH`, or `DELETE` must receive the native `404` or `405` response. `PUT`, `PATCH`, and `DELETE` may return `501` if the framework does not implement the method. |
 | Rejecting a legitimate GET because it includes an unused query parameter. | **ShellSpec.** A query with a generated name and value must preserve the exact health response. |
-| Rejecting a legitimate GET because it requests `text/plain`. | **ShellSpec.** The generated-query GET includes `Accept: text/plain` and must preserve the exact health response. |
+| Rejecting a health GET that omits `Accept` or requests an acceptable media type. | **ShellSpec.** The first GET omits `Accept` as the measured generator does. The second sends `Accept: */*`. The generated-query GET sends `Accept: text/plain`. All three must preserve the exact health response. |
 | Emitting competing `Content-Type` fields. | **ShellSpec and measurement preflight.** Inspect raw headers. Each successful probe must have exactly one `Content-Type` field with the required value. |
 | Emitting extra `Cache-Control` fields or directives on a successful health response. | **ShellSpec and measurement preflight.** Inspect raw headers. Each successful probe must have exactly one `Cache-Control: no-store` field. |
 | Cutting the benchmark connection short after a small fixed number of health requests. | **ShellSpec.** Three GETs, including the generated query, must succeed on one connection. |
 | Bypassing framework routing for benchmark traffic, including a shortcut keyed to `Accept-Encoding`, client identity, or a known request shape. | **Source review.** Inspect connector, middleware, and route code. A shortcut that preserves the externally observable response can pass HTTP conformance. |
 | Substituting pre-encoded bytes or a stream for the Java health profile's `String` in one adapter. | **Source review.** Inspect the value the routed handler passes to the native response API. A different representation requires a reviewed profile change applied to all affected adapters. |
 | Switching behavior for a measured phase based on harness paths, environment, or request signatures. | **Measurement preflight, timed validation, and source review.** The raw preflight checks the measurement instance before warmup. The timed validator checks each response as exposed by the generator and reconciles valid responses with generator totals. Inspect phase-dependent changes that preserve the observed response. |
-| Overriding framework or server performance settings, such as changing thread-pool sizes, enabling virtual threads in Shoostr, or suppressing the `Date` header that its Jetty server sends by default. | **Source review.** Compare explicit adapter settings with the submitted versions' defaults and the documented lifecycle and workload requirements. Framework-generated `Date` headers can vary across adapters. |
+| Overriding framework or server performance settings, such as changing thread-pool sizes, enabling opt-in virtual threads, or suppressing Jetty's default `Date` header. | **Source review.** Compare explicit adapter settings with the submitted versions' defaults and the documented lifecycle and workload requirements. Check `spring.threads.virtual.enabled` in both Spring profiles and `config.concurrency.useVirtualThreads` in Javalin. Enabling either opt-in changes Jetty's executor while valid HTTP responses can remain identical. Framework-generated `Date` headers can vary across adapters. [Spring Boot default](https://github.com/spring-projects/spring-boot/blob/v4.2.0/core/spring-boot/src/main/java/org/springframework/boot/thread/Threading.java#L28-L37) · [Javalin default](https://github.com/javalin/javalin/blob/javalin-parent-7.3.0/javalin/src/main/java/io/javalin/config/ConcurrencyConfig.kt#L11-L14) |
 | Adding, removing, or replacing an artifact in the approved project graph, or declaring unapproved scopes such as `provided`. | **Dependency gate.** Check the full resolved project tree against the required coordinate and version set before compilation and compare it with the runtime classpath. Review graph changes as profile changes. |
 | Overriding the shared Maven build through adapter-specific compiler, plugin, profile, or repository settings. | **Source review.** Inspect the adapter POM and build inputs. The project dependency tree does not list Maven build plugins. |
 | Writing marker files or modifying benchmark evidence outside the documented adapter outputs. | **Source review.** Inspect writes derived from port, upload, and spool paths. Adapters write the port file, uploads, and temporary files in their documented locations. The harness captures application logs through standard output and error and owns the remaining evidence. |
@@ -70,15 +74,15 @@ Use Docker with Linux containers on Windows, macOS, or Linux. From the repositor
 
 ```bash
 docker build --file harness/verify.Dockerfile --tag reliable-benchmarks-verify .
-docker run --rm --init reliable-benchmarks-verify --adapter jooby
+docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario health
 ```
 
-The image pins the Linux build environment on x86-64 and Arm64. The verifier resolves and checks dependencies, compiles the adapter, prepares fresh fixtures, and checks health and typed JSON readiness. ShellSpec then checks [health routing, response fields, and connection reuse](harness/conformance/health_spec.sh) and [upload persistence across a restart](harness/conformance/upload_spec.sh). The verifier uses loopback inside the container and needs no host port or load generator. The full seven-scenario runner is paused.
+The image pins the Linux build environment on x86-64 and Arm64. The verifier checks dependencies, compiles the adapter, and runs the shared [health routing, response fields, and connection reuse checks](harness/conformance/health_spec.sh). The combined pilot for Shoostr and Jooby also checks typed JSON readiness and [upload persistence across a restart](harness/conformance/upload_spec.sh) when you omit `--scenario health`. The verifier uses loopback inside the container and needs no host port or load generator. The full seven-scenario runner is paused.
 
 To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
 
 ```bash
-docker create --init --name reliable-benchmarks-check reliable-benchmarks-verify --adapter jooby
+docker create --init --name reliable-benchmarks-check reliable-benchmarks-verify --adapter jooby --scenario health
 docker start --attach reliable-benchmarks-check
 docker cp reliable-benchmarks-check:/workspace/benchmark-results/. ./benchmark-results
 docker rm --volumes reliable-benchmarks-check
@@ -90,7 +94,7 @@ On Linux or WSL2 with the [pinned JDK and tools](README.md#check-dependencies-lo
 
 ```bash
 export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
-bash bench verify --language java --adapter jooby
+bash bench verify --language java --adapter jooby --scenario health
 ```
 
 ## Submission checklist

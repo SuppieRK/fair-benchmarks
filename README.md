@@ -6,7 +6,15 @@ The planned leaderboard combines all seven workloads with startup readiness time
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, compilation, health and typed JSON readiness, health routing, and upload persistence across a restart. The local pilot measured an unranked loopback `GET /health` workload with zrk and produced an evidence bundle for Shoostr and Jooby. The measurement command currently needs fixtures prepared separately. The seven-scenario expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, compilation, and health routing. The combined pilot also checks typed JSON readiness and upload persistence for Shoostr and Jooby. The local zrk pilot measures unranked loopback `GET /health` with health-only readiness. The seven-scenario expansion, remote host qualification, and GitHub publication are paused.
+
+| Adapter ID | Framework profile | Local verification |
+| --- | --- | --- |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.21.0 | Healthcheck and combined pilot |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck and combined pilot |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck |
 
 ## Check dependencies locally
 

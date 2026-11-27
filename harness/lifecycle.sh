@@ -62,24 +62,27 @@ verify_missing_health_path() {
 }
 
 verify_health() {
-    local url attempt random_bytes nonce query_path query_status query_connections method method_status evidence
+    local url attempt random_bytes nonce nested_nonce query_path query_status query_connections method method_status evidence
     local -a responses
     local -a requests=(-H 'Accept-Encoding: identity' -w '%{http_code} %{num_connects}\n')
     url=$(base_url)
-    random_bytes=$(od -An -N24 -tx1 /dev/urandom | tr -d '[:space:]')
+    random_bytes=$(od -An -N40 -tx1 /dev/urandom | tr -d '[:space:]')
     query_path="/health?${random_bytes:0:16}=${random_bytes:16:16}"
-    nonce=${random_bytes:32}
+    nonce=${random_bytes:32:16}
+    nested_nonce=${random_bytes:48}
     printf '%s\n' "$query_path" > "$BENCH_CONTEXT/health-query.path"
-    http "${requests[@]}" \
+    # Suppress curl's default Accept field because zrk leaves it unset.
+    http "${requests[@]}" -H 'Accept:' \
         -D "$BENCH_CONTEXT/health-first.headers" -o "$BENCH_CONTEXT/health-first.body" "$url/health" \
-        --next "${http_options[@]}" "${requests[@]}" \
+        --next "${http_options[@]}" "${requests[@]}" -H 'Accept: */*' \
         -D "$BENCH_CONTEXT/health-second.headers" -o "$BENCH_CONTEXT/health-second.body" "$url/health" \
         --next "${http_options[@]}" "${requests[@]}" -H 'Accept: text/plain' \
         -D "$BENCH_CONTEXT/health-query.headers" -o "$BENCH_CONTEXT/health-query.body" "$url$query_path" \
         > "$BENCH_CONTEXT/health-repeated.status"
     mapfile -t responses < "$BENCH_CONTEXT/health-repeated.status"
     if [[ ${responses[0]:-} != '200 1' || ${responses[1]:-} != '200 0' ]]; then
-        printf 'Expected two GET /health responses with HTTP 200 on one connection. See health-repeated.status.\n' >&2
+        printf 'Expected GET /health without Accept and with Accept: */* to return HTTP 200 on one connection (got %s and %s). See health-repeated.status.\n' \
+            "${responses[0]:-missing}" "${responses[1]:-missing}" >&2
         return 1
     fi
 
@@ -106,6 +109,8 @@ verify_health() {
 
     verify_missing_health_path "$url" "/health-$nonce" health-miss || return
     verify_missing_health_path "$url" "/health/$nonce" health-descendant || return
+    verify_missing_health_path "$url" "/health/${nested_nonce:0:16}/${nested_nonce:16}" health-nested-descendant || return
+    verify_missing_health_path "$url" '/HEaltH' health-mixed-case || return
 
     for method in POST PUT PATCH DELETE; do
         evidence="$BENCH_CONTEXT/health-${method,,}"

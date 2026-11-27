@@ -10,14 +10,28 @@ pin_java_artifacts() {
 }
 
 load_java_runtime_policy() {
-    local adapter=$1 jetty=12.1.15 jackson=3.3.0 logback=1.6.6
+    local adapter=$1 jetty=12.1.15 jackson=3.3.0 logback=1.6.6 asm=9.11.1
     local -n pins=$2
+    local -a compression_modules=(
+        org.eclipse.jetty.compression:jetty-compression-common
+        org.eclipse.jetty.compression:jetty-compression-gzip
+        org.eclipse.jetty.compression:jetty-compression-server
+    )
     local -a core_server_modules=(
         org.eclipse.jetty:jetty-alpn-java-server
         org.eclipse.jetty:jetty-alpn-server
         org.eclipse.jetty.http2:jetty-http2-common
         org.eclipse.jetty.http2:jetty-http2-hpack
         org.eclipse.jetty.http2:jetty-http2-server
+        "${compression_modules[@]}"
+    )
+    local -a servlet_server_modules=(
+        org.eclipse.jetty:jetty-annotations
+        org.eclipse.jetty:jetty-plus
+        org.eclipse.jetty:jetty-security
+        org.eclipse.jetty:jetty-session
+        org.eclipse.jetty:jetty-xml
+        org.eclipse.jetty.ee:jetty-ee-webapp
     )
     pins=(
         [ch.qos.logback:logback-classic]=$logback
@@ -27,9 +41,6 @@ load_java_runtime_policy() {
         [org.eclipse.jetty:jetty-io]=$jetty
         [org.eclipse.jetty:jetty-server]=$jetty
         [org.eclipse.jetty:jetty-util]=$jetty
-        [org.eclipse.jetty.compression:jetty-compression-common]=$jetty
-        [org.eclipse.jetty.compression:jetty-compression-gzip]=$jetty
-        [org.eclipse.jetty.compression:jetty-compression-server]=$jetty
         [org.eclipse.jetty.websocket:jetty-websocket-core-common]=$jetty
         [org.eclipse.jetty.websocket:jetty-websocket-core-server]=$jetty
         [org.eclipse.jetty.websocket:jetty-websocket-jetty-api]=$jetty
@@ -57,40 +68,31 @@ load_java_runtime_policy() {
             pins[jakarta.inject:jakarta.inject-api]=2.0.1.MR
             pins[org.jspecify:jspecify]=1.0.1
             ;;
-        spring-web)
+        spring-web|spring-webflux)
             local boot=4.2.0 spring=7.1.0
             pin_java_artifacts pins "$boot" \
                 org.springframework.boot:spring-boot \
                 org.springframework.boot:spring-boot-autoconfigure \
-                org.springframework.boot:spring-boot-http-converter \
                 org.springframework.boot:spring-boot-jackson \
                 org.springframework.boot:spring-boot-jetty \
-                org.springframework.boot:spring-boot-servlet \
                 org.springframework.boot:spring-boot-starter \
                 org.springframework.boot:spring-boot-starter-jackson \
                 org.springframework.boot:spring-boot-starter-jetty \
                 org.springframework.boot:spring-boot-starter-jetty-runtime \
                 org.springframework.boot:spring-boot-starter-logging \
-                org.springframework.boot:spring-boot-starter-webmvc \
-                org.springframework.boot:spring-boot-web-server \
-                org.springframework.boot:spring-boot-webmvc
+                org.springframework.boot:spring-boot-web-server
             pin_java_artifacts pins "$spring" \
                 org.springframework:spring-aop \
                 org.springframework:spring-beans \
                 org.springframework:spring-context \
                 org.springframework:spring-core \
                 org.springframework:spring-expression \
-                org.springframework:spring-web \
-                org.springframework:spring-webmvc
+                org.springframework:spring-web
             pin_java_artifacts pins "$jetty" \
+                "${servlet_server_modules[@]}" \
+                "${compression_modules[@]}" \
                 org.eclipse.jetty:jetty-alpn-client \
-                org.eclipse.jetty:jetty-annotations \
                 org.eclipse.jetty:jetty-client \
-                org.eclipse.jetty:jetty-plus \
-                org.eclipse.jetty:jetty-security \
-                org.eclipse.jetty:jetty-session \
-                org.eclipse.jetty:jetty-xml \
-                org.eclipse.jetty.ee:jetty-ee-webapp \
                 org.eclipse.jetty.ee11:jetty-ee11-annotations \
                 org.eclipse.jetty.ee11:jetty-ee11-plus \
                 org.eclipse.jetty.ee11:jetty-ee11-servlet \
@@ -103,7 +105,7 @@ load_java_runtime_policy() {
                 org.eclipse.jetty.websocket:jetty-websocket-core-client
             pin_java_artifacts pins 1.18.0 io.micrometer:micrometer-commons io.micrometer:micrometer-observation
             pin_java_artifacts pins 2.26.1 org.apache.logging.log4j:log4j-api org.apache.logging.log4j:log4j-to-slf4j
-            pin_java_artifacts pins 9.11.1 org.ow2.asm:asm org.ow2.asm:asm-commons org.ow2.asm:asm-tree
+            pin_java_artifacts pins "$asm" org.ow2.asm:asm org.ow2.asm:asm-commons org.ow2.asm:asm-tree
             pin_java_artifacts pins 4.1.0 jakarta.enterprise:jakarta.enterprise.cdi-api jakarta.enterprise:jakarta.enterprise.lang-model
             pin_java_artifacts pins 2.2.0 jakarta.websocket:jakarta.websocket-api jakarta.websocket:jakarta.websocket-client-api
             pins[commons-logging:commons-logging]=1.3.5
@@ -115,6 +117,44 @@ load_java_runtime_policy() {
             pins[org.jspecify:jspecify]=1.0.1
             pins[org.slf4j:jul-to-slf4j]=2.0.20
             pins[org.yaml:snakeyaml]=2.7
+            if [[ $adapter == spring-web ]]; then
+                pin_java_artifacts pins "$boot" \
+                    org.springframework.boot:spring-boot-http-converter \
+                    org.springframework.boot:spring-boot-servlet \
+                    org.springframework.boot:spring-boot-starter-webmvc \
+                    org.springframework.boot:spring-boot-webmvc
+                pins[org.springframework:spring-webmvc]=$spring
+            else
+                pin_java_artifacts pins "$boot" \
+                    org.springframework.boot:spring-boot-http-codec \
+                    org.springframework.boot:spring-boot-reactor \
+                    org.springframework.boot:spring-boot-starter-webflux \
+                    org.springframework.boot:spring-boot-webflux
+                pins[org.springframework:spring-webflux]=$spring
+                pins[io.projectreactor:reactor-core]=3.9.0
+                pins[org.reactivestreams:reactive-streams]=1.0.4
+            fi
+            ;;
+        javalin)
+            pins[io.javalin:javalin]=7.3.0
+            pin_java_artifacts pins "$jetty" \
+                "${servlet_server_modules[@]}" \
+                org.eclipse.jetty:jetty-jndi \
+                org.eclipse.jetty.ee10:jetty-ee10-annotations \
+                org.eclipse.jetty.ee10:jetty-ee10-plus \
+                org.eclipse.jetty.ee10:jetty-ee10-servlet \
+                org.eclipse.jetty.ee10:jetty-ee10-webapp \
+                org.eclipse.jetty.ee10.websocket:jetty-ee10-websocket-jetty-server \
+                org.eclipse.jetty.ee10.websocket:jetty-ee10-websocket-servlet
+            pin_java_artifacts pins "$asm" org.ow2.asm:asm org.ow2.asm:asm-commons org.ow2.asm:asm-tree
+            pin_java_artifacts pins 4.0.1 jakarta.enterprise:jakarta.enterprise.cdi-api jakarta.enterprise:jakarta.enterprise.lang-model
+            pins[jakarta.annotation:jakarta.annotation-api]=2.1.1
+            pins[jakarta.inject:jakarta.inject-api]=2.0.1
+            pins[jakarta.interceptor:jakarta.interceptor-api]=2.1.0
+            pins[jakarta.servlet:jakarta.servlet-api]=6.0.0
+            pins[jakarta.transaction:jakarta.transaction-api]=2.0.1
+            pins[org.jetbrains.kotlin:kotlin-stdlib]=2.2.20
+            pins[org.jetbrains:annotations]=13.0
             ;;
         *) return 1 ;;
     esac
