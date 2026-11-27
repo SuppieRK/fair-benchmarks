@@ -212,10 +212,12 @@ def check_upload_length(length: int) -> None:
         raise web.HTTPRequestEntityTooLarge(max_size=MAX_MULTIPART_BYTES, actual_size=length)
 
 
-async def read_upload(request: web.Request, staged: BinaryIO) -> str:
+async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int, str]:
     reader = await request.multipart()
     document_id = None
     has_file = False
+    size = 0
+    digest = hashlib.sha256()
     async for part in reader:
         check_upload_length(request.content.total_raw_bytes)
         if not isinstance(part, BodyPartReader):
@@ -235,7 +237,6 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> str:
               and UPLOAD_FILENAME.fullmatch(part.filename)
               and part.headers.get("Content-Type", "").lower() == "application/octet-stream"):
             has_file = True
-            size = 0
             while not part.at_eof():
                 chunk = await part.read_chunk(COPY_BUFFER_BYTES)
                 size += len(chunk)
@@ -244,6 +245,7 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> str:
                     raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE_BYTES, actual_size=size)
                 if chunk:
                     await asyncio.to_thread(staged.write, chunk)
+                    digest.update(chunk)
         else:
             raise ValueError("Unexpected form part")
     # Multipart can finish before the HTTP body does. Charge legal epilogue bytes to the raw limit.
@@ -252,46 +254,28 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> str:
     check_upload_length(request.content.total_raw_bytes)
     if document_id is None or not has_file:
         raise ValueError("Missing form part")
-    return document_id
-
-
-def store_upload(uploads: Path, document_id: str, staged: BinaryIO) -> dict[str, str | int]:
-    stored = uploads / f"{document_id}.bin"
-    staged.seek(0)
-    digest = hashlib.sha256()
-    size = 0
-    output = stored.open("xb")
-    complete = False
-    try:
-        with output:
-            while chunk := staged.read(COPY_BUFFER_BYTES):
-                output.write(chunk)
-                digest.update(chunk)
-                size += len(chunk)
-        complete = True
-    finally:
-        if not complete:
-            stored.unlink(missing_ok=True)
-    return {"id": document_id, "bytes": size, "sha256": digest.hexdigest()}
+    return document_id, size, digest.hexdigest()
 
 
 async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Response:
     if request.content_type != "multipart/form-data":
         return web.json_response({"error": "unsupported_media_type"}, status=415, headers=NO_STORE)
-    with tempfile.TemporaryFile(dir=spool) as staged:
+    with tempfile.NamedTemporaryFile(mode="wb", dir=spool, delete_on_close=False) as staged:
         try:
             if request.content_length is not None:
                 check_upload_length(request.content_length)
-            document_id = await read_upload(request, staged)
+            document_id, size, digest = await read_upload(request, staged)
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
         except (ValueError, AssertionError, ConnectionError, web.HTTPBadRequest):
             return web.json_response({"error": "invalid_upload"}, status=400, headers=NO_STORE)
+        staged.close()
         try:
-            answer = await asyncio.to_thread(store_upload, uploads, document_id, staged)
+            # The harness puts both directories on one volume. Linking creates the final name only if it is unused.
+            os.link(staged.name, uploads / f"{document_id}.bin")
         except FileExistsError:
             return web.json_response({"error": "document_exists"}, status=409, headers=NO_STORE)
-    return web.json_response(answer, status=201, headers=NO_STORE)
+    return web.json_response({"id": document_id, "bytes": size, "sha256": digest}, status=201, headers=NO_STORE)
 
 
 async def download(files: Path, request: web.Request) -> web.StreamResponse:
