@@ -8,22 +8,27 @@ resolve_java_runtime() {
     local adapter_dir=$1 build=$2 evidence=$3
     mvn -B -ntp -f "$adapter_dir/pom.xml" "-Dbench.build.directory=$build" \
         dependency:build-classpath dependency:tree \
-        -DincludeScope=runtime -Dscope=runtime -DoutputType=json \
+        -DincludeScope=runtime -DoutputType=json \
         "-Dmdep.outputFile=$build/runtime.classpath" "-DoutputFile=$evidence/runtime-dependencies.json" \
         > "$evidence/dependency-resolution.log" 2>&1
 }
 
 runtime_inventory() {
-    local adapter=$1 classpath=$2 graph=$3 group artifact type classifier version scope key expected
-    local suffix jar hash index i
+    local adapter=$1 classpath=$2 graph=$3 group artifact type classifier version scope coordinate key expected
+    local suffix jar hash index i missing=0
     local -a jars
-    local -A matched=()
+    local -A required=() present=() matched=()
+    if ! load_java_runtime_policy "$adapter" required; then
+        printf 'No Java runtime dependency policy for %s\n' "$adapter" >&2
+        return 1
+    fi
     IFS=: read -ra jars <<< "$(<"$classpath")"
     jq -er '.children[] | recurse(.children[]?) | [.groupId,.artifactId,.type,(.classifier // ""),.version,.scope] | join("|")' \
         "$graph" | {
         while IFS='|' read -r group artifact type classifier version scope; do
-            key="$group:$artifact:$type:$classifier:$version:$scope"
-            case "$group:$artifact" in
+            coordinate="$group:$artifact"
+            key="$coordinate:$type:$classifier:$version:$scope"
+            case "$coordinate" in
                 com.google.code.gson:*|com.squareup.moshi:*|io.cucumber:*|\
                 com.fasterxml.jackson:*|com.fasterxml.jackson.core:jackson-core|\
                 com.fasterxml.jackson.core:jackson-databind|com.fasterxml.jackson.module:*|\
@@ -35,7 +40,8 @@ runtime_inventory() {
                 printf 'Unapproved runtime artifact type, classifier or scope: %s\n' "$key" >&2
                 return 1
             fi
-            if ! expected=$(approved_java_version "$adapter" "$group:$artifact"); then
+            expected=${required[$coordinate]:-}
+            if [[ -z $expected ]]; then
                 printf 'Unexpected runtime dependency for %s: %s\n' "$adapter" "$key" >&2
                 return 1
             fi
@@ -59,6 +65,7 @@ runtime_inventory() {
                 return 1
             fi
             matched[$index]=1
+            present[$coordinate]=1
             jar="${jars[index]}"
             hash=$(sha256sum "$jar") || return
             printf '%s  %s\n' "$key" "${hash%% *}"
@@ -67,6 +74,14 @@ runtime_inventory() {
             printf 'Unexpected paths in the runtime classpath\n' >&2
             return 1
         fi
+        for coordinate in "${!required[@]}"; do
+            if [[ ! -v 'present[$coordinate]' ]]; then
+                printf 'Missing required runtime dependency for %s: %s:%s\n' \
+                    "$adapter" "$coordinate" "${required[$coordinate]}" >&2
+                missing=1
+            fi
+        done
+        (( missing == 0 ))
     } | LC_ALL=C sort
 }
 

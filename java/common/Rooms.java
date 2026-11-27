@@ -19,7 +19,9 @@ import java.util.function.IntConsumer;
 public final class Rooms {
     private final Map<Object, Peer> peers = new HashMap<>();
 
-    /** Sends outbound text through the framework's WebSocket connection. */
+    /**
+     * Sends outbound text through the framework's WebSocket connection.
+     */
     @FunctionalInterface
     public interface Send {
         /**
@@ -35,8 +37,8 @@ public final class Rooms {
     /**
      * Registers a new connection. The adapter uses the same key for all subsequent callbacks.
      *
-     * @param key unique key for the connection's lifetime
-     * @param send callback for outbound text messages
+     * @param key   unique key for the connection's lifetime
+     * @param send  callback for outbound text messages
      * @param close callback that requests a framework close with the supplied WebSocket status code
      */
     public synchronized void open(Object key, Send send, IntConsumer close) {
@@ -71,7 +73,7 @@ public final class Rooms {
      * request a close with code 1009. A peer whose outbound queue cannot accept another message
      * is asked to close with code 1013.
      *
-     * @param key connection key passed to {@link #open}
+     * @param key  connection key passed to {@link #open}
      * @param text complete incoming text message
      */
     public void text(Object key, String text) {

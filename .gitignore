@@ -56,6 +56,7 @@ out/
 /.scratch/
 /skills-lock.json
 CONTEXT.md
+GLOSSARY.md
 
 ### Local measurements ###
 /benchmark-results/
@@ -64,12 +65,3 @@ CONTEXT.md
 /site/.astro/
 /site/test-results/
 __pycache__/
-
-### Retired local documentation ###
-/core/HTTP_CONTRACT.md
-/core/MUTATION_TESTING.md
-/http/README.md
-/mcp/README.md
-/microbenchmarks/README.md
-/openapi/README.md
-/examples/README.md

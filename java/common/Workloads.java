@@ -8,9 +8,9 @@ import tools.jackson.databind.cfg.CoercionAction;
 import tools.jackson.databind.cfg.CoercionInputShape;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.type.LogicalType;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.FileAlreadyExistsException;
@@ -33,17 +33,25 @@ import java.util.regex.Pattern;
  * models across adapters.
  */
 public final class Workloads {
-    /** Buffer size for copying upload bytes, also used as the in-memory part threshold. */
+    /**
+     * Buffer size for copying upload bytes, also used as the in-memory part threshold.
+     */
     public static final int COPY_BUFFER_BYTES = 64 * 1024;
-    /** Maximum number of bytes in the uploaded file part. */
+    /**
+     * Maximum number of bytes in the uploaded file part.
+     */
     public static final int MAX_FILE_BYTES = 16 * 1024 * 1024;
-    /** Maximum multipart request size, including the file, fields, and multipart framing. */
+    /**
+     * Maximum multipart request size, including the file, fields, and multipart framing.
+     */
     public static final int MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024;
     private static final int MAX_BATCH_BYTES = 128 * 1024;
     private static final Pattern DOCUMENT_ID = Pattern.compile("[a-z0-9-]{1,64}");
     private static final Pattern FILENAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern PRINTABLE_ASCII = Pattern.compile("[ -~]{0,2048}");
-    /** Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens. */
+    /**
+     * Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens.
+     */
     public static final JsonMapper JSON = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
@@ -61,14 +69,15 @@ public final class Workloads {
                             .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
             .build();
 
-    private Workloads() {}
+    private Workloads() {
+    }
 
     /**
      * Loads the catalog fixture at application startup.
      *
      * @param fixtures directory containing {@code catalog.json}
      * @return unmodifiable list of catalog items in ascending ID order
-     * @throws IOException if the fixture cannot be read
+     * @throws IOException      if the fixture cannot be read
      * @throws JacksonException if the fixture cannot be decoded as catalog items
      */
     public static List<CatalogItem> loadCatalog(Path fixtures) throws IOException {
@@ -83,8 +92,8 @@ public final class Workloads {
      * The total covers all category matches, including when the requested page is empty.
      *
      * @param catalog ordered catalog, typically from {@link #loadCatalog}
-     * @param query decoded query parameters with exactly one value each for {@code category},
-     *              {@code page}, and {@code size}
+     * @param query   decoded query parameters with exactly one value each for {@code category},
+     *                {@code page}, and {@code size}
      * @return requested page and total matches
      * @throws Rejection with status 400 if the query parameters are invalid
      */
@@ -146,8 +155,8 @@ public final class Workloads {
      * Verifies the HMAC-SHA256 signature against the raw request bytes before decoding the event
      * as typed JSON. The caller owns the request stream.
      *
-     * @param input raw request body
-     * @param key shared HMAC key bytes
+     * @param input      raw request body
+     * @param key        shared HMAC key bytes
      * @param signatures all supplied signature header values, each in {@code sha256=<hex>} form
      * @return acknowledgment containing the validated event ID
      * @throws Rejection with status 413 for a body over 32 KiB, 403 for a missing, malformed,
@@ -187,7 +196,7 @@ public final class Workloads {
     /**
      * Checks the media type case-insensitively and ignores any parameters.
      *
-     * @param actual request Content-Type value, or {@code null} if absent
+     * @param actual   request Content-Type value, or {@code null} if absent
      * @param expected required type and subtype without parameters
      * @throws Rejection with status 415 if the media type is missing or differs from the expected type
      */
@@ -203,7 +212,7 @@ public final class Workloads {
      *
      * @param input raw JSON request body
      * @return aggregate statistics for the validated batch
-     * @throws Rejection with status 413 for a body over 128 KiB or 400 for an invalid batch
+     * @throws Rejection   with status 413 for a body over 128 KiB or 400 for an invalid batch
      * @throws IOException if the body cannot be read
      */
     public static BatchAnswer ingest(InputStream input) throws IOException {
@@ -243,7 +252,7 @@ public final class Workloads {
      * Validates the multipart text fields and the uploaded file's client-supplied name.
      * The adapter checks the number and field name of the file parts.
      *
-     * @param fields parsed text fields, with exactly one {@code documentId} value
+     * @param fields   parsed text fields, with exactly one {@code documentId} value
      * @param filename client-supplied filename of the file part
      * @return validated document ID to use as the storage key
      * @throws Rejection with status 400 if the fields or filename are invalid
@@ -263,12 +272,12 @@ public final class Workloads {
      * exceeds the limit, this method attempts to delete the partial file it created.
      *
      * @param uploads existing upload storage directory
-     * @param id storage key validated by {@link #documentId}
-     * @param input stream for the file part, closed by this method once storage is attempted
+     * @param id      storage key validated by {@link #documentId}
+     * @param input   stream for the file part, closed by this method once storage is attempted
      * @return stored document ID, byte count, and digest
-     * @throws Rejection with status 409 if the document already exists or 413 if the file exceeds
-     *                   {@link #MAX_FILE_BYTES}
-     * @throws IOException if reading, writing, or closing a stream fails
+     * @throws Rejection                with status 409 if the document already exists or 413 if the file exceeds
+     *                                  {@link #MAX_FILE_BYTES}
+     * @throws IOException              if reading, writing, or closing a stream fails
      * @throws NoSuchAlgorithmException if the runtime cannot supply SHA-256
      */
     public static UploadAnswer store(Path uploads, String id, InputStream input)
@@ -304,16 +313,20 @@ public final class Workloads {
         return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
     }
 
-    /** Expected workload rejection carrying the status and error code for the adapter's response. */
+    /**
+     * Expected workload rejection carrying the status and error code for the adapter's response.
+     */
     public static final class Rejection extends RuntimeException {
-        /** HTTP status to use for the response. */
+        /**
+         * HTTP status to use for the response.
+         */
         private final int status;
 
         /**
          * Creates a rejection to translate into an HTTP response.
          *
          * @param status HTTP response status
-         * @param code machine-readable workload error code
+         * @param code   machine-readable workload error code
          */
         public Rejection(int status, String code) {
             super(code);
@@ -339,57 +352,67 @@ public final class Workloads {
         }
     }
 
-    private record Batch(List<Event> events) {}
-    private enum Kind { view, click }
-    private record Event(int id, Kind kind, int durationMs, String note) {}
+    private record Batch(List<Event> events) {
+    }
+
+    private enum Kind {view, click}
+
+    private record Event(int id, Kind kind, int durationMs, String note) {
+    }
 
     /**
      * Aggregates for a successfully validated event batch.
      *
-     * @param accepted number of events accepted
-     * @param clicks number of click events
+     * @param accepted        number of events accepted
+     * @param clicks          number of click events
      * @param durationMsTotal sum of event durations in milliseconds
-     * @param idSum sum of event IDs
-     * @param noteBytes total bytes in the ASCII event notes
+     * @param idSum           sum of event IDs
+     * @param noteBytes       total bytes in the ASCII event notes
      */
-    public record BatchAnswer(int accepted, int clicks, int durationMsTotal, long idSum, int noteBytes) {}
+    public record BatchAnswer(int accepted, int clicks, int durationMsTotal, long idSum, int noteBytes) {
+    }
 
     /**
      * Receipt for a stored upload.
      *
-     * @param id stored document ID
-     * @param bytes number of file bytes written
+     * @param id     stored document ID
+     * @param bytes  number of file bytes written
      * @param sha256 lowercase hexadecimal SHA-256 digest of the file bytes
      */
-    public record UploadAnswer(String id, long bytes, String sha256) {}
+    public record UploadAnswer(String id, long bytes, String sha256) {
+    }
 
     /**
      * Item read from the catalog fixture and returned in catalog pages.
      *
-     * @param id item ID used for sorting
-     * @param category category used for filtering
-     * @param name display name
+     * @param id         item ID used for sorting
+     * @param category   category used for filtering
+     * @param name       display name
      * @param priceCents item price in cents
      */
-    public record CatalogItem(long id, String category, String name, long priceCents) {}
+    public record CatalogItem(long id, String category, String name, long priceCents) {
+    }
 
     /**
      * One page of category matches.
      *
-     * @param page requested one-based page number
-     * @param size requested maximum number of items per page
+     * @param page  requested one-based page number
+     * @param size  requested maximum number of items per page
      * @param total number of matches across all pages
      * @param items matches on the requested page in catalog order
      */
-    public record CatalogPage(int page, int size, long total, List<CatalogItem> items) {}
+    public record CatalogPage(int page, int size, long total, List<CatalogItem> items) {
+    }
 
-    private record Hook(String eventId, String kind, String documentId, String detail) {}
+    private record Hook(String eventId, String kind, String documentId, String detail) {
+    }
 
     /**
      * Acknowledgment for an authenticated and validated webhook event.
      *
      * @param accepted whether the event was accepted, always {@code true} for a successful response
-     * @param eventId ID of the accepted event
+     * @param eventId  ID of the accepted event
      */
-    public record HookAnswer(boolean accepted, String eventId) {}
+    public record HookAnswer(boolean accepted, String eventId) {
+    }
 }

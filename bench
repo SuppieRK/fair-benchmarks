@@ -8,6 +8,7 @@ run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
     case "$1" in
         start) start_adapter ;;
+        start-health) start_adapter health ;;
         verify-health) verify_health ;;
         upload) upload_fixture ;;
         verify-response) verify_upload ;;
@@ -24,7 +25,7 @@ case "$mode" in
     run|verify|dependencies) shift ;;
     *)
         printf 'Usage: bash bench run [--language java] --adapter NAME --scenario health [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language java] --adapter NAME [--scenario health] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -54,8 +55,8 @@ if [[ $mode == run && $scenario != health ]]; then
     printf 'This slice measures --scenario health\n' >&2
     exit 2
 fi
-if [[ $mode == verify && -n $scenario ]]; then
-    printf 'Verification runs the shared conformance checks without a scenario selection\n' >&2
+if [[ $mode == verify && -n $scenario && $scenario != health ]]; then
+    printf 'Verification supports --scenario health or the default pilot checks\n' >&2
     exit 2
 fi
 
@@ -84,7 +85,8 @@ grep -Fq '0.28.1' <<< "$shellspec_version"
 if [[ $mode == run ]]; then
     zrk_version=$("$zrk" --version)
     grep -Fq '3.0.5' <<< "$zrk_version"
-else
+fi
+if [[ $mode == verify || -z ${BENCH_FIXTURE_DIR:-} ]]; then
     source "$root/harness/fixtures.sh"
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
@@ -111,10 +113,16 @@ build_adapter "$adapter_dir" "$build" "$evidence"
 ) > "$evidence/source.sha256"
 
 export BENCH_CONTEXT="$evidence/shellspec"
-printf 'Running ShellSpec health routing and upload persistence\n'
+specs=(health_spec.sh)
+conformance_scope='health routing'
+if [[ -z $scenario ]]; then
+    specs+=(upload_spec.sh)
+    conformance_scope+=' and canonical upload and restart'
+fi
+printf 'Running ShellSpec %s\n' "$conformance_scope"
 if ! (
     cd "$root/harness/conformance"
-    timeout --kill-after=5s 90s "$shellspec" --format documentation health_spec.sh upload_spec.sh
+    timeout --kill-after=5s 90s "$shellspec" --format documentation "${specs[@]}"
 ) > "$BENCH_CONTEXT/test.log" 2>&1; then
     cat "$BENCH_CONTEXT/test.log" >&2
     exit 1
@@ -127,7 +135,6 @@ if [[ $mode == verify ]]; then
 fi
 
 export BENCH_CONTEXT="$evidence/health"
-printf 'Measuring GET /health at 100 requests per second for 8 seconds\n'
 printf '%s\n' 'uptime_s,phase,target_pid,target_cpu_ticks,target_rss_kib,target_peak_rss_kib,runner_pid,runner_cpu_ticks,runner_rss_kib,runner_peak_rss_kib,host_available_kib,host_cpu_user,host_cpu_nice,host_cpu_system,host_cpu_idle,host_cpu_iowait,host_cpu_irq,host_cpu_softirq,host_cpu_steal' \
     > "$BENCH_CONTEXT/telemetry.csv"
 phase baseline
@@ -138,7 +145,12 @@ phase baseline
     done
 ) >> "$BENCH_CONTEXT/telemetry.csv" &
 sampler=$!
-start_adapter
+start_adapter health
+phase preflight
+printf 'Checking raw HTTP responses on the measurement instance\n'
+verify_health
+
+printf 'Measuring GET /health at 100 requests per second for 8 seconds\n'
 phase warmup
 "$zrk" --plain -t1 -c4 -R100 -d2s "$(base_url)/health" > "$BENCH_CONTEXT/warmup.log" 2>&1
 
@@ -170,7 +182,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --arg kernel "$(uname -sr)" --arg arch "$(uname -m)" \
     --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
-    --arg generator "$zrk_version" --arg shellspec "$shellspec_version" \
+    --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
     --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
     --slurpfile runtime "$evidence/runtime-profile.json" '
@@ -179,7 +191,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
      host:{profile:$profile,kernel:$kernel,architecture:$arch,cpu:$cpu,logical_cpus:$cpus,memory_kib:$mem},
      topology:"loopback/shared-linux-host", runtime:$runtime[0],
      dependencies:{status:"passed",inventory:"runtime-artifacts.txt"},
-     conformance:{shellspec:"passed",scope:"health routing and canonical upload and restart"},
+     conformance:{shellspec:"passed",scope:$conformance_scope},
      telemetry:{cpu_ticks_per_second:$ticks,memory_metric:"process RSS and VmHWM",clock:"proc-uptime"},
      window:{scenario:"health",generator:$generator,target_rate:100,requested_seconds:8,
              planned_from_rate_and_duration:800,dispatched_exact:null,
