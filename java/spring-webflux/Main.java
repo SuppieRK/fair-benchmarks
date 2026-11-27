@@ -1,6 +1,7 @@
 package bench.adapter;
 
 import bench.workload.Workloads;
+import bench.workload.Rooms;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.web.server.reactive.context.ReactiveWebServerApplicationContext;
@@ -21,6 +22,10 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.server.ContentTooLargeException;
 import org.springframework.web.server.ServerWebInputException;
 import org.springframework.web.server.UnsupportedMediaTypeStatusException;
+import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
+import org.springframework.web.reactive.socket.CloseStatus;
+import org.springframework.web.reactive.socket.WebSocketMessage;
+import org.springframework.web.reactive.socket.WebSocketHandler;
 import reactor.core.publisher.Mono;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -35,10 +40,32 @@ import java.util.Map;
 public class Main {
     private final List<Workloads.CatalogItem> catalog;
     private final byte[] webhookKey;
+    private final Rooms rooms = new Rooms();
 
     public Main() throws IOException {
         catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
         webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+    }
+
+    @Bean
+    SimpleUrlHandlerMapping roomWebSockets() {
+        WebSocketHandler handler = session -> {
+            var id = session.getId();
+            rooms.open(id, text -> session.send(Mono.just(session.textMessage(text))).block(),
+                    code -> session.close(new CloseStatus(code)).onErrorComplete().subscribe());
+            return session.receive().doOnNext(message -> {
+                try {
+                    if (message.getType() == WebSocketMessage.Type.TEXT) {
+                        rooms.text(id, message.getPayloadAsText());
+                    } else if (message.getType() == WebSocketMessage.Type.BINARY) {
+                        rooms.binary(id);
+                    }
+                } finally {
+                    message.release();
+                }
+            }).doFinally(ignored -> rooms.closed(id)).then();
+        };
+        return new SimpleUrlHandlerMapping(Map.of("/ws", handler), -1);
     }
 
     public static void main(String[] args) throws IOException {

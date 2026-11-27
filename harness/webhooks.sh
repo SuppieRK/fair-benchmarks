@@ -43,20 +43,6 @@ prepare_webhook_corpus() {
     rm -- "$directory/plan.tmp"
 }
 
-prepare_webhook_runner() {
-    local project=$1 build=$2 log=$3
-    webhook_java="${PILOT_JAVA_HOME:?Set PILOT_JAVA_HOME to Linux Temurin 27.0.1.1+4}/bin/java"
-    "$webhook_java" -version 2> "$build/java-version.txt" || return
-    grep -Fq '27.0.1.1+4' "$build/java-version.txt" || return
-    JAVA_HOME="${webhook_java%/bin/java}" mvn -B -ntp -f "$project/pom.xml" \
-        "-Dbench.build.directory=$build/gatling" "-Dmdep.outputFile=$build/gatling-classpath" \
-        compile dependency:build-classpath > "$log" 2>&1 || return
-    webhook_classpath="$build/gatling/classes:$(<"$build/gatling-classpath")"
-    tr ':' '\n' < "$build/gatling-classpath" | while IFS= read -r artifact || [[ -n $artifact ]]; do
-        sha256sum -- "$artifact"
-    done > "${log%/*}/gatling-runtime-artifacts.txt"
-}
-
 verify_webhook_window() {
     local directory=$1 count=$2 id status response started completed latency
     local tab=$'\t'

@@ -10,14 +10,18 @@ import io.jooby.ForwardingContext;
 import io.jooby.Jooby;
 import io.jooby.MediaType;
 import io.jooby.ServerOptions;
-import io.jooby.WebSocketCloseStatus;
 import io.jooby.jackson3.Jackson3Module;
 import io.jooby.jetty.JettyServer;
+import org.eclipse.jetty.server.handler.ContextHandler;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
+import org.eclipse.jetty.websocket.server.WebSocketUpgradeHandler;
 import tools.jackson.core.JacksonException;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.lang.reflect.Type;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
@@ -64,25 +68,57 @@ public final class Main {
                 return json(ctx, rejection.status(), rejection.body());
             }
         });
-        app.ws("/ws", (ctx, ws) -> ws
-                .onConnect(socket -> rooms.open(socket, value -> {
-                    var completion = new CompletableFuture<Void>();
-                    socket.send(value, (ignored, failure) -> {
-                        if (failure == null) {
-                            completion.complete(null);
-                        } else {
-                            completion.completeExceptionally(failure);
-                        }
-                    });
-                    completion.get();
-                }, code -> socket.close(new WebSocketCloseStatus(code, ""))))
-                .onMessage((socket, message) -> rooms.text(socket, message.value()))
-                .onClose((socket, status) -> rooms.closed(socket)));
+        app.onStarting(() -> {
+            // Jooby 4.6.0 drops the opcode in its message callback. Upgrade at its Jetty connector.
+            var jetty = app.getServices().get(org.eclipse.jetty.server.Server.class);
+            var context = (ContextHandler) jetty.getHandler();
+            context.insertHandler(WebSocketUpgradeHandler.from(jetty, context, container ->
+                    container.addMapping("/ws", (request, response, callback) -> new RoomEndpoint(rooms))));
+        });
         var server = new JettyServer(options);
         server.init(app);
         server.start(app);
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(server::stop));
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), server.getOptions().getPort() + "\n");
+    }
+
+    public static final class RoomEndpoint implements Session.Listener.AutoDemanding {
+        private final Rooms rooms;
+
+        private RoomEndpoint(Rooms rooms) {
+            this.rooms = rooms;
+        }
+
+        @Override
+        public void onWebSocketOpen(Session session) {
+            rooms.open(this, value -> {
+                var completion = new CompletableFuture<Void>();
+                session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
+                completion.get();
+            }, code -> session.close(code, "", Callback.NOOP));
+        }
+
+        @Override
+        public void onWebSocketText(String body) {
+            rooms.text(this, body);
+        }
+
+        @Override
+        public void onWebSocketBinary(ByteBuffer body, Callback callback) {
+            rooms.binary(this);
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketClose(int code, String reason, Callback callback) {
+            rooms.closed(this);
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketError(Throwable error) {
+            rooms.closed(this);
+        }
     }
 
     private static Context ingest(Context ctx) {

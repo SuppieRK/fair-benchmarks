@@ -1,6 +1,7 @@
 package bench.adapter;
 
 import bench.workload.Workloads;
+import bench.workload.Rooms;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -24,6 +25,14 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
+import org.springframework.web.socket.BinaryMessage;
+import org.springframework.web.socket.CloseStatus;
+import org.springframework.web.socket.TextMessage;
+import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.config.annotation.EnableWebSocket;
+import org.springframework.web.socket.config.annotation.WebSocketConfigurer;
+import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry;
+import org.springframework.web.socket.handler.AbstractWebSocketHandler;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.ByteArrayInputStream;
@@ -38,13 +47,51 @@ import java.util.Map;
 
 @SpringBootApplication
 @RestController
-public class Main {
+@EnableWebSocket
+public class Main implements WebSocketConfigurer {
     private final List<Workloads.CatalogItem> catalog;
     private final byte[] webhookKey;
+    private final Rooms rooms = new Rooms();
 
     public Main() throws IOException {
         catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
         webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+    }
+
+    @Override
+    public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
+        registry.addHandler(new AbstractWebSocketHandler() {
+            @Override
+            public void afterConnectionEstablished(WebSocketSession session) {
+                rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)), code -> {
+                    try {
+                        session.close(new CloseStatus(code));
+                    } catch (IOException ignored) {
+                        // The transport may already have closed.
+                    }
+                });
+            }
+
+            @Override
+            protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+                rooms.text(session.getId(), message.getPayload());
+            }
+
+            @Override
+            protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
+                rooms.binary(session.getId());
+            }
+
+            @Override
+            public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+                rooms.closed(session.getId());
+            }
+
+            @Override
+            public void handleTransportError(WebSocketSession session, Throwable error) {
+                rooms.closed(session.getId());
+            }
+        }, "/ws");
     }
 
     public static void main(String[] args) throws IOException {

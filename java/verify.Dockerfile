@@ -24,10 +24,12 @@ ENV JAVA_HOME=/opt/bench-jdk \
 COPY --from=ghcr.io/jqlang/jq:1.8.1@sha256:4f34c6d23f4b1372ac789752cc955dc67c2ae177eb1b5860b75cdc5091ce6f91 /jq /usr/local/bin/jq
 RUN --mount=type=bind,source=harness/install-shellspec.sh,target=/tmp/install-shellspec.sh \
     bash /tmp/install-shellspec.sh
+RUN --mount=type=bind,source=harness/install-websocat.sh,target=/tmp/install-websocat.sh \
+    bash /tmp/install-websocat.sh "$TARGETARCH"
 
 WORKDIR /workspace
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends strace=6.19+ds-0ubuntu5 \
+    && apt-get install --yes --no-install-recommends strace=6.19+ds-0ubuntu5 python3=3.14.3-0ubuntu2 \
     && rm -rf /var/lib/apt/lists/*
 COPY bench ./
 COPY harness/ harness/

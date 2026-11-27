@@ -8,6 +8,8 @@ source "$root/harness/uploads.sh"
 source "$root/harness/downloads.sh"
 source "$root/harness/catalog.sh"
 source "$root/harness/webhooks.sh"
+source "$root/harness/gatling.sh"
+source "$root/harness/websocket.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
@@ -24,8 +26,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook|websocket [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook|websocket] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -52,11 +54,11 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
-    printf 'Select --scenario health, json, upload, download, catalog or webhook\n' >&2
+    printf 'Select --scenario health, json, upload, download, catalog, webhook or websocket\n' >&2
     exit 2
 fi
-if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog && $scenario != webhook ]]; then
-    printf 'Unknown scenario %s. Select health, json, upload, download, catalog or webhook.\n' "$scenario" >&2
+if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog && $scenario != webhook && $scenario != websocket ]]; then
+    printf 'Unknown scenario %s. Select health, json, upload, download, catalog, webhook or websocket.\n' "$scenario" >&2
     exit 2
 fi
 if [[ ( $scenario == upload || $scenario == download ) && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
@@ -71,8 +73,9 @@ upload_seed=${PILOT_UPLOAD_SEED:-}
 download_seed=${PILOT_DOWNLOAD_SEED:-}
 catalog_seed=${PILOT_CATALOG_SEED:-}
 webhook_seed=${PILOT_WEBHOOK_SEED:-}
+websocket_seed=${PILOT_WEBSOCKET_SEED:-}
 download_tracer=${PILOT_DOWNLOAD_TRACE:-}
-unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED PILOT_WEBHOOK_SEED
+unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED PILOT_WEBHOOK_SEED PILOT_WEBSOCKET_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 
 mkdir -p -- "$out"
@@ -95,7 +98,12 @@ if [[ $mode == dependencies ]]; then
 fi
 shellspec_version=$("$shellspec" --version)
 grep -Fq '0.28.1' <<< "$shellspec_version"
-if [[ $mode == run && $scenario != webhook ]]; then
+if [[ $scenario == websocket ]]; then
+    export PILOT_WEBSOCAT="${PILOT_WEBSOCAT:-websocat}"
+    "$PILOT_WEBSOCAT" --version > "$evidence/websocat-version.txt"
+    grep -Fxq 'websocat 1.14.1' "$evidence/websocat-version.txt"
+fi
+if [[ $mode == run && $scenario != webhook && $scenario != websocket ]]; then
     generator_version=$("$zrk" --version)
     grep -Fq '3.0.5' <<< "$generator_version"
 fi
@@ -196,6 +204,14 @@ case "$scenario" in
         # The Gatling protocol shares its HTTP/1.1 connection pool across virtual users.
         connections=null
         ;;
+    websocket)
+        conformance_scope='WebSocket room fan-out'
+        workload='WebSocket room publishes'
+        readiness=health
+        endpoint=ws
+        connections=5
+        rate=20
+        ;;
     '')
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
@@ -218,6 +234,19 @@ collect_generator() {
     generator_pid=''
     : > "$BENCH_CONTEXT/generator"
     phase drained
+}
+
+run_gatling() {
+    local workload_key=$1 simulation=$2 target=$3
+    "$gatling_java" --add-opens=java.base/java.lang=ALL-UNNAMED --enable-native-access=ALL-UNNAMED \
+        -cp "$gatling_classpath" "-Dbench.$workload_key.directory=$window" \
+        "-Dbench.$workload_key.target=$target" "-Dbench.$workload_key.rate=$rate" io.gatling.app.Gatling \
+        -s "$simulation" -rf "$window/gatling" -nr > "$window/gatling.log" 2>&1 &
+    if ! collect_generator "$!"; then
+        cat "$window/gatling.log" >&2
+        return 1
+    fi
+    compgen -G "$window/gatling/*/simulation.log" > /dev/null
 }
 
 printf 'Running ShellSpec %s\n' "$conformance_scope"
@@ -312,16 +341,25 @@ elif [[ $scenario == catalog ]]; then
     warmup_args=(--script "$root/harness/workloads/catalog.lua")
     warmup_input=("$window/warmup/requests.txt" "$window/warmup/responses.bin")
     measure_input=("$window/measurement/requests.txt" "$window/measurement/responses.bin")
-elif [[ $scenario == webhook ]]; then
+elif [[ $scenario == webhook || $scenario == websocket ]]; then
     generator_version='Gatling 3.16.1'
-    if ! prepare_webhook_runner "$root/harness/gatling" "$build" "$window/gatling-build.log"; then
+    if ! prepare_gatling_runner "$root/harness/gatling" "$build" "$window/gatling-build.log"; then
         printf 'Gatling requires the pinned runner JDK and a successful build. Logs under %s.\n' "$window" >&2
         if [[ -f "$window/gatling-build.log" ]]; then cat "$window/gatling-build.log" >&2; fi
         exit 1
     fi
     cp -- "$build/java-version.txt" "$window/gatling-java-version.txt"
-    prepare_webhook_corpus "$window/warmup" "$webhook_seed" "$((rate * 2))" 0 "$BENCH_FIXTURE_DIR/signing-key"
-    prepare_webhook_corpus "$window/measurement" "$webhook_seed" "$((rate * 8))" "$((rate / 4))" "$BENCH_FIXTURE_DIR/signing-key"
+    if [[ $scenario == webhook ]]; then
+        prepare_webhook_corpus "$window/warmup" "$webhook_seed" "$((rate * 2))" 0 "$BENCH_FIXTURE_DIR/signing-key"
+        prepare_webhook_corpus "$window/measurement" "$webhook_seed" "$((rate * 8))" "$((rate / 4))" "$BENCH_FIXTURE_DIR/signing-key"
+    else
+        websocket_seed=${websocket_seed:-$(openssl rand -hex 16)}
+        if [[ ! $websocket_seed =~ ^[0-9a-f]{32}$ ]]; then
+            printf 'PILOT_WEBSOCKET_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+            exit 2
+        fi
+        prepare_websocket_corpus "$window" "$websocket_seed" "$rate"
+    fi
 fi
 start_adapter "$readiness"
 phase preflight
@@ -333,20 +371,19 @@ printf 'Measuring %s at %s requests per second for 8 seconds\n' "$workload" "$ra
 if [[ $scenario == webhook ]]; then
     load_result=gatling.json
     phase mixed-load
-    "$webhook_java" --add-opens=java.base/java.lang=ALL-UNNAMED --enable-native-access=ALL-UNNAMED \
-        -cp "$webhook_classpath" "-Dbench.webhooks.directory=$window" \
-        "-Dbench.webhooks.target=$(base_url)" "-Dbench.webhooks.rate=$rate" io.gatling.app.Gatling \
-        -s bench.runner.WebhookSimulation -rf "$window/gatling" -nr > "$window/gatling.log" 2>&1 &
-    if ! collect_generator "$!"; then
-        cat "$window/gatling.log" >&2
-        exit 1
-    fi
-    compgen -G "$window/gatling/*/simulation.log" > /dev/null
+    run_gatling webhooks bench.runner.WebhookSimulation "$(base_url)"
     verified=$((rate * 8))
     verify_webhook_window "$window/warmup" "$((rate * 2))"
     verify_webhook_window "$window/measurement" "$verified"
     summarize_webhook_window "$window/warmup" "$((rate * 2))" > "$window/warmup/gatling.json"
     summarize_webhook_window "$window/measurement" "$verified" > "$window/$load_result"
+elif [[ $scenario == websocket ]]; then
+    load_result=gatling.json
+    phase room-load
+    url=$(base_url)
+    run_gatling websocket bench.runner.RoomFanoutSimulation "ws://${url#http://}"
+    verify_websocket_window "$window" "$rate" "$root/harness/workloads/websocket-evidence.jq"
+    verified=$((rate * 8))
 else
     load_result=zrk.json
     if [[ $scenario == download ]]; then
@@ -410,6 +447,7 @@ if [[ $scenario == upload ]]; then printf '%s\n' "$upload_seed" > "$window/seed.
 if [[ $scenario == download ]]; then printf '%s\n' "$download_seed" > "$window/seed.txt"; fi
 if [[ $scenario == catalog ]]; then printf '%s\n' "$catalog_seed" > "$window/seed.txt"; fi
 if [[ $scenario == webhook ]]; then printf '%s\n' "$webhook_seed" > "$window/seed.txt"; fi
+if [[ $scenario == websocket ]]; then printf '%s\n' "$websocket_seed" > "$window/seed.txt"; fi
 kill "$sampler" 2>/dev/null || :
 wait "$sampler" 2>/dev/null || :
 sampler=''
@@ -455,6 +493,11 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
            .window.webhook = {valid_percent:80, invalid_percent:20, classes:$load[0].classes,
                               latency_source:"Gatling responseTimeInMillis", connection_pool:"shared HTTP/1.1"} |
            .notes = ["Single local mixed-load window","Gatling records response times with millisecond precision"]
+       else . end
+     | if $scenario == "websocket" then
+           .window.dispatched_exact = $load[0].requests |
+           .window.websocket = $load[0].websocket |
+           .notes = ["Single local paced publisher", "Observation timestamps are in milliseconds", "One-second final receive drain"]
        else . end
      | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \
     > "$evidence/manifest.json"

@@ -123,6 +123,7 @@ load_java_runtime_policy() {
                     org.springframework.boot:spring-boot-starter-webmvc \
                     org.springframework.boot:spring-boot-webmvc
                 pins[org.springframework:spring-webmvc]=$spring
+                pins[org.springframework:spring-websocket]=$spring
             else
                 pin_java_artifacts pins "$boot" \
                     org.springframework.boot:spring-boot-http-codec \

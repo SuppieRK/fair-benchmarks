@@ -4,15 +4,17 @@ import json
 import os
 import re
 import signal
+from collections import deque
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 
 
 MAX_BATCH_BYTES = 128 * 1024
 MAX_WEBHOOK_BYTES = 32 * 1024
+MAX_WEB_SOCKET_BYTES = 32 * 1024
 WEBHOOK_SIGNATURE = "X-Benchmark-Signature"
 NO_STORE = {"Cache-Control": "no-store"}
 NOTE = re.compile(r"[ -~]{0,2048}")
@@ -22,6 +24,8 @@ CATALOG_SIZE = re.compile(r"[1-9][0-9]{0,2}")
 WEBHOOK_ID = re.compile(r"[a-z0-9-]{1,64}")
 WEBHOOK_DETAIL = re.compile(r"[ -~]{0,4096}")
 SIGNATURE_FORMAT = re.compile(r"sha256=[0-9a-f]{64}")
+ROOM_TOKEN = re.compile(r"[a-z0-9-]{1,64}")
+ROOM_PAYLOAD = re.compile(r"[ -~]{0,16384}")
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,104 @@ async def webhook(key: bytes, request: web.Request) -> web.Response:
     return web.json_response({"accepted": True, "eventId": event.event_id}, headers=NO_STORE)
 
 
+class RoomPeer:
+    def __init__(self, socket: web.WebSocketResponse) -> None:
+        self.socket = socket
+        self.room: str | None = None
+        self.queue: deque[str] = deque()
+        self.pending = 0
+        self.closed = False
+        self.writer: asyncio.Task | None = None
+        self.closing: asyncio.Task | None = None
+
+    def offer(self, message: str) -> None:
+        if self.closed:
+            return
+        if self.pending == 64:
+            self.close(1013)
+            return
+        self.pending += 1
+        self.queue.append(message)
+        if self.writer is None:
+            self.writer = asyncio.create_task(self.drain())
+
+    async def drain(self) -> None:
+        try:
+            while self.queue and not self.closed:
+                await self.socket.send_str(self.queue.popleft())
+                self.pending -= 1
+        except (ConnectionError, RuntimeError):
+            self.close(1011)
+        finally:
+            self.writer = None
+
+    def discard(self) -> None:
+        self.closed = True
+        self.queue.clear()
+        if self.writer is not None and self.writer is not asyncio.current_task():
+            self.writer.cancel()
+
+    def close(self, code: int) -> None:
+        if not self.closed:
+            self.discard()
+            self.closing = asyncio.create_task(self.socket.close(code=code, drain=False))
+
+
+def room_message(peers: set[RoomPeer], sender: RoomPeer, text: str) -> dict:
+    try:
+        message = json.loads(text, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        message = None
+    invalid = {"type": "error", "code": "invalid_message"}
+    if not isinstance(message, dict):
+        return invalid
+    room = message.get("room")
+    if not isinstance(room, str) or not ROOM_TOKEN.fullmatch(room):
+        return invalid
+    match message.get("type"):
+        case "subscribe" if message.keys() == {"type", "room"}:
+            if sender.room is not None and sender.room != room:
+                return {"type": "error", "code": "already_subscribed"}
+            sender.room = room
+            return {"type": "subscribed", "room": room}
+        case "publish" if message.keys() == {"type", "room", "id", "payload"}:
+            event_id, payload = message["id"], message["payload"]
+            if (not isinstance(event_id, str) or not ROOM_TOKEN.fullmatch(event_id)
+                    or not isinstance(payload, str) or not ROOM_PAYLOAD.fullmatch(payload)):
+                return invalid
+            if sender.room is not None:
+                return {"type": "error", "code": "publisher_must_be_unsubscribed"}
+            recipients = [peer for peer in peers if peer.room == room and not peer.closed]
+            delivery = json.dumps({"type": "message", "room": room, "id": event_id, "payload": payload})
+            for peer in recipients:
+                peer.offer(delivery)
+            return {"type": "published", "id": event_id, "recipients": len(recipients)}
+        case _:
+            return invalid
+
+
+async def websocket(peers: set[RoomPeer], request: web.Request) -> web.WebSocketResponse:
+    socket = web.WebSocketResponse(max_msg_size=MAX_WEB_SOCKET_BYTES + 1, compress=False)
+    await socket.prepare(request)
+    peer = RoomPeer(socket)
+    peers.add(peer)
+    try:
+        async for message in socket:
+            if message.type == WSMsgType.BINARY:
+                peer.close(1003)
+            elif message.type == WSMsgType.TEXT:
+                if len(message.data.encode("utf-8")) > MAX_WEB_SOCKET_BYTES:
+                    peer.close(1009)
+                elif not peer.closed:
+                    peer.offer(json.dumps(room_message(peers, peer, message.data)))
+    finally:
+        peers.discard(peer)
+        peer.discard()
+        if peer.closing is not None:
+            await peer.closing
+    return socket
+
+
 async def serve() -> None:
     catalog = load_catalog()
     webhook_key = Path(os.environ["BENCH_SIGNING_KEY_FILE"]).read_bytes()
@@ -206,6 +308,7 @@ async def serve() -> None:
     app.router.add_post("/events", ingest)
     app.router.add_get("/catalog", partial(catalog_page, catalog))
     app.router.add_post("/webhooks", partial(webhook, webhook_key))
+    app.router.add_get("/ws", partial(websocket, set()), allow_head=False)
     runner = web.AppRunner(app)
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)

@@ -17,6 +17,9 @@ import java.util.function.IntConsumer;
  * serializes outbound writes for each connection.
  */
 public final class Rooms {
+    /** Maximum assembled incoming text message size, in UTF-8 bytes. */
+    public static final int MAX_TEXT_BYTES = 32 * 1024;
+
     private final Map<Object, Peer> peers = new HashMap<>();
 
     /**
@@ -77,7 +80,7 @@ public final class Rooms {
      * @param text complete incoming text message
      */
     public void text(Object key, String text) {
-        if (text.getBytes(StandardCharsets.UTF_8).length > 32 * 1024) {
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT_BYTES) {
             close(key, 1009);
             return;
         }
@@ -112,7 +115,8 @@ public final class Rooms {
                 if (sender.room != null) {
                     response = error("publisher_must_be_unsubscribed");
                 } else {
-                    recipients = peers.values().stream().filter(peer -> Objects.equals(room, peer.room)).toList();
+                    recipients = peers.values().stream()
+                            .filter(peer -> Objects.equals(room, peer.room) && peer.isOpen()).toList();
                     message = Workloads.JSON.writeValueAsString(
                             Map.of("type", "message", "room", room, "id", id, "payload", payload));
                     response = Map.of("type", "published", "id", id, "recipients", recipients.size());
@@ -155,6 +159,7 @@ public final class Rooms {
         private final Send send;
         private final IntConsumer close;
         private final ArrayDeque<String> queue = new ArrayDeque<>();
+        private int pending;
         private boolean writing;
         private boolean closed;
         private String room;
@@ -169,7 +174,8 @@ public final class Rooms {
                 if (closed) {
                     return;
                 }
-                if (queue.size() + (writing ? 1 : 0) < 64) {
+                if (pending < 64) {
+                    pending++;
                     queue.addLast(message);
                     if (!writing) {
                         writing = true;
@@ -179,7 +185,7 @@ public final class Rooms {
                 }
                 discard();
             }
-            close.accept(1013);
+            Thread.startVirtualThread(() -> close.accept(1013));
         }
 
         private void drain() {
@@ -194,17 +200,29 @@ public final class Rooms {
                 }
                 try {
                     send.text(next);
+                    synchronized (this) {
+                        pending--;
+                    }
                 } catch (Exception failed) {
-                    discard();
-                    close.accept(1011);
+                    if (discard()) {
+                        close.accept(1011);
+                    }
                     return;
                 }
             }
         }
 
-        synchronized void discard() {
+        synchronized boolean discard() {
+            if (closed) {
+                return false;
+            }
             closed = true;
             queue.clear();
+            return true;
+        }
+
+        synchronized boolean isOpen() {
+            return !closed;
         }
     }
 }
