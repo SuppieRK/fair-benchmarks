@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -11,11 +12,16 @@ from aiohttp import web
 
 
 MAX_BATCH_BYTES = 128 * 1024
+MAX_WEBHOOK_BYTES = 32 * 1024
+WEBHOOK_SIGNATURE = "X-Benchmark-Signature"
 NO_STORE = {"Cache-Control": "no-store"}
 NOTE = re.compile(r"[ -~]{0,2048}")
 CATALOG_CATEGORY = re.compile(r"[a-z][a-z0-9-]{0,31}")
 CATALOG_PAGE = re.compile(r"[1-9][0-9]{0,6}")
 CATALOG_SIZE = re.compile(r"[1-9][0-9]{0,2}")
+WEBHOOK_ID = re.compile(r"[a-z0-9-]{1,64}")
+WEBHOOK_DETAIL = re.compile(r"[ -~]{0,4096}")
+SIGNATURE_FORMAT = re.compile(r"sha256=[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,28 @@ class CatalogItem:
     category: str
     name: str
     price_cents: int
+
+
+@dataclass(frozen=True)
+class WebhookEvent:
+    event_id: str
+    kind: str
+    document_id: str
+    detail: str
+
+    @classmethod
+    def from_json(cls, value: object) -> "WebhookEvent":
+        if not isinstance(value, dict) or value.keys() != {"eventId", "kind", "documentId", "detail"}:
+            raise ValueError("Invalid webhook fields")
+        event_id, kind, document_id, detail = value["eventId"], value["kind"], value["documentId"], value["detail"]
+        if (
+            not isinstance(event_id, str) or not WEBHOOK_ID.fullmatch(event_id)
+            or kind not in ("document.uploaded", "document.deleted")
+            or not isinstance(document_id, str) or not WEBHOOK_ID.fullmatch(document_id)
+            or not isinstance(detail, str) or not WEBHOOK_DETAIL.fullmatch(detail)
+        ):
+            raise ValueError("Invalid webhook values")
+        return cls(event_id, kind, document_id, detail)
 
 
 def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -144,13 +172,40 @@ async def catalog_page(catalog: tuple[CatalogItem, ...], request: web.Request) -
     )
 
 
+async def webhook(key: bytes, request: web.Request) -> web.Response:
+    if request.content_type != "application/json":
+        return web.json_response({"error": "unsupported_media_type"}, status=415, headers=NO_STORE)
+    try:
+        await request.content.readexactly(MAX_WEBHOOK_BYTES + 1)
+    except asyncio.IncompleteReadError as complete:
+        body = complete.partial
+    else:
+        return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
+
+    signatures = request.headers.getall(WEBHOOK_SIGNATURE, ())
+    if len(signatures) != 1 or not SIGNATURE_FORMAT.fullmatch(signatures[0]):
+        return web.json_response({"error": "invalid_signature"}, status=403, headers=NO_STORE)
+    signature = bytes.fromhex(signatures[0][7:])
+    if not hmac.compare_digest(hmac.digest(key, body, "sha256"), signature):
+        return web.json_response({"error": "invalid_signature"}, status=403, headers=NO_STORE)
+
+    try:
+        event = WebhookEvent.from_json(json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique_object))
+    except (ValueError, RecursionError):
+        return web.json_response({"error": "invalid_event"}, status=400, headers=NO_STORE)
+    return web.json_response({"accepted": True, "eventId": event.event_id}, headers=NO_STORE)
+
+
 async def serve() -> None:
     catalog = load_catalog()
+    webhook_key = Path(os.environ["BENCH_SIGNING_KEY_FILE"]).read_bytes()
     # aiohttp rejects at its configured size. The contract accepts exactly 128 KiB.
-    app = web.Application(client_max_size=MAX_BATCH_BYTES + 1)
+    # Keep the request bytes unchanged for webhook signature verification.
+    app = web.Application(client_max_size=MAX_BATCH_BYTES + 1, handler_args={"auto_decompress": False})
     app.router.add_get("/health", health)
     app.router.add_post("/events", ingest)
     app.router.add_get("/catalog", partial(catalog_page, catalog))
+    app.router.add_post("/webhooks", partial(webhook, webhook_key))
     runner = web.AppRunner(app)
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)

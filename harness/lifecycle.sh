@@ -68,6 +68,32 @@ json_body_valid() {
     ' "$1" > /dev/null
 }
 
+verify_json_window() {
+    local directory=$1 verified=$2 workload=$3
+    iconv -f UTF-8 -t UTF-8 "$directory/responses.bin" > /dev/null || return
+    jq -Rse --slurpfile expected "$directory/expected.ndjson" --argjson count "$verified" --arg workload "$workload" '
+        split("\u0000") as $responses |
+        if ($responses | length) != ($count + 1) or $responses[-1] != "" or $count > ($expected | length) then
+            error("\($workload) response count differs from acknowledged requests")
+        else range($count) as $i |
+            if ($responses[$i] | fromjson) == $expected[$i] then true
+            else error("\($workload) response \($i + 1) does not match its expected body") end
+        end
+    ' "$directory/responses.bin" > /dev/null || return
+    # Preserve repeated fields and check all ordered array positions as well as values.
+    tr '\000' '\n' < "$directory/responses.bin" |
+        jq --stream -ne --slurpfile expected "$directory/expected.ndjson" --argjson count "$verified" --arg workload "$workload" '
+            reduce inputs as $event ({index:0, leaves:[]};
+                if ($event | length) == 2 then .leaves += [$event]
+                elif ($event[0] | length) == 1 then .index as $i |
+                    if (.leaves | sort) == ([$expected[$i] | tostream | select(length == 2)] | sort) then
+                        .index += 1 | .leaves = []
+                    else error("\($workload) response \($i + 1) has different JSON fields") end
+                else . end
+            ) | .index == $count and .leaves == []
+        ' > /dev/null
+}
+
 start_adapter() {
     local readiness_probe=${1:-events}
     local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss expected

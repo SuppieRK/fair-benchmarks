@@ -1,6 +1,7 @@
 package bench.adapter;
 
 import bench.workload.Workloads;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
@@ -31,6 +32,7 @@ import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -38,9 +40,11 @@ import java.util.Map;
 @RestController
 public class Main {
     private final List<Workloads.CatalogItem> catalog;
+    private final byte[] webhookKey;
 
     public Main() throws IOException {
         catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
     }
 
     public static void main(String[] args) throws IOException {
@@ -70,6 +74,14 @@ public class Main {
     public ResponseEntity<Workloads.CatalogPage> catalog(@RequestParam MultiValueMap<String, String> query) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_JSON).body(Workloads.page(catalog, query));
+    }
+
+    @PostMapping("/webhooks")
+    public ResponseEntity<Workloads.HookAnswer> webhook(HttpServletRequest request) throws IOException {
+        Workloads.requireMediaType(request.getContentType(), MediaType.APPLICATION_JSON_VALUE);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
+                .body(Workloads.webhook(request.getInputStream(), webhookKey,
+                        Collections.list(request.getHeaders(Workloads.WEBHOOK_SIGNATURE))));
     }
 
     @RestControllerAdvice

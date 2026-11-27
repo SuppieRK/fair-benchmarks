@@ -7,6 +7,7 @@ source "$root/harness/fixtures.sh"
 source "$root/harness/uploads.sh"
 source "$root/harness/downloads.sh"
 source "$root/harness/catalog.sh"
+source "$root/harness/webhooks.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
@@ -23,8 +24,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -51,11 +52,11 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
-    printf 'Select --scenario health, json, upload, download or catalog\n' >&2
+    printf 'Select --scenario health, json, upload, download, catalog or webhook\n' >&2
     exit 2
 fi
-if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog ]]; then
-    printf 'Unknown scenario %s. Select health, json, upload, download or catalog.\n' "$scenario" >&2
+if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog && $scenario != webhook ]]; then
+    printf 'Unknown scenario %s. Select health, json, upload, download, catalog or webhook.\n' "$scenario" >&2
     exit 2
 fi
 if [[ ( $scenario == upload || $scenario == download ) && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
@@ -69,8 +70,9 @@ json_seed=${PILOT_JSON_SEED:-}
 upload_seed=${PILOT_UPLOAD_SEED:-}
 download_seed=${PILOT_DOWNLOAD_SEED:-}
 catalog_seed=${PILOT_CATALOG_SEED:-}
+webhook_seed=${PILOT_WEBHOOK_SEED:-}
 download_tracer=${PILOT_DOWNLOAD_TRACE:-}
-unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED
+unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED PILOT_WEBHOOK_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 
 mkdir -p -- "$out"
@@ -93,13 +95,21 @@ if [[ $mode == dependencies ]]; then
 fi
 shellspec_version=$("$shellspec" --version)
 grep -Fq '0.28.1' <<< "$shellspec_version"
-if [[ $mode == run ]]; then
-    zrk_version=$("$zrk" --version)
-    grep -Fq '3.0.5' <<< "$zrk_version"
+if [[ $mode == run && $scenario != webhook ]]; then
+    generator_version=$("$zrk" --version)
+    grep -Fq '3.0.5' <<< "$generator_version"
 fi
-if [[ $mode == verify || $scenario == download || $scenario == catalog || -z ${BENCH_FIXTURE_DIR:-} ]]; then
+if [[ $mode == verify || $scenario == download || $scenario == catalog || $scenario == webhook || -z ${BENCH_FIXTURE_DIR:-} ]]; then
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
+fi
+if [[ $scenario == webhook ]]; then
+    webhook_seed=${webhook_seed:-$(openssl rand -hex 16)}
+    if [[ ! $webhook_seed =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'PILOT_WEBHOOK_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        exit 2
+    fi
+    prepare_webhook_key "$BENCH_FIXTURE_DIR/signing-key" "$webhook_seed"
 fi
 catalog_rows=0
 if [[ $scenario == catalog ]]; then
@@ -178,6 +188,14 @@ case "$scenario" in
         endpoint=catalog
         connections=1
         ;;
+    webhook)
+        conformance_scope='mixed signed webhooks'
+        workload='POST /webhooks'
+        readiness=health
+        endpoint=webhooks
+        # The Gatling protocol shares its HTTP/1.1 connection pool across virtual users.
+        connections=null
+        ;;
     '')
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
@@ -191,6 +209,15 @@ run_specs() {
         cat "$BENCH_CONTEXT/test.log" >&2
         return 1
     fi
+}
+
+collect_generator() {
+    generator_pid=$1
+    printf '%s\n' "$generator_pid" > "$BENCH_CONTEXT/generator"
+    wait "$generator_pid" || return
+    generator_pid=''
+    : > "$BENCH_CONTEXT/generator"
+    phase drained
 }
 
 printf 'Running ShellSpec %s\n' "$conformance_scope"
@@ -221,6 +248,7 @@ if [[ $mode == verify ]]; then
         cmp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
         printf '%s\n' "$catalog_seed" > "$window/seed.txt"
     fi
+    if [[ $scenario == webhook ]]; then printf '%s\n' "$webhook_seed" > "$window/seed.txt"; fi
     cat "$BENCH_CONTEXT/test.log"
     printf 'Contribution checks passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$evidence"
     exit
@@ -284,6 +312,16 @@ elif [[ $scenario == catalog ]]; then
     warmup_args=(--script "$root/harness/workloads/catalog.lua")
     warmup_input=("$window/warmup/requests.txt" "$window/warmup/responses.bin")
     measure_input=("$window/measurement/requests.txt" "$window/measurement/responses.bin")
+elif [[ $scenario == webhook ]]; then
+    generator_version='Gatling 3.16.1'
+    if ! prepare_webhook_runner "$root/harness/gatling" "$build" "$window/gatling-build.log"; then
+        printf 'Gatling requires the pinned runner JDK and a successful build. Logs under %s.\n' "$window" >&2
+        if [[ -f "$window/gatling-build.log" ]]; then cat "$window/gatling-build.log" >&2; fi
+        exit 1
+    fi
+    cp -- "$build/java-version.txt" "$window/gatling-java-version.txt"
+    prepare_webhook_corpus "$window/warmup" "$webhook_seed" "$((rate * 2))" 0 "$BENCH_FIXTURE_DIR/signing-key"
+    prepare_webhook_corpus "$window/measurement" "$webhook_seed" "$((rate * 8))" "$((rate / 4))" "$BENCH_FIXTURE_DIR/signing-key"
 fi
 start_adapter "$readiness"
 phase preflight
@@ -292,35 +330,48 @@ BENCH_PREFLIGHT=1 run_specs "$scenario_spec"
 url="$(base_url)/$endpoint"
 
 printf 'Measuring %s at %s requests per second for 8 seconds\n' "$workload" "$rate"
-if [[ $scenario == download ]]; then
-    phase warmup-cache
-    warm_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
+if [[ $scenario == webhook ]]; then
+    load_result=gatling.json
+    phase mixed-load
+    "$webhook_java" --add-opens=java.base/java.lang=ALL-UNNAMED --enable-native-access=ALL-UNNAMED \
+        -cp "$webhook_classpath" "-Dbench.webhooks.directory=$window" \
+        "-Dbench.webhooks.target=$(base_url)" "-Dbench.webhooks.rate=$rate" io.gatling.app.Gatling \
+        -s bench.runner.WebhookSimulation -rf "$window/gatling" -nr > "$window/gatling.log" 2>&1 &
+    if ! collect_generator "$!"; then
+        cat "$window/gatling.log" >&2
+        exit 1
+    fi
+    compgen -G "$window/gatling/*/simulation.log" > /dev/null
+    verified=$((rate * 8))
+    verify_webhook_window "$window/warmup" "$((rate * 2))"
+    verify_webhook_window "$window/measurement" "$verified"
+    summarize_webhook_window "$window/warmup" "$((rate * 2))" > "$window/warmup/gatling.json"
+    summarize_webhook_window "$window/measurement" "$verified" > "$window/$load_result"
+else
+    load_result=zrk.json
+    if [[ $scenario == download ]]; then
+        phase warmup-cache
+        warm_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
+    fi
+    phase warmup
+    "$zrk" --plain -t1 "-c$connections" "-R$rate" -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
+        > "$BENCH_CONTEXT/warmup.log" 2>&1
+    if [[ $scenario == download ]]; then
+        phase measurement-cache
+        warm_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
+    fi
+    phase measure
+    "$zrk" --plain -t1 "-c$connections" "-R$rate" -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
+        --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
+        --timeseries "$BENCH_CONTEXT/load.ndjson" "$url" "${measure_input[@]}" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
+    collect_generator "$!"
+    read -r marker verified wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/zrk.log")
+    [[ $verified =~ ^[0-9]+$ && $wrong == 0 ]]
+    jq -e --argjson verified "$verified" '
+        (.requests > 0) and (.requests == $verified) and
+        ([.errors[]] | add == 0) and (.latency_histogram | length > 0)
+    ' "$BENCH_CONTEXT/zrk.json" >/dev/null
 fi
-phase warmup
-"$zrk" --plain -t1 "-c$connections" "-R$rate" -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
-    > "$BENCH_CONTEXT/warmup.log" 2>&1
-
-if [[ $scenario == download ]]; then
-    phase measurement-cache
-    warm_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
-fi
-phase measure
-"$zrk" --plain -t1 "-c$connections" "-R$rate" -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
-    --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
-    --timeseries "$BENCH_CONTEXT/load.ndjson" "$url" "${measure_input[@]}" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
-generator_pid=$!
-printf '%s\n' "$generator_pid" > "$BENCH_CONTEXT/generator"
-wait "$generator_pid"
-generator_pid=''
-: > "$BENCH_CONTEXT/generator"
-phase drained
-
-read -r marker verified wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/zrk.log")
-[[ $verified =~ ^[0-9]+$ && $wrong == 0 ]]
-jq -e --argjson verified "$verified" '
-    (.requests > 0) and (.requests == $verified) and
-    ([.errors[]] | add == 0) and (.latency_histogram | length > 0)
-' "$BENCH_CONTEXT/zrk.json" >/dev/null
 payload_sizes=null
 if [[ $scenario == json ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 5490 0 "$window/payload-sizes.tsv")
@@ -347,8 +398,8 @@ if [[ $scenario == catalog ]]; then
         printf 'Catalog window captured %s responses but expected %s or %s\n' "$verified" "$((rate * 8))" "$((rate * 8 + 1))" >&2
         exit 1
     fi
-    verify_catalog_window "$window/warmup" "$warmed"
-    verify_catalog_window "$window/measurement" "$verified"
+    verify_json_window "$window/warmup" "$warmed" catalog
+    verify_json_window "$window/measurement" "$verified" catalog
     cmp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
     catalog_mix=$(head -n "$verified" "$window/measurement/corpus.tsv" | cut -f3 |
         jq -Rnc '[inputs] | group_by(.) | map({key:.[0], value:length}) | from_entries')
@@ -358,6 +409,7 @@ if [[ $scenario == json ]]; then printf '%s\n' "$json_seed" > "$window/seed.txt"
 if [[ $scenario == upload ]]; then printf '%s\n' "$upload_seed" > "$window/seed.txt"; fi
 if [[ $scenario == download ]]; then printf '%s\n' "$download_seed" > "$window/seed.txt"; fi
 if [[ $scenario == catalog ]]; then printf '%s\n' "$catalog_seed" > "$window/seed.txt"; fi
+if [[ $scenario == webhook ]]; then printf '%s\n' "$webhook_seed" > "$window/seed.txt"; fi
 kill "$sampler" 2>/dev/null || :
 wait "$sampler" 2>/dev/null || :
 sampler=''
@@ -368,13 +420,13 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --arg kernel "$(uname -sr)" --arg arch "$(uname -m)" \
     --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
-    --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
+    --arg generator "$generator_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
     --arg scenario "$scenario" --argjson connections "$connections" --argjson rate "$rate" \
     --arg download_trace "$download_trace" \
     --argjson catalog_rows "$catalog_rows" --argjson catalog_mix "$catalog_mix" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
     --argjson payload_sizes "$payload_sizes" \
-    --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
+    --argjson verified "$verified" --arg load_result "$load_result" --slurpfile load "$BENCH_CONTEXT/$load_result" \
     --slurpfile runtime "$evidence/runtime-profile.json" '
     {schema:1, type:"wayfinder-pilot", rank_eligible:false, contract_version:1,
      observed_at_utc:$at, adapter:{language:$language,id:$adapter,version:$version},
@@ -387,7 +439,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
              planned_from_rate_and_duration:($rate * 8),dispatched_exact:null,
              completed:$load[0].requests,correct:$verified,errors:$load[0].errors,
              observed_seconds:$load[0].duration_s,goodput:($verified/$load[0].duration_s),
-             latency_us:$load[0].latency_us,raw_evidence:($scenario + "/zrk.json")},
+             latency_us:$load[0].latency_us,raw_evidence:($scenario + "/" + $load_result)},
      tools:{shellspec:$shellspec},
      notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}
      | if $download_trace != "" then .conformance.file_access_trace = $download_trace else . end
@@ -398,6 +450,11 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
        elif $payload_sizes then .window.payload_sizes = $payload_sizes else . end
      | if $scenario == "catalog" then
            .window.catalog = {rows:$catalog_rows, query_mix:$catalog_mix, fixture:"catalog/catalog.json"}
+       else . end
+     | if $scenario == "webhook" then
+           .window.webhook = {valid_percent:80, invalid_percent:20, classes:$load[0].classes,
+                              latency_source:"Gatling responseTimeInMillis", connection_pool:"shared HTTP/1.1"} |
+           .notes = ["Single local mixed-load window","Gatling records response times with millisecond precision"]
        else . end
      | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \
     > "$evidence/manifest.json"

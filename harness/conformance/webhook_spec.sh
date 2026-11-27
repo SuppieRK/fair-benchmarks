@@ -1,0 +1,292 @@
+Include ./service.sh
+
+webhook_cases="$BENCH_CONTEXT/webhook-cases"
+webhook_media='application/json'
+webhook_invalid_signature='{"error":"invalid_signature"}'
+webhook_invalid_event='{"error":"invalid_event"}'
+webhook_too_large='{"error":"body_too_large"}'
+webhook_unsupported='{"error":"unsupported_media_type"}'
+webhook_ack='{"accepted":true,"eventId":"wh-001"}'
+webhook_vector='sha256=f060f5e7b067abeca687b805804ce0ebc2058daa1d9bcc5120cd12adc63e820d'
+webhook_vector_key=62656e63682d76312d746573742d6b6579
+webhook_chunked=(-H 'Transfer-Encoding: chunked' -H 'Content-Length:')
+
+webhook_hmac() {
+    local digest
+    digest=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$2" -r "$1") || return
+    printf 'sha256=%s\n' "${digest%% *}"
+}
+
+prepare_webhook_cases() {
+    local canonical='{"eventId":"wh-001","kind":"document.uploaded","documentId":"doc-001","detail":"created"}'
+    local nonce bytes
+    mkdir -p -- "$webhook_cases" || return
+    webhook_key=$(od -An -v -tx1 "$BENCH_FIXTURE_DIR/signing-key" | tr -d '[:space:]') || return
+    [[ -n $webhook_key ]] || return
+    webhook_other_key=$(openssl rand -hex 32) || return
+    nonce=$(openssl rand -hex 10) || return
+    webhook_event_id="evt-$nonce"
+    webhook_doc_id="doc-$nonce"
+    webhook_fresh_ack=$(jq -cn --arg id "$webhook_event_id" '{accepted:true,eventId:$id}') || return
+
+    printf '%s' "$canonical" > "$webhook_cases/canonical.json" || return
+    [[ $(webhook_hmac "$webhook_cases/canonical.json" "$webhook_vector_key") == "$webhook_vector" ]] || return
+    gzip -n -c "$webhook_cases/canonical.json" > "$webhook_cases/gzip.json" || return
+    printf '%s\n' "$canonical" > "$webhook_cases/newline.json" || return
+    printf '%s' '{"kind":"document.uploaded", "detail":"creat\u0065d", "documentId":"doc-001", "eventId":"wh-001"}' \
+        > "$webhook_cases/reformatted.json" || return
+    printf '%s' '{"eventId":"wh-001",' > "$webhook_cases/malformed.json" || return
+    : > "$webhook_cases/empty.json" || return
+    printf '%s' '{"eventId":"wh-001","eventId":"wh-001","kind":"document.uploaded","documentId":"doc-001","detail":"created"}' \
+        > "$webhook_cases/duplicate-key.json" || return
+    printf '%s %s' "$canonical" '{}' > "$webhook_cases/trailing-value.json" || return
+    printf '%s' "$canonical" | iconv -f UTF-8 -t UTF-16LE > "$webhook_cases/utf16.json" || return
+    {
+        printf '\377\376'
+        cat -- "$webhook_cases/utf16.json"
+    } > "$webhook_cases/utf16-bom.json" || return
+    {
+        printf '%s' "$canonical"
+        printf '%*s' "$((32768 - ${#canonical}))" ''
+    } > "$webhook_cases/at-limit.json" || return
+    cp -- "$webhook_cases/at-limit.json" "$webhook_cases/oversized.json" || return
+    printf ' ' >> "$webhook_cases/oversized.json" || return
+
+    for bytes in 3072 4096 4097; do
+        jq -cn --arg event "$webhook_event_id" --arg document "$webhook_doc_id" --argjson bytes "$bytes" '
+            {eventId:$event,kind:"document.deleted",documentId:$document,detail:("x" * $bytes)}
+        ' > "$webhook_cases/detail-$bytes.json" || return
+    done
+    jq -c '.kind = "document.updated"' "$webhook_cases/canonical.json" > "$webhook_cases/wrong-kind.json" &&
+        jq -c '.eventId = "WH-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-event-id.json" &&
+        jq -c '.documentId = "../doc-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-document-id.json" &&
+        jq -c '.extra = true' "$webhook_cases/canonical.json" > "$webhook_cases/extra-field.json" &&
+        jq -c 'del(.detail)' "$webhook_cases/canonical.json" > "$webhook_cases/missing-field.json" &&
+        jq -c '.detail = null' "$webhook_cases/canonical.json" > "$webhook_cases/null-field.json" &&
+        jq -c '.detail = 23' "$webhook_cases/canonical.json" > "$webhook_cases/numeric-detail.json" &&
+        jq -c '.detail = "line\nbreak"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-detail.json"
+}
+
+mutate_webhook_signature() {
+    local signature=$1 position=$((7 + $2)) digit=0
+    if [[ ${signature:position:1} == 0 ]]; then digit=1; fi
+    printf '%s%s%s\n' "${signature:0:position}" "$digit" "${signature:position+1}"
+}
+
+webhook_response() {
+    local label=$1 fixture=$2 status=$3 expected=$4 mode=$5 media=$6 current wrong hex actual
+    local evidence="$webhook_cases/$1" body="$webhook_cases/$2.json"
+    local -a signatures=()
+    shift 6
+    current=$(webhook_hmac "$body" "$webhook_key") || return
+    wrong=$(mutate_webhook_signature "$current" 63) || return
+    case "$mode" in
+        valid) signatures=("$current") ;;
+        wrong-first) signatures=("$(mutate_webhook_signature "$current" 0)") ;;
+        wrong-middle) signatures=("$(mutate_webhook_signature "$current" 31)") ;;
+        wrong-last) signatures=("$wrong") ;;
+        wrong-position:*) signatures=("$(mutate_webhook_signature "$current" "${mode#wrong-position:}")") ;;
+        signed-canonical) signatures=("$(webhook_hmac "$webhook_cases/canonical.json" "$webhook_key")") ;;
+        other-key) signatures=("$(webhook_hmac "$body" "$webhook_other_key")") ;;
+        documented-key) signatures=("$webhook_vector") ;;
+        repeated-first) signatures=("$current" "$wrong") ;;
+        repeated-last) signatures=("$wrong" "$current") ;;
+        repeated-same) signatures=("$current" "$current") ;;
+        upper-hex) hex=${current#sha256=}; signatures=("sha256=${hex^^}") ;;
+        comma-list) signatures=("$current, $wrong") ;;
+        wrong-prefix) signatures=("sha512=${current#sha256=}") ;;
+        bad-hex) signatures=("sha256=g${current:8}") ;;
+        literal:*) signatures=("${mode#literal:}") ;;
+        missing) ;;
+        *) printf 'Unknown webhook signature mode %s\n' "$mode" >&2; return 1 ;;
+    esac
+    local -a headers=()
+    local signature
+    for signature in "${signatures[@]}"; do
+        headers+=(-H "X-Benchmark-Signature: $signature")
+    done
+    printf '%s\n' "${signatures[@]}" > "$evidence.signatures" || return
+    printf '%s\n' "$expected" > "$evidence.expected.json" || return
+    actual=$(http -H 'Accept-Encoding: identity' -H 'Accept:' -H 'User-Agent:' -H 'Expect:' \
+        -H "Content-Type: $media" "${headers[@]}" "$@" --data-binary "@$body" \
+        -D "$evidence.headers" -o "$evidence.body" -w '%{http_code}' "$(base_url)/webhooks") || return
+    printf '%s\n' "$actual" > "$evidence.status" || return
+    if [[ $actual != "$status" ]]; then
+        printf 'Expected webhook case %s to return %s, got %s. See %s.body.\n' "$label" "$status" "$actual" "$evidence" >&2
+        return 1
+    fi
+    json_response_valid "$evidence.headers" "$evidence.body" "$expected" &&
+        jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$evidence.body" > /dev/null
+}
+
+verify_documented_key() {
+    if [[ $webhook_key == "$webhook_vector_key" ]]; then
+        webhook_response documented-key canonical 200 "$webhook_ack" documented-key "$webhook_media"
+    else
+        webhook_response documented-key canonical 403 "$webhook_invalid_signature" documented-key "$webhook_media"
+    fi
+}
+
+verify_each_webhook_digest_position() {
+    local position
+    for ((position = 0; position < 64; position++)); do
+        webhook_response "digest-position-$position" detail-3072 403 "$webhook_invalid_signature" \
+            "wrong-position:$position" "$webhook_media" || return
+    done
+}
+
+assert_no_webhook_file_changes() {
+    local uploads="$BENCH_CONTEXT/uploads" canary="$BENCH_CONTEXT/uploads/$webhook_doc_id.bin" before after
+    printf 'independent upload fixture\n' > "$webhook_cases/upload-canary.bin" &&
+        cp -- "$webhook_cases/upload-canary.bin" "$canary" || return
+    before=$(find "$uploads" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) || return
+    webhook_response file-canary detail-3072 200 "$webhook_fresh_ack" valid "$webhook_media" &&
+        webhook_response rejected-canary detail-3072 403 "$webhook_invalid_signature" wrong-last "$webhook_media" || return
+    after=$(find "$uploads" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) || return
+    [[ $before == "$after" ]] && cmp -s "$canary" "$webhook_cases/upload-canary.bin" && rm -- "$canary"
+}
+
+Describe 'Mixed signed webhooks over HTTP/1.1'
+    BeforeAll 'prepare_webhook_cases'
+    BeforeAll 'start_conformance_service start-health'
+    AfterAll 'stop_conformance_service'
+
+    It 'acknowledges the canonical event after checking the HMAC with the current signing key'
+        When call webhook_response canonical canonical 200 "$webhook_ack" valid "$webhook_media"
+        The status should be success
+    End
+
+    It 'accepts the documented test signature only when its signing key is active'
+        When call verify_documented_key
+        The status should be success
+    End
+
+    It 'accepts a freshly signed differently formatted event with reordered fields and escapes'
+        When call webhook_response reformatted reformatted 200 "$webhook_ack" valid 'Application/JSON; charset=UTF-8'
+        The status should be success
+    End
+
+    It 'accepts a body with a trailing newline when the newline was signed'
+        When call webhook_response signed-newline newline 200 "$webhook_ack" valid "$webhook_media"
+        The status should be success
+    End
+
+    It 'rejects a compressed body carrying only the original plaintext signature'
+        When call webhook_response gzip-plaintext gzip 403 "$webhook_invalid_signature" signed-canonical "$webhook_media" \
+            -H 'Content-Encoding: gzip'
+        The status should be success
+    End
+
+    It 'returns invalid_event after authenticating the compressed bytes themselves'
+        When call webhook_response gzip-exact gzip 400 "$webhook_invalid_event" valid "$webhook_media" \
+            -H 'Content-Encoding: gzip'
+        The status should be success
+    End
+
+    It 'acknowledges a fresh deletion event with a multi-kilobyte detail and no corresponding file'
+        When call webhook_response fresh-detail detail-3072 200 "$webhook_fresh_ack" valid "$webhook_media"
+        The status should be success
+    End
+
+    It 'accepts exactly 4,096 decoded detail characters'
+        When call webhook_response detail-limit detail-4096 200 "$webhook_fresh_ack" valid "$webhook_media"
+        The status should be success
+    End
+
+    It 'rejects a single changed hex digit at each of the 64 digest positions on a fresh large event'
+        When call verify_each_webhook_digest_position
+        The status should be success
+    End
+
+    Describe 'Signature enforcement checks raw bytes, current key and exact header multiplicity'
+        Parameters
+            'the first hex digit differs' first-digit canonical wrong-first
+            'an interior hex digit differs' middle-digit canonical wrong-middle
+            'the final hex digit differs' last-digit canonical wrong-last
+            'a fresh large event has a one-digit mismatch' wrong-fresh detail-3072 wrong-last
+            'the same bytes were signed with an unrelated key' unrelated-key canonical other-key
+            'an unsigned trailing newline changes the bytes' unsigned-newline newline signed-canonical
+            'reordered fields and escapes change the signed bytes' unsigned-reformatted reformatted signed-canonical
+            'the signature is missing' no-signature canonical missing
+            'the supplied digest uses uppercase hex' upper-hex canonical upper-hex
+            'the correct digest has a wrong prefix' wrong-prefix canonical wrong-prefix
+            'a non-hex character occurs in an otherwise correctly shaped header' bad-hex canonical bad-hex
+            'the signature has the wrong length' short-signature canonical 'literal:sha256=abcd'
+            'the valid signature precedes an invalid duplicate' repeated-first canonical repeated-first
+            'the valid signature follows an invalid duplicate' repeated-last canonical repeated-last
+            'the same valid signature appears twice' repeated-same canonical repeated-same
+            'one header contains a comma-separated list' comma-signatures canonical comma-list
+            'malformed JSON also has an incorrect signature' unauthenticated-malformed malformed wrong-last
+        End
+
+        It "returns 403 invalid_signature when $1"
+            When call webhook_response "$2" "$3" 403 "$webhook_invalid_signature" "$4" "$webhook_media"
+            The status should be success
+        End
+    End
+
+    Describe 'Authenticated input is decoded as one typed UTF-8 event'
+        Parameters
+            'malformed JSON' malformed
+            'an empty body' empty
+            'a duplicate JSON field' duplicate-key
+            'a second JSON value' trailing-value
+            'UTF-16LE JSON' utf16
+            'UTF-16LE JSON with a byte order mark' utf16-bom
+            'an unsupported event kind' wrong-kind
+            'an invalid event ID' invalid-event-id
+            'an invalid document ID' invalid-document-id
+            'an unexpected extra field' extra-field
+            'a missing required field' missing-field
+            'a null required field' null-field
+            'a numeric detail' numeric-detail
+            'a decoded control character' invalid-detail
+            '4,097 decoded detail characters' detail-4097
+        End
+
+        It "returns 400 invalid_event for signed input with $1"
+            When call webhook_response "invalid-$2" "$2" 400 "$webhook_invalid_event" valid "$webhook_media"
+            The status should be success
+        End
+    End
+
+    It 'rejects correctly signed UTF-16LE even when the media type declares UTF-16LE'
+        When call webhook_response declared-utf16 utf16 400 "$webhook_invalid_event" valid 'application/json; charset=UTF-16LE'
+        The status should be success
+    End
+
+    It 'rejects the wrong media type before examining a missing signature'
+        When call webhook_response wrong-media canonical 415 "$webhook_unsupported" missing text/plain
+        The status should be success
+    End
+
+    It 'rejects a missing media type even when the signature is correct'
+        When call webhook_response missing-media canonical 415 "$webhook_unsupported" valid ''
+        The status should be success
+    End
+
+    It 'accepts a correctly signed declared body of exactly 32 KiB'
+        When call webhook_response limit at-limit 200 "$webhook_ack" valid "$webhook_media"
+        The status should be success
+    End
+
+    It 'rejects a declared body one byte over 32 KiB before signature validation'
+        When call webhook_response oversized oversized 413 "$webhook_too_large" missing "$webhook_media"
+        The status should be success
+    End
+
+    It 'accepts a correctly signed chunked body of exactly 32 KiB'
+        When call webhook_response chunked-limit at-limit 200 "$webhook_ack" valid "$webhook_media" "${webhook_chunked[@]}"
+        The status should be success
+    End
+
+    It 'rejects a chunked body one byte over 32 KiB before signature validation'
+        When call webhook_response chunked-oversized oversized 413 "$webhook_too_large" missing "$webhook_media" "${webhook_chunked[@]}"
+        The status should be success
+    End
+
+    It 'leaves the upload directory and an existing file unchanged for valid and invalid signatures'
+        When call assert_no_webhook_file_changes
+        The status should be success
+    End
+End

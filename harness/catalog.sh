@@ -61,29 +61,3 @@ prepare_catalog_requests() {
     done
     rm -- "$destination/plan.tsv"
 }
-
-verify_catalog_window() {
-    local directory=$1 verified=$2
-    iconv -f UTF-8 -t UTF-8 "$directory/responses.bin" > /dev/null || return
-    jq -Rse --slurpfile expected "$directory/expected.ndjson" --argjson count "$verified" '
-        split("\u0000") as $responses |
-        if ($responses | length) != ($count + 1) or $responses[-1] != "" or $count > ($expected | length) then
-            error("catalog response count differs from acknowledged requests")
-        else range($count) as $i |
-            if ($responses[$i] | fromjson) == $expected[$i] then true
-            else error("catalog response \($i + 1) does not match its query") end
-        end
-    ' "$directory/responses.bin" > /dev/null || return
-    # Preserve repeated fields and check all ordered array positions as well as values.
-    tr '\000' '\n' < "$directory/responses.bin" |
-        jq --stream -ne --slurpfile expected "$directory/expected.ndjson" --argjson count "$verified" '
-            reduce inputs as $event ({index:0, leaves:[]};
-                if ($event | length) == 2 then .leaves += [$event]
-                elif ($event[0] | length) == 1 then .index as $i |
-                    if (.leaves | sort) == ([$expected[$i] | tostream | select(length == 2)] | sort) then
-                        .index += 1 | .leaves = []
-                    else error("catalog response \($i + 1) has different JSON fields") end
-                else . end
-            ) | .index == $count and .leaves == []
-        ' > /dev/null
-}

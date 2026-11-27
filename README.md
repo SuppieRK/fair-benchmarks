@@ -6,16 +6,16 @@ The planned leaderboard combines all seven workloads with startup readiness time
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback healthchecks, typed JSON ingestion, multipart uploads, native file downloads, and paginated catalog reads. Upload verification compares files on disk before and after an application restart. Download verification checks current file bytes and provides an untimed Linux file-access trace. Further workload expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local pilot uses zrk for healthchecks, typed JSON ingestion, multipart uploads, native file downloads, and paginated catalog reads, and Gatling for mixed signed webhooks. Upload verification compares files on disk before and after an application restart. Download verification checks current file bytes and provides an untimed Linux file-access trace. Further workload expansion, remote host qualification, and GitHub publication are paused.
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, multipart upload, native download, and catalog |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, multipart upload, native download, and catalog |
-| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck, typed JSON, and catalog |
-| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck, typed JSON, and catalog |
-| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck, typed JSON, and catalog |
-| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck, typed JSON, and catalog |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, multipart upload, native download, catalog, and signed webhooks |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, multipart upload, native download, catalog, and signed webhooks |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck, typed JSON, catalog, and signed webhooks |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck, typed JSON, catalog, and signed webhooks |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck, typed JSON, catalog, and signed webhooks |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck, typed JSON, catalog, and signed webhooks |
 
 ## Check dependencies locally
 
@@ -46,6 +46,8 @@ Use `bash bench run --adapter shoostr --scenario download` or select `jooby` for
 The Java Docker verifier includes `strace`. On Linux or WSL2, install it on `PATH` or set `PILOT_DOWNLOAD_TRACE` to its executable path. The wrapper traces file-access checks during conformance and launches the measured adapter without tracing.
 
 Use `bash bench run --adapter shoostr --scenario catalog` for paginated catalog reads with any Java adapter, or `bash bench run --language python --adapter aiohttp --scenario catalog` for Python. The pilot loads a 16,389-row catalog and offers 100 requests per second across first, middle, last, out-of-range, and missing-category pages. The verifier checks every page against an independent oracle and stores the catalog, query sequence, expected pages, and actual response bytes. Reuse the same private 32-digit lowercase hexadecimal `PILOT_CATALOG_SEED` across compared runs.
+
+Use `--scenario webhook` for mixed signed webhooks. `verify` runs the shared ShellSpec suite. `run` uses Gatling 3.16.1 to send a seeded 80% valid and 20% invalid mix at 100 requests per second. The runner uses the pinned `PILOT_JAVA_HOME` and Maven even when the adapter is Python. It verifies the status and exact JSON result per request and reports each class's latency separately using Gatling's millisecond response times. The bundle includes the raw Gatling log, exact requests and responses, and replay seed. Reuse the same private 32-digit lowercase hexadecimal `PILOT_WEBHOOK_SEED` for compared runs and keep it private until they finish. The seed derives a benchmark-only signing key.
 
 ## Run evidence
 

@@ -13,10 +13,12 @@ import java.io.UncheckedIOException;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 
 public final class Main {
     public static void main(String[] args) throws IOException {
         var catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+        var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
         var app = Javalin.create(config -> {
             config.jsonMapper(new Jackson3JsonMapper());
             config.routes.get("/health", ctx -> ctx.header("Cache-Control", "no-store")
@@ -26,6 +28,16 @@ public final class Main {
                 ctx.header("Cache-Control", "no-store");
                 try {
                     ctx.json(Workloads.page(catalog, ctx.queryParamMap()));
+                } catch (Rejection rejection) {
+                    ctx.status(rejection.status()).json(rejection.body());
+                }
+            });
+            config.routes.post("/webhooks", ctx -> {
+                ctx.header("Cache-Control", "no-store");
+                try {
+                    Workloads.requireMediaType(ctx.header("Content-Type"), "application/json");
+                    ctx.json(Workloads.webhook(ctx.req().getInputStream(), key,
+                            Collections.list(ctx.req().getHeaders(Workloads.WEBHOOK_SIGNATURE))));
                 } catch (Rejection rejection) {
                     ctx.status(rejection.status()).json(rejection.body());
                 }

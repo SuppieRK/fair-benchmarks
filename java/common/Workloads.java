@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.DigestOutputStream;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Comparator;
@@ -50,6 +51,10 @@ public final class Workloads {
     public static final int MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024;
     /** Maximum raw size of a JSON ingestion request. */
     public static final int MAX_BATCH_BYTES = 128 * 1024;
+    /** Maximum raw size of a signed webhook request. */
+    public static final int MAX_WEBHOOK_BYTES = 32 * 1024;
+    /** HTTP header carrying the webhook HMAC. */
+    public static final String WEBHOOK_SIGNATURE = "X-Benchmark-Signature";
     private static final Pattern DOCUMENT_ID = Pattern.compile("[a-z0-9-]{1,64}");
     private static final Pattern FILENAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern PRINTABLE_ASCII = Pattern.compile("[ -~]{0,2048}");
@@ -57,6 +62,7 @@ public final class Workloads {
      * Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens.
      */
     public static final JsonMapper JSON = buildJsonMapper(JsonFactory.builder().build());
+    private static final JsonMapper WEBHOOK_JSON = eventMapper();
 
     private static JsonMapper buildJsonMapper(JsonFactory factory) {
         return JsonMapper.builder(factory)
@@ -176,26 +182,41 @@ public final class Workloads {
      * @return acknowledgment containing the validated event ID
      * @throws Rejection with status 413 for a body over 32 KiB, 403 for a missing, malformed,
      *                   duplicate, or incorrect signature, or 400 for an invalid authenticated event
-     * @throws Exception if the body cannot be read or HMAC initialization fails
+     * @throws IOException if the body cannot be read
      */
-    public static HookAnswer webhook(InputStream input, byte[] key, List<String> signatures) throws Exception {
-        int limit = 32 * 1024;
-        var bytes = input.readNBytes(limit + 1);
-        if (bytes.length > limit) {
+    public static HookAnswer webhook(InputStream input, byte[] key, List<String> signatures) throws IOException {
+        return webhook(input.readNBytes(MAX_WEBHOOK_BYTES + 1), key, signatures);
+    }
+
+    /**
+     * Authenticates the exact bounded body bytes, then decodes and validates the UTF-8 event.
+     *
+     * @param bytes raw request body
+     * @param key shared HMAC key bytes
+     * @param signatures all received signature header values
+     * @return acknowledgment containing the validated event ID
+     * @throws Rejection if the size, signature, or event fails validation
+     */
+    public static HookAnswer webhook(byte[] bytes, byte[] key, List<String> signatures) {
+        if (bytes.length > MAX_WEBHOOK_BYTES) {
             throw new Rejection(413, "body_too_large");
         }
         if (signatures.size() != 1 || !signatures.getFirst().matches("sha256=[0-9a-f]{64}")) {
             throw new Rejection(403, "invalid_signature");
         }
-        var mac = Mac.getInstance("HmacSHA256");
-        mac.init(new SecretKeySpec(key, "HmacSHA256"));
-        var signature = HexFormat.of().parseHex(signatures.getFirst().substring(7));
-        if (!MessageDigest.isEqual(mac.doFinal(bytes), signature)) {
-            throw new Rejection(403, "invalid_signature");
+        try {
+            var mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            var signature = HexFormat.of().parseHex(signatures.getFirst().substring(7));
+            if (!MessageDigest.isEqual(mac.doFinal(bytes), signature)) {
+                throw new Rejection(403, "invalid_signature");
+            }
+        } catch (GeneralSecurityException unavailable) {
+            throw new IllegalStateException("Unable to initialize webhook HMAC", unavailable);
         }
         Hook event;
         try {
-            event = JSON.readValue(bytes, Hook.class);
+            event = WEBHOOK_JSON.readValue(bytes, Hook.class);
         } catch (JacksonException invalid) {
             throw new Rejection(400, "invalid_event");
         }

@@ -59,16 +59,10 @@ public final class Main {
                                 json(response, rejection.status(), rejection.body());
                             }
                         })
-                        .post("/webhooks", (request, response) -> {
-                            try {
-                                Workloads.requireMediaType(request.header("Content-Type").orElse(null),
-                                        "application/json");
-                                json(response, 200, Workloads.webhook(request.input(), key,
-                                        request.headers("X-Benchmark-Signature")));
-                            } catch (Rejection rejection) {
-                                json(response, rejection.status(), rejection.body());
-                            }
-                        })
+                        .path("/webhooks", hooks -> hooks
+                                .exception(ContentTooLargeException.class,
+                                        (failure, request, response) -> rejectOversizedWebhook(request, response))
+                                .post((request, response) -> webhook(request, response, key)))
                         .websocket("/ws", ws -> ws
                                 .onOpen(connection -> rooms.open(connection, connection::send,
                                         code -> connection.close(code, "")))
@@ -89,6 +83,24 @@ public final class Main {
             }
         }));
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
+    }
+
+    private static void webhook(Request request, Response response, byte[] key) throws IOException {
+        try {
+            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+            json(response, 200, Workloads.webhook(request.input(), key, request.headers(Workloads.WEBHOOK_SIGNATURE)));
+        } catch (Rejection rejection) {
+            json(response, rejection.status(), rejection.body());
+        }
+    }
+
+    private static void rejectOversizedWebhook(Request request, Response response) {
+        try {
+            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+            json(response, 413, Map.of("error", "body_too_large"));
+        } catch (Rejection rejection) {
+            json(response, rejection.status(), rejection.body());
+        }
     }
 
     private static void ingest(Request.Typed request, Response.Typed response) throws Exception {

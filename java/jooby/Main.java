@@ -59,7 +59,7 @@ public final class Main {
             try {
                 Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
                 return json(ctx, 200, Workloads.webhook(ctx.body().stream(), key,
-                        ctx.header("X-Benchmark-Signature").toList()));
+                        ctx.header(Workloads.WEBHOOK_SIGNATURE).toList()));
             } catch (Rejection rejection) {
                 return json(ctx, rejection.status(), rejection.body());
             }
