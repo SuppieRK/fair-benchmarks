@@ -57,11 +57,15 @@ health_headers_valid() {
 json_response_valid() {
     local headers=$1 body=$2 expected=$3
     response_headers_valid "$headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?' &&
-        # Streaming jq preserves repeated fields when comparing these flat response objects.
-        jq --stream -ne --argjson expected "$expected" '
-            [inputs | select(length == 2)] | sort ==
-            ($expected | to_entries | map([[.key], .value]) | sort)
-        ' "$body" > /dev/null
+        json_body_valid "$body" "$expected"
+}
+
+json_body_valid() {
+    # Streaming jq preserves repeated fields when comparing these flat response objects.
+    jq --stream -ne --argjson expected "$2" '
+        [inputs | select(length == 2)] | sort ==
+        ($expected | to_entries | map([[.key], .value]) | sort)
+    ' "$1" > /dev/null
 }
 
 start_adapter() {
@@ -157,36 +161,6 @@ stop_adapter() {
     done
     wait "$adapter_pid" 2>/dev/null || :
     phase stopped
-}
-
-upload_fixture() {
-    printf '\000\012\377\102' > "$BENCH_CONTEXT/fixture.bin"
-    {
-        printf '%s\r\n' '--bench-b' 'Content-Disposition: form-data; name="file"; filename="binary.bin"' \
-            'Content-Type: application/octet-stream' ''
-        cat "$BENCH_CONTEXT/fixture.bin"
-        printf '\r\n'
-        printf '%s\r\n' '--bench-b' 'Content-Disposition: form-data; name="documentId"' \
-            '' 'doc-002' '--bench-b--'
-    } > "$BENCH_CONTEXT/multipart.bin"
-    http -H 'Content-Type: multipart/form-data; boundary=bench-b' -H 'Expect:' \
-        --data-binary "@$BENCH_CONTEXT/multipart.bin" -D "$BENCH_CONTEXT/upload.headers" \
-        -o "$BENCH_CONTEXT/upload.json" -w '%{http_code}\n' "$(base_url)/uploads" > "$BENCH_CONTEXT/upload.status"
-}
-
-verify_upload() {
-    [[ $(<"$BENCH_CONTEXT/upload.status") == 201 ]]
-    grep -Eiq '^content-type:[[:space:]]*application/json([[:space:]]*;[[:space:]]*charset=utf-8)?[[:space:]]*$' \
-        "$BENCH_CONTEXT/upload.headers"
-    grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$BENCH_CONTEXT/upload.headers"
-    ! grep -Eiq '^content-encoding:' "$BENCH_CONTEXT/upload.headers" || return 1
-    jq -e '. == {id:"doc-002",bytes:4,sha256:"0eaaf242768a368b08ed0cf461afb2a7c3d01d61e16421950b11eb89893b63fe"}' \
-        "$BENCH_CONTEXT/upload.json" >/dev/null
-    verify_stored_bytes
-}
-
-verify_stored_bytes() {
-    cmp "$BENCH_CONTEXT/fixture.bin" "$BENCH_CONTEXT/uploads/doc-002.bin"
 }
 
 telemetry_sample() {

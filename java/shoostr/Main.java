@@ -38,7 +38,11 @@ public final class Main {
                 .routes(routes -> routes
                         .get("/health", (request, response) ->
                                 response.setHeader("Cache-Control", "no-store").text("ok\n"))
-                        .post("/uploads", (request, response) -> upload(request, response, uploads))
+                        .path("/uploads", documents -> documents
+                                .exception(ContentTooLargeException.class,
+                                        (failure, request, response) ->
+                                                json(response, 413, Map.of("error", "body_too_large")))
+                                .post((request, response) -> upload(request, response, uploads)))
                         .get("/files/{name}", (request, response) -> {
                             try {
                                 response.setHeader("Cache-Control", "no-store").file(
@@ -143,6 +147,9 @@ public final class Main {
                 throw new Rejection(400, "invalid_upload");
             }
             var file = matching.getFirst();
+            if (file.contentType().filter("application/octet-stream"::equalsIgnoreCase).isEmpty()) {
+                throw new Rejection(400, "invalid_upload");
+            }
             var id = Workloads.documentId(fields, file.fileName());
             json(response, 201, Workloads.store(uploads, id, file.content()));
         } catch (Rejection rejection) {

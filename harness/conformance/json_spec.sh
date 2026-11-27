@@ -70,8 +70,8 @@ JSON
         printf ' '
     } > "$json_cases/oversized.json" || return
 
-    seed=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')
-    prepare_json_corpus "$json_cases/generated.tsv" "$seed" 4
+    seed=$(openssl rand -hex 16)
+    prepare_json_corpus "$json_cases/generated.tsv" "$seed" 8 8 0
 }
 
 reject_changed_field() {
@@ -83,12 +83,23 @@ reject_changed_field() {
 
 accept_generated_batches() {
     local body answer i=0
-    while IFS=$'\t' read -r body answer; do
+    while (( i < 8 )) && IFS=$'\t' read -r body answer; do
         printf '%s' "$body" > "$json_cases/generated-$i.json"
         assert_json_response "generated-$i" "$json_cases/generated-$i.json" 200 "$answer" application/json || return
         (( i += 1 ))
     done < "$json_cases/generated.tsv"
-    [[ $i == 4 ]]
+    [[ $i == 8 ]]
+}
+
+accept_equal_length_batches() {
+    local original="$json_cases/canonical.json" changed="$json_cases/equal-length.json"
+    # Four JSON whitespace bytes replace the four removed note bytes.
+    sed 's/"id":8,"kind":"click","durationMs":8,"note":"last"/"id":9,"kind":"click","durationMs":9,"note":""    /' \
+        "$original" > "$changed" || return
+    [[ $(wc -c < "$original") == "$(wc -c < "$changed")" ]] &&
+        assert_json_response equal-length-original "$original" 200 "$canonical_answer" application/json &&
+        assert_json_response equal-length-changed "$changed" 200 \
+            '{"accepted":8,"clicks":4,"durationMsTotal":37,"idSum":37,"noteBytes":15}' application/json
 }
 
 Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store field without Content-Encoding'
@@ -107,8 +118,13 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
         The status should be success
     End
 
-    It 'derives exact totals for four fresh batches with different note sizes and values'
+    It 'derives exact totals for eight fresh batches with different note sizes and values'
         When call accept_generated_batches
+        The status should be success
+    End
+
+    It 'returns different totals for equal-size batches with an identical first event and a different last event'
+        When call accept_equal_length_batches
         The status should be success
     End
 

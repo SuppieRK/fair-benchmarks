@@ -87,6 +87,7 @@ Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed J
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
 | Bypassing configured JSON codecs, the shared typed batch, or shared validation and aggregation. | **Source review.** Trace each request through the configured decoder to `Workloads.Batch`, then through `Workloads.ingest` to configured response serialization. Look for decoders that return aggregates after walking tokens or records, tree or map binding, adapter-local validation, and results cached by request body. Inspect middleware and the POM for alternate paths or build overrides. Equivalent HTTP output can pass conformance. |
+| Inferring a receipt from `Content-Length`, an event prefix, or a known size band. | **ShellSpec and source review.** Submit two batches of equal wire length with the same first event and different later values. Require both exact receipts. Review for size-dependent shortcuts, lookup tables, and special cases for known payloads. |
 | Accepting a note with a decoded control character. | **ShellSpec.** Replace an otherwise valid note with escaped U+001F and require `400 invalid_batch`. The limit applies to characters after JSON decoding. |
 | Normalizing a padded event kind or accepting a non-UTF-8 JSON body. | **ShellSpec.** Send an otherwise valid batch with `" view "` as its event kind. Send UTF-16LE with a byte-order mark, with and without its declared charset, and send declared UTF-16LE without a byte-order mark to exercise framework text decoding. Require `400 invalid_batch` for each. |
 | Omitting the raw body limit or enforcing it by declared length alone. | **ShellSpec.** Require `413 body_too_large` one byte over 128 KiB and `200` at exactly 128 KiB with either `Content-Length` or chunked transfer. |
@@ -95,6 +96,20 @@ Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed J
 
 For a trusted replay, start from a clean checkout of the approved profile and apply the submitted adapter source under its language directory. Use the approved shared harness and dependency policy, including any changes approved separately. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. Inspect the adapter's codec and call path for substitutions that yield equivalent responses.
 
+### Multipart upload review
+
+Pass the file from the framework's native multipart parser to the shared 64 KiB copy-and-hash path. Close the stored file before returning `201`. Keep the parser's default spooling threshold and use the harness-provided spool directory. Maintainers review any change to the threshold, copy path, or order of writes and hashing.
+
+| Prohibited behavior | How maintainers check it |
+| --- | --- |
+| Returning a successful receipt without writing the exact bytes to a regular file in `BENCH_UPLOAD_DIR`. | **ShellSpec.** Compare each receipt with the source fixture and compare the saved file with that fixture before and after the application restarts. Include fresh IDs and random binary content. |
+| Inferring the file size or receipt from the enclosing request size. | **ShellSpec and source review.** Submit equal-length multipart bodies with different file lengths and contents. Require the individual receipts and verify both files on disk before and after restart. |
+| Replacing a previously acknowledged document or accepting the same ID twice. | **ShellSpec.** Send different bytes under one ID both sequentially and concurrently. Require `409 document_exists` for the rejected upload and check the original or winning file byte for byte. |
+| Accepting invalid multipart metadata, exceeding either size limit, or leaving partial output when an upload disconnects. | **ShellSpec.** Check malformed forms and file metadata, both sides of the file and raw body limits, and the upload directory after an interrupted request. Test the raw body limits with declared length and chunked framing. |
+| Reusing a receipt or fixture digest, skipping the measured copy and hash, or serving benchmark requests through a different path. | **Source review.** Trace the native multipart file through `Workloads.store` during ordinary and timed traffic. Reject a native spool-file move or promotion followed by a separate hash because it skips the shared write path. Check that each response is derived from the supplied bytes and follows closure of the stored file. |
+
+For timed JSON and upload runs, maintainers generate a private seed and use it across the compared adapters. Keep corpus files out of the adapter's inputs and disclose the seed with the evidence after the last comparison. The runner checks unique request sizes and a fixed arithmetic mean in each accepted measurement. A declared size can still reveal a rough size band, so review branches that change how a request is decoded, read, hashed, or written based on its size. The local pilot runs the adapter and client under the same account. For ranked runs, isolate the adapter from the generator's corpus files.
+
 ## Verifying locally
 
 Use Docker with Linux containers on Windows, macOS, or Linux. Build the appropriate verifier from the repository root so Docker can include the shared harness. Rebuild after editing the adapter because the image includes the current sources. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
@@ -102,12 +117,28 @@ Use Docker with Linux containers on Windows, macOS, or Linux. Build the appropri
 ```bash
 docker build --file java/verify.Dockerfile --tag reliable-benchmarks-verify .
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario health
-docker run --rm --init reliable-benchmarks-verify --adapter shoostr --scenario json
+docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario json
+docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario upload
 docker build --file python/verify.Dockerfile --tag reliable-benchmarks-python-verify .
 docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp
 ```
 
-The verifier checks dependencies, prepares the adapter and runs the shared ShellSpec suite. Use `--scenario health` for [health routing, response fields, and connection reuse](harness/conformance/health_spec.sh) or `--scenario json` for [typed JSON event ingestion](harness/conformance/json_spec.sh). Omit `--scenario` to run both. Shoostr and Jooby also run the existing [upload persistence check](harness/conformance/upload_spec.sh) in combined verification. The verifier uses loopback inside the container and needs no host port or load generator.
+The verifier checks dependencies, prepares the adapter and runs the shared ShellSpec suite. Omit `--scenario` to run [health routing](harness/conformance/health_spec.sh) and [typed JSON event ingestion](harness/conformance/json_spec.sh). Use `--scenario upload` for [multipart upload and persistence](harness/conformance/upload_spec.sh). That suite reads each acknowledged file from disk and compares its bytes with the fixture, then rechecks them after restart. The verifier uses loopback inside the container and needs no host port or load generator.
+
+### Local Shoostr build
+
+The pilot pins Shoostr core `2026.11.27.1` and HTTP `2026.11.27.0`. Build them from the `benchmark-upload-content-type` branch of the Shoostr checkout with `./gradlew :http:publishToMavenLocal :core:publishToMavenLocal`. In the benchmark checkout, use `bash bench verify --adapter shoostr --scenario upload` with the pinned JDK.
+
+For Docker, set `shoostr_artifacts` to the host path of `io/github/suppierk` under the Maven repository that received the local build. On Windows with a WSL build, use the corresponding WSL network path when calling Docker from PowerShell. The verifier copies the local artifacts before Maven resolves the remaining dependencies.
+
+```bash
+shoostr_artifacts="$HOME/.m2/repository/io/github/suppierk"
+docker run --rm --init --mount "type=bind,source=$shoostr_artifacts,target=/shoostr-artifacts,readonly" \
+  --entrypoint bash reliable-benchmarks-verify -c '
+    mkdir -p /root/.m2/repository/io/github/suppierk &&
+    cp -a /shoostr-artifacts/. /root/.m2/repository/io/github/suppierk &&
+    exec bash bench verify --adapter shoostr --scenario upload'
+```
 
 To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
 

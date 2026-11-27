@@ -5,6 +5,7 @@ import bench.workload.Workloads.Rejection;
 import bench.workload.Rooms;
 import io.jooby.Body;
 import io.jooby.Context;
+import io.jooby.Formdata;
 import io.jooby.ForwardingContext;
 import io.jooby.Jooby;
 import io.jooby.MediaType;
@@ -14,11 +15,13 @@ import io.jooby.jackson3.Jackson3Module;
 import io.jooby.jetty.JettyServer;
 import tools.jackson.core.JacksonException;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 public final class Main {
     public static void main(String[] args) throws Exception {
@@ -121,7 +124,7 @@ public final class Main {
     private static Context upload(Context ctx, Path uploads) throws Exception {
         try {
             Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "multipart/form-data");
-            var form = ctx.form();
+            var form = uploadForm(ctx);
             var matching = form.files("file");
             if (form.files().size() != 1 || matching.size() != 1) {
                 throw new Rejection(400, "invalid_upload");
@@ -134,6 +137,25 @@ public final class Main {
             return json(ctx, 201, Workloads.store(uploads, id, file.stream()));
         } catch (Rejection rejection) {
             return json(ctx, rejection.status(), rejection.body());
+        }
+    }
+
+    private static Formdata uploadForm(Context ctx) throws Exception {
+        try {
+            return ctx.form();
+        } catch (Exception failure) {
+            // Jooby 4.6 forwards Jetty's multipart future failure through the context.
+            if (failure instanceof ExecutionException wrapped) {
+                var cause = wrapped.getCause();
+                if (cause instanceof EOFException) {
+                    throw new Rejection(400, "invalid_upload");
+                }
+                if (cause instanceof IllegalStateException
+                        && ("max length exceeded: " + Workloads.MAX_MULTIPART_BYTES).equals(cause.getMessage())) {
+                    throw new Rejection(413, "body_too_large");
+                }
+            }
+            throw failure;
         }
     }
 

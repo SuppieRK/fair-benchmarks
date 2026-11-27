@@ -4,16 +4,13 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$root/harness/lifecycle.sh"
 source "$root/harness/fixtures.sh"
+source "$root/harness/uploads.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
     case "$1" in
         start) start_adapter ;;
         start-health) start_adapter health ;;
-        upload) upload_fixture ;;
-        verify-response) verify_upload ;;
-        restart) stop_adapter && start_adapter ;;
-        verify-file) verify_stored_bytes ;;
         stop) stop_adapter ;;
         *) printf 'Unknown pilot step: %s\n' "$1" >&2; return 2 ;;
     esac
@@ -24,8 +21,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -52,18 +49,23 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
-    printf 'This slice measures --scenario health or json\n' >&2
+    printf 'Select --scenario health, json or upload\n' >&2
     exit 2
 fi
-if [[ -n $scenario && $scenario != health && $scenario != json ]]; then
-    printf 'Unknown scenario %s. Select health or json.\n' "$scenario" >&2
+if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload ]]; then
+    printf 'Unknown scenario %s. Select health, json or upload.\n' "$scenario" >&2
+    exit 2
+fi
+if [[ $scenario == upload && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
+    printf 'The upload scenario is not implemented for %s/%s\n' "$language" "$adapter" >&2
     exit 2
 fi
 
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
 json_seed=${PILOT_JSON_SEED:-}
-unset PILOT_JSON_SEED
+upload_seed=${PILOT_UPLOAD_SEED:-}
+unset PILOT_JSON_SEED PILOT_UPLOAD_SEED
 
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd -P)
@@ -120,6 +122,7 @@ build_adapter "$adapter_dir" "$build" "$evidence"
 export BENCH_CONTEXT="$evidence/shellspec"
 scenario_spec="${scenario:-health}_spec.sh"
 specs=("$scenario_spec")
+rate=100
 case "$scenario" in
     health)
         conformance_scope='health routing'
@@ -135,15 +138,17 @@ case "$scenario" in
         endpoint=events
         connections=1
         ;;
+    upload)
+        conformance_scope='multipart upload and restart'
+        workload='POST /uploads'
+        readiness=health
+        endpoint=uploads
+        connections=1
+        rate=20
+        ;;
     '')
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
-        case "$language/$adapter" in
-            java/shoostr|java/jooby)
-                specs+=(upload_spec.sh)
-                conformance_scope+=' and canonical upload and restart'
-                ;;
-        esac
         ;;
 esac
 run_specs() {
@@ -181,19 +186,32 @@ warmup_input=()
 measure_input=()
 if [[ $scenario == json ]]; then
     if [[ -z $json_seed ]]; then
-        json_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')
+        json_seed=$(openssl rand -hex 16)
     fi
-    if [[ ! $json_seed =~ ^(0|[1-9][0-9]{0,9})$ ]] || (( json_seed > 4294967295 )); then
-        printf 'PILOT_JSON_SEED must be an unsigned 32-bit integer\n' >&2
+    if [[ $json_seed =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( json_seed <= 4294967295 )); then
+        printf -v json_seed '%032x' "$json_seed"
+    elif [[ ! $json_seed =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'PILOT_JSON_SEED must contain 32 lowercase hexadecimal digits or be an unsigned 32-bit integer\n' >&2
         exit 2
     fi
-    printf '%s\n' "$json_seed" > "$window/seed.txt"
     # Disjoint input ranges leave headroom above zrk's planned 200 and 800 requests.
-    prepare_json_corpus "$window/warmup-corpus.tsv" "$json_seed" 256
-    prepare_json_corpus "$window/corpus.tsv" "$json_seed" 1024 256
+    prepare_json_corpus "$window/warmup-corpus.tsv" "$json_seed" 256 200 0
+    prepare_json_corpus "$window/corpus.tsv" "$json_seed" 1024 800 32
+    LC_ALL=C awk -F '\t' '{print length($1)}' "$window/corpus.tsv" > "$window/payload-sizes.tsv"
     warmup_args=(--script "$root/harness/workloads/json.lua")
     warmup_input=("$window/warmup-corpus.tsv")
     measure_input=("$window/corpus.tsv")
+elif [[ $scenario == upload ]]; then
+    upload_seed=${upload_seed:-$(openssl rand -hex 16)}
+    if [[ ! $upload_seed =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'PILOT_UPLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        exit 2
+    fi
+    prepare_upload_corpus "$window/warmup" "$upload_seed" 64 40 0
+    prepare_upload_corpus "$window/measurement" "$upload_seed" 192 160 8
+    warmup_args=(--script "$root/harness/workloads/upload.lua")
+    warmup_input=("$window/warmup/corpus.tsv" "$window/warmup/responses.bin")
+    measure_input=("$window/measurement/corpus.tsv" "$window/measurement/responses.bin")
 fi
 start_adapter "$readiness"
 phase preflight
@@ -201,13 +219,13 @@ printf 'Checking raw HTTP responses on the measurement instance\n'
 BENCH_PREFLIGHT=1 run_specs "$scenario_spec"
 url="$(base_url)/$endpoint"
 
-printf 'Measuring %s at 100 requests per second for 8 seconds\n' "$workload"
+printf 'Measuring %s at %s requests per second for 8 seconds\n' "$workload" "$rate"
 phase warmup
-"$zrk" --plain -t1 "-c$connections" -R100 -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
+"$zrk" --plain -t1 "-c$connections" "-R$rate" -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
     > "$BENCH_CONTEXT/warmup.log" 2>&1
 
 phase measure
-"$zrk" --plain -t1 "-c$connections" -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
+"$zrk" --plain -t1 "-c$connections" "-R$rate" -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
     --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
     --timeseries "$BENCH_CONTEXT/load.ndjson" "$url" "${measure_input[@]}" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
 generator_pid=$!
@@ -223,7 +241,20 @@ jq -e --argjson verified "$verified" '
     (.requests > 0) and (.requests == $verified) and
     ([.errors[]] | add == 0) and (.latency_histogram | length > 0)
 ' "$BENCH_CONTEXT/zrk.json" >/dev/null
+payload_sizes=null
+if [[ $scenario == json ]]; then
+    payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 5490 0 "$window/payload-sizes.tsv")
+fi
+if [[ $scenario == upload ]]; then
+    payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87895 87552 "$window/measurement/payload-sizes.tsv")
+    read -r marker warmed warmup_wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/warmup.log")
+    [[ $warmed =~ ^[1-9][0-9]*$ && $warmup_wrong == 0 ]]
+    verify_upload_window "$window/warmup" "$warmed" "$window/uploads"
+    verify_upload_window "$window/measurement" "$verified" "$window/uploads"
+fi
 stop_adapter
+if [[ $scenario == json ]]; then printf '%s\n' "$json_seed" > "$window/seed.txt"; fi
+if [[ $scenario == upload ]]; then printf '%s\n' "$upload_seed" > "$window/seed.txt"; fi
 kill "$sampler" 2>/dev/null || :
 wait "$sampler" 2>/dev/null || :
 sampler=''
@@ -235,8 +266,9 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
     --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
-    --arg scenario "$scenario" --argjson connections "$connections" \
+    --arg scenario "$scenario" --argjson connections "$connections" --argjson rate "$rate" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
+    --argjson payload_sizes "$payload_sizes" \
     --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
     --slurpfile runtime "$evidence/runtime-profile.json" '
     {schema:1, type:"wayfinder-pilot", rank_eligible:false, contract_version:1,
@@ -246,13 +278,16 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
      dependencies:{status:"passed",inventory:"runtime-artifacts.txt"},
      conformance:{shellspec:"passed",scope:$conformance_scope},
      telemetry:{cpu_ticks_per_second:$ticks,memory_metric:"process RSS and VmHWM",clock:"proc-uptime"},
-     window:{scenario:$scenario,generator:$generator,connections:$connections,target_rate:100,requested_seconds:8,
-             planned_from_rate_and_duration:800,dispatched_exact:null,
+     window:{scenario:$scenario,generator:$generator,connections:$connections,target_rate:$rate,requested_seconds:8,
+             planned_from_rate_and_duration:($rate * 8),dispatched_exact:null,
              completed:$load[0].requests,correct:$verified,errors:$load[0].errors,
              observed_seconds:$load[0].duration_s,goodput:($verified/$load[0].duration_s),
              latency_us:$load[0].latency_us,raw_evidence:($scenario + "/zrk.json")},
      tools:{shellspec:$shellspec},
-     notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}' > "$evidence/manifest.json"
+     notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}
+     | if $payload_sizes then .window.payload_sizes = $payload_sizes else . end
+     | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \
+    > "$evidence/manifest.json"
 (
     cd "$evidence"
     find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS

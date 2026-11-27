@@ -6,12 +6,12 @@ The planned leaderboard combines all seven workloads with startup readiness time
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback `GET /health` and typed `POST /events` as separate windows. The combined contribution check also verifies upload persistence across a restart for Shoostr and Jooby. Further workload expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback `GET /health`, typed `POST /events`, and multipart `POST /uploads` as separate windows. Upload verification compares files on disk before and after an application restart. Further workload expansion, remote host qualification, and GitHub publication are paused.
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.21.0 | Healthcheck, typed JSON, and upload persistence |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, and upload persistence |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, and multipart upload |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, and multipart upload |
 | [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck and typed JSON |
 | [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck and typed JSON |
 | [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck and typed JSON |
@@ -37,7 +37,9 @@ bash bench run --language python --adapter aiohttp --scenario json
 
 Use `--scenario health` or `--scenario json` to measure a workload for either language. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. The JSON verifier uses `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
 
-JSON runs use unique bodies and disjoint corpora for warmup and measurement. To compare local windows across adapters, set `PILOT_JSON_SEED` to the same unsigned 32-bit integer before running each adapter. The bundle contains the seed and the exact request bodies with their expected responses.
+JSON and upload use OpenSSL to generate fresh content and unique request sizes in four bands, with disjoint fixtures for warmup and measurement. The measured mean is 5,490 bytes for JSON and 87,895 bytes for multipart, including an average of 87,552 file bytes. Each evidence manifest reports the observed size range and mean. JSON evidence also includes the exact request bodies and expected responses.
+
+Use `bash bench run --adapter shoostr --scenario upload` or select `jooby` for the upload pilot. zrk offers 20 requests per second. The bundle includes the raw multipart bodies, receipts, and a size and SHA-256 inventory of the acknowledged files on disk. To replay a seed or use the same inputs across adapters, set `PILOT_JSON_SEED` or `PILOT_UPLOAD_SEED` to the same 32 lowercase hexadecimal digits for that workload. Keep the seed private until all compared runs finish.
 
 ## Run evidence
 
