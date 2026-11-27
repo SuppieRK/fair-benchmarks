@@ -3,14 +3,17 @@ package bench.adapter;
 import bench.workload.Workloads;
 import bench.workload.Workloads.Rejection;
 import bench.workload.Rooms;
+import io.github.suppierk.shoostr.Codec;
 import io.github.suppierk.shoostr.Options;
 import io.github.suppierk.shoostr.Request;
 import io.github.suppierk.shoostr.Response;
 import io.github.suppierk.shoostr.Shoostr;
 import io.github.suppierk.shoostr.http.exceptions.BadRequestException;
 import io.github.suppierk.shoostr.http.exceptions.ContentTooLargeException;
+import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
+import java.net.HttpURLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -33,7 +36,6 @@ public final class Main {
                 .routes(routes -> routes
                         .get("/health", (request, response) ->
                                 response.setHeader("Cache-Control", "no-store").text("ok\n"))
-                        .post("/events", Main::ingest)
                         .post("/uploads", (request, response) -> upload(request, response, uploads))
                         .get("/files/{name}", (request, response) -> {
                             try {
@@ -67,6 +69,8 @@ public final class Main {
                                 .onText(rooms::text)
                                 .onBinary((connection, ignored) -> rooms.binary(connection))
                                 .onClose((connection, code, reason) -> rooms.closed(connection))))
+                .codec(new JsonCodec())
+                .routes(routes -> routes.post("/events", Main::ingest))
                 .start();
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(() -> {
             try {
@@ -78,12 +82,39 @@ public final class Main {
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
     }
 
-    private static void ingest(Request request, Response response) throws IOException {
+    private static void ingest(Request.Typed request, Response.Typed response) throws Exception {
+        response.setHeader("Cache-Control", "no-store");
         try {
             Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
-            json(response, 200, Workloads.ingest(request.input()));
+            var batch = request.body(Workloads.Batch.class);
+            response.body("application/json", Workloads.ingest(batch));
         } catch (Rejection rejection) {
-            json(response, rejection.status(), rejection.body());
+            response.status(rejection.status()).body("application/json", rejection.body());
+        } catch (ContentTooLargeException tooLarge) {
+            response.status(413).body("application/json", Map.of("error", "body_too_large"));
+        }
+    }
+
+    private static final class JsonCodec implements Codec {
+        private final tools.jackson.databind.json.JsonMapper mapper = Workloads.eventMapper();
+
+        @Override
+        public <T> T read(byte[] body, Class<T> type) {
+            Workloads.requireBatchSize(body.length);
+            try {
+                var value = mapper.readValue(body, type);
+                if (value != null) {
+                    return value;
+                }
+            } catch (JacksonException invalid) {
+                throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
+            }
+            throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
+        }
+
+        @Override
+        public byte[] write(Object value) {
+            return mapper.writeValueAsBytes(value);
         }
     }
 

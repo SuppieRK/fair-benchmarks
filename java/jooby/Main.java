@@ -3,14 +3,19 @@ package bench.adapter;
 import bench.workload.Workloads;
 import bench.workload.Workloads.Rejection;
 import bench.workload.Rooms;
+import io.jooby.Body;
 import io.jooby.Context;
+import io.jooby.ForwardingContext;
 import io.jooby.Jooby;
+import io.jooby.MediaType;
 import io.jooby.ServerOptions;
 import io.jooby.WebSocketCloseStatus;
 import io.jooby.jackson3.Jackson3Module;
 import io.jooby.jetty.JettyServer;
+import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
+import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
@@ -26,7 +31,7 @@ public final class Main {
                 .setMaxRequestSize(Workloads.MAX_MULTIPART_BYTES);
         var app = new Jooby();
         app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
-        app.install(new Jackson3Module(Workloads.JSON));
+        app.install(new EventJacksonModule());
         app.get("/health", ctx -> ctx.setResponseHeader("Cache-Control", "no-store")
                 .setResponseType("text/plain; charset=utf-8").send("ok\n"));
         app.post("/events", Main::ingest);
@@ -77,12 +82,40 @@ public final class Main {
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), server.getOptions().getPort() + "\n");
     }
 
-    private static Context ingest(Context ctx) throws IOException {
+    private static Context ingest(Context ctx) {
+        ctx.setResponseHeader("Cache-Control", "no-store").setResponseType(MediaType.json);
         try {
             Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
-            return json(ctx, 200, Workloads.ingest(ctx.body().stream()));
+            return ctx.render(Workloads.ingest(ctx.body(Workloads.Batch.class)));
         } catch (Rejection rejection) {
-            return json(ctx, rejection.status(), rejection.body());
+            return ctx.setResponseCode(rejection.status()).render(rejection.body());
+        }
+    }
+
+    private static final class EventJacksonModule extends Jackson3Module {
+        private EventJacksonModule() {
+            super(Workloads.eventMapper());
+        }
+
+        @Override
+        public Object decode(Context ctx, Type type) throws Exception {
+            if (type != Workloads.Batch.class) {
+                return super.decode(ctx, type);
+            }
+            var bytes = ctx.body().stream().readNBytes(Workloads.MAX_BATCH_BYTES + 1);
+            Workloads.requireBatchSize(bytes.length);
+            var body = Body.of(ctx, bytes);
+            var bounded = new ForwardingContext(ctx) {
+                @Override
+                public Body body() {
+                    return body;
+                }
+            };
+            try {
+                return super.decode(bounded, type);
+            } catch (JacksonException invalid) {
+                throw new Rejection(400, "invalid_batch");
+            }
         }
     }
 

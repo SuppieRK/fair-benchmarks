@@ -3,13 +3,13 @@ set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$root/harness/lifecycle.sh"
+source "$root/harness/fixtures.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
     case "$1" in
         start) start_adapter ;;
         start-health) start_adapter health ;;
-        verify-health) verify_health ;;
         upload) upload_fixture ;;
         verify-response) verify_upload ;;
         restart) stop_adapter && start_adapter ;;
@@ -24,8 +24,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language java] --adapter NAME --scenario health [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language java] --adapter NAME [--scenario health] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language java] --adapter NAME --scenario health|json [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language java] --adapter NAME [--scenario health|json] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -51,24 +51,27 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     printf 'Unknown adapter %s/%s\n' "$language" "$adapter" >&2
     exit 2
 fi
-if [[ $mode == run && $scenario != health ]]; then
-    printf 'This slice measures --scenario health\n' >&2
+if [[ $mode == run && -z $scenario ]]; then
+    printf 'This slice measures --scenario health or json\n' >&2
     exit 2
 fi
-if [[ $mode == verify && -n $scenario && $scenario != health ]]; then
-    printf 'Verification supports --scenario health or the default pilot checks\n' >&2
+if [[ -n $scenario && $scenario != health && $scenario != json ]]; then
+    printf 'Unknown scenario %s. Select health or json.\n' "$scenario" >&2
     exit 2
 fi
 
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
+json_seed=${PILOT_JSON_SEED:-}
+unset PILOT_JSON_SEED
 
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd -P)
 run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
 evidence="$run/evidence"
 build="$run/build"
-mkdir -p "$build" "$evidence"/{shellspec,health}
+window="$evidence/${scenario:-health}"
+mkdir -p "$build" "$evidence/shellspec" "$window"
 export BENCH_DRIVER="$root/bench"
 export BENCH_LANGUAGE_PROFILE="$root/$language/adapter.sh"
 source "$BENCH_LANGUAGE_PROFILE"
@@ -87,18 +90,16 @@ if [[ $mode == run ]]; then
     grep -Fq '3.0.5' <<< "$zrk_version"
 fi
 if [[ $mode == verify || -z ${BENCH_FIXTURE_DIR:-} ]]; then
-    source "$root/harness/fixtures.sh"
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
 fi
-
 sampler=''
 generator_pid=''
 cleanup() {
     local context
     if [[ -n $generator_pid ]]; then kill "$generator_pid" 2>/dev/null || :; fi
     if [[ -n $sampler ]]; then kill "$sampler" 2>/dev/null || :; wait "$sampler" 2>/dev/null || :; fi
-    for context in "$evidence"/{shellspec,health}; do
+    for context in "$evidence/shellspec" "$window"; do
         BENCH_CONTEXT="$context" stop_adapter || :
     done
 }
@@ -113,20 +114,27 @@ build_adapter "$adapter_dir" "$build" "$evidence"
 ) > "$evidence/source.sha256"
 
 export BENCH_CONTEXT="$evidence/shellspec"
-specs=(health_spec.sh)
+scenario_spec="${scenario:-health}_spec.sh"
+specs=("$scenario_spec")
 conformance_scope='health routing'
-if [[ -z $scenario ]]; then
+if [[ $scenario == json ]]; then
+    conformance_scope='typed JSON ingestion'
+elif [[ -z $scenario ]]; then
     specs+=(upload_spec.sh)
     conformance_scope+=' and canonical upload and restart'
 fi
+run_specs() {
+    if ! (
+        cd "$root/harness/conformance"
+        timeout --kill-after=5s 90s "$shellspec" --format documentation "$@"
+    ) > "$BENCH_CONTEXT/test.log" 2>&1; then
+        cat "$BENCH_CONTEXT/test.log" >&2
+        return 1
+    fi
+}
+
 printf 'Running ShellSpec %s\n' "$conformance_scope"
-if ! (
-    cd "$root/harness/conformance"
-    timeout --kill-after=5s 90s "$shellspec" --format documentation "${specs[@]}"
-) > "$BENCH_CONTEXT/test.log" 2>&1; then
-    cat "$BENCH_CONTEXT/test.log" >&2
-    exit 1
-fi
+BENCH_PREFLIGHT=0 run_specs "${specs[@]}"
 stop_adapter
 if [[ $mode == verify ]]; then
     cat "$BENCH_CONTEXT/test.log"
@@ -134,7 +142,7 @@ if [[ $mode == verify ]]; then
     exit
 fi
 
-export BENCH_CONTEXT="$evidence/health"
+export BENCH_CONTEXT="$window"
 printf '%s\n' 'uptime_s,phase,target_pid,target_cpu_ticks,target_rss_kib,target_peak_rss_kib,runner_pid,runner_cpu_ticks,runner_rss_kib,runner_peak_rss_kib,host_available_kib,host_cpu_user,host_cpu_nice,host_cpu_system,host_cpu_idle,host_cpu_iowait,host_cpu_irq,host_cpu_softirq,host_cpu_steal' \
     > "$BENCH_CONTEXT/telemetry.csv"
 phase baseline
@@ -145,19 +153,48 @@ phase baseline
     done
 ) >> "$BENCH_CONTEXT/telemetry.csv" &
 sampler=$!
-start_adapter health
+workload='GET /health'
+readiness=health
+endpoint=health
+connections=4
+warmup_args=()
+warmup_input=()
+measure_input=()
+if [[ $scenario == json ]]; then
+    workload='POST /events'
+    readiness=events
+    endpoint=events
+    connections=1
+    if [[ -z $json_seed ]]; then
+        json_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')
+    fi
+    if [[ ! $json_seed =~ ^(0|[1-9][0-9]{0,9})$ ]] || (( json_seed > 4294967295 )); then
+        printf 'PILOT_JSON_SEED must be an unsigned 32-bit integer\n' >&2
+        exit 2
+    fi
+    printf '%s\n' "$json_seed" > "$window/seed.txt"
+    # Disjoint input ranges leave headroom above zrk's planned 200 and 800 requests.
+    prepare_json_corpus "$window/warmup-corpus.tsv" "$json_seed" 256
+    prepare_json_corpus "$window/corpus.tsv" "$json_seed" 1024 256
+    warmup_args=(--script "$root/harness/workloads/json.lua")
+    warmup_input=("$window/warmup-corpus.tsv")
+    measure_input=("$window/corpus.tsv")
+fi
+start_adapter "$readiness"
 phase preflight
 printf 'Checking raw HTTP responses on the measurement instance\n'
-verify_health
+BENCH_PREFLIGHT=1 run_specs "$scenario_spec"
+url="$(base_url)/$endpoint"
 
-printf 'Measuring GET /health at 100 requests per second for 8 seconds\n'
+printf 'Measuring %s at 100 requests per second for 8 seconds\n' "$workload"
 phase warmup
-"$zrk" --plain -t1 -c4 -R100 -d2s "$(base_url)/health" > "$BENCH_CONTEXT/warmup.log" 2>&1
+"$zrk" --plain -t1 "-c$connections" -R100 -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
+    > "$BENCH_CONTEXT/warmup.log" 2>&1
 
 phase measure
-"$zrk" --plain -t1 -c4 -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/health.lua" \
+"$zrk" --plain -t1 "-c$connections" -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
     --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
-    --timeseries "$BENCH_CONTEXT/load.ndjson" "$(base_url)/health" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
+    --timeseries "$BENCH_CONTEXT/load.ndjson" "$url" "${measure_input[@]}" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
 generator_pid=$!
 printf '%s\n' "$generator_pid" > "$BENCH_CONTEXT/generator"
 wait "$generator_pid"
@@ -183,6 +220,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
     --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
+    --arg scenario "$scenario" --argjson connections "$connections" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
     --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
     --slurpfile runtime "$evidence/runtime-profile.json" '
@@ -193,11 +231,11 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
      dependencies:{status:"passed",inventory:"runtime-artifacts.txt"},
      conformance:{shellspec:"passed",scope:$conformance_scope},
      telemetry:{cpu_ticks_per_second:$ticks,memory_metric:"process RSS and VmHWM",clock:"proc-uptime"},
-     window:{scenario:"health",generator:$generator,target_rate:100,requested_seconds:8,
+     window:{scenario:$scenario,generator:$generator,connections:$connections,target_rate:100,requested_seconds:8,
              planned_from_rate_and_duration:800,dispatched_exact:null,
              completed:$load[0].requests,correct:$verified,errors:$load[0].errors,
              observed_seconds:$load[0].duration_s,goodput:($verified/$load[0].duration_s),
-             latency_us:$load[0].latency_us,raw_evidence:"health/zrk.json"},
+             latency_us:$load[0].latency_us,raw_evidence:($scenario + "/zrk.json")},
      tools:{shellspec:$shellspec},
      notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}' > "$evidence/manifest.json"
 (

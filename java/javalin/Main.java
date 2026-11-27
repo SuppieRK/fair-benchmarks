@@ -1,17 +1,59 @@
 package bench.adapter;
 
+import bench.workload.Workloads;
+import bench.workload.Workloads.Rejection;
 import io.javalin.Javalin;
+import io.javalin.http.Context;
+import io.javalin.json.JsonMapper;
+import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
 public final class Main {
     public static void main(String[] args) throws IOException {
-        var app = Javalin.create(config -> config.routes.get("/health", ctx -> ctx
-                .header("Cache-Control", "no-store")
-                .contentType("text/plain; charset=utf-8")
-                .result("ok\n"))).start("127.0.0.1", 0);
+        var app = Javalin.create(config -> {
+            config.jsonMapper(new Jackson3JsonMapper());
+            config.routes.get("/health", ctx -> ctx.header("Cache-Control", "no-store")
+                    .contentType("text/plain; charset=utf-8").result("ok\n"));
+            config.routes.post("/events", Main::ingest);
+        }).start("127.0.0.1", 0);
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
+    }
+
+    private static void ingest(Context ctx) {
+        ctx.header("Cache-Control", "no-store");
+        try {
+            Workloads.requireMediaType(ctx.header("Content-Type"), "application/json");
+            ctx.json(Workloads.ingest(ctx.bodyStreamAsClass(Workloads.Batch.class)));
+        } catch (Rejection rejection) {
+            ctx.status(rejection.status()).json(rejection.body());
+        }
+    }
+
+    private static final class Jackson3JsonMapper implements JsonMapper {
+        private final tools.jackson.databind.json.JsonMapper mapper = Workloads.eventMapper();
+
+        @Override
+        public <T> T fromJsonStream(InputStream input, Type type) {
+            try {
+                var bytes = input.readNBytes(Workloads.MAX_BATCH_BYTES + 1);
+                Workloads.requireBatchSize(bytes.length);
+                return mapper.readValue(bytes, mapper.constructType(type));
+            } catch (JacksonException invalid) {
+                throw new Rejection(400, "invalid_batch");
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
+
+        @Override
+        public String toJsonString(Object value, Type type) {
+            return mapper.writeValueAsString(value);
+        }
     }
 }

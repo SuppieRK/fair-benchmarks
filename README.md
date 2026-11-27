@@ -6,15 +6,15 @@ The planned leaderboard combines all seven workloads with startup readiness time
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, compilation, and health routing. The combined pilot also checks typed JSON readiness and upload persistence for Shoostr and Jooby. The local zrk pilot measures unranked loopback `GET /health` with health-only readiness. The seven-scenario expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, compilation, and the selected workload. The local zrk pilot measures unranked loopback `GET /health` and typed `POST /events` as separate windows. The combined contribution check also verifies upload persistence across a restart for Shoostr and Jooby. Further workload expansion, remote host qualification, and GitHub publication are paused.
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.21.0 | Healthcheck and combined pilot |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck and combined pilot |
-| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck |
-| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck |
-| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.21.0 | Healthcheck, typed JSON, and upload persistence |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, and upload persistence |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck and typed JSON |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck and typed JSON |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck and typed JSON |
 
 ## Check dependencies locally
 
@@ -26,7 +26,9 @@ bash bench dependencies --language java --adapter shoostr
 bash bench dependencies --language java --adapter jooby
 ```
 
-The pilot measurement entry point is `bash bench run --language java --adapter shoostr --scenario health`. It also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+Use `bash bench run --language java --adapter shoostr --scenario health` or `--scenario json` to measure a workload. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. The JSON verifier uses `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+
+JSON runs use unique bodies and disjoint corpora for warmup and measurement. To compare local windows across adapters, set `PILOT_JSON_SEED` to the same unsigned 32-bit integer before running each adapter. The bundle contains the seed and the exact request bodies with their expected responses.
 
 ## Run evidence
 

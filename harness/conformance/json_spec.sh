@@ -1,0 +1,196 @@
+Include ./service.sh
+Include ../fixtures.sh
+
+assert_json_response() {
+    local name=$1 payload=$2 expected_status=$3 expected_body=$4 content_type=$5
+    local path="$BENCH_CONTEXT/json-cases/$name" status
+    shift 5
+    status=$(http -H "Content-Type: $content_type" -H 'Accept-Encoding: identity' "$@" \
+        --data-binary "@$payload" -D "$path.headers" -o "$path.body" \
+        -w '%{http_code}' "$(base_url)/events") || return
+    printf '%s\n' "$status" > "$path.status"
+    if [[ $status != "$expected_status" ]]; then
+        printf 'JSON case %s expected HTTP %s, got %s. See %s.body.\n' \
+            "$name" "$expected_status" "$status" "$path" >&2
+        return 1
+    fi
+    if [[ $(grep -Eic '^content-type:' "$path.headers") != 1 ||
+          $(grep -Eic '^cache-control:' "$path.headers") != 1 ]] ||
+        ! grep -Eiq '^content-type:[[:space:]]*application/json([[:space:]]*;[[:space:]]*charset=utf-8)?[[:space:]]*$' "$path.headers" ||
+        ! grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$path.headers" ||
+        grep -Eiq '^content-encoding:' "$path.headers" ||
+        ! jq -es --argjson expected "$expected_body" 'length == 1 and .[0] == $expected' "$path.body" >/dev/null; then
+        printf 'JSON case %s returned an unexpected response. See %s.headers and %s.body.\n' \
+            "$name" "$path" "$path" >&2
+        return 1
+    fi
+}
+
+
+json_cases="$BENCH_CONTEXT/json-cases"
+canonical_answer='{"accepted":8,"clicks":4,"durationMsTotal":36,"idSum":36,"noteBytes":19}'
+invalid_batch='{"error":"invalid_batch"}'
+too_large='{"error":"body_too_large"}'
+chunked=(-H 'Transfer-Encoding: chunked' -H 'Content-Length:')
+
+prepare_batches() {
+    local canonical_bytes seed
+    mkdir -p "$json_cases" || return
+    cat > "$json_cases/canonical.json" <<'JSON'
+{"events":[
+  {"id":1,"kind":"view","durationMs":1,"note":"A"},
+  {"id":2,"kind":"click","durationMs":2,"note":"bb"},
+  {"id":3,"kind":"view","durationMs":3,"note":"C C"},
+  {"id":4,"kind":"click","durationMs":4,"note":""},
+  {"id":5,"kind":"view","durationMs":5,"note":"dddd"},
+  {"id":6,"kind":"click","durationMs":6,"note":"x-1"},
+  {"id":7,"kind":"view","durationMs":7,"note":"UP"},
+  {"id":8,"kind":"click","durationMs":8,"note":"last"}
+]}
+JSON
+    jq '.events[7] = {note:"end", durationMs:80, kind:"view", id:108}' "$json_cases/canonical.json" |
+        sed 's/"A"/"\\u0041"/' > "$json_cases/escaped-reordered.json" || return
+    jq '.events[0].durationMs = 0 | .events[1].durationMs = 60000 |
+        .events[0].note = ("x" * 2048) | .events[0].id = 2147483647' "$json_cases/canonical.json" \
+        > "$json_cases/limits.json" || return
+
+    sed 's/"id":1/"id":1.0/' "$json_cases/canonical.json" > "$json_cases/float-id.json"
+    sed 's/"id":1/"id":1,"id":1/' "$json_cases/canonical.json" > "$json_cases/duplicate-key.json"
+    printf '{"events":[' > "$json_cases/malformed.json"
+    cat "$json_cases/canonical.json" > "$json_cases/trailing.json"
+    printf '{}' >> "$json_cases/trailing.json"
+    iconv -f UTF-8 -t UTF-16LE "$json_cases/canonical.json" > "$json_cases/utf16-no-bom.json" || return
+    {
+        printf '\377\376'
+        cat "$json_cases/utf16-no-bom.json"
+    } > "$json_cases/utf16-body.json" || return
+
+    canonical_bytes=$(wc -c < "$json_cases/canonical.json")
+    {
+        cat "$json_cases/canonical.json"
+        head -c "$((128 * 1024 - canonical_bytes))" /dev/zero | tr '\000' ' '
+    } > "$json_cases/at-limit.json" || return
+    {
+        cat "$json_cases/at-limit.json"
+        printf ' '
+    } > "$json_cases/oversized.json" || return
+
+    seed=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')
+    prepare_json_corpus "$json_cases/generated.tsv" "$seed" 4
+}
+
+reject_changed_field() {
+    local name=$1 filter=$2
+    local payload="$json_cases/$name.json"
+    jq -c "$filter" "$json_cases/canonical.json" > "$payload" || return
+    assert_json_response "$name" "$payload" 400 "$invalid_batch" application/json
+}
+
+accept_generated_batches() {
+    local body answer i=0
+    while IFS=$'\t' read -r body answer; do
+        printf '%s' "$body" > "$json_cases/generated-$i.json"
+        assert_json_response "generated-$i" "$json_cases/generated-$i.json" 200 "$answer" application/json || return
+        (( i += 1 ))
+    done < "$json_cases/generated.tsv"
+    [[ $i == 4 ]]
+}
+
+Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store field without Content-Encoding'
+    BeforeAll 'prepare_batches'
+    BeforeAll 'start_conformance_service start'
+    AfterAll 'stop_conformance_service'
+
+    It 'aggregates all eight typed events in the canonical batch'
+        When call assert_json_response canonical "$json_cases/canonical.json" 200 "$canonical_answer" application/json
+        The status should be success
+    End
+
+    It 'handles reordered fields, an escaped note, and an explicit UTF-8 charset'
+        When call assert_json_response escaped-reordered "$json_cases/escaped-reordered.json" 200 \
+            '{"accepted":8,"clicks":3,"durationMsTotal":108,"idSum":136,"noteBytes":18}' 'application/json; charset=utf-8'
+        The status should be success
+    End
+
+    It 'derives exact totals for four fresh batches with different note sizes and values'
+        When call accept_generated_batches
+        The status should be success
+    End
+
+    It 'accepts empty and maximum-length notes, both duration bounds, and an ID sum above signed 32-bit range'
+        When call assert_json_response limits "$json_cases/limits.json" 200 \
+            '{"accepted":8,"clicks":4,"durationMsTotal":60033,"idSum":2147483682,"noteBytes":2066}' application/json
+        The status should be success
+    End
+
+    Describe 'Invalid typed batch fields'
+        Parameters
+            'seven events' short '.events |= .[:7]'
+            'nine events' long '.events += [{"id":9,"kind":"view","durationMs":0,"note":""}]'
+            'duplicate event IDs' duplicate-id '.events[1].id = .events[0].id'
+            'a zero ID' zero-id '.events[0].id = 0'
+            'an ID above signed 32-bit range' large-id '.events[0].id = 2147483648'
+            'a case-changed event kind' enum '.events[0].kind = "View"'
+            'a padded event kind' padded-kind '.events[0].kind = " view "'
+            'an ordinal event kind' enum-number '.events[0].kind = 0'
+            'a negative duration' negative-duration '.events[0].durationMs = -1'
+            'a duration over 60000 ms' large-duration '.events[0].durationMs = 60001'
+            'a 2049-character note' long-note '.events[0].note = ("x" * 2049)'
+            'an escaped control character' control-note '.events[0].note = "\u001f"'
+            'a non-ASCII note' non-ascii-note '.events[0].note = "\u00e9"'
+            'a string ID' string-id '.events[0].id = "1"'
+            'a numeric note' numeric-note '.events[0].note = 123'
+            'a missing field' missing-field 'del(.events[0].kind)'
+            'a null field' null-field '.events[0].note = null'
+            'a null event' null-event '.events[0] = null'
+            'an unknown event key' unknown-field '.events[0].extra = false'
+            'an unknown root key' unknown-root '.extra = false'
+            'a null root' null-root 'null'
+            'an array root' array-root '.events'
+        End
+
+        It "returns 400 invalid_batch for $1"
+            When call reject_changed_field "$2" "$3"
+            The status should be success
+        End
+    End
+
+    Describe 'Invalid JSON on the wire'
+        Parameters
+            'an integral-looking float' float-id float-id application/json
+            'a repeated object key' duplicate-key duplicate-key application/json
+            'a truncated document' malformed malformed application/json
+            'a trailing JSON value' trailing trailing application/json
+            'a UTF-16LE BOM and body' utf16-body utf16-body application/json
+            'a UTF-16LE BOM and body with a declared charset' utf16-declared utf16-body 'application/json; charset=utf-16le'
+            'a BOM-free UTF-16LE body with a declared charset' utf16-declared-no-bom utf16-no-bom 'application/json; charset=utf-16le'
+        End
+
+        It "returns 400 invalid_batch for $1"
+            When call assert_json_response "$2" "$json_cases/$3.json" 400 "$invalid_batch" "$4"
+            The status should be success
+        End
+    End
+
+    It 'returns 415 unsupported_media_type for a valid batch sent as text/plain'
+        When call assert_json_response media-type "$json_cases/canonical.json" 415 '{"error":"unsupported_media_type"}' text/plain
+        The status should be success
+    End
+
+    It 'returns 413 body_too_large for a declared body one byte over 128 KiB'
+        When call assert_json_response oversized "$json_cases/oversized.json" 413 "$too_large" application/json
+        The status should be success
+    End
+
+    It 'accepts a valid chunked body of exactly 128 KiB without Content-Length'
+        When call assert_json_response chunked-at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" \
+            application/json "${chunked[@]}"
+        The status should be success
+    End
+
+    It 'returns 413 body_too_large for a chunked body one byte over 128 KiB without Content-Length'
+        When call assert_json_response chunked-oversized "$json_cases/oversized.json" 413 "$too_large" \
+            application/json "${chunked[@]}"
+        The status should be success
+    End
+End

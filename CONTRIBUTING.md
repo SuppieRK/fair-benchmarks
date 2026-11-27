@@ -30,7 +30,7 @@ The harness sends HTTP/1.1 requests with identity encoding and offers no WebSock
 | Route | Required implementation and result |
 | --- | --- |
 | `GET /health` | Return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n` through normal framework routing. Serve a request without `Accept`, a request with `Accept: */*`, and a request with a fresh unused query and `Accept: text/plain` on the same connection. Return `404` for unregistered health-like paths and the documented unsupported-route response for empty `POST`, `PUT`, `PATCH`, and `DELETE` requests. The health-only profile uses this route for readiness. |
-| `POST /events` | Require `application/json` and pass the body to `Workloads.ingest`. Decode eight typed events and return `200` with `accepted`, `clicks`, `durationMsTotal`, `idSum`, and `noteBytes` derived from that batch. |
+| `POST /events` | Require `application/json` and enforce the 128 KiB raw body limit. Configure the framework's native JSON codec with `Workloads.eventMapper()` and bind the request to `Workloads.Batch`. Pass the materialized batch to `Workloads.ingest` and send its typed result through the configured response codec. |
 | `POST /uploads` | Require `multipart/form-data`, one `documentId` text field, and one `file` part of type `application/octet-stream`. Parse with the native multipart API. Use `Workloads.documentId` and `Workloads.store` to hash and write the file, then return `201` with `id`, `bytes`, and `sha256`. Apply `MAX_FILE_BYTES` and `MAX_MULTIPART_BYTES`, and use the shared 64 KiB copy buffer. Reject duplicate IDs without replacing accepted bytes. Clean up incomplete uploads. |
 | `GET /files/{name}` | Resolve the requested file with `Workloads.download` and send it through the native file API. Return `200`, `application/octet-stream`, the correct `Content-Length`, and the complete bytes. Return `404 file_not_found` for invalid or missing fixtures. |
 | `GET /catalog` | Read `catalog.json` at startup with `Workloads.loadCatalog`. Pass the query multimap to `Workloads.page` for filtering by `category` and one-based `page` and `size`. Return `200` with `page`, `size`, `total`, and ID-ordered `items`. |
@@ -66,7 +66,26 @@ Javalin registers the health route with `config.routes.get` and passes the respo
 
 Maintainers own the runner, fixtures, score calculation, and dependency policy. Keep workload inputs, application work, the shared dependency and runtime profile, and measurement conditions fixed across compared frameworks. Apply profile changes across the affected cohort. Review changes to those files separately from adapter behavior. Verify the adapter with the maintainer-approved runner and policy for the comparison, including any reviewed dependency entries the adapter requires.
 
-The measurement preflight applies the same raw HTTP assertions used by ShellSpec to the JVM that will serve timed traffic. Keep this check before warmup. Use the timed validator for status, body, parsed header values, and counts throughout the measured window. The generator can collapse repeated response fields, so the raw preflight supplies evidence about field multiplicity.
+Measurement preflight runs the same ShellSpec examples on the JVM that will serve timed traffic, before warmup. The timed validator checks status, body, parsed header values, and counts throughout the measured window. The generator can collapse repeated response fields, so the raw preflight supplies evidence about field multiplicity. [Healthcheck examples](harness/conformance/health_spec.sh) · [Typed JSON examples](harness/conformance/json_spec.sh)
+
+### Typed JSON ingestion review
+
+The Java profile collects the complete raw body and checks its actual byte count against the 128 KiB limit before JSON binding. The framework's configured JSON codec can read the collected bytes through a stream. Bind the request to one `Batch` containing eight typed `Event` records, pass it to the shared workload for validation and aggregation, and serialize the typed answer or application error through the configured response codec. Use the approved strict Jackson 3 mapper for both directions.
+
+Spring Web MVC and WebFlux bind `@RequestBody Workloads.Batch` and serialize the typed body of the returned `ResponseEntity` through their configured codecs. WebFlux sets `spring.http.codecs.max-in-memory-size` to 128 KiB for native body aggregation. Inspect direct servlet or reactive response writes and adapter-owned writers when reviewing these response paths.
+
+Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed Jackson 3 `JsonMapper`. Check the raw byte limit and strict binding in `fromJsonStream`, then trace the typed answer through `toJsonString`. A direct `Context.result(byte[])` bypasses the configured JSON writer.
+
+| Prohibited behavior | How maintainers check it |
+| --- | --- |
+| Bypassing configured JSON codecs, the shared typed batch, or shared validation and aggregation. | **Source review.** Trace each request through the configured decoder to `Workloads.Batch`, then through `Workloads.ingest` to configured response serialization. Look for decoders that return aggregates after walking tokens or records, tree or map binding, adapter-local validation, and results cached by request body. Inspect middleware and the POM for alternate paths or build overrides. Equivalent HTTP output can pass conformance. |
+| Accepting a note with a decoded control character. | **ShellSpec.** Replace an otherwise valid note with escaped U+001F and require `400 invalid_batch`. The limit applies to characters after JSON decoding. |
+| Normalizing a padded event kind or accepting a non-UTF-8 JSON body. | **ShellSpec.** Send an otherwise valid batch with `" view "` as its event kind. Send UTF-16LE with a byte-order mark, with and without its declared charset, and send declared UTF-16LE without a byte-order mark to exercise framework text decoding. Require `400 invalid_batch` for each. |
+| Omitting the raw body limit or enforcing it by declared length alone. | **ShellSpec.** Require `413 body_too_large` one byte over 128 KiB with either `Content-Length` or chunked transfer. Require `200` at exactly 128 KiB with chunked transfer. |
+| Starting JSON binding from a live request stream before collecting the complete raw body. | **Profile review.** Inspect the input to the decoder. Jooby's configured `Jackson3Module` collects a bounded body before calling its standard decoder, and the route renders the typed answer through that module. Starting the decoder on the live Jetty stream changes the measured profile even when native framing enforces the limit. |
+| Changing the body limit, mapper configuration, model, validation, aggregation, or response format in the shared workload for one adapter. | **Profile review.** Use the maintainer-reviewed shared workload, verifier, launcher, fixtures, and dependency policy for the comparison. Review any change to shared inputs or processing as a change for the whole affected cohort. |
+
+For a trusted replay, start from a clean checkout of the approved profile and apply the submitted files under `java/<adapter>/`. Use the approved shared schema, workload, harness, and dependency policy, including any policy changes approved separately. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. Inspect the adapter's native codec configuration and call path for substitutions that yield equivalent responses.
 
 ## Verifying locally
 
@@ -75,9 +94,10 @@ Use Docker with Linux containers on Windows, macOS, or Linux. From the repositor
 ```bash
 docker build --file harness/verify.Dockerfile --tag reliable-benchmarks-verify .
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario health
+docker run --rm --init reliable-benchmarks-verify --adapter shoostr --scenario json
 ```
 
-The image pins the Linux build environment on x86-64 and Arm64. The verifier checks dependencies, compiles the adapter, and runs the shared [health routing, response fields, and connection reuse checks](harness/conformance/health_spec.sh). The combined pilot for Shoostr and Jooby also checks typed JSON readiness and [upload persistence across a restart](harness/conformance/upload_spec.sh) when you omit `--scenario health`. The verifier uses loopback inside the container and needs no host port or load generator. The full seven-scenario runner is paused.
+The image pins the Linux build environment on x86-64 and Arm64. The verifier checks dependencies, compiles the adapter, and runs the selected ShellSpec suite. Use `--scenario health` for [health routing, response fields, and connection reuse](harness/conformance/health_spec.sh) or `--scenario json` for [typed JSON event ingestion](harness/conformance/json_spec.sh). The combined pilot for Shoostr and Jooby checks health routing, typed JSON readiness, and [upload persistence across a restart](harness/conformance/upload_spec.sh) when you omit `--scenario`. The verifier uses loopback inside the container and needs no host port or load generator.
 
 To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
 
@@ -90,11 +110,12 @@ docker rm --volumes reliable-benchmarks-check
 
 The verifier prints the run directory. Under `evidence/`, use `runtime-dependencies.json` to trace an unexpected transitive dependency and `runtime-artifacts.txt` to inspect approved artifacts and their JAR hashes. Check `dependency-resolution.log` for Maven resolution errors, `build.log` for compilation errors, and `shellspec/test.log` and `shellspec/adapter.log` for conformance or startup failures. Keep run output and lock files out of Git.
 
-On Linux or WSL2 with the [pinned JDK and tools](README.md#check-dependencies-locally) and ShellSpec 0.28.1 installed, run the same verifier directly. Use `bench dependencies` for a dependency-only check. Repeat verification for every affected adapter when changing a shared pin.
+On Linux or WSL2 with the [pinned JDK and tools](README.md#check-dependencies-locally) and ShellSpec 0.28.1 installed, run the same verifier directly. The JSON suite also uses `iconv` to generate an encoding probe. Use `bench dependencies` for a dependency-only check. Repeat verification for every affected adapter when changing a shared pin.
 
 ```bash
 export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
 bash bench verify --language java --adapter jooby --scenario health
+bash bench verify --language java --adapter shoostr --scenario json
 ```
 
 ## Submission checklist

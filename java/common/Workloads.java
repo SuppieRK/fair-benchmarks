@@ -1,7 +1,10 @@
 package bench.workload;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.TokenStreamFactory;
+import tools.jackson.core.json.JsonFactory;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.cfg.CoercionAction;
@@ -20,8 +23,8 @@ import java.nio.file.StandardOpenOption;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.HashSet;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -45,29 +48,41 @@ public final class Workloads {
      * Maximum multipart request size, including the file, fields, and multipart framing.
      */
     public static final int MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024;
-    private static final int MAX_BATCH_BYTES = 128 * 1024;
+    /** Maximum raw size of a JSON ingestion request. */
+    public static final int MAX_BATCH_BYTES = 128 * 1024;
     private static final Pattern DOCUMENT_ID = Pattern.compile("[a-z0-9-]{1,64}");
     private static final Pattern FILENAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern PRINTABLE_ASCII = Pattern.compile("[ -~]{0,2048}");
     /**
      * Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens.
      */
-    public static final JsonMapper JSON = JsonMapper.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
-                    DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
-                    DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
-                    DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
-                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
-            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-            .withCoercionConfig(LogicalType.Enum,
-                    config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail))
-            .withCoercionConfig(LogicalType.Textual,
-                    config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
-                            .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
-                            .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
-            .build();
+    public static final JsonMapper JSON = buildJsonMapper(JsonFactory.builder().build());
+
+    private static JsonMapper buildJsonMapper(JsonFactory factory) {
+        return JsonMapper.builder(factory)
+                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                        DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
+                        DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+                .withCoercionConfig(LogicalType.Enum,
+                        config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail))
+                .withCoercionConfig(LogicalType.Textual,
+                        config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                                .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                                .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
+                .build();
+    }
+
+    /** Creates the strict Jackson 3 mapper for installation in a framework's JSON codec. */
+    public static JsonMapper eventMapper() {
+        return buildJsonMapper(JsonFactory.builder()
+                .disable(TokenStreamFactory.Feature.CHARSET_DETECTION)
+                .build());
+    }
 
     private Workloads() {
     }
@@ -207,25 +222,13 @@ public final class Workloads {
     }
 
     /**
-     * Decodes and validates exactly eight typed events, then computes the batch aggregates.
-     * The caller owns the request stream.
+     * Validates a fully decoded batch of exactly eight typed events and computes its aggregates.
      *
-     * @param input raw JSON request body
+     * @param batch complete batch from the framework's configured JSON codec
      * @return aggregate statistics for the validated batch
-     * @throws Rejection   with status 413 for a body over 128 KiB or 400 for an invalid batch
-     * @throws IOException if the body cannot be read
+     * @throws Rejection with status 400 for an invalid batch
      */
-    public static BatchAnswer ingest(InputStream input) throws IOException {
-        var bytes = input.readNBytes(MAX_BATCH_BYTES + 1);
-        if (bytes.length > MAX_BATCH_BYTES) {
-            throw new Rejection(413, "body_too_large");
-        }
-        Batch batch;
-        try {
-            batch = JSON.readValue(bytes, Batch.class);
-        } catch (JacksonException badJson) {
-            throw new Rejection(400, "invalid_batch");
-        }
+    public static BatchAnswer ingest(Batch batch) {
         if (batch == null || batch.events().size() != 8) {
             throw new Rejection(400, "invalid_batch");
         }
@@ -246,6 +249,13 @@ public final class Workloads {
             noteBytes += event.note().length();
         }
         return new BatchAnswer(8, clicks, duration, idSum, noteBytes);
+    }
+
+    /** Rejects raw JSON request bodies larger than the shared 128 KiB limit. */
+    public static void requireBatchSize(long bytes) {
+        if (bytes > MAX_BATCH_BYTES) {
+            throw new Rejection(413, "body_too_large");
+        }
     }
 
     /**
@@ -352,12 +362,26 @@ public final class Workloads {
         }
     }
 
-    private record Batch(List<Event> events) {
+    /** JSON request containing all events in one batch. */
+    public record Batch(List<Event> events) {
     }
 
-    private enum Kind {view, click}
+    /** Event categories accepted by the ingestion workload. */
+    public enum Kind {
+        view, click;
 
-    private record Event(int id, Kind kind, int durationMs, String note) {
+        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+        static Kind fromJson(String value) {
+            return switch (value) {
+                case "view" -> view;
+                case "click" -> click;
+                case null, default -> throw new IllegalArgumentException("Invalid event kind");
+            };
+        }
+    }
+
+    /** One typed event supplied in a batch. */
+    public record Event(int id, Kind kind, int durationMs, String note) {
     }
 
     /**

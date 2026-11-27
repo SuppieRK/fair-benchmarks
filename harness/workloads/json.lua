@@ -1,0 +1,92 @@
+local workers = {}
+local keys = {accepted = true, clicks = true, durationMsTotal = true, idSum = true, noteBytes = true}
+
+local function parseAnswer(body)
+    local remaining = body:match("^%s*{(.*)}%s*$")
+    if not remaining then
+        return nil
+    end
+    local fields = {}
+    for i = 1, 5 do
+        local key, value, rest = remaining:match('^%s*"([%a]+)"%s*:%s*(%d+)%s*(.*)$')
+        if not key or not keys[key] or fields[key] or (#value > 1 and value:sub(1, 1) == "0") then
+            return nil
+        end
+        fields[key] = tonumber(value)
+        if i < 5 then
+            if rest:sub(1, 1) ~= "," then
+                return nil
+            end
+            remaining = rest:sub(2)
+        elseif rest ~= "" then
+            return nil
+        end
+    end
+    return fields
+end
+
+function setup(thread)
+    table.insert(workers, thread)
+end
+
+function init(args)
+    corpus = {}
+    local path = assert(args[1], "pass the JSON corpus path after the URL")
+    for line in io.lines(path) do
+        local body, expected = line:match("^([^\t]+)\t([^\t]+)$")
+        table.insert(corpus, {
+            request = wrk.format("POST", nil, {["Content-Type"] = "application/json", ["Accept-Encoding"] = "identity"}, body),
+            answer = assert(parseAnswer(expected), "malformed expected JSON answer")
+        })
+    end
+    assert(#corpus > 1, "JSON corpus needs varied requests")
+    pending, nextRequest, nextResponse = {}, 1, 1
+    correct, incorrect = 0, 0
+end
+
+-- The JSON profile uses one HTTP/1.1 connection per worker. Response order
+-- identifies the request, and the driver rejects windows with transport errors.
+function request()
+    local fixture = assert(corpus[nextRequest], "JSON corpus exhausted before the window ended")
+    pending[nextRequest] = fixture.answer
+    nextRequest = nextRequest + 1
+    return fixture.request
+end
+
+function response(status, headers, body)
+    local expected = pending[nextResponse]
+    pending[nextResponse] = nil
+    nextResponse = nextResponse + 1
+    local contentType, cacheControl, encoding
+    for name, value in pairs(headers) do
+        if name:lower() == "content-type" then
+            contentType = value:lower():gsub("%s+", "")
+        elseif name:lower() == "cache-control" then
+            cacheControl = value:lower()
+        elseif name:lower() == "content-encoding" then
+            encoding = value
+        end
+    end
+    local actual = parseAnswer(body)
+    if status ~= 200 or not expected or not actual or cacheControl ~= "no-store" or encoding
+            or (contentType ~= "application/json" and contentType ~= "application/json;charset=utf-8") then
+        incorrect = incorrect + 1
+        return
+    end
+    for key in pairs(keys) do
+        if actual[key] ~= expected[key] then
+            incorrect = incorrect + 1
+            return
+        end
+    end
+    correct = correct + 1
+end
+
+function done()
+    local verified, wrong = 0, 0
+    for _, thread in ipairs(workers) do
+        verified = verified + thread:get("correct")
+        wrong = wrong + thread:get("incorrect")
+    end
+    print(string.format("BENCH_VERIFY %d %d", verified, wrong))
+end
