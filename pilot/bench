@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+source "$root/lib/lifecycle.sh"
+
+run_step() {
+    source "$BENCH_ADAPTER_PROFILE"
+    case "$1" in
+        start) start_adapter ;;
+        upload) upload_fixture ;;
+        verify-response) verify_upload ;;
+        restart) stop_adapter && start_adapter ;;
+        verify-file) verify_stored_bytes ;;
+        stop) stop_adapter ;;
+        *) printf 'Unknown pilot step: %s\n' "$1" >&2; return 2 ;;
+    esac
+}
+
+case "${1:-}" in
+    step) run_step "$2"; exit ;;
+    run) shift ;;
+    *)
+        printf 'Usage: bash pilot/bench run --adapter shoostr --scenario health [--out DIRECTORY]\n' >&2
+        exit 2
+        ;;
+esac
+
+adapter=''
+scenario=''
+out="$root/out"
+while (( $# )); do
+    if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
+    case "$1" in
+        --adapter) adapter=$2 ;;
+        --scenario) scenario=$2 ;;
+        --out) out=$2 ;;
+        *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+if [[ ! $adapter =~ ^[a-z0-9-]+$ || ! -f "$root/adapters/$adapter.sh" || $scenario != health ]]; then
+    printf 'This pilot runs --adapter shoostr --scenario health\n' >&2
+    exit 2
+fi
+
+export JAVA_HOME="${PILOT_JAVA_HOME:?Set PILOT_JAVA_HOME to Linux Temurin 27.0.1.1+4}"
+export PATH="$JAVA_HOME/bin:$PATH"
+unset JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS _JAVA_OPTIONS CLASSPATH
+zrk="${PILOT_ZRK:-zrk}"
+shellspec="${PILOT_SHELLSPEC:-shellspec}"
+java_version=$("$JAVA_HOME/bin/java" -version 2>&1)
+zrk_version=$("$zrk" --version)
+shellspec_version=$("$shellspec" --version)
+grep -Fq '27.0.1.1+4' <<< "$java_version"
+grep -Fq '3.0.5' <<< "$zrk_version"
+grep -Fq '0.28.1' <<< "$shellspec_version"
+
+mkdir -p -- "$out"
+out=$(cd -- "$out" && pwd -P)
+run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
+evidence="$run/evidence"
+build="$run/build"
+mkdir -p "$build" "$evidence"/{cucumber,shellspec,health}
+export BENCH_DRIVER="$root/bench"
+export BENCH_ADAPTER_PROFILE="$root/adapters/$adapter.sh"
+source "$BENCH_ADAPTER_PROFILE"
+
+sampler=''
+generator_pid=''
+cleanup() {
+    local context
+    if [[ -n $generator_pid ]]; then kill "$generator_pid" 2>/dev/null || :; fi
+    if [[ -n $sampler ]]; then kill "$sampler" 2>/dev/null || :; wait "$sampler" 2>/dev/null || :; fi
+    for context in "$evidence"/{cucumber,shellspec,health}; do
+        BENCH_CONTEXT="$context" stop_adapter || :
+    done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+printf 'Pilot run directory %s\n' "$run"
+
+maven=(mvn -B -ntp -f "$root/pom.xml" "-Dpilot.build.directory=$build")
+"${maven[@]}" test-compile dependency:build-classpath dependency:tree \
+    -DincludeScope=runtime -Dscope=runtime "-Dmdep.outputFile=$build/runtime.classpath" \
+    "-DoutputFile=$evidence/runtime-dependencies.txt" > "$evidence/build.log" 2>&1
+"${maven[@]}" dependency:build-classpath -DincludeScope=test \
+    "-Dmdep.outputFile=$build/test.classpath" >> "$evidence/build.log" 2>&1
+runtime_jars=$(<"$build/runtime.classpath")
+export BENCH_RUNTIME_CLASSPATH="$build/classes:$runtime_jars"
+(
+    IFS=: read -ra jars <<< "$runtime_jars"
+    for jar in "${jars[@]}"; do
+        name="${jar##*/}"
+        case "$name" in
+            gson-*|jackson-core-2.*|jackson-databind-2.*|cucumber-*)
+                printf 'Unexpected runtime library %s\n' "$name" >&2
+                exit 1
+                ;;
+        esac
+        hash=$(sha256sum "$jar")
+        printf '%s  %s\n' "${hash%% *}" "$name"
+    done
+) > "$evidence/runtime-jars.sha256"
+(
+    cd "$root"
+    find bench pom.xml .shellspec adapters lib workloads src spec -type f -print0 | sort -z | xargs -0 sha256sum
+) > "$evidence/source.sha256"
+
+export BENCH_CONTEXT="$evidence/cucumber"
+printf 'Running Cucumber upload and restart\n'
+timeout --kill-after=5s 60s "$JAVA_HOME/bin/java" -cp "$build/test-classes:$(<"$build/test.classpath")" io.cucumber.core.cli.Main \
+    --glue bench.pilot --plugin "json:$BENCH_CONTEXT/report.json" \
+    "$root/src/test/resources/upload.feature" > "$BENCH_CONTEXT/test.log" 2>&1
+stop_adapter
+
+export BENCH_CONTEXT="$evidence/shellspec"
+printf 'Running ShellSpec upload and restart\n'
+(
+    cd "$root"
+    timeout --kill-after=5s 60s "$shellspec" --format documentation spec/upload_spec.sh
+) > "$BENCH_CONTEXT/test.log" 2>&1
+stop_adapter
+
+export BENCH_CONTEXT="$evidence/health"
+printf 'Measuring GET /health at 100 requests per second for 8 seconds\n'
+printf '%s\n' 'uptime_s,phase,target_pid,target_cpu_ticks,target_rss_kib,target_peak_rss_kib,runner_pid,runner_cpu_ticks,runner_rss_kib,runner_peak_rss_kib,host_available_kib,host_cpu_user,host_cpu_nice,host_cpu_system,host_cpu_idle,host_cpu_iowait,host_cpu_irq,host_cpu_softirq,host_cpu_steal' \
+    > "$BENCH_CONTEXT/telemetry.csv"
+phase baseline
+(
+    while true; do
+        telemetry_sample
+        sleep 1
+    done
+) >> "$BENCH_CONTEXT/telemetry.csv" &
+sampler=$!
+start_adapter
+phase warmup
+"$zrk" --plain -t1 -c4 -R100 -d2s "$(base_url)/health" > "$BENCH_CONTEXT/warmup.log" 2>&1
+
+phase measure
+"$zrk" --plain -t1 -c4 -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/workloads/health.lua" \
+    --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
+    --timeseries "$BENCH_CONTEXT/load.ndjson" "$(base_url)/health" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
+generator_pid=$!
+printf '%s\n' "$generator_pid" > "$BENCH_CONTEXT/generator"
+wait "$generator_pid"
+generator_pid=''
+: > "$BENCH_CONTEXT/generator"
+phase drained
+
+read -r marker verified wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/zrk.log")
+[[ $verified =~ ^[0-9]+$ && $wrong == 0 ]]
+jq -e --argjson verified "$verified" '
+    (.requests > 0) and (.requests == $verified) and
+    ([.errors[]] | add == 0) and (.latency_histogram | length > 0)
+' "$BENCH_CONTEXT/zrk.json" >/dev/null
+stop_adapter
+kill "$sampler" 2>/dev/null || :
+wait "$sampler" 2>/dev/null || :
+sampler=''
+
+host_profile=local-linux
+if grep -iq microsoft /proc/sys/kernel/osrelease; then host_profile=local-wsl2; fi
+jq -n --arg adapter "$adapter_id" --arg version "$adapter_version" --arg profile "$host_profile" \
+    --arg kernel "$(uname -sr)" --arg arch "$(uname -m)" \
+    --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
+    --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
+    --arg java "$java_version" --arg generator "$zrk_version" --arg shellspec "$shellspec_version" \
+    --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
+    --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" '
+    {schema:1, type:"wayfinder-pilot", rank_eligible:false, contract_version:1,
+     observed_at_utc:$at, adapter:{id:$adapter,version:$version},
+     host:{profile:$profile,kernel:$kernel,architecture:$arch,cpu:$cpu,logical_cpus:$cpus,memory_kib:$mem},
+     topology:"loopback/shared-linux-host", java:{version:$java,flags:["-XX:+UseG1GC"]},
+     conformance:{cucumber:"passed",shellspec:"passed",scope:"canonical upload and restart"},
+     telemetry:{cpu_ticks_per_second:$ticks,memory_metric:"process RSS and VmHWM",clock:"proc-uptime"},
+     window:{scenario:"health",generator:$generator,target_rate:100,requested_seconds:8,
+             planned_from_rate_and_duration:800,dispatched_exact:null,
+             completed:$load[0].requests,correct:$verified,errors:$load[0].errors,
+             observed_seconds:$load[0].duration_s,goodput:($verified/$load[0].duration_s),
+             latency_us:$load[0].latency_us,raw_evidence:"health/zrk.json"},
+     tools:{cucumber_jvm:"8.1.0",shellspec:$shellspec},
+     notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}' > "$evidence/manifest.json"
+(
+    cd "$evidence"
+    find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+    sha256sum --quiet -c SHA256SUMS
+)
+tar -czf "$run/evidence.tar.gz" -C "$run" evidence
+(cd "$run" && sha256sum evidence.tar.gz > evidence.tar.gz.sha256)
+printf 'Verified %s responses. Evidence %s/evidence.tar.gz\n' "$verified" "$run"

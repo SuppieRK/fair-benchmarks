@@ -1,0 +1,3 @@
+pilot/bench text eol=lf
+pilot/.shellspec text eol=lf
+pilot/**/*.sh text eol=lf
