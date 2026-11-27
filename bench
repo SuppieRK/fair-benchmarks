@@ -5,6 +5,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source "$root/harness/lifecycle.sh"
 source "$root/harness/fixtures.sh"
 source "$root/harness/uploads.sh"
+source "$root/harness/downloads.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
@@ -21,8 +22,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -49,15 +50,15 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
-    printf 'Select --scenario health, json or upload\n' >&2
+    printf 'Select --scenario health, json, upload or download\n' >&2
     exit 2
 fi
-if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload ]]; then
-    printf 'Unknown scenario %s. Select health, json or upload.\n' "$scenario" >&2
+if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download ]]; then
+    printf 'Unknown scenario %s. Select health, json, upload or download.\n' "$scenario" >&2
     exit 2
 fi
-if [[ $scenario == upload && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
-    printf 'The upload scenario is not implemented for %s/%s\n' "$language" "$adapter" >&2
+if [[ ( $scenario == upload || $scenario == download ) && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
+    printf 'The %s scenario is not implemented for %s/%s\n' "$scenario" "$language" "$adapter" >&2
     exit 2
 fi
 
@@ -65,7 +66,10 @@ zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
 json_seed=${PILOT_JSON_SEED:-}
 upload_seed=${PILOT_UPLOAD_SEED:-}
-unset PILOT_JSON_SEED PILOT_UPLOAD_SEED
+download_seed=${PILOT_DOWNLOAD_SEED:-}
+download_tracer=${PILOT_DOWNLOAD_TRACE:-}
+unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED
+unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd -P)
@@ -91,7 +95,7 @@ if [[ $mode == run ]]; then
     zrk_version=$("$zrk" --version)
     grep -Fq '3.0.5' <<< "$zrk_version"
 fi
-if [[ $mode == verify || -z ${BENCH_FIXTURE_DIR:-} ]]; then
+if [[ $mode == verify || $scenario == download || -z ${BENCH_FIXTURE_DIR:-} ]]; then
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
 fi
@@ -146,6 +150,14 @@ case "$scenario" in
         connections=1
         rate=20
         ;;
+    download)
+        conformance_scope='native file download'
+        workload='GET /files/{name}'
+        readiness=health
+        endpoint=files
+        connections=1
+        rate=20
+        ;;
     '')
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
@@ -162,8 +174,28 @@ run_specs() {
 }
 
 printf 'Running ShellSpec %s\n' "$conformance_scope"
+download_trace=''
+if [[ $scenario == download ]]; then
+    if [[ -n $download_tracer ]]; then
+        BENCH_DOWNLOAD_TRACER=$(command -v -- "$download_tracer") || {
+            printf 'Could not find the requested strace executable: %s\n' "$download_tracer" >&2
+            exit 2
+        }
+    else
+        BENCH_DOWNLOAD_TRACER=$(command -v strace || :)
+    fi
+    export BENCH_DOWNLOAD_TRACER
+    if [[ -n $BENCH_DOWNLOAD_TRACER ]]; then
+        "$BENCH_DOWNLOAD_TRACER" --version > "$BENCH_CONTEXT/strace-version.txt"
+    fi
+fi
 BENCH_PREFLIGHT=0 run_specs "${specs[@]}"
 stop_adapter
+if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
+    verify_download_trace "$BENCH_CONTEXT"
+    download_trace='shellspec/file-access.strace'
+    unset BENCH_DOWNLOAD_TRACER
+fi
 if [[ $mode == verify ]]; then
     cat "$BENCH_CONTEXT/test.log"
     printf 'Contribution checks passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$evidence"
@@ -212,6 +244,17 @@ elif [[ $scenario == upload ]]; then
     warmup_args=(--script "$root/harness/workloads/upload.lua")
     warmup_input=("$window/warmup/corpus.tsv" "$window/warmup/responses.bin")
     measure_input=("$window/measurement/corpus.tsv" "$window/measurement/responses.bin")
+elif [[ $scenario == download ]]; then
+    download_seed=${download_seed:-$(openssl rand -hex 16)}
+    if [[ ! $download_seed =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'PILOT_DOWNLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        exit 2
+    fi
+    prepare_download_corpus "$window/warmup" "$BENCH_FIXTURE_DIR/files" "$download_seed" 64 40 0
+    prepare_download_corpus "$window/measurement" "$BENCH_FIXTURE_DIR/files" "$download_seed" 192 160 8
+    warmup_args=(--script "$root/harness/workloads/download.lua")
+    warmup_input=("$window/warmup/corpus.tsv")
+    measure_input=("$window/measurement/corpus.tsv")
 fi
 start_adapter "$readiness"
 phase preflight
@@ -220,10 +263,18 @@ BENCH_PREFLIGHT=1 run_specs "$scenario_spec"
 url="$(base_url)/$endpoint"
 
 printf 'Measuring %s at %s requests per second for 8 seconds\n' "$workload" "$rate"
+if [[ $scenario == download ]]; then
+    phase warmup-cache
+    warm_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
+fi
 phase warmup
 "$zrk" --plain -t1 "-c$connections" "-R$rate" -d2s "${warmup_args[@]}" "$url" "${warmup_input[@]}" \
     > "$BENCH_CONTEXT/warmup.log" 2>&1
 
+if [[ $scenario == download ]]; then
+    phase measurement-cache
+    warm_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
+fi
 phase measure
 "$zrk" --plain -t1 "-c$connections" "-R$rate" -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/$scenario.lua" \
     --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
@@ -245,16 +296,26 @@ payload_sizes=null
 if [[ $scenario == json ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 5490 0 "$window/payload-sizes.tsv")
 fi
-if [[ $scenario == upload ]]; then
-    payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87895 87552 "$window/measurement/payload-sizes.tsv")
+if [[ $scenario == upload || $scenario == download ]]; then
     read -r marker warmed warmup_wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/warmup.log")
     [[ $warmed =~ ^[1-9][0-9]*$ && $warmup_wrong == 0 ]]
+fi
+if [[ $scenario == upload ]]; then
+    payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87895 87552 "$window/measurement/payload-sizes.tsv")
     verify_upload_window "$window/warmup" "$warmed" "$window/uploads"
     verify_upload_window "$window/measurement" "$verified" "$window/uploads"
+fi
+if [[ $scenario == download ]]; then
+    payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87552 0 "$window/measurement/payload-sizes.tsv")
+    read -r marker received_bytes < <(grep '^BENCH_BYTES ' "$window/zrk.log")
+    [[ $received_bytes == "$(jq -er '.wire_bytes.total' <<< "$payload_sizes")" ]]
+    verify_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
+    verify_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
 fi
 stop_adapter
 if [[ $scenario == json ]]; then printf '%s\n' "$json_seed" > "$window/seed.txt"; fi
 if [[ $scenario == upload ]]; then printf '%s\n' "$upload_seed" > "$window/seed.txt"; fi
+if [[ $scenario == download ]]; then printf '%s\n' "$download_seed" > "$window/seed.txt"; fi
 kill "$sampler" 2>/dev/null || :
 wait "$sampler" 2>/dev/null || :
 sampler=''
@@ -267,6 +328,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
     --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
     --arg scenario "$scenario" --argjson connections "$connections" --argjson rate "$rate" \
+    --arg download_trace "$download_trace" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
     --argjson payload_sizes "$payload_sizes" \
     --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
@@ -285,7 +347,12 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
              latency_us:$load[0].latency_us,raw_evidence:($scenario + "/zrk.json")},
      tools:{shellspec:$shellspec},
      notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}
-     | if $payload_sizes then .window.payload_sizes = $payload_sizes else . end
+     | if $download_trace != "" then .conformance.file_access_trace = $download_trace else . end
+     | if $scenario == "download" then
+           .window.response_sizes = $payload_sizes |
+           .window.response_goodput_bytes_per_second = ($payload_sizes.wire_bytes.total / $load[0].duration_s) |
+           .window.filesystem_cache = "corpus read once before each load phase"
+       elif $payload_sizes then .window.payload_sizes = $payload_sizes else . end
      | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \
     > "$evidence/manifest.json"
 (

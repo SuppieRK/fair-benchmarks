@@ -26,6 +26,9 @@ RUN --mount=type=bind,source=harness/install-shellspec.sh,target=/tmp/install-sh
     bash /tmp/install-shellspec.sh
 
 WORKDIR /workspace
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends strace=6.19+ds-0ubuntu5 \
+    && rm -rf /var/lib/apt/lists/*
 COPY bench ./
 COPY harness/ harness/
 COPY java/ java/
