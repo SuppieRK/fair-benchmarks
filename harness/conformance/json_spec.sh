@@ -14,12 +14,7 @@ assert_json_response() {
             "$name" "$expected_status" "$status" "$path" >&2
         return 1
     fi
-    if [[ $(grep -Eic '^content-type:' "$path.headers") != 1 ||
-          $(grep -Eic '^cache-control:' "$path.headers") != 1 ]] ||
-        ! grep -Eiq '^content-type:[[:space:]]*application/json([[:space:]]*;[[:space:]]*charset=utf-8)?[[:space:]]*$' "$path.headers" ||
-        ! grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$path.headers" ||
-        grep -Eiq '^content-encoding:' "$path.headers" ||
-        ! jq -es --argjson expected "$expected_body" 'length == 1 and .[0] == $expected' "$path.body" >/dev/null; then
+    if ! json_response_valid "$path.headers" "$path.body" "$expected_body"; then
         printf 'JSON case %s returned an unexpected response. See %s.headers and %s.body.\n' \
             "$name" "$path" "$path" >&2
         return 1

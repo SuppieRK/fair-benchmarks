@@ -37,21 +37,36 @@ http() {
     curl "${http_options[@]}" "$@"
 }
 
-health_headers_valid() {
-    if [[ $(grep -Eic '^cache-control:' "$1") != 1 ]] ||
-        ! grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$1"; then
-        printf 'Expected exactly one Cache-Control: no-store field. See %s.\n' "$1" >&2
+response_headers_valid() {
+    local headers=$1 content_type=$2
+    if [[ $(grep -Eic '^cache-control:' "$headers") != 1 ]] ||
+        ! grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$headers"; then
+        printf 'Expected exactly one Cache-Control: no-store field. See %s.\n' "$headers" >&2
         return 1
     fi
 
-    [[ $(grep -Eic '^content-type:' "$1") == 1 ]] &&
-        grep -Eiq '^content-type:[[:space:]]*text/plain[[:space:]]*;[[:space:]]*charset=utf-8[[:space:]]*$' "$1" &&
-        ! grep -Eiq '^content-encoding:' "$1"
+    [[ $(grep -Eic '^content-type:' "$headers") == 1 ]] &&
+        grep -Eiq "^content-type:[[:space:]]*$content_type[[:space:]]*$" "$headers" &&
+        ! grep -Eiq '^content-encoding:' "$headers"
+}
+
+health_headers_valid() {
+    response_headers_valid "$1" 'text/plain[[:space:]]*;[[:space:]]*charset=utf-8'
+}
+
+json_response_valid() {
+    local headers=$1 body=$2 expected=$3
+    response_headers_valid "$headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?' &&
+        # Streaming jq preserves repeated fields when comparing these flat response objects.
+        jq --stream -ne --argjson expected "$expected" '
+            [inputs | select(length == 2)] | sort ==
+            ($expected | to_entries | map([[.key], .value]) | sort)
+        ' "$body" > /dev/null
 }
 
 start_adapter() {
     local readiness_probe=${1:-events}
-    local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss
+    local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss expected
     if find_adapter; then
         printf 'Adapter already running in %s\n' "$BENCH_CONTEXT" >&2
         return 1
@@ -98,13 +113,17 @@ start_adapter() {
     health_headers_valid "$BENCH_CONTEXT/health.headers"
     ready_time=$health_time
     if [[ $readiness_probe == events ]]; then
-        status=$(http -H 'Content-Type: application/json' --data-binary "@$BENCH_CONTEXT/ready-request.json" \
+        status=$(http -H 'Content-Type: application/json' -H 'Accept-Encoding: identity' \
+            --data-binary "@$BENCH_CONTEXT/ready-request.json" -D "$BENCH_CONTEXT/ready-response.headers" \
             -o "$BENCH_CONTEXT/ready-response.json" -w '%{http_code}' "$(base_url)/events")
         ready_time=$(uptime_s)
-        [[ $status == 200 ]]
-        jq -e --argjson idSum "$((8 * fixture_base + 28))" \
-            '. == {accepted:8,clicks:4,durationMsTotal:28,idSum:$idSum,noteBytes:56}' \
-            "$BENCH_CONTEXT/ready-response.json" >/dev/null
+        expected=$(printf '{"accepted":8,"clicks":4,"durationMsTotal":28,"idSum":%s,"noteBytes":56}' \
+            "$((8 * fixture_base + 28))")
+        if [[ $status != 200 ]] || ! json_response_valid "$BENCH_CONTEXT/ready-response.headers" \
+            "$BENCH_CONTEXT/ready-response.json" "$expected"; then
+            printf 'JSON readiness failed. See %s/ready-response.headers and .json\n' "$BENCH_CONTEXT" >&2
+            return 1
+        fi
     fi
     read_proc "$adapter_pid"
     cpu_ticks=$((proc_fields[11] + proc_fields[12]))

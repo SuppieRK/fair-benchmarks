@@ -41,8 +41,7 @@ public final class Main {
         @Override
         public <T> T fromJsonStream(InputStream input, Type type) {
             try {
-                var bytes = input.readNBytes(Workloads.MAX_BATCH_BYTES + 1);
-                Workloads.requireBatchSize(bytes.length);
+                var bytes = Workloads.readBatchBody(input);
                 return mapper.readValue(bytes, mapper.constructType(type));
             } catch (JacksonException invalid) {
                 throw new Rejection(400, "invalid_batch");

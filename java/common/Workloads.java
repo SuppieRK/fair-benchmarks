@@ -258,6 +258,13 @@ public final class Workloads {
         }
     }
 
+    /** Collects a bounded JSON batch before decoding. The framework owns the input stream. */
+    public static byte[] readBatchBody(InputStream input) throws IOException {
+        var bytes = input.readNBytes(MAX_BATCH_BYTES + 1);
+        requireBatchSize(bytes.length);
+        return bytes;
+    }
+
     /**
      * Validates the multipart text fields and the uploaded file's client-supplied name.
      * The adapter checks the number and field name of the file parts.

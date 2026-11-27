@@ -69,8 +69,7 @@ public class Main {
         public HttpInputMessage beforeBodyRead(HttpInputMessage input, MethodParameter parameter,
                                                Type target, Class<? extends HttpMessageConverter<?>> converter)
                 throws IOException {
-            var bytes = input.getBody().readNBytes(Workloads.MAX_BATCH_BYTES + 1);
-            Workloads.requireBatchSize(bytes.length);
+            var bytes = Workloads.readBatchBody(input.getBody());
             var body = new ByteArrayInputStream(bytes);
             var headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);

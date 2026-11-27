@@ -102,8 +102,7 @@ public final class Main {
             if (type != Workloads.Batch.class) {
                 return super.decode(ctx, type);
             }
-            var bytes = ctx.body().stream().readNBytes(Workloads.MAX_BATCH_BYTES + 1);
-            Workloads.requireBatchSize(bytes.length);
+            var bytes = Workloads.readBatchBody(ctx.body().stream());
             var body = Body.of(ctx, bytes);
             var bounded = new ForwardingContext(ctx) {
                 @Override

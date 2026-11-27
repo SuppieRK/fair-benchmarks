@@ -24,9 +24,9 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language java] --adapter NAME --scenario health|json [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language java] --adapter NAME [--scenario health|json] [--out DIRECTORY]\n' >&2
-        printf '       bash bench dependencies [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json] [--out DIRECTORY]\n' >&2
+        printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
 esac
@@ -109,20 +109,43 @@ trap 'exit 143' TERM
 build_adapter "$adapter_dir" "$build" "$evidence"
 (
     cd "$root"
-    find bench harness "$language" -type d -name target -prune -o -type f -print0 |
-        sort -z | xargs -0 sha256sum
+    sources=(bench harness "$language/$adapter")
+    if [[ -d $language/common ]]; then sources+=("$language/common"); fi
+    {
+        find "$language" -maxdepth 1 -type f -print0
+        find "${sources[@]}" -type d \( -name target -o -name __pycache__ \) -prune -o -type f -print0
+    } | sort -z | xargs -0 sha256sum
 ) > "$evidence/source.sha256"
 
 export BENCH_CONTEXT="$evidence/shellspec"
 scenario_spec="${scenario:-health}_spec.sh"
 specs=("$scenario_spec")
-conformance_scope='health routing'
-if [[ $scenario == json ]]; then
-    conformance_scope='typed JSON ingestion'
-elif [[ -z $scenario ]]; then
-    specs+=(upload_spec.sh)
-    conformance_scope+=' and canonical upload and restart'
-fi
+case "$scenario" in
+    health)
+        conformance_scope='health routing'
+        workload='GET /health'
+        readiness=health
+        endpoint=health
+        connections=4
+        ;;
+    json)
+        conformance_scope='typed JSON ingestion'
+        workload='POST /events'
+        readiness=events
+        endpoint=events
+        connections=1
+        ;;
+    '')
+        specs+=(json_spec.sh)
+        conformance_scope='health routing and typed JSON ingestion'
+        case "$language/$adapter" in
+            java/shoostr|java/jooby)
+                specs+=(upload_spec.sh)
+                conformance_scope+=' and canonical upload and restart'
+                ;;
+        esac
+        ;;
+esac
 run_specs() {
     if ! (
         cd "$root/harness/conformance"
@@ -153,18 +176,10 @@ phase baseline
     done
 ) >> "$BENCH_CONTEXT/telemetry.csv" &
 sampler=$!
-workload='GET /health'
-readiness=health
-endpoint=health
-connections=4
 warmup_args=()
 warmup_input=()
 measure_input=()
 if [[ $scenario == json ]]; then
-    workload='POST /events'
-    readiness=events
-    endpoint=events
-    connections=1
     if [[ -z $json_seed ]]; then
         json_seed=$(od -An -N4 -tu4 /dev/urandom | tr -d '[:space:]')
     fi

@@ -1,17 +1,23 @@
 # Contributing
 
-Use this guide to add a Java framework to the shared HTTP benchmark. Start with the adapter files, implement the benchmark API, then run the dependency and conformance checks.
+Use this guide to add a framework to the shared HTTP benchmark. The runner uses the same fixtures and ShellSpec checks across languages. Add the framework under its language directory and use that language's runtime profile.
 
-## Adding a framework
+## Java adapters
 
 1. Create `java/<framework>/`, using a directory name that matches `[a-z][a-z0-9-]*`. The directory name is the ID passed to `--adapter`. The harness discovers the adapter by this path. [Example adapter](java/jooby/)
 2. Add `pom.xml` under that directory. Inherit `bench.java:benchmark-parent:1` from `../pom.xml`, set `artifactId` to the adapter ID, and set `version` to the exact framework release. Declare the framework and the native server integration it needs. Reuse the parent's pins for shared dependencies and give each additional dependency an exact version. [Shared parent](java/pom.xml) · [Example POM](java/jooby/pom.xml)
 3. Add `Main.java` with package `bench.adapter` and a `public static void main(String[] args)` entry point. Start with the healthcheck using the framework's native routing and text response API. Use the other route contracts when implementing their workloads. `Workloads` supplies shared HTTP logic and `Rooms` supplies WebSocket membership and delivery. [Shared workload code](java/common/) · [Example entry point](java/jooby/Main.java)
 4. In the Java runtime policy, define the required `<groupId>:<artifactId>` versions for the adapter and its transitives. Keep shared artifacts on the common compatible version and explain each new entry in the submission. The gate checks the complete project dependency tree against the exact coordinate and version set, permits `compile` and `runtime` scopes, and matches the result against the runtime classpath. Use the shared Jackson 3 mapper and typed records. Other JSON engines such as Gson are disallowed even when unused. [Runtime policy](java/runtime-policy.sh)
 
-### Server lifecycle
+## Python adapters
 
-The local pilot binds to `127.0.0.1` on port `0`. After the server starts, write its assigned port followed by a newline to `BENCH_PORT_FILE`. Stay in the foreground and shut down on `SIGTERM`. The shared launcher owns the JDK and JVM flags. [Java launcher](java/adapter.sh) · [Lifecycle and readiness](harness/lifecycle.sh)
+The aiohttp pilot uses `python/aiohttp/app.py` and a maintainer-reviewed `requirements.txt`. The Python profile uses CPython 3.12.3, installs only the listed wheel versions in a fresh environment, and verifies installed packages and dependency compatibility. Review changes to the package list as profile changes. [Python profile](python/adapter.sh) · [Approved requirements](python/aiohttp/requirements.txt)
+
+For `POST /events`, aiohttp collects the bounded raw body with `Request.read()`. Decode it as UTF-8 with the standard-library JSON decoder, materialize the complete batch as typed `Event` records, and use the native JSON response API. The Python pilot covers health and JSON. [aiohttp adapter](python/aiohttp/app.py)
+
+## Server lifecycle
+
+The local pilot binds to `127.0.0.1` on port `0`. After the server starts, write its assigned port followed by a newline to `BENCH_PORT_FILE`. Stay in the foreground and shut down on `SIGTERM`. The language profile controls runtime version, dependencies and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
 
 Leave framework and server performance settings at the defaults of the submitted version. Explicit settings are for the documented harness lifecycle and required workload behavior. Explain each explicit setting so maintainers can check it in source review.
 
@@ -25,7 +31,7 @@ Leave framework and server performance settings at the defaults of the submitted
 
 ## Benchmark API
 
-The harness sends HTTP/1.1 requests with identity encoding and offers no WebSocket compression. Include `Cache-Control: no-store` on HTTP application responses and omit `Content-Encoding`. Return UTF-8 JSON with `Content-Type: application/json` and map `Workloads.Rejection` to its HTTP status and exact `{"error":"<code>"}` body. Preserve repeated request parameters, form fields, and signature headers so validation can reject duplicates.
+The harness sends HTTP/1.1 requests with identity encoding and offers no WebSocket compression. Include `Cache-Control: no-store` on HTTP application responses and omit `Content-Encoding`. Return UTF-8 JSON with `Content-Type: application/json` and map rejections to the specified status and exact `{"error":"<code>"}` body. Preserve repeated request parameters, form fields, and signature headers so validation can reject duplicates. The table lists Java helpers where relevant.
 
 | Route | Required implementation and result |
 | --- | --- |
@@ -85,19 +91,21 @@ Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed J
 | Starting JSON binding from a live request stream before collecting the complete raw body. | **Profile review.** Inspect the input to the decoder. Jooby's configured `Jackson3Module` collects a bounded body before calling its standard decoder, and the route renders the typed answer through that module. Starting the decoder on the live Jetty stream changes the measured profile even when native framing enforces the limit. |
 | Changing the body limit, mapper configuration, model, validation, aggregation, or response format in the shared workload for one adapter. | **Profile review.** Use the maintainer-reviewed shared workload, verifier, launcher, fixtures, and dependency policy for the comparison. Review any change to shared inputs or processing as a change for the whole affected cohort. |
 
-For a trusted replay, start from a clean checkout of the approved profile and apply the submitted files under `java/<adapter>/`. Use the approved shared schema, workload, harness, and dependency policy, including any policy changes approved separately. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. Inspect the adapter's native codec configuration and call path for substitutions that yield equivalent responses.
+For a trusted replay, start from a clean checkout of the approved profile and apply the submitted adapter source under its language directory. Use the approved shared harness and dependency policy, including any changes approved separately. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. Inspect the adapter's codec and call path for substitutions that yield equivalent responses.
 
 ## Verifying locally
 
-Use Docker with Linux containers on Windows, macOS, or Linux. From the repository root, build the verifier, then replace `jooby` with your adapter directory. These commands are the same in PowerShell and Unix shells. Rebuild after editing the adapter because the image includes the current sources. [Verifier image](harness/verify.Dockerfile)
+Use Docker with Linux containers on Windows, macOS, or Linux. Build the appropriate verifier from the repository root so Docker can include the shared harness. Rebuild after editing the adapter because the image includes the current sources. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
 
 ```bash
-docker build --file harness/verify.Dockerfile --tag reliable-benchmarks-verify .
+docker build --file java/verify.Dockerfile --tag reliable-benchmarks-verify .
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario health
 docker run --rm --init reliable-benchmarks-verify --adapter shoostr --scenario json
+docker build --file python/verify.Dockerfile --tag reliable-benchmarks-python-verify .
+docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp
 ```
 
-The image pins the Linux build environment on x86-64 and Arm64. The verifier checks dependencies, compiles the adapter, and runs the selected ShellSpec suite. Use `--scenario health` for [health routing, response fields, and connection reuse](harness/conformance/health_spec.sh) or `--scenario json` for [typed JSON event ingestion](harness/conformance/json_spec.sh). The combined pilot for Shoostr and Jooby checks health routing, typed JSON readiness, and [upload persistence across a restart](harness/conformance/upload_spec.sh) when you omit `--scenario`. The verifier uses loopback inside the container and needs no host port or load generator.
+The verifier checks dependencies, prepares the adapter and runs the shared ShellSpec suite. Use `--scenario health` for [health routing, response fields, and connection reuse](harness/conformance/health_spec.sh) or `--scenario json` for [typed JSON event ingestion](harness/conformance/json_spec.sh). Omit `--scenario` to run both. Shoostr and Jooby also run the existing [upload persistence check](harness/conformance/upload_spec.sh) in combined verification. The verifier uses loopback inside the container and needs no host port or load generator.
 
 To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
 
@@ -108,9 +116,9 @@ docker cp reliable-benchmarks-check:/workspace/benchmark-results/. ./benchmark-r
 docker rm --volumes reliable-benchmarks-check
 ```
 
-The verifier prints the run directory. Under `evidence/`, use `runtime-dependencies.json` to trace an unexpected transitive dependency and `runtime-artifacts.txt` to inspect approved artifacts and their JAR hashes. Check `dependency-resolution.log` for Maven resolution errors, `build.log` for compilation errors, and `shellspec/test.log` and `shellspec/adapter.log` for conformance or startup failures. Keep run output and lock files out of Git.
+The verifier prints the run directory. Under `evidence/`, use `runtime-dependencies.json` to inspect resolved dependencies and `runtime-artifacts.txt` to inspect artifact hashes. Check `dependency-resolution.log` for resolution errors, `build.log` for source errors, and `shellspec/test.log` and `shellspec/adapter.log` for conformance or startup failures. Keep run output and generated lock files out of Git.
 
-On Linux or WSL2 with the [pinned JDK and tools](README.md#check-dependencies-locally) and ShellSpec 0.28.1 installed, run the same verifier directly. The JSON suite also uses `iconv` to generate an encoding probe. Use `bench dependencies` for a dependency-only check. Repeat verification for every affected adapter when changing a shared pin.
+On Linux or WSL2 with the [pinned runtime and tools](README.md#check-dependencies-locally) and ShellSpec 0.28.1 installed, run the same verifier directly. The JSON suite also uses `iconv` to generate an encoding probe. Use `bench dependencies` for a dependency-only check. Repeat verification for every affected adapter when changing a shared pin.
 
 ```bash
 export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
@@ -120,7 +128,7 @@ bash bench verify --language java --adapter shoostr --scenario json
 
 ## Submission checklist
 
-- Include `Main.java`, `pom.xml`, and any justified runtime policy changes. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Reviewers verify these against the resolved build.
+- Include the adapter source and justify dependency policy changes. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Reviewers verify these against the resolved build.
 - Report the commands and results for dependency checks and conformance, including anything blocked by the current pilot. Use the same artifact and launch profile for conformance and measurement.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

@@ -1,12 +1,12 @@
 # Reliable Benchmarks
 
-Reliable Benchmarks compares HTTP frameworks on a small Linux host under the same workload, runtime profile, and correctness checks. The benchmark suite covers a healthcheck, typed JSON ingestion, multipart upload, native file download, a paginated catalog, mixed signed webhooks, and WebSocket room fan-out. Generated input sizes and contents vary while the offered workload stays comparable across frameworks.
+Reliable Benchmarks compares HTTP frameworks on a small Linux host under shared workloads and correctness checks, with a pinned runtime profile for each language. The benchmark suite covers a healthcheck, typed JSON ingestion, multipart upload, native file download, a paginated catalog, mixed signed webhooks, and WebSocket room fan-out. Generated input sizes and contents vary while the offered workload stays comparable across frameworks.
 
 The planned leaderboard combines all seven workloads with startup readiness time, CPU use, and peak memory. Readers will be able to filter entries by submission metadata, compare individual measurements, and inspect the machine profile and run evidence behind each score.
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, compilation, and the selected workload. The local zrk pilot measures unranked loopback `GET /health` and typed `POST /events` as separate windows. The combined contribution check also verifies upload persistence across a restart for Shoostr and Jooby. Further workload expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback `GET /health` and typed `POST /events` as separate windows. The combined contribution check also verifies upload persistence across a restart for Shoostr and Jooby. Further workload expansion, remote host qualification, and GitHub publication are paused.
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
@@ -15,6 +15,7 @@ The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover depend
 | [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck and typed JSON |
 | [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck and typed JSON |
 | [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck and typed JSON |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck and typed JSON |
 
 ## Check dependencies locally
 
@@ -26,13 +27,21 @@ bash bench dependencies --language java --adapter shoostr
 bash bench dependencies --language java --adapter jooby
 ```
 
-Use `bash bench run --language java --adapter shoostr --scenario health` or `--scenario json` to measure a workload. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. The JSON verifier uses `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+The Python profile uses CPython 3.12.3 with `venv` and creates an isolated environment in each run's build directory. Set `PILOT_PYTHON` if your pinned interpreter is outside `PATH`.
+
+```bash
+bash bench dependencies --language python --adapter aiohttp
+bash bench verify --language python --adapter aiohttp
+bash bench run --language python --adapter aiohttp --scenario json
+```
+
+Use `--scenario health` or `--scenario json` to measure a workload for either language. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. The JSON verifier uses `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
 
 JSON runs use unique bodies and disjoint corpora for warmup and measurement. To compare local windows across adapters, set `PILOT_JSON_SEED` to the same unsigned 32-bit integer before running each adapter. The bundle contains the seed and the exact request bodies with their expected responses.
 
 ## Run evidence
 
-A completed pilot measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle includes the manifest, conformance output, resolved dependencies and JAR hashes, startup measurements, sampled CPU and RAM, load-generator results, and a latency histogram. Verify a saved bundle from its run directory.
+A completed pilot measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle includes the manifest, conformance output, resolved dependencies and artifact hashes, startup measurements, sampled CPU and RAM, load-generator results, and a latency histogram. Verify a saved bundle from its run directory.
 
 ```bash
 sha256sum -c evidence.tar.gz.sha256
@@ -46,5 +55,6 @@ jq '.window' evidence/manifest.json
 - [`bench`](bench) selects the adapter and runs the shared checks and measurements.
 - [`harness/`](harness/) holds lifecycle and fixture helpers, ShellSpec conformance checks, and workload scripts.
 - [`java/`](java/) holds the Java runtime profile, Maven dependency policy, shared workload code, and framework adapters.
+- [`python/`](python/) holds the Python runtime profile and aiohttp adapter.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for submission and review rules.
