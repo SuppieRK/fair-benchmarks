@@ -1,6 +1,14 @@
 local workers = {}
 local keys = {accepted = true, clicks = true, durationMsTotal = true, idSum = true, noteBytes = true}
 
+-- Every permitted key contains only ASCII letters. Decode only escapes that can name one.
+local function escapedLetter(hex)
+    local code = tonumber(hex, 16)
+    if (code >= 65 and code <= 90) or (code >= 97 and code <= 122) then
+        return string.char(code)
+    end
+end
+
 local function parseAnswer(body)
     local remaining = body:match("^%s*{(.*)}%s*$")
     if not remaining then
@@ -8,7 +16,10 @@ local function parseAnswer(body)
     end
     local fields = {}
     for i = 1, 5 do
-        local key, value, rest = remaining:match('^%s*"([%a]+)"%s*:%s*(%d+)%s*(.*)$')
+        local key, value, rest = remaining:match('^%s*"([A-Za-z0-9\\]+)"%s*:%s*(%d+)%s*(.*)$')
+        if key and not keys[key] then
+            key = key:gsub('\\u(%x%x%x%x)', escapedLetter)
+        end
         if not key or not keys[key] or fields[key] or (#value > 1 and value:sub(1, 1) == "0") then
             return nil
         end

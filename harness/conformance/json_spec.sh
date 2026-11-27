@@ -177,6 +177,11 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
         The status should be success
     End
 
+    It 'accepts a valid declared body of exactly 128 KiB'
+        When call assert_json_response at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" application/json
+        The status should be success
+    End
+
     It 'accepts a valid chunked body of exactly 128 KiB without Content-Length'
         When call assert_json_response chunked-at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" \
             application/json "${chunked[@]}"

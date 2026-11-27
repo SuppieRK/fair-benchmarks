@@ -29,9 +29,11 @@ public final class Main {
         var options = new Options();
         options.setHost("127.0.0.1");
         options.setPort(0);
+        options.setMaxRequestBytes(Workloads.MAX_BATCH_BYTES);
         options.getMultipart().setTemporaryDirectory(Path.of(System.getenv("BENCH_SPOOL_DIR")));
         options.getMultipart().setMaxBytes((long) Workloads.MAX_MULTIPART_BYTES);
         options.getMultipart().setMaxFileBytes((long) Workloads.MAX_FILE_BYTES);
+        var codec = new JsonCodec();
         var app = new Shoostr(options)
                 .routes(routes -> routes
                         .get("/health", (request, response) ->
@@ -69,8 +71,11 @@ public final class Main {
                                 .onText(rooms::text)
                                 .onBinary((connection, ignored) -> rooms.binary(connection))
                                 .onClose((connection, code, reason) -> rooms.closed(connection))))
-                .codec(new JsonCodec())
-                .routes(routes -> routes.post("/events", Main::ingest))
+                .codec(codec)
+                .routes(routes -> routes.path("/events", events -> events
+                        .exception(ContentTooLargeException.class,
+                                (failure, request, response) -> rejectOversizedBatch(request, response, codec))
+                        .post(Main::ingest)))
                 .start();
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(() -> {
             try {
@@ -90,9 +95,20 @@ public final class Main {
             response.body("application/json", Workloads.ingest(batch));
         } catch (Rejection rejection) {
             response.status(rejection.status()).body("application/json", rejection.body());
-        } catch (ContentTooLargeException tooLarge) {
-            response.status(413).body("application/json", Map.of("error", "body_too_large"));
         }
+    }
+
+    private static void rejectOversizedBatch(Request request, Response response, JsonCodec codec) {
+        int status = 413;
+        var body = Map.of("error", "body_too_large");
+        try {
+            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+        } catch (Rejection rejection) {
+            status = rejection.status();
+            body = rejection.body();
+        }
+        response.status(status).setHeader("Cache-Control", "no-store")
+                .body("application/json", codec.write(body));
     }
 
     private static final class JsonCodec implements Codec {
@@ -100,7 +116,6 @@ public final class Main {
 
         @Override
         public <T> T read(byte[] body, Class<T> type) {
-            Workloads.requireBatchSize(body.length);
             try {
                 var value = mapper.readValue(body, type);
                 if (value != null) {
