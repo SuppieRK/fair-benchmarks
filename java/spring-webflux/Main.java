@@ -6,15 +6,27 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.web.server.reactive.context.ReactiveWebServerApplicationContext;
 import org.springframework.context.annotation.Bean;
+import org.springframework.core.ResolvableType;
+import org.springframework.core.codec.DecodingException;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerCodecConfigurer;
+import org.springframework.http.codec.multipart.FilePart;
+import org.springframework.http.codec.multipart.FormFieldPart;
+import org.springframework.http.codec.multipart.MultipartHttpMessageReader;
+import org.springframework.http.codec.multipart.Part;
 import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
@@ -26,7 +38,9 @@ import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
 import org.springframework.web.reactive.socket.CloseStatus;
 import org.springframework.web.reactive.socket.WebSocketMessage;
 import org.springframework.web.reactive.socket.WebSocketHandler;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -34,17 +48,26 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 @SpringBootApplication
 @RestController
 public class Main {
+    private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(
+            MultiValueMap.class, String.class, Part.class);
+    private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
+    private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
     private final List<Workloads.CatalogItem> catalog;
     private final byte[] webhookKey;
+    private final MultipartHttpMessageReader multipart;
     private final Rooms rooms = new Rooms();
 
-    public Main() throws IOException {
-        catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+    public Main(ServerCodecConfigurer codecs) throws IOException {
+        catalog = Workloads.loadCatalog(fixtures);
         webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+        multipart = codecs.getReaders().stream().filter(MultipartHttpMessageReader.class::isInstance)
+                .map(MultipartHttpMessageReader.class::cast).findFirst().orElseThrow();
     }
 
     @Bean
@@ -71,7 +94,9 @@ public class Main {
     public static void main(String[] args) throws IOException {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0",
-                "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B"));
+                "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B",
+                "spring.webflux.multipart.file-storage-directory", System.getenv("BENCH_SPOOL_DIR"),
+                "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"));
         var context = (ReactiveWebServerApplicationContext) application.run(args);
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), context.getWebServer().getPort() + "\n");
     }
@@ -82,7 +107,7 @@ public class Main {
     }
 
     @Bean
-    JsonMapper jsonMapper() {
+    static JsonMapper jsonMapper() {
         return Workloads.eventMapper();
     }
 
@@ -90,6 +115,60 @@ public class Main {
     public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_JSON).body(Workloads.ingest(batch));
+    }
+
+    @PostMapping("/uploads")
+    public Mono<ResponseEntity<Workloads.UploadAnswer>> upload(ServerHttpRequest request) {
+        Workloads.requireMediaType(request.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
+                MediaType.MULTIPART_FORM_DATA_VALUE);
+        Workloads.requireUploadSize(request.getHeaders().getContentLength());
+        var bytes = new AtomicLong();
+        return request.getBody().<DataBuffer>handle((buffer, sink) -> {
+                    if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
+                        DataBufferUtils.release(buffer);
+                        sink.error(new Workloads.Rejection(413, "body_too_large"));
+                    } else {
+                        sink.next(buffer);
+                    }
+                }).publish(body -> {
+                    var bounded = new ServerHttpRequestDecorator(request) {
+                        @Override
+                        public Flux<DataBuffer> getBody() {
+                            return body;
+                        }
+                    };
+                    // Spring finishes parsing at the MIME delimiter. The second subscription consumes
+                    // any epilogue from the same HTTP stream before storage can start.
+                    return Mono.usingWhen(multipart.readMono(FORM_TYPE, bounded, Map.of()),
+                            parts -> body.doOnNext(DataBufferUtils::release).then(Mono.defer(() -> store(parts))),
+                            parts -> Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable)
+                                    .flatMap(Part::delete).then());
+                }, 1).doOnDiscard(DataBuffer.class, DataBufferUtils::release).single()
+                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, "body_too_large"))
+                .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, "invalid_upload"))
+                .map(answer -> ResponseEntity.status(201).cacheControl(CacheControl.noStore())
+                        .contentType(MediaType.APPLICATION_JSON).body(answer));
+    }
+
+    private Mono<Workloads.UploadAnswer> store(MultiValueMap<String, Part> parts) {
+        if (!parts.keySet().equals(Set.of("documentId", "file"))
+                || parts.get("documentId").size() != 1 || parts.get("file").size() != 1
+                || !(parts.getFirst("documentId") instanceof FormFieldPart field)
+                || !(parts.getFirst("file") instanceof FilePart file)
+                || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(
+                        file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
+            return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
+        }
+        var id = Workloads.documentId(Map.of("documentId", List.of(field.value())), file.filename());
+        return Mono.fromCallable(() -> Workloads.store(uploads, id,
+                        DataBufferUtils.subscriberInputStream(file.content(), 1)))
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    @GetMapping("/files/{name}")
+    public ResponseEntity<FileSystemResource> download(@PathVariable("name") String name) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .body(new FileSystemResource(Workloads.download(fixtures, name)));
     }
 
     @GetMapping("/catalog")

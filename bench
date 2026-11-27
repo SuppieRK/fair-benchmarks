@@ -61,11 +61,6 @@ if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != u
     printf 'Unknown scenario %s. Select health, json, upload, download, catalog, webhook or websocket.\n' "$scenario" >&2
     exit 2
 fi
-if [[ ( $scenario == upload || $scenario == download ) && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
-    printf 'The %s scenario is not implemented for %s/%s\n' "$scenario" "$language" "$adapter" >&2
-    exit 2
-fi
-
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
 json_seed=${PILOT_JSON_SEED:-}

@@ -38,7 +38,7 @@ import java.util.regex.Pattern;
  */
 public final class Workloads {
     /**
-     * Buffer size for copying upload bytes, also used as the in-memory part threshold.
+     * Application buffer size for copying upload bytes.
      */
     public static final int COPY_BUFFER_BYTES = 64 * 1024;
     /**
@@ -284,6 +284,18 @@ public final class Workloads {
         var bytes = input.readNBytes(MAX_BATCH_BYTES + 1);
         requireBatchSize(bytes.length);
         return bytes;
+    }
+
+    /**
+     * Rejects an upload whose known raw body length exceeds the multipart limit.
+     *
+     * @param bytes raw body length, or a negative value if the length is unknown
+     * @throws Rejection with status 413 if the length exceeds {@link #MAX_MULTIPART_BYTES}
+     */
+    public static void requireUploadSize(long bytes) {
+        if (bytes > MAX_MULTIPART_BYTES) {
+            throw new Rejection(413, "body_too_large");
+        }
     }
 
     /**

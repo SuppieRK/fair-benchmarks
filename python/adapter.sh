@@ -46,5 +46,10 @@ build_adapter() {
 }
 
 launch_adapter() {
+    unset AIOHTTP_NOSENDFILE
+    if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
+        trace_download_adapter "$BENCH_PYTHON" -I "$BENCH_PYTHON_ENTRY"
+        return
+    fi
     exec "$BENCH_PYTHON" -I "$BENCH_PYTHON_ENTRY"
 }

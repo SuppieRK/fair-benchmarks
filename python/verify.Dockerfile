@@ -9,6 +9,9 @@ RUN --mount=type=bind,source=harness/install-shellspec.sh,target=/tmp/install-sh
     bash /tmp/install-shellspec.sh
 RUN --mount=type=bind,source=harness/install-websocat.sh,target=/tmp/install-websocat.sh \
     bash /tmp/install-websocat.sh "$TARGETARCH"
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends strace=6.1-0.1 \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
 COPY bench ./

@@ -2,12 +2,15 @@ package bench.adapter;
 
 import bench.workload.Workloads;
 import bench.workload.Rooms;
+import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.Part;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.MethodParameter;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpInputMessage;
@@ -19,12 +22,15 @@ import org.springframework.util.MultiValueMap;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
+import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import org.springframework.web.multipart.MultipartException;
 import org.springframework.web.socket.BinaryMessage;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -39,8 +45,10 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Type;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -49,12 +57,14 @@ import java.util.Map;
 @RestController
 @EnableWebSocket
 public class Main implements WebSocketConfigurer {
+    private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
+    private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
     private final List<Workloads.CatalogItem> catalog;
     private final byte[] webhookKey;
     private final Rooms rooms = new Rooms();
 
     public Main() throws IOException {
-        catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+        catalog = Workloads.loadCatalog(fixtures);
         webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
     }
 
@@ -96,7 +106,10 @@ public class Main implements WebSocketConfigurer {
 
     public static void main(String[] args) throws IOException {
         var application = new SpringApplication(Main.class);
-        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0"));
+        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0",
+                "spring.servlet.multipart.location", System.getenv("BENCH_SPOOL_DIR"),
+                "spring.servlet.multipart.max-file-size", Workloads.MAX_FILE_BYTES + "B",
+                "spring.servlet.multipart.max-request-size", Workloads.MAX_MULTIPART_BYTES + "B"));
         var context = (WebServerApplicationContext) application.run(args);
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), context.getWebServer().getPort() + "\n");
     }
@@ -115,6 +128,36 @@ public class Main implements WebSocketConfigurer {
     public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_JSON).body(Workloads.ingest(batch));
+    }
+
+    @PostMapping("/uploads")
+    public ResponseEntity<Workloads.UploadAnswer> upload(HttpServletRequest request)
+            throws IOException, ServletException, NoSuchAlgorithmException {
+        Workloads.requireMediaType(request.getContentType(), MediaType.MULTIPART_FORM_DATA_VALUE);
+        Workloads.requireUploadSize(request.getContentLengthLong());
+        var parts = request.getParts();
+        var ids = parts.stream().filter(part -> part.getName().equals("documentId")
+                && part.getSubmittedFileName() == null).toList();
+        var files = parts.stream().filter(part -> part.getName().equals("file")
+                && part.getSubmittedFileName() != null).toList();
+        if (parts.size() != 2 || ids.size() != 1 || files.size() != 1
+                || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(files.getFirst().getContentType())) {
+            throw new Workloads.Rejection(400, "invalid_upload");
+        }
+        Part file = files.getFirst();
+        String id;
+        try (var field = ids.getFirst().getInputStream()) {
+            id = new String(field.readNBytes(65), StandardCharsets.UTF_8);
+        }
+        id = Workloads.documentId(Map.of("documentId", List.of(id)), file.getSubmittedFileName());
+        return ResponseEntity.status(201).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
+                .body(Workloads.store(uploads, id, file.getInputStream()));
+    }
+
+    @GetMapping("/files/{name}")
+    public ResponseEntity<FileSystemResource> download(@PathVariable("name") String name) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .body(new FileSystemResource(Workloads.download(fixtures, name)));
     }
 
     @GetMapping("/catalog")
@@ -174,6 +217,16 @@ public class Main implements WebSocketConfigurer {
         @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
         ResponseEntity<Map<String, String>> unsupportedMediaType() {
             return rejected(new Workloads.Rejection(415, "unsupported_media_type"));
+        }
+
+        @ExceptionHandler(MaxUploadSizeExceededException.class)
+        ResponseEntity<Map<String, String>> uploadTooLarge() {
+            return rejected(new Workloads.Rejection(413, "body_too_large"));
+        }
+
+        @ExceptionHandler(MultipartException.class)
+        ResponseEntity<Map<String, String>> invalidUpload() {
+            return rejected(new Workloads.Rejection(400, "invalid_upload"));
         }
     }
 }

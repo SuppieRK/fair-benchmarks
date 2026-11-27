@@ -10,12 +10,12 @@ The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover depend
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, multipart upload, native download, catalog, signed webhooks, WebSocket room fan-out |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, multipart upload, native download, catalog, signed webhooks, WebSocket room fan-out |
-| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck, typed JSON, catalog, signed webhooks, WebSocket room fan-out |
-| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck, typed JSON, catalog, signed webhooks, WebSocket room fan-out |
-| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck, typed JSON, catalog, signed webhooks, WebSocket room fan-out |
-| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck, typed JSON, catalog, signed webhooks, WebSocket room fan-out |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | All seven scenarios |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | All seven scenarios |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | All seven scenarios |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | All seven scenarios |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | All seven scenarios |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | All seven scenarios |
 
 ## Check dependencies locally
 
@@ -39,11 +39,11 @@ Use `--scenario health` or `--scenario json` to measure a workload for either la
 
 JSON and upload use OpenSSL to generate fresh content and unique request sizes in four bands, with disjoint fixtures for warmup and measurement. The measured mean is 5,490 bytes for JSON and 87,895 bytes for multipart, including an average of 87,552 file bytes. Each evidence manifest reports the observed size range and mean. JSON evidence also includes the exact request bodies and expected responses.
 
-Use `bash bench run --adapter shoostr --scenario upload` or select `jooby` for the upload pilot. zrk offers 20 requests per second. The bundle includes the raw multipart bodies, receipts, and a size and SHA-256 inventory of the acknowledged files on disk. To replay a seed or use the same inputs across adapters, set `PILOT_JSON_SEED` or `PILOT_UPLOAD_SEED` to the same 32 lowercase hexadecimal digits for that workload. Keep the seed private until all compared runs finish.
+Use `--scenario upload` with `verify` or `run` for multipart uploads on any adapter. zrk offers 20 requests per second. The bundle includes the raw multipart bodies, receipts, and a size and SHA-256 inventory of the acknowledged files on disk. To replay a seed or use the same inputs across adapters, set `PILOT_JSON_SEED` or `PILOT_UPLOAD_SEED` to the same 32 lowercase hexadecimal digits for that workload. Keep the seed private until all compared runs finish.
 
-Use `bash bench run --adapter shoostr --scenario download` or select `jooby` for the native file pilot. zrk verifies each complete binary response at 20 requests per second. The harness reads the served corpus into the filesystem cache before each load phase. The measured responses average 87,552 bytes, and the bundle records the corpus, verified bytes, and byte rate. Set `PILOT_DOWNLOAD_SEED` to the same private 32-digit lowercase hexadecimal seed across compared runs.
+Use `--scenario download` with `verify` or `run` for native file downloads on any adapter. zrk verifies each complete binary response at 20 requests per second. The harness reads the served corpus into the filesystem cache before each load phase. The measured responses average 87,552 bytes, and the bundle records the corpus, verified bytes, and byte rate. Set `PILOT_DOWNLOAD_SEED` to the same private 32-digit lowercase hexadecimal seed across compared runs.
 
-The Java Docker verifier includes `strace`. On Linux or WSL2, install it on `PATH` or set `PILOT_DOWNLOAD_TRACE` to its executable path. The wrapper traces file-access checks during conformance and launches the measured adapter without tracing.
+Both Docker verifiers include `strace`. On Linux or WSL2, install it on `PATH` or set `PILOT_DOWNLOAD_TRACE` to its executable path. The wrapper traces file-access checks during conformance and launches the measured adapter without tracing.
 
 Use `bash bench run --adapter shoostr --scenario catalog` for paginated catalog reads with any Java adapter, or `bash bench run --language python --adapter aiohttp --scenario catalog` for Python. The pilot loads a 16,389-row catalog and offers 100 requests per second across first, middle, last, out-of-range, and missing-category pages. The verifier checks every page against an independent oracle and stores the catalog, query sequence, expected pages, and actual response bytes. Reuse the same private 32-digit lowercase hexadecimal `PILOT_CATALOG_SEED` across compared runs.
 

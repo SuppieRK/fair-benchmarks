@@ -1,18 +1,25 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import os
 import re
 import signal
+import stat
+import tempfile
 from collections import deque
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import BinaryIO
 
-from aiohttp import WSMsgType, web
+from aiohttp import BodyPartReader, WSMsgType, web
 
 
 MAX_BATCH_BYTES = 128 * 1024
+COPY_BUFFER_BYTES = 64 * 1024
+MAX_FILE_BYTES = 16 * 1024 * 1024
+MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024
 MAX_WEBHOOK_BYTES = 32 * 1024
 MAX_WEB_SOCKET_BYTES = 32 * 1024
 WEBHOOK_SIGNATURE = "X-Benchmark-Signature"
@@ -26,6 +33,9 @@ WEBHOOK_DETAIL = re.compile(r"[ -~]{0,4096}")
 SIGNATURE_FORMAT = re.compile(r"sha256=[0-9a-f]{64}")
 ROOM_TOKEN = re.compile(r"[a-z0-9-]{1,64}")
 ROOM_PAYLOAD = re.compile(r"[ -~]{0,16384}")
+DOCUMENT_ID = re.compile(r"[a-z0-9-]{1,64}")
+UPLOAD_FILENAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
+DOWNLOAD_FILENAME = re.compile(r"[a-z0-9-]{1,64}\.bin")
 
 
 @dataclass(frozen=True)
@@ -200,6 +210,105 @@ async def webhook(key: bytes, request: web.Request) -> web.Response:
     return web.json_response({"accepted": True, "eventId": event.event_id}, headers=NO_STORE)
 
 
+def check_upload_length(length: int) -> None:
+    if length > MAX_MULTIPART_BYTES:
+        raise web.HTTPRequestEntityTooLarge(max_size=MAX_MULTIPART_BYTES, actual_size=length)
+
+
+async def read_upload(request: web.Request, staged: BinaryIO) -> str:
+    reader = await request.multipart()
+    document_id = None
+    has_file = False
+    async for part in reader:
+        check_upload_length(request.content.total_raw_bytes)
+        if not isinstance(part, BodyPartReader):
+            raise ValueError("Expected a form part")
+        if part.name == "documentId" and document_id is None and part.filename is None:
+            identifier = bytearray()
+            while not part.at_eof():
+                chunk = await part.read_chunk(COPY_BUFFER_BYTES)
+                check_upload_length(request.content.total_raw_bytes)
+                identifier.extend(chunk)
+                if len(identifier) > 64:
+                    raise ValueError("Invalid document ID")
+            document_id = identifier.decode("ascii")
+            if not DOCUMENT_ID.fullmatch(document_id):
+                raise ValueError("Invalid document ID")
+        elif (part.name == "file" and not has_file and part.filename is not None
+              and UPLOAD_FILENAME.fullmatch(part.filename)
+              and part.headers.get("Content-Type", "").lower() == "application/octet-stream"):
+            has_file = True
+            size = 0
+            while not part.at_eof():
+                chunk = await part.read_chunk(COPY_BUFFER_BYTES)
+                size += len(chunk)
+                check_upload_length(request.content.total_raw_bytes)
+                if size > MAX_FILE_BYTES:
+                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE_BYTES, actual_size=size)
+                if chunk:
+                    await asyncio.to_thread(staged.write, chunk)
+        else:
+            raise ValueError("Unexpected form part")
+    # Multipart can finish before the HTTP body does. Charge legal epilogue bytes to the raw limit.
+    while await request.content.read(COPY_BUFFER_BYTES):
+        check_upload_length(request.content.total_raw_bytes)
+    check_upload_length(request.content.total_raw_bytes)
+    if document_id is None or not has_file:
+        raise ValueError("Missing form part")
+    return document_id
+
+
+def store_upload(uploads: Path, document_id: str, staged: BinaryIO) -> dict[str, str | int]:
+    stored = uploads / f"{document_id}.bin"
+    staged.seek(0)
+    digest = hashlib.sha256()
+    size = 0
+    output = stored.open("xb")
+    complete = False
+    try:
+        with output:
+            while chunk := staged.read(COPY_BUFFER_BYTES):
+                output.write(chunk)
+                digest.update(chunk)
+                size += len(chunk)
+        complete = True
+    finally:
+        if not complete:
+            stored.unlink(missing_ok=True)
+    return {"id": document_id, "bytes": size, "sha256": digest.hexdigest()}
+
+
+async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Response:
+    if request.content_type != "multipart/form-data":
+        return web.json_response({"error": "unsupported_media_type"}, status=415, headers=NO_STORE)
+    with tempfile.TemporaryFile(dir=spool) as staged:
+        try:
+            if request.content_length is not None:
+                check_upload_length(request.content_length)
+            document_id = await read_upload(request, staged)
+        except web.HTTPRequestEntityTooLarge:
+            return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
+        except (ValueError, AssertionError, ConnectionError, web.HTTPBadRequest):
+            return web.json_response({"error": "invalid_upload"}, status=400, headers=NO_STORE)
+        try:
+            answer = await asyncio.to_thread(store_upload, uploads, document_id, staged)
+        except FileExistsError:
+            return web.json_response({"error": "document_exists"}, status=409, headers=NO_STORE)
+    return web.json_response(answer, status=201, headers=NO_STORE)
+
+
+async def download(files: Path, request: web.Request) -> web.StreamResponse:
+    name = request.match_info["name"]
+    if DOWNLOAD_FILENAME.fullmatch(name):
+        path = files / name
+        try:
+            if stat.S_ISREG(path.lstat().st_mode):
+                return web.FileResponse(path, headers={**NO_STORE, "Content-Type": "application/octet-stream"})
+        except FileNotFoundError:
+            pass
+    return web.json_response({"error": "file_not_found"}, status=404, headers=NO_STORE)
+
+
 class RoomPeer:
     def __init__(self, socket: web.WebSocketResponse) -> None:
         self.socket = socket
@@ -306,6 +415,10 @@ async def serve() -> None:
     app = web.Application(client_max_size=MAX_BATCH_BYTES + 1, handler_args={"auto_decompress": False})
     app.router.add_get("/health", health)
     app.router.add_post("/events", ingest)
+    app.router.add_post("/uploads", partial(upload, Path(os.environ["BENCH_UPLOAD_DIR"]),
+                                          Path(os.environ["BENCH_SPOOL_DIR"])))
+    app.router.add_get("/files/{name}", partial(download, Path(os.environ["BENCH_FIXTURE_DIR"]) / "files"),
+                       allow_head=False)
     app.router.add_get("/catalog", partial(catalog_page, catalog))
     app.router.add_post("/webhooks", partial(webhook, webhook_key))
     app.router.add_get("/ws", partial(websocket, set()), allow_head=False)

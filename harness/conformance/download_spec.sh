@@ -13,7 +13,7 @@ prepare_download_cases() {
     local -a sizes
     download_prefix="proof-$(openssl rand -hex 10)" || return
     mkdir -p -- "$download_cases" || return
-    for label in fresh-small fresh-medium fresh-large fresh-largest pair-a pair-b current startup removed; do
+    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed; do
         nonce=$(openssl rand -hex 10) || return
         download_names[$label]="dl-$nonce.bin"
     done
@@ -24,6 +24,7 @@ prepare_download_cases() {
     download_sizes=(
         [fresh-small]=${sizes[1]} [fresh-medium]=${sizes[3]}
         [fresh-large]=${sizes[5]} [fresh-largest]=${sizes[7]}
+        [fresh-empty]=0
         [current]=${sizes[4]} [startup]=${sizes[2]} [removed]=${sizes[6]}
         [pair-a]=${sizes[0]}
     )
@@ -123,7 +124,7 @@ check_same_length_downloads() {
 }
 
 check_replaced_download() {
-    local label=$1 name="${download_names[$1]}" bytes="${download_sizes[$1]}"
+    local label=$1 name="${download_names[$1]}" bytes="${download_sizes[$1]}" previous current
     local live="$download_files/$name"
     local original="$download_cases/$1-original.expected" replacement="$download_cases/$1-replaced.expected"
     if [[ $label == current ]]; then
@@ -138,8 +139,13 @@ check_replaced_download() {
         download_request current-repeated "/files/$name" &&
             expect_download current-repeated "$original" || return
     fi
+    previous=$(stat -c '%s %y' -- "$live") || return
     install -m 0444 -- "$replacement" "$live.replacement" &&
-        mv -f -- "$live.replacement" "$live" &&
+        touch -r "$live" -- "$live.replacement" &&
+        mv -f -- "$live.replacement" "$live" || return
+    current=$(stat -c '%s %y' -- "$live") || return
+    printf 'before\t%s\nafter\t%s\n' "$previous" "$current" > "$download_cases/$label-replaced.metadata" &&
+        [[ $previous == "$current" ]] &&
         download_request "$label-replaced" "/files/$name" &&
         expect_download "$label-replaced" "$replacement"
 }
@@ -201,17 +207,22 @@ Describe 'Native full-file downloads over HTTP/1.1'
         End
     End
 
+    It 'serves an empty regular file with Content-Length zero'
+        When call check_fresh_download empty
+        The status should be success
+    End
+
     It 'returns different tails for two files of the same size with an identical prefix'
         When call check_same_length_downloads
         The status should be success
     End
 
-    It 'serves fresh bytes on the first, repeated, and same-size replacement GET for a file created after startup'
+    It 'serves fresh bytes before and after replacement with the same size and modification time'
         When call check_replaced_download current
         The status should be success
     End
 
-    It 'serves the current bytes when a file present before startup is replaced with the same length'
+    It 'serves the current bytes after replacing a startup file and preserving its size and modification time'
         When call check_replaced_download startup
         The status should be success
     End

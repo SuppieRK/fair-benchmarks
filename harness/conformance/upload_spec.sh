@@ -66,11 +66,17 @@ create_upload_request() {
 }
 
 send_upload() {
+    local name=$1 content_type=$2
+    shift 2
+    capture_upload_response "$name" "$content_type" "$@" --data-binary "@$upload_cases/$name.request"
+}
+
+capture_upload_response() {
     local name=$1 content_type=$2 status
     shift 2
     local path="$upload_cases/$name"
     status=$(http --max-time 15 -H "Content-Type: $content_type" -H 'Accept-Encoding: identity' \
-        -H 'Expect:' "$@" --data-binary "@$path.request" -D "$path.headers" -o "$path.body" \
+        -H 'Expect:' "$@" -D "$path.headers" -o "$path.body" \
         -w '%{http_code}' "$(base_url)/uploads") || return
     printf '%s\n' "$status" > "$path.status"
 }
@@ -153,6 +159,32 @@ accept_equal_length_uploads() {
         expect_saved_upload equal-b equal-b "$upload_cases/text"
 }
 
+accept_uploads_with_shared_prefix() {
+    local first="$upload_cases/shared-prefix-first.file" second="$upload_cases/shared-prefix-second.file"
+    head -c 65536 /dev/urandom > "$first" &&
+        cp -- "$first" "$second" &&
+        head -c 4097 /dev/urandom >> "$first" &&
+        head -c 4097 /dev/urandom >> "$second" &&
+        ! cmp -s -- "$first" "$second" &&
+        accept_upload shared-prefix-first shared-prefix-first shared-prefix-first.file regular check-boundary &&
+        accept_upload shared-prefix-second shared-prefix-second shared-prefix-second.file regular check-boundary
+}
+
+accept_fragmented_id() {
+    local boundary=check-boundary id split_at
+    local path="$upload_cases/fragmented-id.request" fixture="$upload_cases/binary"
+    printf -v id 'fragmented-document-%044d' 1
+    create_upload_request fragmented-id "$id" "$fixture" regular "$boundary" || return
+    split_at=$(upload_document_part documentId "${id:0:24}" | wc -c) || return
+    {
+        head -c "$((split_at - 2))" "$path" &&
+            sleep 0.25 &&
+            tail -c "+$((split_at - 1))" "$path"
+    } | capture_upload_response fragmented-id "multipart/form-data; boundary=$boundary" \
+        --request POST --upload-file - -H 'Transfer-Encoding: chunked' -H 'Content-Length:' || return
+    expect_saved_upload fragmented-id "$id" "$fixture"
+}
+
 reject_overlong_file() {
     local before
     before=$(upload_output_names) || return
@@ -214,18 +246,23 @@ concurrent_duplicate_upload() {
 }
 
 interrupt_upload() {
-    local port socket length before status
+    local name=$1 sent_offset=$2 declared_offset=$3 port socket length before status
+    local path="$upload_cases/$1"
     before=$(upload_output_names) || return
-    create_upload_request interrupted interrupted-check "$upload_cases/interrupted.file" regular check-boundary || return
-    length=$(wc -c < "$upload_cases/interrupted.request") || return
+    create_upload_request "$name" "$name" "$upload_cases/interrupted.file" regular check-boundary || return
+    if (( declared_offset > 0 )); then
+        # Allow a parser to consume its epilogue lookahead and still leave the HTTP body incomplete.
+        printf '%s\r\n' 'first epilogue line' 'second epilogue line' >> "$path.request" || return
+    fi
+    length=$(wc -c < "$path.request") || return
     read -r port < "$BENCH_CONTEXT/port" || return
     (
         exec {socket}<>"/dev/tcp/127.0.0.1/$port" || exit
         printf 'POST /uploads HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=check-boundary\r\nContent-Length: %s\r\nConnection: close\r\n\r\n' \
-            "$length" >&"$socket" || exit
-        head -c "$((length - 64))" "$upload_cases/interrupted.request" >&"$socket" || exit
+            "$((length + declared_offset))" >&"$socket" || exit
+        head -c "$((length + sent_offset))" "$path.request" >&"$socket" || exit
         if IFS= read -r -t 0.25 status <&"$socket"; then
-            printf '%s\n' "$status" > "$upload_cases/interrupted.status"
+            printf '%s\n' "$status" > "$path.status"
             if [[ $status == HTTP/*\ 2[0-9][0-9]\ * ]]; then
                 printf 'The adapter acknowledged an incomplete upload: %s\n' "$status" >&2
                 exit 1
@@ -277,6 +314,16 @@ Describe 'Multipart document uploads'
 
     It 'records different file lengths and digests on disk for equal-size multipart request bodies'
         When call accept_equal_length_uploads
+        The status should be success
+    End
+
+    It 'hashes and stores different tails after the same first 64 KiB, filename, and file length'
+        When call accept_uploads_with_shared_prefix
+        The status should be success
+    End
+
+    It 'stores the correct ID and binary bytes when the text field spans two HTTP chunks'
+        When call accept_fragmented_id
         The status should be success
     End
 
@@ -353,7 +400,12 @@ Describe 'Multipart document uploads'
     End
 
     It 'leaves no output within five seconds after a truncated file upload disconnects'
-        When call interrupt_upload
+        When call interrupt_upload interrupted-file -64 0
+        The status should be success
+    End
+
+    It 'leaves no output when the final boundary arrives but the declared request body is incomplete'
+        When call interrupt_upload interrupted-epilogue 0 64
         The status should be success
     End
 

@@ -45,9 +45,10 @@ public final class Main {
         app.post("/uploads", ctx -> upload(ctx, uploads));
         app.get("/files/{name}", ctx -> {
             try {
-                return ctx.setResponseHeader("Cache-Control", "no-store")
-                        .setResponseType("application/octet-stream")
-                        .send(Workloads.download(fixtures, ctx.path("name").value()));
+                var file = Workloads.download(fixtures, ctx.path("name").value());
+                ctx.setResponseHeader("Cache-Control", "no-store").setResponseType("application/octet-stream");
+                // Jooby 4.6.0 otherwise forces chunking when its native file sender sees zero bytes.
+                return Files.size(file) == 0 ? ctx.send(new byte[0]) : ctx.send(file);
             } catch (Rejection rejection) {
                 return json(ctx, rejection.status(), rejection.body());
             }
