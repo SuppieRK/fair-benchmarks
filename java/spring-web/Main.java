@@ -59,7 +59,7 @@ import java.util.Map;
 public class Main implements WebSocketConfigurer {
     private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
     private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
-    private final List<Workloads.CatalogItem> catalog;
+    private final Workloads.Catalog catalog;
     private final byte[] webhookKey;
     private final Rooms rooms = new Rooms();
 

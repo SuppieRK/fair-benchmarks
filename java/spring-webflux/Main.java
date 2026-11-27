@@ -58,7 +58,7 @@ public class Main {
             MultiValueMap.class, String.class, Part.class);
     private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
     private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
-    private final List<Workloads.CatalogItem> catalog;
+    private final Workloads.Catalog catalog;
     private final byte[] webhookKey;
     private final MultipartHttpMessageReader multipart;
     private final Rooms rooms = new Rooms();

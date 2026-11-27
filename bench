@@ -482,7 +482,8 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
            .window.filesystem_cache = "corpus read once before each load phase"
        elif $payload_sizes then .window.payload_sizes = $payload_sizes else . end
      | if $scenario == "catalog" then
-           .window.catalog = {rows:$catalog_rows, query_mix:$catalog_mix, fixture:"catalog/catalog.json"}
+           .window.catalog = {rows:$catalog_rows, query_mix:$catalog_mix, fixture:"catalog/catalog.json",
+                              lookup:"category-to-id-ordered-records"}
        else . end
      | if $scenario == "webhook" then
            .window.webhook = {valid_percent:80, invalid_percent:20, classes:$load[0].classes,
@@ -491,7 +492,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
        else . end
      | if $scenario == "websocket" then
            .window.dispatched_exact = $load[0].requests |
-           .window.websocket = $load[0].websocket |
+           .window.websocket = ($load[0].websocket + {membership_lookup:"room-to-members"}) |
            .notes = ["Single local paced publisher", "Observation timestamps are in milliseconds", "One-second final receive drain"]
        else . end
      | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \

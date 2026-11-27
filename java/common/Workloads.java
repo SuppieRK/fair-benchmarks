@@ -30,6 +30,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Shared HTTP workload logic for the Java adapters. Each adapter handles routing, request metadata,
@@ -94,31 +95,42 @@ public final class Workloads {
     }
 
     /**
-     * Loads the catalog fixture at application startup.
+     * Loads and indexes the catalog fixture at application startup.
      *
      * @param fixtures directory containing {@code catalog.json}
-     * @return unmodifiable list of catalog items in ascending ID order
+     * @return catalog with immutable category groups in ascending ID order
      * @throws IOException      if the fixture cannot be read
      * @throws JacksonException if the fixture cannot be decoded as catalog items
      */
-    public static List<CatalogItem> loadCatalog(Path fixtures) throws IOException {
+    public static Catalog loadCatalog(Path fixtures) throws IOException {
         try (var input = Files.newInputStream(fixtures.resolve("catalog.json"))) {
-            return java.util.Arrays.stream(JSON.readValue(input, CatalogItem[].class))
-                    .sorted(Comparator.comparingLong(CatalogItem::id)).toList();
+            var categories = java.util.Arrays.stream(JSON.readValue(input, CatalogItem[].class))
+                    .sorted(Comparator.comparingLong(CatalogItem::id))
+                    .collect(Collectors.groupingBy(CatalogItem::category, Collectors.toUnmodifiableList()));
+            return new Catalog(Map.copyOf(categories));
+        }
+    }
+
+    /** The immutable catalog fixture, loaded once and passed to {@link Workloads#page}. */
+    public static final class Catalog {
+        private final Map<String, List<CatalogItem>> categories;
+
+        private Catalog(Map<String, List<CatalogItem>> categories) {
+            this.categories = categories;
         }
     }
 
     /**
-     * Filters the catalog by category, then returns the requested one-based page in catalog order.
+     * Looks up the category, then returns the requested one-based page in ascending ID order.
      * The total covers all category matches, including when the requested page is empty.
      *
-     * @param catalog ordered catalog, typically from {@link #loadCatalog}
+     * @param catalog catalog from {@link #loadCatalog}
      * @param query   decoded query parameters with exactly one value each for {@code category},
      *                {@code page}, and {@code size}
      * @return requested page and total matches
      * @throws Rejection with status 400 if the query parameters are invalid
      */
-    public static CatalogPage page(List<CatalogItem> catalog, Map<String, List<String>> query) {
+    public static CatalogPage page(Catalog catalog, Map<String, List<String>> query) {
         var category = parameter(query, "category");
         var page = parameter(query, "page");
         var size = parameter(query, "size");
@@ -132,17 +144,10 @@ public final class Workloads {
             throw new Rejection(400, "invalid_query");
         }
         long offset = (long) (number - 1) * limit;
-        long total = 0;
-        var items = new java.util.ArrayList<CatalogItem>();
-        for (var item : catalog) {
-            if (item.category().equals(category)) {
-                if (total >= offset && items.size() < limit) {
-                    items.add(item);
-                }
-                total++;
-            }
-        }
-        return new CatalogPage(number, limit, total, items);
+        var matches = catalog.categories.getOrDefault(category, List.of());
+        int first = (int) Math.min(offset, matches.size());
+        int last = (int) Math.min(offset + limit, matches.size());
+        return new CatalogPage(number, limit, matches.size(), matches.subList(first, last));
     }
 
     private static String parameter(Map<String, List<String>> query, String key) {

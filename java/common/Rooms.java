@@ -6,9 +6,10 @@ import tools.jackson.databind.JsonNode;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.Set;
 import java.util.function.IntConsumer;
 
 /**
@@ -21,6 +22,7 @@ public final class Rooms {
     public static final int MAX_TEXT_BYTES = 32 * 1024;
 
     private final Map<Object, Peer> peers = new HashMap<>();
+    private final Map<String, Set<Peer>> membersByRoom = new HashMap<>();
 
     /**
      * Sends outbound text through the framework's WebSocket connection.
@@ -54,7 +56,7 @@ public final class Rooms {
      * @param key connection key passed to {@link #open}
      */
     public synchronized void closed(Object key) {
-        var peer = peers.remove(key);
+        var peer = removePeer(key);
         if (peer != null) {
             peer.discard();
         }
@@ -107,7 +109,10 @@ public final class Rooms {
                 if (sender.room != null && !sender.room.equals(room)) {
                     response = error("already_subscribed");
                 } else {
-                    sender.room = room;
+                    if (sender.room == null) {
+                        sender.room = room;
+                        membersByRoom.computeIfAbsent(room, ignored -> new HashSet<>()).add(sender);
+                    }
                     response = Map.of("type", "subscribed", "room", room);
                 }
             } else if ("publish".equals(type) && input.size() == 4 && token(room)
@@ -115,8 +120,7 @@ public final class Rooms {
                 if (sender.room != null) {
                     response = error("publisher_must_be_unsubscribed");
                 } else {
-                    recipients = peers.values().stream()
-                            .filter(peer -> Objects.equals(room, peer.room) && peer.isOpen()).toList();
+                    recipients = membersByRoom.getOrDefault(room, Set.of()).stream().filter(Peer::isOpen).toList();
                     message = Workloads.JSON.writeValueAsString(
                             Map.of("type", "message", "room", room, "id", id, "payload", payload));
                     response = Map.of("type", "published", "id", id, "recipients", recipients.size());
@@ -134,12 +138,24 @@ public final class Rooms {
     private void close(Object key, int code) {
         Peer peer;
         synchronized (this) {
-            peer = peers.remove(key);
+            peer = removePeer(key);
         }
         if (peer != null) {
             peer.discard();
             peer.close.accept(code);
         }
+    }
+
+    private Peer removePeer(Object key) {
+        var peer = peers.remove(key);
+        if (peer != null && peer.room != null) {
+            var members = membersByRoom.get(peer.room);
+            members.remove(peer);
+            if (members.isEmpty()) {
+                membersByRoom.remove(peer.room);
+            }
+        }
+        return peer;
     }
 
     private static String field(JsonNode node, String key) {

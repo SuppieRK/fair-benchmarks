@@ -7,7 +7,7 @@ import re
 import signal
 import stat
 import tempfile
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -112,12 +112,15 @@ def decode_batch(body: bytes) -> tuple[Event, ...]:
     return tuple(Event.from_json(event) for event in events)
 
 
-def load_catalog() -> tuple[CatalogItem, ...]:
+def load_catalog() -> dict[str, list[CatalogItem]]:
     fixture = Path(os.environ["BENCH_FIXTURE_DIR"]) / "catalog.json"
     with fixture.open(encoding="utf-8") as source:
         rows = json.load(source, object_pairs_hook=unique_object)
     items = (CatalogItem(row["id"], row["category"], row["name"], row["priceCents"]) for row in rows)
-    return tuple(sorted(items, key=lambda item: item.id))
+    categories = defaultdict(list)
+    for item in sorted(items, key=lambda item: item.id):
+        categories[item.category].append(item)
+    return categories
 
 
 async def health(_request: web.Request) -> web.Response:
@@ -147,7 +150,7 @@ async def ingest(request: web.Request) -> web.Response:
     )
 
 
-async def catalog_page(catalog: tuple[CatalogItem, ...], request: web.Request) -> web.Response:
+async def catalog_page(catalog: dict[str, list[CatalogItem]], request: web.Request) -> web.Response:
     query = request.query
     category = query.get("category", "")
     page_text = query.get("page", "")
@@ -164,22 +167,16 @@ async def catalog_page(catalog: tuple[CatalogItem, ...], request: web.Request) -
         return web.json_response({"error": "invalid_query"}, status=400, headers=NO_STORE)
 
     offset = (page - 1) * size
-    total = 0
-    items = []
-    for item in catalog:
-        if item.category == category:
-            if total >= offset and len(items) < size:
-                items.append(item)
-            total += 1
+    matches = catalog.get(category, ())
 
     return web.json_response(
         {
             "page": page,
             "size": size,
-            "total": total,
+            "total": len(matches),
             "items": [
                 {"id": item.id, "category": item.category, "name": item.name, "priceCents": item.price_cents}
-                for item in items
+                for item in matches[offset:offset + size]
             ],
         },
         headers=NO_STORE,
@@ -352,7 +349,7 @@ class RoomPeer:
             self.closing = asyncio.create_task(self.socket.close(code=code, drain=False))
 
 
-def room_message(peers: set[RoomPeer], sender: RoomPeer, text: str) -> dict:
+def room_message(rooms: dict[str, set[RoomPeer]], sender: RoomPeer, text: str) -> dict:
     try:
         message = json.loads(text, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
@@ -367,7 +364,9 @@ def room_message(peers: set[RoomPeer], sender: RoomPeer, text: str) -> dict:
         case "subscribe" if message.keys() == {"type", "room"}:
             if sender.room is not None and sender.room != room:
                 return {"type": "error", "code": "already_subscribed"}
-            sender.room = room
+            if sender.room is None:
+                sender.room = room
+                rooms.setdefault(room, set()).add(sender)
             return {"type": "subscribed", "room": room}
         case "publish" if message.keys() == {"type", "room", "id", "payload"}:
             event_id, payload = message["id"], message["payload"]
@@ -376,7 +375,7 @@ def room_message(peers: set[RoomPeer], sender: RoomPeer, text: str) -> dict:
                 return invalid
             if sender.room is not None:
                 return {"type": "error", "code": "publisher_must_be_unsubscribed"}
-            recipients = [peer for peer in peers if peer.room == room and not peer.closed]
+            recipients = [peer for peer in rooms.get(room, ()) if not peer.closed]
             delivery = json.dumps({"type": "message", "room": room, "id": event_id, "payload": payload})
             for peer in recipients:
                 peer.offer(delivery)
@@ -385,11 +384,10 @@ def room_message(peers: set[RoomPeer], sender: RoomPeer, text: str) -> dict:
             return invalid
 
 
-async def websocket(peers: set[RoomPeer], request: web.Request) -> web.WebSocketResponse:
+async def websocket(rooms: dict[str, set[RoomPeer]], request: web.Request) -> web.WebSocketResponse:
     socket = web.WebSocketResponse(max_msg_size=MAX_WEB_SOCKET_BYTES + 1, compress=False)
     await socket.prepare(request)
     peer = RoomPeer(socket)
-    peers.add(peer)
     try:
         async for message in socket:
             if message.type == WSMsgType.BINARY:
@@ -398,9 +396,13 @@ async def websocket(peers: set[RoomPeer], request: web.Request) -> web.WebSocket
                 if len(message.data.encode("utf-8")) > MAX_WEB_SOCKET_BYTES:
                     peer.close(1009)
                 elif not peer.closed:
-                    peer.offer(json.dumps(room_message(peers, peer, message.data)))
+                    peer.offer(json.dumps(room_message(rooms, peer, message.data)))
     finally:
-        peers.discard(peer)
+        if peer.room is not None:
+            members = rooms[peer.room]
+            members.remove(peer)
+            if not members:
+                del rooms[peer.room]
         peer.discard()
         if peer.closing is not None:
             await peer.closing
@@ -421,7 +423,7 @@ async def serve() -> None:
                        allow_head=False)
     app.router.add_get("/catalog", partial(catalog_page, catalog))
     app.router.add_post("/webhooks", partial(webhook, webhook_key))
-    app.router.add_get("/ws", partial(websocket, set()), allow_head=False)
+    app.router.add_get("/ws", partial(websocket, {}), allow_head=False)
     runner = web.AppRunner(app)
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
