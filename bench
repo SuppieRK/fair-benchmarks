@@ -2,12 +2,13 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-source "$root/lib/lifecycle.sh"
+source "$root/harness/lifecycle.sh"
 
 run_step() {
-    source "$BENCH_ADAPTER_PROFILE"
+    source "$BENCH_LANGUAGE_PROFILE"
     case "$1" in
         start) start_adapter ;;
+        verify-health) verify_health ;;
         upload) upload_fixture ;;
         verify-response) verify_upload ;;
         restart) stop_adapter && start_adapter ;;
@@ -17,54 +18,77 @@ run_step() {
     esac
 }
 
-case "${1:-}" in
+mode=${1:-}
+case "$mode" in
     step) run_step "$2"; exit ;;
-    run) shift ;;
+    run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash pilot/bench run --adapter shoostr --scenario health [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language java] --adapter NAME --scenario health [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
+        printf '       bash bench dependencies [--language java] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
 esac
 
 adapter=''
 scenario=''
-out="$root/out"
+language=java
+out="$root/benchmark-results"
 while (( $# )); do
     if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
     case "$1" in
         --adapter) adapter=$2 ;;
+        --language) language=$2 ;;
         --scenario) scenario=$2 ;;
         --out) out=$2 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift 2
 done
-if [[ ! $adapter =~ ^[a-z0-9-]+$ || ! -f "$root/adapters/$adapter.sh" || $scenario != health ]]; then
-    printf 'This pilot runs --adapter shoostr --scenario health\n' >&2
+if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
+      ! -f "$root/$language/adapter.sh" || ! -d "$root/$language/$adapter" ]]; then
+    printf 'Unknown adapter %s/%s\n' "$language" "$adapter" >&2
+    exit 2
+fi
+if [[ $mode == run && $scenario != health ]]; then
+    printf 'This slice measures --scenario health\n' >&2
+    exit 2
+fi
+if [[ $mode == verify && -n $scenario ]]; then
+    printf 'Verification runs the shared conformance checks without a scenario selection\n' >&2
     exit 2
 fi
 
-export JAVA_HOME="${PILOT_JAVA_HOME:?Set PILOT_JAVA_HOME to Linux Temurin 27.0.1.1+4}"
-export PATH="$JAVA_HOME/bin:$PATH"
-unset JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS _JAVA_OPTIONS CLASSPATH
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
-java_version=$("$JAVA_HOME/bin/java" -version 2>&1)
-zrk_version=$("$zrk" --version)
-shellspec_version=$("$shellspec" --version)
-grep -Fq '27.0.1.1+4' <<< "$java_version"
-grep -Fq '3.0.5' <<< "$zrk_version"
-grep -Fq '0.28.1' <<< "$shellspec_version"
 
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd -P)
 run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
 evidence="$run/evidence"
 build="$run/build"
-mkdir -p "$build" "$evidence"/{cucumber,shellspec,health}
+mkdir -p "$build" "$evidence"/{shellspec,health}
 export BENCH_DRIVER="$root/bench"
-export BENCH_ADAPTER_PROFILE="$root/adapters/$adapter.sh"
-source "$BENCH_ADAPTER_PROFILE"
+export BENCH_LANGUAGE_PROFILE="$root/$language/adapter.sh"
+source "$BENCH_LANGUAGE_PROFILE"
+adapter_dir="$root/$language/$adapter"
+
+printf 'Run directory %s\n' "$run"
+check_adapter_dependencies "$adapter_dir" "$build" "$evidence"
+if [[ $mode == dependencies ]]; then
+    printf 'Dependency policy passed for %s/%s\n' "$language" "$adapter"
+    exit
+fi
+shellspec_version=$("$shellspec" --version)
+grep -Fq '0.28.1' <<< "$shellspec_version"
+if [[ $mode == run ]]; then
+    zrk_version=$("$zrk" --version)
+    grep -Fq '3.0.5' <<< "$zrk_version"
+else
+    source "$root/harness/fixtures.sh"
+    export BENCH_FIXTURE_DIR="$run/fixtures"
+    prepare_fixtures "$BENCH_FIXTURE_DIR"
+fi
 
 sampler=''
 generator_pid=''
@@ -72,56 +96,35 @@ cleanup() {
     local context
     if [[ -n $generator_pid ]]; then kill "$generator_pid" 2>/dev/null || :; fi
     if [[ -n $sampler ]]; then kill "$sampler" 2>/dev/null || :; wait "$sampler" 2>/dev/null || :; fi
-    for context in "$evidence"/{cucumber,shellspec,health}; do
+    for context in "$evidence"/{shellspec,health}; do
         BENCH_CONTEXT="$context" stop_adapter || :
     done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-printf 'Pilot run directory %s\n' "$run"
-
-maven=(mvn -B -ntp -f "$root/pom.xml" "-Dpilot.build.directory=$build")
-"${maven[@]}" test-compile dependency:build-classpath dependency:tree \
-    -DincludeScope=runtime -Dscope=runtime "-Dmdep.outputFile=$build/runtime.classpath" \
-    "-DoutputFile=$evidence/runtime-dependencies.txt" > "$evidence/build.log" 2>&1
-"${maven[@]}" dependency:build-classpath -DincludeScope=test \
-    "-Dmdep.outputFile=$build/test.classpath" >> "$evidence/build.log" 2>&1
-runtime_jars=$(<"$build/runtime.classpath")
-export BENCH_RUNTIME_CLASSPATH="$build/classes:$runtime_jars"
-(
-    IFS=: read -ra jars <<< "$runtime_jars"
-    for jar in "${jars[@]}"; do
-        name="${jar##*/}"
-        case "$name" in
-            gson-*|jackson-core-2.*|jackson-databind-2.*|cucumber-*)
-                printf 'Unexpected runtime library %s\n' "$name" >&2
-                exit 1
-                ;;
-        esac
-        hash=$(sha256sum "$jar")
-        printf '%s  %s\n' "${hash%% *}" "$name"
-    done
-) > "$evidence/runtime-jars.sha256"
+build_adapter "$adapter_dir" "$build" "$evidence"
 (
     cd "$root"
-    find bench pom.xml .shellspec adapters lib workloads src spec -type f -print0 | sort -z | xargs -0 sha256sum
+    find bench harness "$language" -type d -name target -prune -o -type f -print0 |
+        sort -z | xargs -0 sha256sum
 ) > "$evidence/source.sha256"
 
-export BENCH_CONTEXT="$evidence/cucumber"
-printf 'Running Cucumber upload and restart\n'
-timeout --kill-after=5s 60s "$JAVA_HOME/bin/java" -cp "$build/test-classes:$(<"$build/test.classpath")" io.cucumber.core.cli.Main \
-    --glue bench.pilot --plugin "json:$BENCH_CONTEXT/report.json" \
-    "$root/src/test/resources/upload.feature" > "$BENCH_CONTEXT/test.log" 2>&1
-stop_adapter
-
 export BENCH_CONTEXT="$evidence/shellspec"
-printf 'Running ShellSpec upload and restart\n'
-(
-    cd "$root"
-    timeout --kill-after=5s 60s "$shellspec" --format documentation spec/upload_spec.sh
-) > "$BENCH_CONTEXT/test.log" 2>&1
+printf 'Running ShellSpec health routing and upload persistence\n'
+if ! (
+    cd "$root/harness/conformance"
+    timeout --kill-after=5s 90s "$shellspec" --format documentation health_spec.sh upload_spec.sh
+) > "$BENCH_CONTEXT/test.log" 2>&1; then
+    cat "$BENCH_CONTEXT/test.log" >&2
+    exit 1
+fi
 stop_adapter
+if [[ $mode == verify ]]; then
+    cat "$BENCH_CONTEXT/test.log"
+    printf 'Contribution checks passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$evidence"
+    exit
+fi
 
 export BENCH_CONTEXT="$evidence/health"
 printf 'Measuring GET /health at 100 requests per second for 8 seconds\n'
@@ -140,7 +143,7 @@ phase warmup
 "$zrk" --plain -t1 -c4 -R100 -d2s "$(base_url)/health" > "$BENCH_CONTEXT/warmup.log" 2>&1
 
 phase measure
-"$zrk" --plain -t1 -c4 -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/workloads/health.lua" \
+"$zrk" --plain -t1 -c4 -R100 -d8s -H 'Accept-Encoding: identity' --script "$root/harness/workloads/health.lua" \
     --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
     --timeseries "$BENCH_CONTEXT/load.ndjson" "$(base_url)/health" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
 generator_pid=$!
@@ -163,25 +166,27 @@ sampler=''
 
 host_profile=local-linux
 if grep -iq microsoft /proc/sys/kernel/osrelease; then host_profile=local-wsl2; fi
-jq -n --arg adapter "$adapter_id" --arg version "$adapter_version" --arg profile "$host_profile" \
+jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapter_version" --arg profile "$host_profile" \
     --arg kernel "$(uname -sr)" --arg arch "$(uname -m)" \
     --arg cpu "$(awk -F: '/^model name/ { sub(/^[ \t]+/, "", $2); print $2; exit }' /proc/cpuinfo)" \
     --argjson cpus "$(nproc)" --argjson mem "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
-    --arg java "$java_version" --arg generator "$zrk_version" --arg shellspec "$shellspec_version" \
+    --arg generator "$zrk_version" --arg shellspec "$shellspec_version" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
-    --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" '
+    --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
+    --slurpfile runtime "$evidence/runtime-profile.json" '
     {schema:1, type:"wayfinder-pilot", rank_eligible:false, contract_version:1,
-     observed_at_utc:$at, adapter:{id:$adapter,version:$version},
+     observed_at_utc:$at, adapter:{language:$language,id:$adapter,version:$version},
      host:{profile:$profile,kernel:$kernel,architecture:$arch,cpu:$cpu,logical_cpus:$cpus,memory_kib:$mem},
-     topology:"loopback/shared-linux-host", java:{version:$java,flags:["-XX:+UseG1GC"]},
-     conformance:{cucumber:"passed",shellspec:"passed",scope:"canonical upload and restart"},
+     topology:"loopback/shared-linux-host", runtime:$runtime[0],
+     dependencies:{status:"passed",inventory:"runtime-artifacts.txt"},
+     conformance:{shellspec:"passed",scope:"health routing and canonical upload and restart"},
      telemetry:{cpu_ticks_per_second:$ticks,memory_metric:"process RSS and VmHWM",clock:"proc-uptime"},
      window:{scenario:"health",generator:$generator,target_rate:100,requested_seconds:8,
              planned_from_rate_and_duration:800,dispatched_exact:null,
              completed:$load[0].requests,correct:$verified,errors:$load[0].errors,
              observed_seconds:$load[0].duration_s,goodput:($verified/$load[0].duration_s),
              latency_us:$load[0].latency_us,raw_evidence:"health/zrk.json"},
-     tools:{cucumber_jvm:"8.1.0",shellspec:$shellspec},
+     tools:{shellspec:$shellspec},
      notes:["Single local window","Exact dispatch count unavailable in stock zrk"]}' > "$evidence/manifest.json"
 (
     cd "$evidence"

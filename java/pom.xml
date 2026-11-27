@@ -1,14 +1,13 @@
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+<project xmlns="http://maven.apache.org/POM/4.0.0">
   <modelVersion>4.0.0</modelVersion>
-  <groupId>bench.pilot</groupId>
-  <artifactId>shoostr-pilot</artifactId>
-  <version>0.1.0</version>
+  <groupId>bench.java</groupId>
+  <artifactId>benchmark-parent</artifactId>
+  <version>1</version>
+  <packaging>pom</packaging>
   <properties>
     <maven.compiler.release>27</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <pilot.build.directory>${project.basedir}/target</pilot.build.directory>
+    <bench.build.directory>${project.basedir}/target</bench.build.directory>
   </properties>
   <dependencyManagement>
     <dependencies>
@@ -40,11 +39,6 @@
   </dependencyManagement>
   <dependencies>
     <dependency>
-      <groupId>io.github.suppierk</groupId>
-      <artifactId>shoostr-core</artifactId>
-      <version>2026.11.21.0</version>
-    </dependency>
-    <dependency>
       <groupId>tools.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
     </dependency>
@@ -53,16 +47,32 @@
       <artifactId>logback-classic</artifactId>
       <version>1.6.6</version>
     </dependency>
-    <dependency>
-      <groupId>io.cucumber</groupId>
-      <artifactId>cucumber-java</artifactId>
-      <version>8.1.0</version>
-      <scope>test</scope>
-    </dependency>
   </dependencies>
   <build>
-    <directory>${pilot.build.directory}</directory>
+    <directory>${bench.build.directory}</directory>
+    <sourceDirectory>${project.basedir}</sourceDirectory>
+    <resources>
+      <resource>
+        <directory>${project.basedir}/../common</directory>
+        <includes><include>logback.xml</include></includes>
+      </resource>
+    </resources>
     <plugins>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <id>shared-workload-sources</id>
+            <phase>generate-sources</phase>
+            <goals><goal>add-source</goal></goals>
+            <configuration>
+              <sources><source>${project.basedir}/../common</source></sources>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-resources-plugin</artifactId>
@@ -72,6 +82,9 @@
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-compiler-plugin</artifactId>
         <version>3.15.0</version>
+        <configuration>
+          <includes><include>Main.java</include><include>Workloads.java</include><include>Rooms.java</include></includes>
+        </configuration>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>

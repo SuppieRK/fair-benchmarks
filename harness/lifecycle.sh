@@ -31,8 +31,49 @@ base_url() {
     printf 'http://127.0.0.1:%s\n' "$port"
 }
 
+http_options=(--noproxy '*' --http1.1 --silent --show-error --max-time 3)
+
 http() {
-    curl --noproxy '*' --http1.1 --silent --show-error --max-time 3 "$@"
+    curl "${http_options[@]}" "$@"
+}
+
+health_headers_valid() {
+    grep -Eiq '^content-type:[[:space:]]*text/plain[[:space:]]*;[[:space:]]*charset=utf-8[[:space:]]*$' "$1" &&
+        grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$1" &&
+        ! grep -Eiq '^content-encoding:' "$1"
+}
+
+verify_health() {
+    local url attempt nonce miss_status
+    local -a requests=(-H 'Accept-Encoding: identity' -w '%{http_code} %{num_connects}\n')
+    url=$(base_url)
+    http "${requests[@]}" \
+        -D "$BENCH_CONTEXT/health-first.headers" -o "$BENCH_CONTEXT/health-first.body" "$url/health" \
+        --next "${http_options[@]}" "${requests[@]}" \
+        -D "$BENCH_CONTEXT/health-second.headers" -o "$BENCH_CONTEXT/health-second.body" "$url/health" \
+        > "$BENCH_CONTEXT/health-repeated.status"
+    if [[ $(<"$BENCH_CONTEXT/health-repeated.status") != $'200 1\n200 0' ]]; then
+        printf 'Expected two GET /health responses with HTTP 200 on one connection. See health-repeated.status.\n' >&2
+        return 1
+    fi
+    for attempt in first second; do
+        if ! cmp -s "$BENCH_CONTEXT/health-$attempt.body" <(printf 'ok\n') ||
+            ! health_headers_valid "$BENCH_CONTEXT/health-$attempt.headers"; then
+            printf 'Unexpected GET /health response on the %s request. See health-%s.body and .headers.\n' \
+                "$attempt" "$attempt" >&2
+            return 1
+        fi
+    done
+
+    nonce=$(od -An -N8 -tx1 /dev/urandom | tr -d '[:space:]')
+    printf '/health-%s\n' "$nonce" > "$BENCH_CONTEXT/health-miss.path"
+    miss_status=$(http -H 'Accept-Encoding: identity' -w '%{http_code}' \
+        -D "$BENCH_CONTEXT/health-miss.headers" -o "$BENCH_CONTEXT/health-miss.body" "$url/health-$nonce")
+    printf '%s\n' "$miss_status" > "$BENCH_CONTEXT/health-miss.status"
+    if [[ $miss_status != 404 ]]; then
+        printf 'GET /health-%s with identity encoding expected HTTP 404, got %s.\n' "$nonce" "$miss_status" >&2
+        return 1
+    fi
 }
 
 start_adapter() {
@@ -54,6 +95,7 @@ start_adapter() {
         export BENCH_UPLOAD_DIR="$BENCH_CONTEXT/uploads"
         export BENCH_SPOOL_DIR="$BENCH_CONTEXT/spool"
         export BENCH_PORT_FILE="$BENCH_CONTEXT/port"
+        export BENCH_SIGNING_KEY_FILE="$BENCH_FIXTURE_DIR/signing-key"
         # Test runners can pass capture pipes on descriptors other than stdin/out/err.
         for descriptor in /proc/$BASHPID/fd/*; do
             fd=${descriptor##*/}
@@ -83,10 +125,7 @@ start_adapter() {
     read_proc "$adapter_pid"
     cpu_ticks=$((proc_fields[11] + proc_fields[12]))
     peak_rss=$(awk '/^VmHWM:/ { print $2 }' "/proc/$adapter_pid/status")
-    grep -Eiq '^content-type:[[:space:]]*text/plain[[:space:]]*;[[:space:]]*charset=utf-8[[:space:]]*$' \
-        "$BENCH_CONTEXT/health.headers"
-    grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' "$BENCH_CONTEXT/health.headers"
-    ! grep -Eiq '^content-encoding:' "$BENCH_CONTEXT/health.headers" || return 1
+    health_headers_valid "$BENCH_CONTEXT/health.headers"
     [[ $status == 200 ]]
     jq -e --argjson idSum "$((8 * fixture_base + 28))" \
         '. == {accepted:8,clicks:4,durationMsTotal:28,idSum:$idSum,noteBytes:56}' \

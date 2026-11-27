@@ -1,3 +1,6 @@
-pilot/bench text eol=lf
-pilot/.shellspec text eol=lf
-pilot/**/*.sh text eol=lf
+bench text eol=lf
+harness/verify.Dockerfile text eol=lf
+harness/verify.Dockerfile.dockerignore text eol=lf
+harness/conformance/.shellspec text eol=lf
+harness/**/*.sh text eol=lf
+java/**/*.sh text eol=lf

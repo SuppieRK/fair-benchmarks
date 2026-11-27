@@ -1,0 +1,112 @@
+package bench.adapter;
+
+import bench.workload.Workloads;
+import bench.workload.Workloads.Rejection;
+import bench.workload.Rooms;
+import io.jooby.Context;
+import io.jooby.Jooby;
+import io.jooby.ServerOptions;
+import io.jooby.WebSocketCloseStatus;
+import io.jooby.jackson3.Jackson3Module;
+import io.jooby.jetty.JettyServer;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
+
+public final class Main {
+    public static void main(String[] args) throws Exception {
+        var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
+        var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
+        var catalog = Workloads.loadCatalog(fixtures);
+        var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+        var rooms = new Rooms();
+        var options = new ServerOptions().setHost("127.0.0.1").setPort(0)
+                .setMaxRequestSize(Workloads.MAX_MULTIPART_BYTES);
+        var app = new Jooby();
+        app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
+        app.install(new Jackson3Module(Workloads.JSON));
+        app.get("/health", ctx -> ctx.setResponseHeader("Cache-Control", "no-store")
+                .setResponseType("text/plain; charset=utf-8").send("ok\n"));
+        app.post("/events", Main::ingest);
+        app.post("/uploads", ctx -> upload(ctx, uploads));
+        app.get("/files/{name}", ctx -> {
+            try {
+                return ctx.setResponseHeader("Cache-Control", "no-store")
+                        .setResponseType("application/octet-stream")
+                        .send(Workloads.download(fixtures, ctx.path("name").value()));
+            } catch (Rejection rejection) {
+                return json(ctx, rejection.status(), rejection.body());
+            }
+        });
+        app.get("/catalog", ctx -> {
+            try {
+                return json(ctx, 200, Workloads.page(catalog, ctx.query().toMultimap()));
+            } catch (Rejection rejection) {
+                return json(ctx, rejection.status(), rejection.body());
+            }
+        });
+        app.post("/webhooks", ctx -> {
+            try {
+                Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
+                return json(ctx, 200, Workloads.webhook(ctx.body().stream(), key,
+                        ctx.header("X-Benchmark-Signature").toList()));
+            } catch (Rejection rejection) {
+                return json(ctx, rejection.status(), rejection.body());
+            }
+        });
+        app.ws("/ws", (ctx, ws) -> ws
+                .onConnect(socket -> rooms.open(socket, value -> {
+                    var completion = new CompletableFuture<Void>();
+                    socket.send(value, (ignored, failure) -> {
+                        if (failure == null) {
+                            completion.complete(null);
+                        } else {
+                            completion.completeExceptionally(failure);
+                        }
+                    });
+                    completion.get();
+                }, code -> socket.close(new WebSocketCloseStatus(code, ""))))
+                .onMessage((socket, message) -> rooms.text(socket, message.value()))
+                .onClose((socket, status) -> rooms.closed(socket)));
+        var server = new JettyServer(options);
+        server.init(app);
+        server.start(app);
+        Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(server::stop));
+        Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), server.getOptions().getPort() + "\n");
+    }
+
+    private static Context ingest(Context ctx) throws IOException {
+        try {
+            Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
+            return json(ctx, 200, Workloads.ingest(ctx.body().stream()));
+        } catch (Rejection rejection) {
+            return json(ctx, rejection.status(), rejection.body());
+        }
+    }
+
+    private static Context upload(Context ctx, Path uploads) throws Exception {
+        try {
+            Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "multipart/form-data");
+            var form = ctx.form();
+            var matching = form.files("file");
+            if (form.files().size() != 1 || matching.size() != 1) {
+                throw new Rejection(400, "invalid_upload");
+            }
+            var file = matching.getFirst();
+            if (!"application/octet-stream".equalsIgnoreCase(file.getContentType())) {
+                throw new Rejection(400, "invalid_upload");
+            }
+            var id = Workloads.documentId(form.toMultimap(), file.getFileName());
+            return json(ctx, 201, Workloads.store(uploads, id, file.stream()));
+        } catch (Rejection rejection) {
+            return json(ctx, rejection.status(), rejection.body());
+        }
+    }
+
+    private static Context json(Context ctx, int status, Object value) {
+        return ctx.setResponseCode(status).setResponseHeader("Cache-Control", "no-store")
+                .setResponseType("application/json").render(value);
+    }
+}

@@ -1,0 +1,395 @@
+package bench.workload;
+
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
+import tools.jackson.databind.cfg.CoercionAction;
+import tools.jackson.databind.cfg.CoercionInputShape;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.type.LogicalType;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.regex.Pattern;
+
+/**
+ * Shared HTTP workload logic for the Java adapters. Each adapter handles routing, request metadata,
+ * and framework-specific I/O. These helpers apply the same validation, computation, and response
+ * models across adapters.
+ */
+public final class Workloads {
+    /** Buffer size for copying upload bytes, also used as the in-memory part threshold. */
+    public static final int COPY_BUFFER_BYTES = 64 * 1024;
+    /** Maximum number of bytes in the uploaded file part. */
+    public static final int MAX_FILE_BYTES = 16 * 1024 * 1024;
+    /** Maximum multipart request size, including the file, fields, and multipart framing. */
+    public static final int MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024;
+    private static final int MAX_BATCH_BYTES = 128 * 1024;
+    private static final Pattern DOCUMENT_ID = Pattern.compile("[a-z0-9-]{1,64}");
+    private static final Pattern FILENAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
+    private static final Pattern PRINTABLE_ASCII = Pattern.compile("[ -~]{0,2048}");
+    /** Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens. */
+    public static final JsonMapper JSON = JsonMapper.builder()
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
+                    DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
+            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
+            .withCoercionConfig(LogicalType.Enum,
+                    config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail))
+            .withCoercionConfig(LogicalType.Textual,
+                    config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
+                            .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
+                            .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
+            .build();
+
+    private Workloads() {}
+
+    /**
+     * Loads the catalog fixture at application startup.
+     *
+     * @param fixtures directory containing {@code catalog.json}
+     * @return unmodifiable list of catalog items in ascending ID order
+     * @throws IOException if the fixture cannot be read
+     * @throws JacksonException if the fixture cannot be decoded as catalog items
+     */
+    public static List<CatalogItem> loadCatalog(Path fixtures) throws IOException {
+        try (var input = Files.newInputStream(fixtures.resolve("catalog.json"))) {
+            return java.util.Arrays.stream(JSON.readValue(input, CatalogItem[].class))
+                    .sorted(Comparator.comparingLong(CatalogItem::id)).toList();
+        }
+    }
+
+    /**
+     * Filters the catalog by category, then returns the requested one-based page in catalog order.
+     * The total covers all category matches, including when the requested page is empty.
+     *
+     * @param catalog ordered catalog, typically from {@link #loadCatalog}
+     * @param query decoded query parameters with exactly one value each for {@code category},
+     *              {@code page}, and {@code size}
+     * @return requested page and total matches
+     * @throws Rejection with status 400 if the query parameters are invalid
+     */
+    public static CatalogPage page(List<CatalogItem> catalog, Map<String, List<String>> query) {
+        var category = parameter(query, "category");
+        var page = parameter(query, "page");
+        var size = parameter(query, "size");
+        if (query.size() != 3 || !category.matches("[a-z][a-z0-9-]{0,31}")
+                || !page.matches("[1-9][0-9]{0,6}") || !size.matches("[1-9][0-9]{0,2}")) {
+            throw new Rejection(400, "invalid_query");
+        }
+        int number = Integer.parseInt(page);
+        int limit = Integer.parseInt(size);
+        if (number > 1_000_000 || limit > 100) {
+            throw new Rejection(400, "invalid_query");
+        }
+        long offset = (long) (number - 1) * limit;
+        long total = 0;
+        var items = new java.util.ArrayList<CatalogItem>();
+        for (var item : catalog) {
+            if (item.category().equals(category)) {
+                if (total >= offset && items.size() < limit) {
+                    items.add(item);
+                }
+                total++;
+            }
+        }
+        return new CatalogPage(number, limit, total, items);
+    }
+
+    private static String parameter(Map<String, List<String>> query, String key) {
+        var values = query.get(key);
+        if (values == null || values.size() != 1) {
+            throw new Rejection(400, "invalid_query");
+        }
+        return values.getFirst();
+    }
+
+    /**
+     * Resolves a valid binary fixture name to a regular file for the adapter's native file API.
+     *
+     * @param fixtures directory containing the {@code files} subdirectory
+     * @param filename requested fixture name, or {@code null} if absent
+     * @return path to the file in the fixture directory
+     * @throws Rejection with status 404 if the name is invalid or the entry is missing, a symbolic
+     *                   link, or otherwise not a regular file
+     */
+    public static Path download(Path fixtures, String filename) {
+        if (filename != null && filename.matches("[a-z0-9-]{1,64}\\.bin")) {
+            var file = fixtures.resolve("files").resolve(filename);
+            if (Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                return file;
+            }
+        }
+        throw new Rejection(404, "file_not_found");
+    }
+
+    /**
+     * Verifies the HMAC-SHA256 signature against the raw request bytes before decoding the event
+     * as typed JSON. The caller owns the request stream.
+     *
+     * @param input raw request body
+     * @param key shared HMAC key bytes
+     * @param signatures all supplied signature header values, each in {@code sha256=<hex>} form
+     * @return acknowledgment containing the validated event ID
+     * @throws Rejection with status 413 for a body over 32 KiB, 403 for a missing, malformed,
+     *                   duplicate, or incorrect signature, or 400 for an invalid authenticated event
+     * @throws Exception if the body cannot be read or HMAC initialization fails
+     */
+    public static HookAnswer webhook(InputStream input, byte[] key, List<String> signatures) throws Exception {
+        int limit = 32 * 1024;
+        var bytes = input.readNBytes(limit + 1);
+        if (bytes.length > limit) {
+            throw new Rejection(413, "body_too_large");
+        }
+        if (signatures.size() != 1 || !signatures.getFirst().matches("sha256=[0-9a-f]{64}")) {
+            throw new Rejection(403, "invalid_signature");
+        }
+        var mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        var signature = HexFormat.of().parseHex(signatures.getFirst().substring(7));
+        if (!MessageDigest.isEqual(mac.doFinal(bytes), signature)) {
+            throw new Rejection(403, "invalid_signature");
+        }
+        Hook event;
+        try {
+            event = JSON.readValue(bytes, Hook.class);
+        } catch (JacksonException invalid) {
+            throw new Rejection(400, "invalid_event");
+        }
+        if (event == null || !DOCUMENT_ID.matcher(event.eventId()).matches()
+                || !DOCUMENT_ID.matcher(event.documentId()).matches()
+                || !List.of("document.uploaded", "document.deleted").contains(event.kind())
+                || !event.detail().matches("[ -~]{0,4096}")) {
+            throw new Rejection(400, "invalid_event");
+        }
+        return new HookAnswer(true, event.eventId());
+    }
+
+    /**
+     * Checks the media type case-insensitively and ignores any parameters.
+     *
+     * @param actual request Content-Type value, or {@code null} if absent
+     * @param expected required type and subtype without parameters
+     * @throws Rejection with status 415 if the media type is missing or differs from the expected type
+     */
+    public static void requireMediaType(String actual, String expected) {
+        if (actual == null || !actual.split(";", 2)[0].strip().equalsIgnoreCase(expected)) {
+            throw new Rejection(415, "unsupported_media_type");
+        }
+    }
+
+    /**
+     * Decodes and validates exactly eight typed events, then computes the batch aggregates.
+     * The caller owns the request stream.
+     *
+     * @param input raw JSON request body
+     * @return aggregate statistics for the validated batch
+     * @throws Rejection with status 413 for a body over 128 KiB or 400 for an invalid batch
+     * @throws IOException if the body cannot be read
+     */
+    public static BatchAnswer ingest(InputStream input) throws IOException {
+        var bytes = input.readNBytes(MAX_BATCH_BYTES + 1);
+        if (bytes.length > MAX_BATCH_BYTES) {
+            throw new Rejection(413, "body_too_large");
+        }
+        Batch batch;
+        try {
+            batch = JSON.readValue(bytes, Batch.class);
+        } catch (JacksonException badJson) {
+            throw new Rejection(400, "invalid_batch");
+        }
+        if (batch == null || batch.events().size() != 8) {
+            throw new Rejection(400, "invalid_batch");
+        }
+        var seen = new HashSet<Integer>();
+        long idSum = 0;
+        int clicks = 0;
+        int duration = 0;
+        int noteBytes = 0;
+        for (var event : batch.events()) {
+            if (event == null || event.id() < 1 || !seen.add(event.id())
+                    || event.durationMs() < 0 || event.durationMs() > 60_000
+                    || !PRINTABLE_ASCII.matcher(event.note()).matches()) {
+                throw new Rejection(400, "invalid_batch");
+            }
+            idSum += event.id();
+            clicks += event.kind() == Kind.click ? 1 : 0;
+            duration += event.durationMs();
+            noteBytes += event.note().length();
+        }
+        return new BatchAnswer(8, clicks, duration, idSum, noteBytes);
+    }
+
+    /**
+     * Validates the multipart text fields and the uploaded file's client-supplied name.
+     * The adapter checks the number and field name of the file parts.
+     *
+     * @param fields parsed text fields, with exactly one {@code documentId} value
+     * @param filename client-supplied filename of the file part
+     * @return validated document ID to use as the storage key
+     * @throws Rejection with status 400 if the fields or filename are invalid
+     */
+    public static String documentId(Map<String, List<String>> fields, String filename) {
+        var ids = fields.getOrDefault("documentId", List.of());
+        if (fields.size() != 1 || ids.size() != 1 || !DOCUMENT_ID.matcher(ids.getFirst()).matches()
+                || filename == null || !FILENAME.matcher(filename).matches()) {
+            throw new Rejection(400, "invalid_upload");
+        }
+        return ids.getFirst();
+    }
+
+    /**
+     * Streams an upload into a new {@code <id>.bin} file while counting bytes and computing its
+     * SHA-256 digest. A successful return follows closure of both streams. If a write fails or
+     * exceeds the limit, this method attempts to delete the partial file it created.
+     *
+     * @param uploads existing upload storage directory
+     * @param id storage key validated by {@link #documentId}
+     * @param input stream for the file part, closed by this method once storage is attempted
+     * @return stored document ID, byte count, and digest
+     * @throws Rejection with status 409 if the document already exists or 413 if the file exceeds
+     *                   {@link #MAX_FILE_BYTES}
+     * @throws IOException if reading, writing, or closing a stream fails
+     * @throws NoSuchAlgorithmException if the runtime cannot supply SHA-256
+     */
+    public static UploadAnswer store(Path uploads, String id, InputStream input)
+            throws IOException, NoSuchAlgorithmException {
+        var stored = uploads.resolve(id + ".bin");
+        var digest = MessageDigest.getInstance("SHA-256");
+        long count = 0;
+        boolean created = false;
+        try (input; var output = new DigestOutputStream(
+                Files.newOutputStream(stored, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), digest)) {
+            created = true;
+            var buffer = new byte[COPY_BUFFER_BYTES];
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                count += read;
+                if (count > MAX_FILE_BYTES) {
+                    throw new Rejection(413, "body_too_large");
+                }
+                output.write(buffer, 0, read);
+            }
+        } catch (FileAlreadyExistsException duplicate) {
+            throw new Rejection(409, "document_exists");
+        } catch (IOException | Rejection failure) {
+            if (created) {
+                try {
+                    Files.deleteIfExists(stored);
+                } catch (IOException cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        }
+        return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    /** Expected workload rejection carrying the status and error code for the adapter's response. */
+    public static final class Rejection extends RuntimeException {
+        /** HTTP status to use for the response. */
+        private final int status;
+
+        /**
+         * Creates a rejection to translate into an HTTP response.
+         *
+         * @param status HTTP response status
+         * @param code machine-readable workload error code
+         */
+        public Rejection(int status, String code) {
+            super(code);
+            this.status = status;
+        }
+
+        /**
+         * Returns the HTTP status for this rejection.
+         *
+         * @return HTTP status code
+         */
+        public int status() {
+            return status;
+        }
+
+        /**
+         * Builds the response body for this rejection.
+         *
+         * @return response body carrying the workload code in the {@code error} field
+         */
+        public Map<String, String> body() {
+            return Map.of("error", getMessage());
+        }
+    }
+
+    private record Batch(List<Event> events) {}
+    private enum Kind { view, click }
+    private record Event(int id, Kind kind, int durationMs, String note) {}
+
+    /**
+     * Aggregates for a successfully validated event batch.
+     *
+     * @param accepted number of events accepted
+     * @param clicks number of click events
+     * @param durationMsTotal sum of event durations in milliseconds
+     * @param idSum sum of event IDs
+     * @param noteBytes total bytes in the ASCII event notes
+     */
+    public record BatchAnswer(int accepted, int clicks, int durationMsTotal, long idSum, int noteBytes) {}
+
+    /**
+     * Receipt for a stored upload.
+     *
+     * @param id stored document ID
+     * @param bytes number of file bytes written
+     * @param sha256 lowercase hexadecimal SHA-256 digest of the file bytes
+     */
+    public record UploadAnswer(String id, long bytes, String sha256) {}
+
+    /**
+     * Item read from the catalog fixture and returned in catalog pages.
+     *
+     * @param id item ID used for sorting
+     * @param category category used for filtering
+     * @param name display name
+     * @param priceCents item price in cents
+     */
+    public record CatalogItem(long id, String category, String name, long priceCents) {}
+
+    /**
+     * One page of category matches.
+     *
+     * @param page requested one-based page number
+     * @param size requested maximum number of items per page
+     * @param total number of matches across all pages
+     * @param items matches on the requested page in catalog order
+     */
+    public record CatalogPage(int page, int size, long total, List<CatalogItem> items) {}
+
+    private record Hook(String eventId, String kind, String documentId, String detail) {}
+
+    /**
+     * Acknowledgment for an authenticated and validated webhook event.
+     *
+     * @param accepted whether the event was accepted, always {@code true} for a successful response
+     * @param eventId ID of the accepted event
+     */
+    public record HookAnswer(boolean accepted, String eventId) {}
+}
