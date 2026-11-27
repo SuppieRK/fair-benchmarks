@@ -8,6 +8,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,11 +23,18 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 @SpringBootApplication
 @RestController
 public class Main {
+    private final List<Workloads.CatalogItem> catalog;
+
+    public Main() throws IOException {
+        catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+    }
+
     public static void main(String[] args) throws IOException {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0",
@@ -49,6 +57,12 @@ public class Main {
     public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_JSON).body(Workloads.ingest(batch));
+    }
+
+    @GetMapping("/catalog")
+    public ResponseEntity<Workloads.CatalogPage> catalog(ServerHttpRequest request) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(Workloads.page(catalog, request.getQueryParams()));
     }
 
     @RestControllerAdvice

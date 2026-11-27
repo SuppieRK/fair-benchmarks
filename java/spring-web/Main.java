@@ -13,11 +13,13 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageConverter;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.util.MultiValueMap;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
@@ -29,11 +31,18 @@ import java.io.InputStream;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 @SpringBootApplication
 @RestController
 public class Main {
+    private final List<Workloads.CatalogItem> catalog;
+
+    public Main() throws IOException {
+        catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
+    }
+
     public static void main(String[] args) throws IOException {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0"));
@@ -55,6 +64,12 @@ public class Main {
     public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
                 .contentType(MediaType.APPLICATION_JSON).body(Workloads.ingest(batch));
+    }
+
+    @GetMapping("/catalog")
+    public ResponseEntity<Workloads.CatalogPage> catalog(@RequestParam MultiValueMap<String, String> query) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(Workloads.page(catalog, query));
     }
 
     @RestControllerAdvice

@@ -141,7 +141,7 @@ public final class Workloads {
 
     private static String parameter(Map<String, List<String>> query, String key) {
         var values = query.get(key);
-        if (values == null || values.size() != 1) {
+        if (values == null || values.size() != 1 || values.getFirst() == null) {
             throw new Rejection(400, "invalid_query");
         }
         return values.getFirst();

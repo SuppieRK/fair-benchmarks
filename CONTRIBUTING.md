@@ -13,7 +13,7 @@ Use this guide to add a framework to the shared HTTP benchmark. The runner uses 
 
 The aiohttp pilot uses `python/aiohttp/app.py` and a maintainer-reviewed `requirements.txt`. The Python profile uses CPython 3.12.3, installs only the listed wheel versions in a fresh environment, and verifies installed packages and dependency compatibility. Review changes to the package list as profile changes. [Python profile](python/adapter.sh) · [Approved requirements](python/aiohttp/requirements.txt)
 
-For `POST /events`, aiohttp collects the bounded raw body with `Request.read()`. Decode it as UTF-8 with the standard-library JSON decoder, materialize the complete batch as typed `Event` records, and use the native JSON response API. The Python pilot covers health and JSON. [aiohttp adapter](python/aiohttp/app.py)
+For `POST /events`, aiohttp collects the bounded raw body with `Request.read()`. Decode it as UTF-8 with the standard-library JSON decoder, materialize the complete batch as typed `Event` records, and use the native JSON response API. aiohttp also implements the catalog workload using typed `CatalogItem` records and the same scan as the Java adapters. [aiohttp adapter](python/aiohttp/app.py)
 
 ## Server lifecycle
 
@@ -39,7 +39,7 @@ The harness sends HTTP/1.1 requests with identity encoding and offers no WebSock
 | `POST /events` | Require `application/json` and enforce the 128 KiB raw body limit. Configure the framework's native JSON codec with `Workloads.eventMapper()` and bind the request to `Workloads.Batch`. Pass the materialized batch to `Workloads.ingest` and send its typed result through the configured response codec. |
 | `POST /uploads` | Require `multipart/form-data`, one `documentId` text field, and one `file` part of type `application/octet-stream`. Parse with the native multipart API. Use `Workloads.documentId` and `Workloads.store` to hash and write the file, then return `201` with `id`, `bytes`, and `sha256`. Apply `MAX_FILE_BYTES` and `MAX_MULTIPART_BYTES`, and use the shared 64 KiB copy buffer. Reject duplicate IDs without replacing accepted bytes. Clean up incomplete uploads. |
 | `GET /files/{name}` | Resolve the requested file with `Workloads.download` and send it through the native file API. Return `200`, `application/octet-stream`, the correct `Content-Length`, and the complete bytes. Return `404 file_not_found` for invalid or missing fixtures, directories, and symbolic links. |
-| `GET /catalog` | Read `catalog.json` at startup with `Workloads.loadCatalog`. Pass the query multimap to `Workloads.page` for filtering by `category` and one-based `page` and `size`. Return `200` with `page`, `size`, `total`, and ID-ordered `items`. |
+| `GET /catalog` | Read and sort `catalog.json` at startup. Filter by `category` and apply the one-based `page` and `size` while counting all matches. Return `200` with `page`, `size`, `total`, and ID-ordered `items`. Java uses `Workloads.loadCatalog` and `Workloads.page`. |
 | `POST /webhooks` | Require `application/json` and pass the exact body bytes, the key, and all `X-Benchmark-Signature` values to `Workloads.webhook`. Verify HMAC-SHA-256 before decoding. Return `200` with `accepted` and `eventId` for a valid event, or `403 invalid_signature` for an invalid signature. |
 | `GET /ws` | Upgrade with `101`. Connect native open, text, binary, and close callbacks to `Rooms`. A subscribe message acknowledges one room membership. An unsubscribed publisher gets an acknowledgment with the recipient count, and each subscriber in the requested room gets one message with the publish ID and payload. Pass complete text messages and have each send callback report actual write completion so `Rooms` can enforce its queue limit. |
 
@@ -124,6 +124,17 @@ For each GET, resolve the current regular file inside the harness corpus using `
 
 When `strace` is installed, the Linux verifier checks that the serving process reads or transfers the full byte count during each GET for two dedicated probe files. This includes a repeated GET with unchanged content and requests after replacement. The raw trace, request windows, and observed byte counts stay in the conformance evidence. Source review checks which API performs the I/O and whether timed requests follow the same path.
 
+### Paginated catalog review
+
+Load the harness catalog as ID-ordered typed records at startup. Preserve all decoded query parameters, including repeated keys. Scan the ordered catalog for the requested category, count all matches, and return the requested one-based slice with complete typed records in ID order. Java adapters pass the full catalog and query multimap to `Workloads.page`. aiohttp passes the full `CatalogItem` tuple to `catalog_page` and reads the query from `Request.query`.
+
+| Prohibited behavior | How maintainers check it |
+| --- | --- |
+| Paging the whole catalog before filtering, ignoring the selected category, or changing item order or fields. | **ShellSpec.** Compare complete responses for the canonical interleaved catalog and freshly generated categories with unsorted input, distinct counts, and varied page sizes. Compare every field and reject duplicate response keys. |
+| Reporting the number of returned items as the total, stopping the count when a page fills, or returning a zero total after the last page. | **ShellSpec.** Require the same full category total on first, middle, partial, and empty pages. Exercise page 1,000,000 with size 100. |
+| Dropping unknown or duplicate query parameters, or coercing invalid categories or pagination inputs. | **ShellSpec.** Send repeated keys, including percent-encoded aliases and bare duplicates, missing and extra keys, and out-of-range or noncanonical numbers. Require `400 invalid_query`. |
+| Using a startup category index, precomputed page, cached answer, or a special path for known fixtures or benchmark phases. | **Source review.** Trace every accepted request through the full ID-ordered catalog scan and verify that the response uses its result. In Java, inspect the input to `Workloads.page` and how its result becomes the response. In aiohttp, inspect the tuple supplied to `catalog_page` and its loop. Review startup, middleware, and serialization for indexes, memoization, or alternate paths. |
+
 ## Verifying locally
 
 Use Docker with Linux containers on Windows, macOS, or Linux. Build the appropriate verifier from the repository root so Docker can include the shared harness. Rebuild after editing the adapter because the image includes the current sources. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
@@ -134,11 +145,13 @@ docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario hea
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario json
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario upload
 docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario download
+docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario catalog
 docker build --file python/verify.Dockerfile --tag reliable-benchmarks-python-verify .
 docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp
+docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario catalog
 ```
 
-The verifier checks dependencies, prepares the adapter and runs the shared ShellSpec suite. Omit `--scenario` to run [health routing](harness/conformance/health_spec.sh) and [typed JSON event ingestion](harness/conformance/json_spec.sh). Use `--scenario upload` for [multipart upload and persistence](harness/conformance/upload_spec.sh). That suite reads each acknowledged file from disk and compares its bytes with the fixture, then rechecks them after restart. Use `--scenario download` for [native file download](harness/conformance/download_spec.sh), including byte-for-byte comparison, response headers, and fixture resolution. The verifier uses loopback inside the container and needs no host port or load generator.
+The verifier checks dependencies, prepares the adapter and runs the shared ShellSpec suite. Omit `--scenario` to run [health routing](harness/conformance/health_spec.sh) and [typed JSON event ingestion](harness/conformance/json_spec.sh). Use `--scenario upload` for [multipart upload and persistence](harness/conformance/upload_spec.sh). That suite reads each acknowledged file from disk and compares its bytes with the fixture, then rechecks them after restart. Use `--scenario download` for [native file download](harness/conformance/download_spec.sh), including byte-for-byte comparison, response headers, and fixture resolution. Use `--scenario catalog` for [pagination and query validation](harness/conformance/catalog_spec.sh) against canonical and generated records. The verifier uses loopback inside the container and needs no host port or load generator.
 
 ### Local Shoostr build
 

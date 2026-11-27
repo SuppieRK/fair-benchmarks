@@ -4,6 +4,7 @@ import os
 import re
 import signal
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from aiohttp import web
@@ -12,6 +13,9 @@ from aiohttp import web
 MAX_BATCH_BYTES = 128 * 1024
 NO_STORE = {"Cache-Control": "no-store"}
 NOTE = re.compile(r"[ -~]{0,2048}")
+CATALOG_CATEGORY = re.compile(r"[a-z][a-z0-9-]{0,31}")
+CATALOG_PAGE = re.compile(r"[1-9][0-9]{0,6}")
+CATALOG_SIZE = re.compile(r"[1-9][0-9]{0,2}")
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,14 @@ class Event:
         return cls(event_id, kind, duration, note)
 
 
+@dataclass(frozen=True)
+class CatalogItem:
+    id: int
+    category: str
+    name: str
+    price_cents: int
+
+
 def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for key, value in pairs:
@@ -56,6 +68,14 @@ def decode_batch(body: bytes) -> tuple[Event, ...]:
     if not isinstance(events, list) or len(events) != 8:
         raise ValueError("Invalid event count")
     return tuple(Event.from_json(event) for event in events)
+
+
+def load_catalog() -> tuple[CatalogItem, ...]:
+    fixture = Path(os.environ["BENCH_FIXTURE_DIR"]) / "catalog.json"
+    with fixture.open(encoding="utf-8") as source:
+        rows = json.load(source, object_pairs_hook=unique_object)
+    items = (CatalogItem(row["id"], row["category"], row["name"], row["priceCents"]) for row in rows)
+    return tuple(sorted(items, key=lambda item: item.id))
 
 
 async def health(_request: web.Request) -> web.Response:
@@ -85,11 +105,52 @@ async def ingest(request: web.Request) -> web.Response:
     )
 
 
+async def catalog_page(catalog: tuple[CatalogItem, ...], request: web.Request) -> web.Response:
+    query = request.query
+    category = query.get("category", "")
+    page_text = query.get("page", "")
+    size_text = query.get("size", "")
+    if (
+        len(query) != 3
+        or not CATALOG_CATEGORY.fullmatch(category)
+        or not CATALOG_PAGE.fullmatch(page_text)
+        or not CATALOG_SIZE.fullmatch(size_text)
+    ):
+        return web.json_response({"error": "invalid_query"}, status=400, headers=NO_STORE)
+    page, size = int(page_text), int(size_text)
+    if page > 1_000_000 or size > 100:
+        return web.json_response({"error": "invalid_query"}, status=400, headers=NO_STORE)
+
+    offset = (page - 1) * size
+    total = 0
+    items = []
+    for item in catalog:
+        if item.category == category:
+            if total >= offset and len(items) < size:
+                items.append(item)
+            total += 1
+
+    return web.json_response(
+        {
+            "page": page,
+            "size": size,
+            "total": total,
+            "items": [
+                {"id": item.id, "category": item.category, "name": item.name, "priceCents": item.price_cents}
+                for item in items
+            ],
+        },
+        headers=NO_STORE,
+    )
+
+
 async def serve() -> None:
+    catalog = load_catalog()
     # aiohttp rejects at its configured size. The contract accepts exactly 128 KiB.
     app = web.Application(client_max_size=MAX_BATCH_BYTES + 1)
     app.router.add_get("/health", health)
     app.router.add_post("/events", ingest)
+    app.router.add_get("/catalog", partial(catalog_page, catalog))
     runner = web.AppRunner(app)
     stopped = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)

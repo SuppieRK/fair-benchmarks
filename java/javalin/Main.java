@@ -16,11 +16,20 @@ import java.nio.file.Path;
 
 public final class Main {
     public static void main(String[] args) throws IOException {
+        var catalog = Workloads.loadCatalog(Path.of(System.getenv("BENCH_FIXTURE_DIR")));
         var app = Javalin.create(config -> {
             config.jsonMapper(new Jackson3JsonMapper());
             config.routes.get("/health", ctx -> ctx.header("Cache-Control", "no-store")
                     .contentType("text/plain; charset=utf-8").result("ok\n"));
             config.routes.post("/events", Main::ingest);
+            config.routes.get("/catalog", ctx -> {
+                ctx.header("Cache-Control", "no-store");
+                try {
+                    ctx.json(Workloads.page(catalog, ctx.queryParamMap()));
+                } catch (Rejection rejection) {
+                    ctx.status(rejection.status()).json(rejection.body());
+                }
+            });
         }).start("127.0.0.1", 0);
         Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
     }

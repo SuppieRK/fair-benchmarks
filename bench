@@ -6,6 +6,7 @@ source "$root/harness/lifecycle.sh"
 source "$root/harness/fixtures.sh"
 source "$root/harness/uploads.sh"
 source "$root/harness/downloads.sh"
+source "$root/harness/catalog.sh"
 
 run_step() {
     source "$BENCH_LANGUAGE_PROFILE"
@@ -22,8 +23,8 @@ case "$mode" in
     step) run_step "$2"; exit ;;
     run|verify|dependencies) shift ;;
     *)
-        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download] [--out DIRECTORY]\n' >&2
+        printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog] [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -50,11 +51,11 @@ if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
-    printf 'Select --scenario health, json, upload or download\n' >&2
+    printf 'Select --scenario health, json, upload, download or catalog\n' >&2
     exit 2
 fi
-if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download ]]; then
-    printf 'Unknown scenario %s. Select health, json, upload or download.\n' "$scenario" >&2
+if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog ]]; then
+    printf 'Unknown scenario %s. Select health, json, upload, download or catalog.\n' "$scenario" >&2
     exit 2
 fi
 if [[ ( $scenario == upload || $scenario == download ) && $language/$adapter != java/shoostr && $language/$adapter != java/jooby ]]; then
@@ -67,8 +68,9 @@ shellspec="${PILOT_SHELLSPEC:-shellspec}"
 json_seed=${PILOT_JSON_SEED:-}
 upload_seed=${PILOT_UPLOAD_SEED:-}
 download_seed=${PILOT_DOWNLOAD_SEED:-}
+catalog_seed=${PILOT_CATALOG_SEED:-}
 download_tracer=${PILOT_DOWNLOAD_TRACE:-}
-unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED
+unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 
 mkdir -p -- "$out"
@@ -95,9 +97,20 @@ if [[ $mode == run ]]; then
     zrk_version=$("$zrk" --version)
     grep -Fq '3.0.5' <<< "$zrk_version"
 fi
-if [[ $mode == verify || $scenario == download || -z ${BENCH_FIXTURE_DIR:-} ]]; then
+if [[ $mode == verify || $scenario == download || $scenario == catalog || -z ${BENCH_FIXTURE_DIR:-} ]]; then
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
+fi
+catalog_rows=0
+if [[ $scenario == catalog ]]; then
+    catalog_seed=${catalog_seed:-$(openssl rand -hex 16)}
+    if [[ ! $catalog_seed =~ ^[0-9a-f]{32}$ ]]; then
+        printf 'PILOT_CATALOG_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        exit 2
+    fi
+    prepare_catalog_fixture "$BENCH_FIXTURE_DIR/catalog.json" "$catalog_seed"
+    cp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
+    catalog_rows=$(jq -er length "$window/catalog.json")
 fi
 sampler=''
 generator_pid=''
@@ -158,6 +171,13 @@ case "$scenario" in
         connections=1
         rate=20
         ;;
+    catalog)
+        conformance_scope='paginated catalog reads'
+        workload='GET /catalog'
+        readiness=health
+        endpoint=catalog
+        connections=1
+        ;;
     '')
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
@@ -197,6 +217,10 @@ if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
     unset BENCH_DOWNLOAD_TRACER
 fi
 if [[ $mode == verify ]]; then
+    if [[ $scenario == catalog ]]; then
+        cmp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
+        printf '%s\n' "$catalog_seed" > "$window/seed.txt"
+    fi
     cat "$BENCH_CONTEXT/test.log"
     printf 'Contribution checks passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$evidence"
     exit
@@ -255,6 +279,11 @@ elif [[ $scenario == download ]]; then
     warmup_args=(--script "$root/harness/workloads/download.lua")
     warmup_input=("$window/warmup/corpus.tsv")
     measure_input=("$window/measurement/corpus.tsv")
+elif [[ $scenario == catalog ]]; then
+    prepare_catalog_requests "$window" "$window/catalog.json" "$catalog_seed"
+    warmup_args=(--script "$root/harness/workloads/catalog.lua")
+    warmup_input=("$window/warmup/requests.txt" "$window/warmup/responses.bin")
+    measure_input=("$window/measurement/requests.txt" "$window/measurement/responses.bin")
 fi
 start_adapter "$readiness"
 phase preflight
@@ -296,7 +325,7 @@ payload_sizes=null
 if [[ $scenario == json ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 5490 0 "$window/payload-sizes.tsv")
 fi
-if [[ $scenario == upload || $scenario == download ]]; then
+if [[ $scenario == upload || $scenario == download || $scenario == catalog ]]; then
     read -r marker warmed warmup_wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/warmup.log")
     [[ $warmed =~ ^[1-9][0-9]*$ && $warmup_wrong == 0 ]]
 fi
@@ -312,10 +341,23 @@ if [[ $scenario == download ]]; then
     verify_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
     verify_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
 fi
+catalog_mix=null
+if [[ $scenario == catalog ]]; then
+    if (( verified != rate * 8 && verified != rate * 8 + 1 )); then
+        printf 'Catalog window captured %s responses but expected %s or %s\n' "$verified" "$((rate * 8))" "$((rate * 8 + 1))" >&2
+        exit 1
+    fi
+    verify_catalog_window "$window/warmup" "$warmed"
+    verify_catalog_window "$window/measurement" "$verified"
+    cmp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
+    catalog_mix=$(head -n "$verified" "$window/measurement/corpus.tsv" | cut -f3 |
+        jq -Rnc '[inputs] | group_by(.) | map({key:.[0], value:length}) | from_entries')
+fi
 stop_adapter
 if [[ $scenario == json ]]; then printf '%s\n' "$json_seed" > "$window/seed.txt"; fi
 if [[ $scenario == upload ]]; then printf '%s\n' "$upload_seed" > "$window/seed.txt"; fi
 if [[ $scenario == download ]]; then printf '%s\n' "$download_seed" > "$window/seed.txt"; fi
+if [[ $scenario == catalog ]]; then printf '%s\n' "$catalog_seed" > "$window/seed.txt"; fi
 kill "$sampler" 2>/dev/null || :
 wait "$sampler" 2>/dev/null || :
 sampler=''
@@ -329,6 +371,7 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     --arg generator "$zrk_version" --arg shellspec "$shellspec_version" --arg conformance_scope "$conformance_scope" \
     --arg scenario "$scenario" --argjson connections "$connections" --argjson rate "$rate" \
     --arg download_trace "$download_trace" \
+    --argjson catalog_rows "$catalog_rows" --argjson catalog_mix "$catalog_mix" \
     --arg at "$(date -u +%FT%TZ)" --argjson ticks "$(getconf CLK_TCK)" \
     --argjson payload_sizes "$payload_sizes" \
     --argjson verified "$verified" --slurpfile load "$BENCH_CONTEXT/zrk.json" \
@@ -353,6 +396,9 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
            .window.response_goodput_bytes_per_second = ($payload_sizes.wire_bytes.total / $load[0].duration_s) |
            .window.filesystem_cache = "corpus read once before each load phase"
        elif $payload_sizes then .window.payload_sizes = $payload_sizes else . end
+     | if $scenario == "catalog" then
+           .window.catalog = {rows:$catalog_rows, query_mix:$catalog_mix, fixture:"catalog/catalog.json"}
+       else . end
      | if $scenario == "upload" then .window.files_on_disk = "upload/measurement/files-on-disk.tsv" else . end' \
     > "$evidence/manifest.json"
 (

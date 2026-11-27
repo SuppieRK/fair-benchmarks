@@ -6,16 +6,16 @@ The planned leaderboard combines all seven workloads with startup readiness time
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback `GET /health`, typed `POST /events`, multipart `POST /uploads`, and native `GET /files/{name}` as separate windows. Upload verification compares files on disk before and after an application restart. Download verification checks current file bytes and provides an untimed Linux file-access trace. Further workload expansion, remote host qualification, and GitHub publication are paused.
+The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local zrk pilot measures unranked loopback healthchecks, typed JSON ingestion, multipart uploads, native file downloads, and paginated catalog reads. Upload verification compares files on disk before and after an application restart. Download verification checks current file bytes and provides an untimed Linux file-access trace. Further workload expansion, remote host qualification, and GitHub publication are paused.
 
 | Adapter ID | Framework profile | Local verification |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, multipart upload, and native download |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, multipart upload, and native download |
-| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck and typed JSON |
-| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck and typed JSON |
-| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck and typed JSON |
-| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck and typed JSON |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | Healthcheck, typed JSON, multipart upload, native download, and catalog |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | Healthcheck, typed JSON, multipart upload, native download, and catalog |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | Healthcheck, typed JSON, and catalog |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | Healthcheck, typed JSON, and catalog |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | Healthcheck, typed JSON, and catalog |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | Healthcheck, typed JSON, and catalog |
 
 ## Check dependencies locally
 
@@ -35,7 +35,7 @@ bash bench verify --language python --adapter aiohttp
 bash bench run --language python --adapter aiohttp --scenario json
 ```
 
-Use `--scenario health` or `--scenario json` to measure a workload for either language. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. The JSON verifier uses `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+Use `--scenario health` or `--scenario json` to measure a workload for either language. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. JSON conformance and timed catalog verification use `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
 
 JSON and upload use OpenSSL to generate fresh content and unique request sizes in four bands, with disjoint fixtures for warmup and measurement. The measured mean is 5,490 bytes for JSON and 87,895 bytes for multipart, including an average of 87,552 file bytes. Each evidence manifest reports the observed size range and mean. JSON evidence also includes the exact request bodies and expected responses.
 
@@ -44,6 +44,8 @@ Use `bash bench run --adapter shoostr --scenario upload` or select `jooby` for t
 Use `bash bench run --adapter shoostr --scenario download` or select `jooby` for the native file pilot. zrk verifies each complete binary response at 20 requests per second. The harness reads the served corpus into the filesystem cache before each load phase. The measured responses average 87,552 bytes, and the bundle records the corpus, verified bytes, and byte rate. Set `PILOT_DOWNLOAD_SEED` to the same private 32-digit lowercase hexadecimal seed across compared runs.
 
 The Java Docker verifier includes `strace`. On Linux or WSL2, install it on `PATH` or set `PILOT_DOWNLOAD_TRACE` to its executable path. The wrapper traces file-access checks during conformance and launches the measured adapter without tracing.
+
+Use `bash bench run --adapter shoostr --scenario catalog` for paginated catalog reads with any Java adapter, or `bash bench run --language python --adapter aiohttp --scenario catalog` for Python. The pilot loads a 16,389-row catalog and offers 100 requests per second across first, middle, last, out-of-range, and missing-category pages. The verifier checks every page against an independent oracle and stores the catalog, query sequence, expected pages, and actual response bytes. Reuse the same private 32-digit lowercase hexadecimal `PILOT_CATALOG_SEED` across compared runs.
 
 ## Run evidence
 
