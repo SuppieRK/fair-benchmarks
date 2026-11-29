@@ -39,7 +39,7 @@ For a matched comparison, use the same seed across adapters for each workload. S
 
 ### Shoostr dependency
 
-Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The upload adapter requires Shoostr's native API for reading the file part's `Content-Type`. On a clean checkout, verification depends on publication of the pinned `shoostr-core` artifact with that API. [Dependency pin](java/shoostr/pom.xml)
+Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses the published `shoostr-core:2026.11.29.0` release from Maven Central. Its upload handler reads the file part's `Content-Type` through Shoostr's public upload API. [Shoostr release](https://github.com/SuppieRK/Shoostr/releases/tag/2026.11.29.0-core) · [Dependency pin](java/shoostr/pom.xml)
 
 ## Run evidence
 

@@ -53,7 +53,7 @@ load_java_runtime_policy() {
     case "$adapter" in
         shoostr)
             pin_java_artifacts pins "$jetty" "${core_server_modules[@]}"
-            pins[io.github.suppierk:shoostr-core]=2026.11.27.1
+            pins[io.github.suppierk:shoostr-core]=2026.11.29.0
             pins[io.github.suppierk:shoostr-http]=2026.11.27.0
             pins[org.eclipse.jetty:jetty-session]=$jetty
             ;;
