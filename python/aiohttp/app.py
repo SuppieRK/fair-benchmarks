@@ -434,9 +434,8 @@ async def serve() -> None:
         raise ValueError("PORT must be between 1 and 65535")
     catalog = load_catalog()
     webhook_key = Path(os.environ["BENCH_SIGNING_KEY_FILE"]).read_bytes()
-    # aiohttp rejects at its configured size. The contract accepts exactly 128 KiB.
     # Keep the request bytes unchanged for webhook signature verification.
-    app = web.Application(client_max_size=MAX_BATCH_BYTES + 1, handler_args={"auto_decompress": False})
+    app = web.Application(client_max_size=MAX_BATCH_BYTES, handler_args={"auto_decompress": False})
     app[CATALOG] = catalog
     app[FILES] = Path(os.environ["BENCH_FIXTURE_DIR"]) / "files"
     app.add_routes(routes)
