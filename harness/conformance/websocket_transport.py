@@ -114,7 +114,9 @@ class WireSocket:
 
     def subscribe(self, room):
         self.send_json({"type": "subscribe", "room": room})
-        require(self.receive_json() == {"type": "subscribed", "room": room}, "Incorrect subscription acknowledgment")
+        acknowledgment = self.receive_json()
+        require(acknowledgment == {"type": "subscribed", "room": room},
+                f"Incorrect subscription acknowledgment: {str(acknowledgment)[:256]}")
 
     def close(self):
         self.socket.close()
@@ -235,10 +237,13 @@ def pressure(port):
 
 
 if __name__ == "__main__":
-    mode, local_port = sys.argv[1:]
+    mode, local_port, *arguments = sys.argv[1:]
     if mode == "subscribe":
-        with closing(WireSocket(int(local_port))) as peer:
-            peer.subscribe("routes-" + os.urandom(8).hex())
+        try:
+            with closing(WireSocket(int(local_port))) as peer:
+                peer.subscribe(arguments[0])
+        except (OSError, ValueError, AssertionError, WebSocketClosed) as error:
+            sys.exit(str(error))
     elif mode == "pressure":
         pressure(int(local_port))
     elif mode == "multibyte":

@@ -1,4 +1,6 @@
 Describe 'Given a running benchmark application'
+    # ShellSpec evaluates the hook at runtime and provides nonce to each example.
+    # shellcheck disable=SC2016
     BeforeAll 'nonce=$(openssl rand -hex 16)'
 
     Context 'When a client exercises the required routes on its listening port'
@@ -13,6 +15,7 @@ Describe 'Given a running benchmark application'
         End
 
         Example "Then $2"
+            # shellcheck disable=SC2154
             When run bash ./complete_routes.sh "$1" "$nonce"
             The status should be success
         End

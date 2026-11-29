@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 
+# The caller reads the associative array populated through this nameref.
+# shellcheck disable=SC2034
 pin_java_artifacts() {
     local -n registry=$1
     local version=$2 coordinate
     shift 2
     for coordinate in "$@"; do
-        registry[$coordinate]=$version
+        registry["$coordinate"]=$version
     done
 }
 
+# The dependency gate consumes these pins through its array reference.
+# shellcheck disable=SC2034
 load_java_runtime_policy() {
     local adapter=$1 jetty=12.1.15 jackson=3.3.0 logback=1.6.8 asm=9.11.1
     local -n pins=$2
@@ -53,19 +57,19 @@ load_java_runtime_policy() {
     case "$adapter" in
         shoostr)
             pin_java_artifacts pins "$jetty" "${core_server_modules[@]}"
-            pins[io.github.suppierk:shoostr-core]=2026.11.29.0
-            pins[io.github.suppierk:shoostr-http]=2026.11.27.0
-            pins[org.eclipse.jetty:jetty-session]=$jetty
+            pins['io.github.suppierk:shoostr-core']=2026.11.29.0
+            pins['io.github.suppierk:shoostr-http']=2026.11.27.0
+            pins['org.eclipse.jetty:jetty-session']=$jetty
             ;;
         jooby)
             local jooby=4.6.0
             pin_java_artifacts pins "$jetty" "${core_server_modules[@]}"
-            pins[io.jooby:jooby]=$jooby
-            pins[io.jooby:jooby-jetty]=$jooby
-            pins[io.jooby:jooby-jackson3]=$jooby
-            pins[com.typesafe:config]=1.4.9
-            pins[jakarta.inject:jakarta.inject-api]=2.0.1.MR
-            pins[org.jspecify:jspecify]=1.0.1
+            pins['io.jooby:jooby']=$jooby
+            pins['io.jooby:jooby-jetty']=$jooby
+            pins['io.jooby:jooby-jackson3']=$jooby
+            pins['com.typesafe:config']=1.4.9
+            pins['jakarta.inject:jakarta.inject-api']=2.0.1.MR
+            pins['org.jspecify:jspecify']=1.0.1
             ;;
         spring-web|spring-webflux)
             local boot=4.2.0 spring=7.1.0
@@ -107,36 +111,36 @@ load_java_runtime_policy() {
             pin_java_artifacts pins "$asm" org.ow2.asm:asm org.ow2.asm:asm-commons org.ow2.asm:asm-tree
             pin_java_artifacts pins 4.1.0 jakarta.enterprise:jakarta.enterprise.cdi-api jakarta.enterprise:jakarta.enterprise.lang-model
             pin_java_artifacts pins 2.2.0 jakarta.websocket:jakarta.websocket-api jakarta.websocket:jakarta.websocket-client-api
-            pins[commons-logging:commons-logging]=1.3.5
-            pins[jakarta.annotation:jakarta.annotation-api]=3.0.0
-            pins[jakarta.inject:jakarta.inject-api]=2.0.1
-            pins[jakarta.interceptor:jakarta.interceptor-api]=2.2.0
-            pins[jakarta.servlet:jakarta.servlet-api]=6.1.0
-            pins[jakarta.transaction:jakarta.transaction-api]=2.0.1
-            pins[org.jspecify:jspecify]=1.0.1
-            pins[org.slf4j:jul-to-slf4j]=2.0.20
-            pins[org.yaml:snakeyaml]=2.7
+            pins['commons-logging:commons-logging']=1.3.5
+            pins['jakarta.annotation:jakarta.annotation-api']=3.0.0
+            pins['jakarta.inject:jakarta.inject-api']=2.0.1
+            pins['jakarta.interceptor:jakarta.interceptor-api']=2.2.0
+            pins['jakarta.servlet:jakarta.servlet-api']=6.1.0
+            pins['jakarta.transaction:jakarta.transaction-api']=2.0.1
+            pins['org.jspecify:jspecify']=1.0.1
+            pins['org.slf4j:jul-to-slf4j']=2.0.20
+            pins['org.yaml:snakeyaml']=2.7
             if [[ $adapter == spring-web ]]; then
                 pin_java_artifacts pins "$boot" \
                     org.springframework.boot:spring-boot-http-converter \
                     org.springframework.boot:spring-boot-servlet \
                     org.springframework.boot:spring-boot-starter-webmvc \
                     org.springframework.boot:spring-boot-webmvc
-                pins[org.springframework:spring-webmvc]=$spring
-                pins[org.springframework:spring-websocket]=$spring
+                pins['org.springframework:spring-webmvc']=$spring
+                pins['org.springframework:spring-websocket']=$spring
             else
                 pin_java_artifacts pins "$boot" \
                     org.springframework.boot:spring-boot-http-codec \
                     org.springframework.boot:spring-boot-reactor \
                     org.springframework.boot:spring-boot-starter-webflux \
                     org.springframework.boot:spring-boot-webflux
-                pins[org.springframework:spring-webflux]=$spring
-                pins[io.projectreactor:reactor-core]=3.9.0
-                pins[org.reactivestreams:reactive-streams]=1.0.4
+                pins['org.springframework:spring-webflux']=$spring
+                pins['io.projectreactor:reactor-core']=3.9.0
+                pins['org.reactivestreams:reactive-streams']=1.0.4
             fi
             ;;
         javalin)
-            pins[io.javalin:javalin]=7.3.0
+            pins['io.javalin:javalin']=7.3.0
             pin_java_artifacts pins "$jetty" \
                 "${servlet_server_modules[@]}" \
                 org.eclipse.jetty:jetty-jndi \
@@ -148,13 +152,13 @@ load_java_runtime_policy() {
                 org.eclipse.jetty.ee10.websocket:jetty-ee10-websocket-servlet
             pin_java_artifacts pins "$asm" org.ow2.asm:asm org.ow2.asm:asm-commons org.ow2.asm:asm-tree
             pin_java_artifacts pins 4.0.1 jakarta.enterprise:jakarta.enterprise.cdi-api jakarta.enterprise:jakarta.enterprise.lang-model
-            pins[jakarta.annotation:jakarta.annotation-api]=2.1.1
-            pins[jakarta.inject:jakarta.inject-api]=2.0.1
-            pins[jakarta.interceptor:jakarta.interceptor-api]=2.1.0
-            pins[jakarta.servlet:jakarta.servlet-api]=6.0.0
-            pins[jakarta.transaction:jakarta.transaction-api]=2.0.1
-            pins[org.jetbrains.kotlin:kotlin-stdlib]=2.2.20
-            pins[org.jetbrains:annotations]=13.0
+            pins['jakarta.annotation:jakarta.annotation-api']=2.1.1
+            pins['jakarta.inject:jakarta.inject-api']=2.0.1
+            pins['jakarta.interceptor:jakarta.interceptor-api']=2.1.0
+            pins['jakarta.servlet:jakarta.servlet-api']=6.0.0
+            pins['jakarta.transaction:jakarta.transaction-api']=2.0.1
+            pins['org.jetbrains.kotlin:kotlin-stdlib']=2.2.20
+            pins['org.jetbrains:annotations']=13.0
             ;;
         *) return 1 ;;
     esac

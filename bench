@@ -12,6 +12,8 @@ source "$root/harness/gatling.sh"
 source "$root/harness/websocket.sh"
 
 run_step() {
+    # ShellCheck uses the Java profile to resolve the shared launcher functions.
+    # shellcheck source=java/adapter.sh
     source "$BENCH_LANGUAGE_PROFILE"
     case "$1" in
         start) start_adapter ;;
@@ -29,6 +31,7 @@ case "$mode" in
         printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook|websocket [--out DIRECTORY]\n' >&2
         printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook|websocket] [--out DIRECTORY]\n' >&2
         printf '       bash bench verify --startup [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify --all [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -37,14 +40,14 @@ esac
 adapter=''
 scenario=''
 startup_only=0
+all_checks=0
 language=java
 out="$root/benchmark-results"
 while (( $# )); do
-    if [[ $1 == --startup ]]; then
-        startup_only=1
-        shift
-        continue
-    fi
+    case "$1" in
+        --startup) startup_only=1; shift; continue ;;
+        --all) all_checks=1; shift; continue ;;
+    esac
     if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
     case "$1" in
         --adapter) adapter=$2 ;;
@@ -64,6 +67,10 @@ if (( startup_only )) && [[ $mode != verify || -n $scenario ]]; then
     printf 'Use --startup with verify and omit --scenario.\n' >&2
     exit 2
 fi
+if (( all_checks )) && { [[ $mode != verify || -n $scenario ]] || (( startup_only )); }; then
+    printf 'Use --all with verify and omit --startup and --scenario.\n' >&2
+    exit 2
+fi
 if [[ $mode == run && -z $scenario ]]; then
     printf 'Select --scenario health, json, upload, download, catalog, webhook or websocket\n' >&2
     exit 2
@@ -71,6 +78,30 @@ fi
 if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != upload && $scenario != download && $scenario != catalog && $scenario != webhook && $scenario != websocket ]]; then
     printf 'Unknown scenario %s. Select health, json, upload, download, catalog, webhook or websocket.\n' "$scenario" >&2
     exit 2
+fi
+
+if (( all_checks )); then
+    mkdir -p -- "$out"
+    suite=$(mktemp -d "$out/verify-$adapter.XXXXXX")
+    suite=$(cd -- "$suite" && pwd -P)
+    failed=0
+    for check in startup health json upload download catalog webhook websocket; do
+        options=(--scenario "$check")
+        if [[ $check == startup ]]; then options=(--startup); fi
+        destination="$suite/$check"
+        mkdir -- "$destination"
+        log="$destination/check.log"
+        if bash "$root/bench" verify --language "$language" --adapter "$adapter" \
+            "${options[@]}" --out "$destination" > "$log" 2>&1; then
+            printf 'PASS %s/%s %s (%s)\n' "$language" "$adapter" "$check" "${suite##*/}/$check"
+        else
+            printf 'FAIL %s/%s %s (%s)\n' "$language" "$adapter" "$check" "${suite##*/}/$check/check.log" >&2
+            cat -- "$log" >&2
+            failed=1
+        fi
+    done
+    printf 'Verification evidence: %s\n' "$suite"
+    exit "$failed"
 fi
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
@@ -103,6 +134,8 @@ if (( ! startup_only )); then
 fi
 export BENCH_DRIVER="$root/bench"
 export BENCH_LANGUAGE_PROFILE="$root/$language/adapter.sh"
+# The language profiles provide the same build and launch functions.
+# shellcheck source=java/adapter.sh
 source "$BENCH_LANGUAGE_PROFILE"
 adapter_dir="$root/$language/$adapter"
 
@@ -450,7 +483,7 @@ else
         --format json -o "$BENCH_CONTEXT/zrk.json" --hdr "$BENCH_CONTEXT/latency.hgrm" \
         --timeseries "$BENCH_CONTEXT/load.ndjson" "$url" "${measure_input[@]}" > "$BENCH_CONTEXT/zrk.log" 2>&1 &
     collect_generator "$!"
-    read -r marker verified wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/zrk.log")
+    read -r _ verified wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/zrk.log")
     [[ $verified =~ ^[0-9]+$ && $wrong == 0 ]]
     jq -e --argjson verified "$verified" '
         (.requests > 0) and (.requests == $verified) and
@@ -462,7 +495,7 @@ if [[ $scenario == json ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 5490 0 "$window/payload-sizes.tsv")
 fi
 if [[ $scenario == upload || $scenario == download || $scenario == catalog ]]; then
-    read -r marker warmed warmup_wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/warmup.log")
+    read -r _ warmed warmup_wrong < <(grep '^BENCH_VERIFY ' "$BENCH_CONTEXT/warmup.log")
     [[ $warmed =~ ^[1-9][0-9]*$ && $warmup_wrong == 0 ]]
 fi
 if [[ $scenario == upload ]]; then
@@ -473,7 +506,7 @@ if [[ $scenario == upload ]]; then
 fi
 if [[ $scenario == download ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87552 0 "$window/measurement/payload-sizes.tsv")
-    read -r marker received_bytes < <(grep '^BENCH_BYTES ' "$window/zrk.log")
+    read -r _ received_bytes < <(grep '^BENCH_BYTES ' "$window/zrk.log")
     [[ $received_bytes == "$(jq -er '.wire_bytes.total' <<< "$payload_sizes")" ]]
     verify_download_corpus "${warmup_input[0]}" "$BENCH_FIXTURE_DIR/files"
     verify_download_corpus "${measure_input[0]}" "$BENCH_FIXTURE_DIR/files"
@@ -557,6 +590,8 @@ jq -n --arg language "$language" --arg adapter "$adapter" --arg version "$adapte
     > "$evidence/manifest.json"
 (
     cd "$evidence"
+    # The output manifest is excluded from the input by name.
+    # shellcheck disable=SC2094
     find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
     sha256sum --quiet -c SHA256SUMS
 )

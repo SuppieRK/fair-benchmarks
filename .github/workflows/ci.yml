@@ -11,6 +11,20 @@ permissions:
   contents: read
 
 jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint Bash scripts
+        shell: bash
+        run: |
+          git ls-files -z -- bench '*.sh' '*.bash' |
+            xargs -0 shellcheck --shell=bash --external-sources --source-path=SCRIPTDIR --format=gcc
+
   changes:
     name: Select changed adapters
     runs-on: ubuntu-latest
@@ -92,7 +106,7 @@ jobs:
         if: failure()
         with:
           name: conformance-${{ matrix.language }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/conformance/*/*/evidence/**/*.log
+          path: ${{ runner.temp }}/conformance/**/*.log
           if-no-files-found: ignore
           retention-days: 7
 

@@ -31,6 +31,8 @@ check_adapter_dependencies() {
         if $hash | test("^[0-9a-f]{64}$") then "\(.metadata.name)==\(.metadata.version)  \($hash)"
         else error("Missing wheel hash for \(.metadata.name)") end' "$report" |
         LC_ALL=C sort > "$evidence/runtime-artifacts.txt"
+    # Used by the benchmark driver when it writes the run manifest.
+    # shellcheck disable=SC2034
     adapter_version=$(jq -er --arg adapter "${adapter_dir##*/}" '
         .[] | select((.name | ascii_downcase) == $adapter) | .version' "$build/installed.json")
 }

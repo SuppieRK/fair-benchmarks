@@ -1,3 +1,6 @@
+# The scenario callbacks and teardown read the local state inside the ws_case subshell.
+# shellcheck disable=SC2030,SC2031
+
 # Each case owns independent client processes and per-socket transcripts.
 ws_case() (
     local name=$1 base
@@ -59,8 +62,8 @@ ws_reap() {
 }
 
 ws_ms() {
-    local uptime unused
-    read -r uptime unused < /proc/uptime
+    local uptime
+    read -r uptime _ < /proc/uptime
     printf '%s\n' "$((10#${uptime/./} * 10))"
 }
 

@@ -44,13 +44,13 @@ prepare_webhook_corpus() {
 }
 
 verify_webhook_window() {
-    local directory=$1 count=$2 id status response started completed latency
+    local directory=$1 count=$2 response
     local tab=$'\t'
     LC_ALL=C sort -t "$tab" -k1,1 "$directory/corpus.tsv" > "$directory/expected.sorted"
     LC_ALL=C sort -t "$tab" -k1,1 "$directory/received.tsv" > "$directory/received.sorted"
     cmp <(cut -f1,2 "$directory/expected.sorted") <(cut -f1,2 "$directory/received.sorted") || return
     cut -f4 "$directory/expected.sorted" > "$directory/expected.ndjson"
-    while IFS=$'\t' read -r id status response started completed latency; do
+    while IFS=$'\t' read -r _ _ response _; do
         printf '%s' "$response" | base64 -d || return
         printf '\0'
     done < "$directory/received.sorted" > "$directory/responses.bin"

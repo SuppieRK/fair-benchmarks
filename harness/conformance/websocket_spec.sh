@@ -59,8 +59,11 @@ closed_room_membership() {
         outgoing=$(ws_request_body alpha "$id" probe) || return
         delivery=$(ws_delivery_body alpha "$id" probe) || return
         ws_send publisher "$outgoing" || return
+        # ws_next reads ws_deadline and sets ws_actual through ws_case's local state.
+        # shellcheck disable=SC2034
         ws_deadline=$deadline
         ws_next publisher || return
+        # shellcheck disable=SC2154
         count=$(jq -er '.recipients | select(. == 1 or . == 2)' "$ws_actual") || return
         ws_compare publisher "{\"type\":\"published\",\"id\":\"$id\",\"recipients\":$count}" &&
             ws_expect a "$delivery" || return
@@ -136,6 +139,8 @@ binary_close() {
 websocket_transport_probe() {
     local probe=$1 port
     read -r port < "$BENCH_CONTEXT/port" || return
+    # ws_case creates the transcript directory for this callback.
+    # shellcheck disable=SC2154
     timeout --kill-after=2s 40s python3 -I "${BENCH_DRIVER%/*}/harness/conformance/websocket_transport.py" \
         "$probe" "$port" > "$ws_dir/$probe.log" 2>&1 || {
         cat "$ws_dir/$probe.log" >&2
