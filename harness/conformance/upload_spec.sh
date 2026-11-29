@@ -343,68 +343,80 @@ upload_measurement_preflight() {
     [[ ${BENCH_PREFLIGHT:-0} == 1 ]]
 }
 
-Describe 'Multipart document uploads'
+Describe 'Given a multipart document upload service and its receipt verifier'
     BeforeAll 'prepare_upload_cases'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'rejects upload evidence that spreads one receipt across two JSON documents'
-        When call json_body_valid "$upload_cases/split-receipt.json" \
-            '{"id":"doc-001","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}'
-        The status should be failure
+    Context 'When the verifier reads a receipt whose fields span two JSON documents'
+        Example 'Then it rejects the receipt'
+            When call json_body_valid "$upload_cases/split-receipt.json" \
+                '{"id":"doc-001","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}'
+            The status should be failure
+        End
     End
 
-    It 'stores the canonical text upload and returns the digest of its exact bytes'
-        When call accept_upload canonical-text doc-001 text regular bench-a
-        The status should be success
+    Context 'When a client uploads a file with a new document ID'
+        Example 'Then the text abc is saved byte for byte and its receipt gives the length and SHA-256 digest'
+            When call accept_upload canonical-text doc-001 text regular bench-a
+            The status should be success
+        End
+
+        Example 'Then a file part sent first preserves NUL, newline and non-UTF-8 bytes on disk'
+            When call accept_upload canonical-binary doc-002 binary binary-first bench-b
+            The status should be success
+        End
+
+        Example 'Then an empty file is saved and its receipt contains the SHA-256 digest of zero bytes'
+            When call accept_upload empty empty-check empty regular check-boundary
+            The status should be success
+        End
+
+        Example 'Then a file with a 128-character filename containing allowed punctuation is saved intact'
+            When call accept_upload longest-filename check-longest-name binary longest-filename check-boundary
+            The status should be success
+        End
+
+        Example 'Then fresh binary data is saved under its submitted ID and the receipt matches its digest'
+            When call accept_generated_file
+            The status should be success
+        End
     End
 
-    It 'stores zero, newline, and non-UTF-8 bytes when the file part comes first'
-        When call accept_upload canonical-binary doc-002 binary binary-first bench-b
-        The status should be success
+    Context 'When the service acknowledges a newly published file'
+        Example 'Then the published file has no remaining name in the staging directory'
+            When call check_upload_staging_cleanup
+            The status should be success
+        End
+
+        Example 'Then the service has no writer open on the published file'
+            When call check_upload_writer_closed
+            The status should be success
+        End
     End
 
-    It 'stores an empty file with the empty SHA-256 digest'
-        When call accept_upload empty empty-check empty regular check-boundary
-        The status should be success
+    Context 'When two equal-size multipart bodies carry files of different lengths'
+        Example 'Then each receipt gives the length and digest of its own stored file'
+            When call accept_equal_length_uploads
+            The status should be success
+        End
     End
 
-    It 'accepts a 128-character filename with allowed punctuation'
-        When call accept_upload longest-filename check-longest-name binary longest-filename check-boundary
-        The status should be success
+    Context 'When two files share a filename, length and the first 64 KiB'
+        Example 'Then both files retain their distinct tails on disk and each receipt has the matching digest'
+            When call accept_uploads_with_shared_prefix
+            The status should be success
+        End
     End
 
-    It 'stores freshly generated binary data under a fresh ID and returns that file digest'
-        When call accept_generated_file
-        The status should be success
+    Context 'When the document ID spans two HTTP chunks'
+        Example 'Then the service stores the exact binary file under the complete ID'
+            When call accept_fragmented_id
+            The status should be success
+        End
     End
 
-    It 'releases the staging name after publishing an upload'
-        When call check_upload_staging_cleanup
-        The status should be success
-    End
-
-    It 'closes the writer before acknowledging the published file'
-        When call check_upload_writer_closed
-        The status should be success
-    End
-
-    It 'records different file lengths and digests on disk for equal-size multipart request bodies'
-        When call accept_equal_length_uploads
-        The status should be success
-    End
-
-    It 'hashes and stores different tails after the same first 64 KiB, filename, and file length'
-        When call accept_uploads_with_shared_prefix
-        The status should be success
-    End
-
-    It 'stores the correct ID and binary bytes when the text field spans two HTTP chunks'
-        When call accept_fragmented_id
-        The status should be success
-    End
-
-    Describe 'Invalid multipart requests leave the upload directory unchanged'
+    Context 'When a client sends malformed multipart data'
         Parameters
             'a missing documentId field' missing-id invalid-missing-id missing-id 'multipart/form-data; boundary=check-boundary'
             'a duplicate documentId field' duplicate-id invalid-duplicate-id duplicate-id 'multipart/form-data; boundary=check-boundary'
@@ -425,79 +437,97 @@ Describe 'Multipart document uploads'
             'a missing boundary' missing-boundary invalid-missing-boundary regular 'multipart/form-data'
         End
 
-        It "returns 400 invalid_upload for $1"
+        Example "Then the service returns 400 invalid_upload for $1 and leaves the upload directory unchanged"
             When call reject_upload "$2" "$3" "$4" "$5" 400 "$invalid_upload"
             The status should be success
         End
     End
 
-    It 'returns 415 unsupported_media_type for a non-multipart request'
-        When call reject_upload media-type valid-id regular application/octet-stream 415 '{"error":"unsupported_media_type"}'
-        The status should be success
+    Context 'When a client posts application/octet-stream to the upload endpoint'
+        Example 'Then the service returns 415 unsupported_media_type and creates no file'
+            When call reject_upload media-type valid-id regular application/octet-stream 415 '{"error":"unsupported_media_type"}'
+            The status should be success
+        End
     End
 
-    It 'rejects a second ID after the file part and releases its staged bytes'
-        When call reject_after_file_part
-        The status should be success
+    Context 'When a second document ID arrives after the file part'
+        Example 'Then the service returns 400 invalid_upload and discards the staged bytes'
+            When call reject_after_file_part
+            The status should be success
+        End
     End
 
-    Describe 'File size boundaries and byte-for-byte storage'
+    Context 'When a client uploads a file at a streaming or size boundary'
         Parameters:value 65535 65536 65537 16777216
 
-        It "stores the exact file bytes at size $1"
+        Example "Then all $1 bytes are saved and the receipt matches the file"
             When call accept_sized_file "file-$1" "$1"
             The status should be success
         End
     End
 
-    It 'returns 413 body_too_large for a file one byte over 16 MiB and creates no output'
-        When call reject_overlong_file
-        The status should be success
+    Context 'When the file part exceeds 16 MiB by one byte'
+        Example 'Then the service returns 413 body_too_large and creates no file'
+            When call reject_overlong_file
+            The status should be success
+        End
     End
 
-    It 'stores an admissible file in a request body exactly 16 MiB plus 16 KiB'
-        When call body_boundary_upload body-at-limit "$max_upload_body" 201
-        The status should be success
+    Context 'When a client sends a multipart body with a declared Content-Length'
+        Example 'Then a body of exactly 16 MiB plus 16 KiB gets 201 and the file is saved intact'
+            When call body_boundary_upload body-at-limit "$max_upload_body" 201
+            The status should be success
+        End
+
+        Example 'Then one extra body byte gets 413 body_too_large and creates no file'
+            When call body_boundary_upload body-over-limit "$((max_upload_body + 1))" 413
+            The status should be success
+        End
     End
 
-    It 'returns 413 body_too_large one byte over the request body limit and creates no output'
-        When call body_boundary_upload body-over-limit "$((max_upload_body + 1))" 413
-        The status should be success
+    Context 'When a client streams the multipart body without Content-Length'
+        Example 'Then a body of exactly 16 MiB plus 16 KiB gets 201 and the file is saved intact'
+            When call body_boundary_upload chunked-body-at-limit "$max_upload_body" 201 chunked
+            The status should be success
+        End
+
+        Example 'Then one extra body byte gets 413 body_too_large and creates no file'
+            When call body_boundary_upload chunked-body-over-limit "$((max_upload_body + 1))" 413 chunked
+            The status should be success
+        End
     End
 
-    It 'stores an admissible file in a chunked body exactly 16 MiB plus 16 KiB'
-        When call body_boundary_upload chunked-body-at-limit "$max_upload_body" 201 chunked
-        The status should be success
+    Context 'When a client uploads a replacement for an existing document ID'
+        Example 'Then the service returns 409 document_exists, keeps the original file and discards the staged replacement'
+            When call duplicate_upload
+            The status should be success
+        End
     End
 
-    It 'returns 413 body_too_large one byte over the chunked body limit and creates no output'
-        When call body_boundary_upload chunked-body-over-limit "$((max_upload_body + 1))" 413 chunked
-        The status should be success
+    Context 'When two clients concurrently upload different files under the same new ID'
+        Example 'Then one gets 201, one gets 409 and only the successful upload supplies the stored bytes'
+            When call concurrent_duplicate_upload
+            The status should be success
+        End
     End
 
-    It 'returns 409 to a replacement request, keeps the original bytes, and cleans up the rejected file'
-        When call duplicate_upload
-        The status should be success
+    Context 'When a client disconnects before sending the full declared body'
+        Example 'Then a file cut short during transfer leaves no published or staged output after five seconds'
+            When call interrupt_upload interrupted-file -64 0
+            The status should be success
+        End
+
+        Example 'Then a complete closing boundary followed by a truncated epilogue also leaves no published or staged output'
+            When call interrupt_upload interrupted-epilogue 0 64
+            The status should be success
+        End
     End
 
-    It 'returns one 201 and one 409 for concurrent duplicates and keeps the winner bytes'
-        When call concurrent_duplicate_upload
-        The status should be success
-    End
-
-    It 'leaves no output within five seconds after a truncated file upload disconnects'
-        When call interrupt_upload interrupted-file -64 0
-        The status should be success
-    End
-
-    It 'leaves no output when the final boundary arrives but the declared request body is incomplete'
-        When call interrupt_upload interrupted-epilogue 0 64
-        The status should be success
-    End
-
-    It 'keeps acknowledged files across restart and rejects replacement of a pre-restart ID'
-        Skip if 'The measurement process stays running during preflight' upload_measurement_preflight
-        When call restart_upload_service
-        The status should be success
+    Context 'When the service restarts after acknowledging uploads'
+        Example 'Then the files retain their bytes and a replacement for a pre-restart ID gets 409'
+            Skip if 'The measurement process stays running during preflight' upload_measurement_preflight
+            When call restart_upload_service
+            The status should be success
+        End
     End
 End

@@ -151,59 +151,73 @@ assert_no_webhook_file_changes() {
     [[ $before == "$after" ]] && cmp -s "$canary" "$webhook_cases/upload-canary.bin" && rm -- "$canary"
 }
 
-Describe 'Mixed signed webhooks over HTTP/1.1'
+Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
     BeforeAll 'prepare_webhook_cases'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'acknowledges the canonical event after checking the HMAC with the current signing key'
-        When call webhook_response canonical canonical 200 "$webhook_ack" valid "$webhook_media"
-        The status should be success
+    Context 'When a sender signs the canonical event with the active key'
+        Example 'Then the endpoint returns 200 and acknowledges event wh-001'
+            When call webhook_response canonical canonical 200 "$webhook_ack" valid "$webhook_media"
+            The status should be success
+        End
     End
 
-    It 'accepts the documented test signature only when its signing key is active'
-        When call verify_documented_key
-        The status should be success
+    Context 'When a sender uses the documented example signature'
+        Example 'Then the endpoint acknowledges the event if the example key is active and otherwise returns 403 invalid_signature'
+            When call verify_documented_key
+            The status should be success
+        End
     End
 
-    It 'accepts a freshly signed differently formatted event with reordered fields and escapes'
-        When call webhook_response reformatted reformatted 200 "$webhook_ack" valid 'Application/JSON; charset=UTF-8'
-        The status should be success
+    Context 'When a sender signs a reformatted event with reordered fields and JSON escapes'
+        Example 'Then the endpoint returns 200 and acknowledges the decoded event ID'
+            When call webhook_response reformatted reformatted 200 "$webhook_ack" valid 'Application/JSON; charset=UTF-8'
+            The status should be success
+        End
     End
 
-    It 'accepts a body with a trailing newline when the newline was signed'
-        When call webhook_response signed-newline newline 200 "$webhook_ack" valid "$webhook_media"
-        The status should be success
+    Context 'When a sender includes the trailing newline in the signature'
+        Example 'Then the endpoint accepts the body with that newline'
+            When call webhook_response signed-newline newline 200 "$webhook_ack" valid "$webhook_media"
+            The status should be success
+        End
     End
 
-    It 'rejects a compressed body carrying only the original plaintext signature'
-        When call webhook_response gzip-plaintext gzip 403 "$webhook_invalid_signature" signed-canonical "$webhook_media" \
-            -H 'Content-Encoding: gzip'
-        The status should be success
+    Context 'When a sender submits a gzip-compressed event'
+        Example 'Then a signature over the original plaintext gets 403 invalid_signature'
+            When call webhook_response gzip-plaintext gzip 403 "$webhook_invalid_signature" signed-canonical "$webhook_media" \
+                -H 'Content-Encoding: gzip'
+            The status should be success
+        End
+
+        Example 'Then a signature over the compressed bytes passes authentication but gets 400 invalid_event'
+            When call webhook_response gzip-exact gzip 400 "$webhook_invalid_event" valid "$webhook_media" \
+                -H 'Content-Encoding: gzip'
+            The status should be success
+        End
     End
 
-    It 'returns invalid_event after authenticating the compressed bytes themselves'
-        When call webhook_response gzip-exact gzip 400 "$webhook_invalid_event" valid "$webhook_media" \
-            -H 'Content-Encoding: gzip'
-        The status should be success
+    Context 'When a sender signs a deletion event for a document with no corresponding file'
+        Example 'Then the endpoint acknowledges the fresh event ID with a 3,072-character detail'
+            When call webhook_response fresh-detail detail-3072 200 "$webhook_fresh_ack" valid "$webhook_media"
+            The status should be success
+        End
+
+        Example 'Then the endpoint accepts the full 4,096-character detail'
+            When call webhook_response detail-limit detail-4096 200 "$webhook_fresh_ack" valid "$webhook_media"
+            The status should be success
+        End
     End
 
-    It 'acknowledges a fresh deletion event with a multi-kilobyte detail and no corresponding file'
-        When call webhook_response fresh-detail detail-3072 200 "$webhook_fresh_ack" valid "$webhook_media"
-        The status should be success
+    Context 'When a sender changes one hex digit in the digest of a fresh large event'
+        Example 'Then each of the 64 single-digit changes gets 403 invalid_signature'
+            When call verify_each_webhook_digest_position
+            The status should be success
+        End
     End
 
-    It 'accepts exactly 4,096 decoded detail characters'
-        When call webhook_response detail-limit detail-4096 200 "$webhook_fresh_ack" valid "$webhook_media"
-        The status should be success
-    End
-
-    It 'rejects a single changed hex digit at each of the 64 digest positions on a fresh large event'
-        When call verify_each_webhook_digest_position
-        The status should be success
-    End
-
-    Describe 'Signature enforcement checks raw bytes, current key and exact header multiplicity'
+    Context 'When a sender submits a request that fails signature validation'
         Parameters
             'the first hex digit differs' first-digit canonical wrong-first
             'an interior hex digit differs' middle-digit canonical wrong-middle
@@ -225,13 +239,13 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             'the last detail character is invalid and the signature is incorrect' unauthenticated-tail invalid-detail-tail wrong-last
         End
 
-        It "returns 403 invalid_signature when $1"
+        Example "Then the endpoint returns 403 invalid_signature when $1"
             When call webhook_response "$2" "$3" 403 "$webhook_invalid_signature" "$4" "$webhook_media"
             The status should be success
         End
     End
 
-    Describe 'Authenticated input is decoded as one typed UTF-8 event'
+    Context 'When a sender correctly signs a body that fails event validation'
         Parameters
             'malformed JSON' malformed
             'an empty body' empty
@@ -253,49 +267,61 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             '4,097 decoded detail characters' detail-4097
         End
 
-        It "returns 400 invalid_event for signed input with $1"
+        Example "Then the endpoint returns 400 invalid_event for $1"
             When call webhook_response "invalid-$2" "$2" 400 "$webhook_invalid_event" valid "$webhook_media"
             The status should be success
         End
     End
 
-    It 'rejects correctly signed UTF-16LE even when the media type declares UTF-16LE'
-        When call webhook_response declared-utf16 utf16 400 "$webhook_invalid_event" valid 'application/json; charset=UTF-16LE'
-        The status should be success
+    Context 'When a sender signs UTF-16LE JSON and declares that charset'
+        Example 'Then the endpoint returns 400 invalid_event'
+            When call webhook_response declared-utf16 utf16 400 "$webhook_invalid_event" valid 'application/json; charset=UTF-16LE'
+            The status should be success
+        End
     End
 
-    It 'rejects the wrong media type before examining a missing signature'
-        When call webhook_response wrong-media canonical 415 "$webhook_unsupported" missing text/plain
-        The status should be success
+    Context 'When a sender omits the signature and sends text/plain'
+        Example 'Then the endpoint returns 415 unsupported_media_type before checking the signature'
+            When call webhook_response wrong-media canonical 415 "$webhook_unsupported" missing text/plain
+            The status should be success
+        End
     End
 
-    It 'rejects a missing media type even when the signature is correct'
-        When call webhook_response missing-media canonical 415 "$webhook_unsupported" valid ''
-        The status should be success
+    Context 'When a sender signs the event but omits Content-Type'
+        Example 'Then the endpoint returns 415 unsupported_media_type'
+            When call webhook_response missing-media canonical 415 "$webhook_unsupported" valid ''
+            The status should be success
+        End
     End
 
-    It 'accepts a correctly signed declared body of exactly 32 KiB'
-        When call webhook_response limit at-limit 200 "$webhook_ack" valid "$webhook_media"
-        The status should be success
+    Context 'When a sender posts a body with a declared Content-Length'
+        Example 'Then a signed event of exactly 32 KiB is acknowledged'
+            When call webhook_response limit at-limit 200 "$webhook_ack" valid "$webhook_media"
+            The status should be success
+        End
+
+        Example 'Then one byte over 32 KiB gets 413 body_too_large even with no signature'
+            When call webhook_response oversized oversized 413 "$webhook_too_large" missing "$webhook_media"
+            The status should be success
+        End
     End
 
-    It 'rejects a declared body one byte over 32 KiB before signature validation'
-        When call webhook_response oversized oversized 413 "$webhook_too_large" missing "$webhook_media"
-        The status should be success
+    Context 'When a sender streams a chunked body without Content-Length'
+        Example 'Then a signed event of exactly 32 KiB is acknowledged'
+            When call webhook_response chunked-limit at-limit 200 "$webhook_ack" valid "$webhook_media" "${webhook_chunked[@]}"
+            The status should be success
+        End
+
+        Example 'Then one byte over 32 KiB gets 413 body_too_large even with no signature'
+            When call webhook_response chunked-oversized oversized 413 "$webhook_too_large" missing "$webhook_media" "${webhook_chunked[@]}"
+            The status should be success
+        End
     End
 
-    It 'accepts a correctly signed chunked body of exactly 32 KiB'
-        When call webhook_response chunked-limit at-limit 200 "$webhook_ack" valid "$webhook_media" "${webhook_chunked[@]}"
-        The status should be success
-    End
-
-    It 'rejects a chunked body one byte over 32 KiB before signature validation'
-        When call webhook_response chunked-oversized oversized 413 "$webhook_too_large" missing "$webhook_media" "${webhook_chunked[@]}"
-        The status should be success
-    End
-
-    It 'leaves the upload directory and an existing file unchanged for valid and invalid signatures'
-        When call assert_no_webhook_file_changes
-        The status should be success
+    Context 'When a sender submits a deletion event for an existing file with valid and invalid signatures'
+        Example 'Then the valid request gets 200, the invalid one gets 403 and the upload directory entries and file bytes stay the same'
+            When call assert_no_webhook_file_changes
+            The status should be success
+        End
     End
 End

@@ -126,49 +126,63 @@ accept_equal_length_batches() {
             '{"accepted":8,"clicks":4,"durationMsTotal":37,"idSum":37,"noteBytes":15}' application/json
 }
 
-Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store field without Content-Encoding'
+Describe 'Given a service that accepts JSON event batches at POST /events'
     BeforeAll 'prepare_batches'
     BeforeAll 'start_conformance_service start'
     AfterAll 'stop_conformance_service'
 
-    It 'aggregates all eight typed events in the canonical batch'
-        When call assert_json_response canonical "$json_cases/canonical.json" 200 "$canonical_answer" application/json
-        The status should be success
+    Context 'When a client posts the canonical batch of eight events'
+        Example 'Then the UTF-8 JSON receipt reports 8 accepted, 4 clicks, 36 ms, an ID sum of 36 and 19 note bytes, with no content encoding and one no-store header'
+            When call assert_json_response canonical "$json_cases/canonical.json" 200 "$canonical_answer" application/json
+            The status should be success
+        End
     End
 
-    It 'handles reordered fields, an escaped note, and an explicit UTF-8 charset'
-        When call assert_json_response escaped-reordered "$json_cases/escaped-reordered.json" 200 \
-            '{"accepted":8,"clicks":3,"durationMsTotal":108,"idSum":136,"noteBytes":18}' 'application/json; charset=utf-8'
-        The status should be success
+    Context 'When a client reorders fields, escapes a note and declares UTF-8'
+        Example 'Then the response counts three clicks, 108 ms, an ID sum of 136 and 18 decoded note bytes'
+            When call assert_json_response escaped-reordered "$json_cases/escaped-reordered.json" 200 \
+                '{"accepted":8,"clicks":3,"durationMsTotal":108,"idSum":136,"noteBytes":18}' 'application/json; charset=utf-8'
+            The status should be success
+        End
     End
 
-    It 'derives exact totals for eight fresh batches with different note sizes and values'
-        When call accept_generated_batches
-        The status should be success
+    Context 'When a client posts eight fresh batches with different event values and note lengths'
+        Example 'Then each receipt reports the counts and totals for its own batch'
+            When call accept_generated_batches
+            The status should be success
+        End
     End
 
-    It 'accepts permuted fresh IDs and rejects a nonadjacent duplicate in the last event'
-        When call check_generated_ids
-        The status should be success
+    Context 'When a client permutes distinct IDs and then repeats an earlier ID in the last event'
+        Example 'Then the permutation keeps the original totals and the duplicate gets 400 invalid_batch'
+            When call check_generated_ids
+            The status should be success
+        End
     End
 
-    It 'accepts eight distinct large IDs with the same low three bits'
-        When call accept_ids_with_shared_low_bits
-        The status should be success
+    Context 'When a client posts eight distinct large IDs with the same low three bits'
+        Example 'Then the service accepts all eight and returns their full sum'
+            When call accept_ids_with_shared_low_bits
+            The status should be success
+        End
     End
 
-    It 'returns different totals for equal-size batches with an identical first event and a different last event'
-        When call accept_equal_length_batches
-        The status should be success
+    Context 'When two batches have the same length and first event but different last events'
+        Example 'Then each receipt includes the contribution of its own last event'
+            When call accept_equal_length_batches
+            The status should be success
+        End
     End
 
-    It 'accepts empty and maximum-length notes, both duration bounds, and an ID sum above signed 32-bit range'
-        When call assert_json_response limits "$json_cases/limits.json" 200 \
-            '{"accepted":8,"clicks":4,"durationMsTotal":60033,"idSum":2147483682,"noteBytes":2066}' application/json
-        The status should be success
+    Context 'When a client posts empty and maximum-length notes, both duration bounds and large IDs'
+        Example 'Then the batch is accepted with 2,066 note bytes and an ID sum of 2,147,483,682'
+            When call assert_json_response limits "$json_cases/limits.json" 200 \
+                '{"accepted":8,"clicks":4,"durationMsTotal":60033,"idSum":2147483682,"noteBytes":2066}' application/json
+            The status should be success
+        End
     End
 
-    Describe 'Invalid typed batch fields'
+    Context 'When a client posts a batch with an invalid field or structure'
         Parameters
             'seven events' short '.events |= .[:7]'
             'nine events' long '.events += [{"id":9,"kind":"view","durationMs":0,"note":""}]'
@@ -194,27 +208,27 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
             'an array root' array-root '.events'
         End
 
-        It "returns 400 invalid_batch for $1"
+        Example "Then the service returns 400 invalid_batch for $1"
             When call reject_changed_field "$2" "$3"
             The status should be success
         End
     End
 
-    Describe 'Every event must have exactly the required fields and an integer duration'
+    Context 'When a client changes one event in an otherwise valid batch'
         Parameters:value 0 1 2 3 4 5 6 7
 
-        It "rejects an extra field in event $(($1 + 1))"
+        Example "Then an extra field in event $(($1 + 1)) gets 400 invalid_batch"
             When call reject_changed_field "unknown-field-$1" ".events[$1].extra = false"
             The status should be success
         End
 
-        It "rejects an in-range fractional duration in event $(($1 + 1))"
+        Example "Then a fractional duration in event $(($1 + 1)) gets 400 invalid_batch"
             When call reject_changed_field "fractional-duration-$1" ".events[$1].durationMs = 1.5"
             The status should be success
         End
     End
 
-    Describe 'Invalid JSON on the wire'
+    Context 'When a client submits a document that violates the JSON input rules'
         Parameters
             'an integral-looking float' float-id float-id application/json
             'a repeated object key' duplicate-key duplicate-key application/json
@@ -226,36 +240,42 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
             'a BOM-free UTF-16LE body with a declared charset' utf16-declared-no-bom utf16-no-bom 'application/json; charset=utf-16le'
         End
 
-        It "returns 400 invalid_batch for $1"
+        Example "Then the service returns 400 invalid_batch for $1"
             When call assert_json_response "$2" "$json_cases/$3.json" 400 "$invalid_batch" "$4"
             The status should be success
         End
     End
 
-    It 'returns 415 unsupported_media_type for a valid batch sent as text/plain'
-        When call assert_json_response media-type "$json_cases/canonical.json" 415 '{"error":"unsupported_media_type"}' text/plain
-        The status should be success
+    Context 'When a client posts a valid batch as text/plain'
+        Example 'Then the service returns 415 unsupported_media_type'
+            When call assert_json_response media-type "$json_cases/canonical.json" 415 '{"error":"unsupported_media_type"}' text/plain
+            The status should be success
+        End
     End
 
-    It 'returns 413 body_too_large for a declared body one byte over 128 KiB'
-        When call assert_json_response oversized "$json_cases/oversized.json" 413 "$too_large" application/json
-        The status should be success
+    Context 'When a client posts a batch with a declared Content-Length'
+        Example 'Then one byte over 128 KiB gets 413 body_too_large'
+            When call assert_json_response oversized "$json_cases/oversized.json" 413 "$too_large" application/json
+            The status should be success
+        End
+
+        Example 'Then exactly 128 KiB gets 200 with the canonical totals'
+            When call assert_json_response at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" application/json
+            The status should be success
+        End
     End
 
-    It 'accepts a valid declared body of exactly 128 KiB'
-        When call assert_json_response at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" application/json
-        The status should be success
-    End
+    Context 'When a client streams a chunked batch without Content-Length'
+        Example 'Then exactly 128 KiB gets 200 with the canonical totals'
+            When call assert_json_response chunked-at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" \
+                application/json "${chunked[@]}"
+            The status should be success
+        End
 
-    It 'accepts a valid chunked body of exactly 128 KiB without Content-Length'
-        When call assert_json_response chunked-at-limit "$json_cases/at-limit.json" 200 "$canonical_answer" \
-            application/json "${chunked[@]}"
-        The status should be success
-    End
-
-    It 'returns 413 body_too_large for a chunked body one byte over 128 KiB without Content-Length'
-        When call assert_json_response chunked-oversized "$json_cases/oversized.json" 413 "$too_large" \
-            application/json "${chunked[@]}"
-        The status should be success
+        Example 'Then one byte over 128 KiB gets 413 body_too_large'
+            When call assert_json_response chunked-oversized "$json_cases/oversized.json" 413 "$too_large" \
+                application/json "${chunked[@]}"
+            The status should be success
+        End
     End
 End

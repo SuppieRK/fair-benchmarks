@@ -157,63 +157,85 @@ websocket_transport_probe() {
     }
 }
 
-Describe 'WebSocket room fan-out'
+Describe 'Given a WebSocket service with room subscriptions and publishers'
     BeforeAll 'check_ws_client'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'upgrades without a subprotocol or compression and delivers exactly to each selected room'
-        When call ws_case canonical canonical_room_delivery
-        The status should be success
+    Context 'When clients open WebSockets and publish to two occupied rooms and one empty room'
+        Example 'Then the upgrade uses no subprotocol or compression and each publish reaches exactly the acknowledged room members'
+            When call ws_case canonical canonical_room_delivery
+            The status should be success
+        End
     End
 
-    It 'routes by acknowledged memberships when the first socket publishes and another publisher later subscribes'
-        When call ws_case generated generated_room_delivery
-        The status should be success
+    Context 'When the first connection publishes and another publisher later subscribes'
+        Example 'Then only acknowledged members receive each message and the new subscriber loses permission to publish'
+            When call ws_case generated generated_room_delivery
+            The status should be success
+        End
     End
 
-    It 'removes a closed subscriber within five seconds and routes a new connection to its chosen room'
-        When call ws_case disconnect closed_room_membership
-        The status should be success
+    Context 'When a subscriber disconnects and a new connection joins a different room'
+        Example 'Then the old membership disappears within five seconds and the new connection receives messages for its chosen room'
+            When call ws_case disconnect closed_room_membership
+            The status should be success
+        End
     End
 
-    It 'rejects invalid messages while preserving an open connection and its room'
-        When call ws_case invalid invalid_messages_preserve_membership
-        The status should be success
+    Context 'When clients send malformed messages while a room has a subscriber'
+        Example 'Then each invalid message gets invalid_message and the subscriber still receives the next valid publish'
+            When call ws_case invalid invalid_messages_preserve_membership
+            The status should be success
+        End
     End
 
-    It 'enforces the decoded payload limit and closes over 32 KiB of text with 1009'
-        When call ws_case size websocket_size_contract
-        The status should be success
+    Context 'When a publisher crosses the decoded payload limit or a client exceeds the text frame limit'
+        Example 'Then 16 KiB of payload is accepted, one extra character gets invalid_message and a text frame over 32 KiB closes with 1009'
+            When call ws_case size websocket_size_contract
+            The status should be success
+        End
     End
 
-    It 'validates the room name and payload before acknowledging an empty room'
-        When call ws_case empty-room empty_room_validation
-        The status should be success
+    Context 'When a publisher sends to an empty room'
+        Example 'Then an invalid room or payload gets invalid_message and a valid publish reports zero recipients'
+            When call ws_case empty-room empty_room_validation
+            The status should be success
+        End
     End
 
-    It 'validates publish fields on an unsubscribed sender before delivering to an occupied room'
-        When call ws_case publisher-validation publisher_message_validation
-        The status should be success
+    Context 'When an unsubscribed publisher sends to an occupied room'
+        Example 'Then a valid 64-character ID reaches its member and invalid IDs, extra fields and control characters get invalid_message'
+            When call ws_case publisher-validation publisher_message_validation
+            The status should be success
+        End
     End
 
-    It 'closes a socket that sends binary data with code 1003'
-        When call ws_case binary binary_close
-        The status should be success
+    Context 'When a client sends a binary data frame'
+        Example 'Then the service closes the connection with code 1003'
+            When call ws_case binary binary_close
+            The status should be success
+        End
     End
 
-    It 'assembles fragmented text before handling it and closes an oversized assembled message with 1009'
-        When call ws_case fragmented websocket_transport_probe fragmented
-        The status should be success
+    Context 'When a client splits a text message across frames'
+        Example 'Then the service waits for the final frame, accepts 32 KiB and closes with 1009 at 32 KiB plus one byte'
+            When call ws_case fragmented websocket_transport_probe fragmented
+            The status should be success
+        End
     End
 
-    It 'counts UTF-8 bytes across continuation frames before validating message fields'
-        When call ws_case multibyte websocket_transport_probe multibyte
-        The status should be success
+    Context 'When a client sends a non-ASCII room name in a message padded to the byte limit'
+        Example 'Then 32 KiB gets invalid_message and one extra byte in a continuation frame closes the connection with 1009'
+            When call ws_case multibyte websocket_transport_probe multibyte
+            The status should be success
+        End
     End
 
-    It 'evicts a stalled subscriber with 1013 under combined pressure from multiple publishers'
-        When call ws_case pressure websocket_transport_probe pressure
-        The status should be success
+    Context 'When several publishers fill the queue of a subscriber that has stopped reading'
+        Example 'Then the stalled subscriber closes with 1013 and the healthy subscriber continues to receive every message'
+            When call ws_case pressure websocket_transport_probe pressure
+            The status should be success
+        End
     End
 End

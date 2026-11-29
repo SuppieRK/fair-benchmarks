@@ -59,34 +59,36 @@ one_of_statuses() {
     return 1
 }
 
-Describe 'Healthcheck routing over HTTP/1.1'
+Describe 'Given an HTTP/1.1 service with a GET /health route'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'routes each path and method after a successful health GET on the same connection'
-        # curl reports the status and number of newly opened connections for every request.
-        When call health_requests_on_one_connection
-        The status should be success
-        The output should match pattern $'200 1\n200 0\n200 0\n404 0\n200 0\n40[45] 0'
+    Context 'When a client requests /health with and without a query, then tries a missing path and a POST on the same connection'
+        Example 'Then the health GETs return 200 with an "ok" line, the missing path returns 404 and the POST returns 404 or 405'
+            # curl reports the status and number of newly opened connections for every request.
+            When call health_requests_on_one_connection
+            The status should be success
+            The output should match pattern $'200 1\n200 0\n200 0\n404 0\n200 0\n40[45] 0'
+        End
     End
 
-    Describe 'Unregistered health-like paths'
+    Context 'When a client requests an unregistered path resembling /health'
         Parameters
             'a generated sibling' '/health-NONCE' miss
             'a generated child' '/health/NONCE' descendant
             'a generated nested child' '/health/NONCE/CHILD' nested-descendant
             'a health leaf under an unregistered parent' '/NONCE/health' nested-health
-            'the mixed-case path' '/HEaltH' mixed-case
+            'the mixed-case spelling /HEaltH' '/HEaltH' mixed-case
         End
 
-        It "returns 404 for $1"
+        Example "Then a GET for $1 returns 404"
             When call unregistered_health_status "$2" "$3"
             The status should be success
             The output should equal 404
         End
     End
 
-    Describe 'Unsupported methods on /health with empty request bodies'
+    Context 'When a client sends an empty request body to /health using an unsupported method'
         Parameters
             POST 404 405
             PUT 404 405 501
@@ -94,7 +96,7 @@ Describe 'Healthcheck routing over HTTP/1.1'
             DELETE 404 405 501
         End
 
-        It "rejects $1 with an allowed status (${*:2})"
+        Example "Then $1 is rejected with one of these HTTP statuses (${*:2})"
             When call health_status "$1" /health "${1,,}"
             The status should be success
             The output should satisfy one_of_statuses "${@:2}"

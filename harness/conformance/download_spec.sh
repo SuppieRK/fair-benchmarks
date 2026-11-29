@@ -248,79 +248,95 @@ check_no_outside_download() {
     fi
 }
 
-Describe 'Native full-file downloads over HTTP/1.1'
+Describe 'Given an HTTP/1.1 service that serves files from its download directory'
     BeforeAll 'prepare_download_cases'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
     AfterAll 'remove_download_cases'
 
-    Describe 'Existing regular files'
+    Context 'When a client downloads a canonical file'
         Parameters
             'canonical text bytes' doc-001.bin
             'canonical binary bytes including NUL, LF, and 0xff' doc-002.bin
         End
 
-        It "serves $1 with 200, exact Content-Length, and one octet-stream and no-store header"
+        Example "Then $1 arrive intact with status 200, exact Content-Length, application/octet-stream and no-store"
             When call check_canonical_download "$2"
             The status should be success
         End
     End
 
-    Describe 'Fresh random files created after startup in the same four size bands as timed requests'
+    Context 'When a client downloads a random file created after startup'
         Parameters:value small medium large largest
 
-        It "serves the full $1 fixture with its SHA-256 and no content or transfer encoding"
+        Example "Then the $1 file arrives byte for byte with its exact length and no content or transfer encoding"
             When call check_fresh_download "$1"
             The status should be success
         End
     End
 
-    It 'serves an empty regular file with Content-Length zero'
-        When call check_fresh_download empty
-        The status should be success
+    Context 'When a client downloads an empty regular file'
+        Example 'Then the response is 200 with an empty body and Content-Length zero'
+            When call check_fresh_download empty
+            The status should be success
+        End
     End
 
-    It 'returns different tails for two files of the same size with an identical prefix'
-        When call check_same_length_downloads
-        The status should be success
+    Context 'When a client downloads two equal-length files with a common prefix'
+        Example 'Then each response contains the distinct tail of the requested file'
+            When call check_same_length_downloads
+            The status should be success
+        End
     End
 
-    It 'serves fresh bytes before and after replacement with the same size and modification time'
-        When call check_replaced_download current
-        The status should be success
+    Context 'When a previously served file is replaced without changing its size or modification time'
+        Example 'Then the next GET for a file created after startup returns the replacement bytes'
+            When call check_replaced_download current
+            The status should be success
+        End
+
+        Example 'Then the next GET for a file present at startup returns the replacement bytes'
+            When call check_replaced_download startup
+            The status should be success
+        End
     End
 
-    It 'serves the current bytes after replacing a startup file and preserving its size and modification time'
-        When call check_replaced_download startup
-        The status should be success
+    Context 'When a previously served file is removed'
+        Example 'Then the next GET returns 404 file_not_found'
+            When call check_removed_download
+            The status should be success
+        End
     End
 
-    It 'returns 404 file_not_found after an accepted path is removed while the process is running'
-        When call check_removed_download
-        The status should be success
+    Context 'When a file is created at a path that returned 404'
+        Example 'Then the next GET returns 200 with the new file bytes'
+            When call check_appearing_download
+            The status should be success
+        End
     End
 
-    It 'serves a newly created file at a path that previously returned file_not_found'
-        When call check_appearing_download
-        The status should be success
+    Context 'When a client requests existing files with 64-character and 65-character IDs'
+        Example 'Then the shorter ID serves the file and the longer ID returns 404 file_not_found'
+            When call check_download_name_length
+            The status should be success
+        End
     End
 
-    It 'serves a 64-character file ID and rejects a 65-character ID even when both files exist'
-        When call check_download_name_length
-        The status should be success
+    Context 'When a previously served file is replaced by a symlink to another downloadable file'
+        Example 'Then the next GET returns 404 file_not_found'
+            When call check_replaced_with_link
+            The status should be success
+        End
     End
 
-    It 'rejects a previously served regular file after replacement with a corpus symlink'
-        When call check_replaced_with_link
-        The status should be success
+    Context 'When a client completes eight more downloads of the same file'
+        Example 'Then all eight bodies match and fewer than eight additional file descriptors remain open after cleanup'
+            When call check_repeated_stream_release
+            The status should be success
+        End
     End
 
-    It 'releases file descriptors across repeated completed downloads'
-        When call check_repeated_stream_release
-        The status should be success
-    End
-
-    Describe 'Invalid or absent fixture names'
+    Context 'When a client requests an invalid or absent file name'
         Parameters
             'a missing fixture' missing missing.bin
             'an uppercase name that exists on disk' uppercase PROOF-Invalid.bin
@@ -329,13 +345,13 @@ Describe 'Native full-file downloads over HTTP/1.1'
             'a symbolic link to an outside file' symlink PROOF-link.bin
         End
 
-        It "returns 404 file_not_found for $1"
+        Example "Then the service returns 404 file_not_found for $1"
             When call check_rejected_download "$2" "$3"
             The status should be success
         End
     End
 
-    Describe 'The private storage namespace'
+    Context 'When a client tries to read a file outside the download directory'
         Parameters
             'literal parent traversal' literal-parent '/files/../OUTSIDE'
             'encoded parent segment' encoded-parent '/files/%2e%2e/OUTSIDE'
@@ -344,7 +360,7 @@ Describe 'Native full-file downloads over HTTP/1.1'
             'direct root access' direct '/OUTSIDE'
         End
 
-        It "returns 4xx and omits the outside file for $1"
+        Example "Then $1 gets a 4xx response that omits the private file contents"
             When call check_no_outside_download "$2" "$3"
             The status should be success
         End

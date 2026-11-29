@@ -81,113 +81,117 @@ concurrent_catalog_pages() {
     done
 }
 
-Describe 'Paginated catalog reads over HTTP/1.1'
+Describe 'Given an HTTP/1.1 service with a catalog loaded at startup'
     BeforeAll 'prepare_catalog_cases'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'serves the startup record on the first catalog request after its source file is replaced'
-        When call check_startup_catalog
-        The status should be success
+    Context 'When the catalog file is replaced before the first request'
+        Example 'Then the first request still returns the startup price for the item on page 101'
+            When call check_startup_catalog
+            The status should be success
+        End
     End
 
-    Describe 'The canonical catalog filters before slicing in ascending ID order'
+    Context 'When a reader requests pages from the canonical catalog'
         Parameters
-            'returns all fields on the partial second page' books-second 'category=books&page=2&size=2' '{"page":2,"size":2,"total":3,"items":[{"id":105,"category":"books","name":"Guide","priceCents":1200}]}'
-            'returns IDs 101 and 103 in order for the first page' books-first 'category=books&page=1&size=2' '{"page":1,"size":2,"total":3,"items":[{"id":101,"category":"books","name":"Guide","priceCents":1000},{"id":103,"category":"books","name":"Atlas","priceCents":1800}]}'
-            'keeps the full category total on an empty page after the end' books-after 'category=books&page=3&size=2' '{"page":3,"size":2,"total":3,"items":[]}'
-            'returns zero items and zero matches for an unknown category' games 'category=games&page=1&size=2' '{"page":1,"size":2,"total":0,"items":[]}'
-            'handles percent-encoded parameter names and values in a different order' tools-encoded 'size=%31&pa%67e=2&categor%79=to%6fls' '{"page":2,"size":1,"total":2,"items":[{"id":104,"category":"tools","name":"Tape","priceCents":400}]}'
-            'accepts a 32-character lowercase category' maximum-category 'category=abcdefghijklmnopqrstuvwxyzabcdef&page=1&size=1' '{"page":1,"size":1,"total":0,"items":[]}'
+            'the second page of books at size two contains the full record for ID 105' books-second 'category=books&page=2&size=2' '{"page":2,"size":2,"total":3,"items":[{"id":105,"category":"books","name":"Guide","priceCents":1200}]}'
+            'the first page of books at size two contains IDs 101 and 103 in that order' books-first 'category=books&page=1&size=2' '{"page":1,"size":2,"total":3,"items":[{"id":101,"category":"books","name":"Guide","priceCents":1000},{"id":103,"category":"books","name":"Atlas","priceCents":1800}]}'
+            'page three of books at size two is empty and still reports three matches' books-after 'category=books&page=3&size=2' '{"page":3,"size":2,"total":3,"items":[]}'
+            'the games category returns no items and zero matches' games 'category=games&page=1&size=2' '{"page":1,"size":2,"total":0,"items":[]}'
+            'reordered, percent-encoded names and values select tool 104 on page two of size one' tools-encoded 'size=%31&pa%67e=2&categor%79=to%6fls' '{"page":2,"size":1,"total":2,"items":[{"id":104,"category":"tools","name":"Tape","priceCents":400}]}'
+            'a 32-character lowercase category is accepted and returns zero matches' maximum-category 'category=abcdefghijklmnopqrstuvwxyzabcdef&page=1&size=1' '{"page":1,"size":1,"total":0,"items":[]}'
         End
 
-        It "$1"
+        Example "Then $1"
             When call catalog_response "$2" "$3" 200 "$4"
             The status should be success
         End
     End
 
-    Describe 'Fresh catalog categories use the same filter and pagination contract'
-        It 'keeps the pages for two concurrent connections independent'
+    Context 'When two connections request different categories at the same time'
+        Example 'Then each gets only its own category page and total'
             When call concurrent_catalog_pages
             The status should be success
         End
+    End
 
-        It 'counts all matches even when only the first matching item is returned'
+    Context 'When a reader pages through categories with freshly generated, shuffled records'
+        Example 'Then a first page of size one contains one item and the total number of category matches'
             When call catalog_page fresh-first "$catalog_primary" 1 1
             The status should be success
         End
 
-        It 'returns complete records at a nonzero category offset after sorting the shuffled input'
+        Example 'Then page three of size 17 contains complete records in ascending ID order'
             When call catalog_page fresh-middle "$catalog_primary" 3 17
             The status should be success
         End
 
-        It 'honors the maximum page size and switches to the requested second category'
+        Example 'Then page two of a different category contains the next 100 matching records or the remaining matches'
             When call catalog_page fresh-alternate "$catalog_secondary" 2 100
             The status should be success
         End
 
-        It 'returns the partial final page with the full category total'
+        Example 'Then the partial final page contains the remaining records and the full category total'
             When call catalog_page fresh-final "$catalog_primary" "$catalog_last_page" "$catalog_last_size"
             The status should be success
         End
 
-        It 'returns an empty page immediately after the partial page and preserves the total'
+        Example 'Then the page immediately after the final page is empty and keeps the category total'
             When call catalog_page fresh-after "$catalog_primary" "$((catalog_last_page + 1))" "$catalog_last_size"
             The status should be success
         End
 
-        It 'keeps the category total at page 1000000 and size 100'
+        Example 'Then page 1,000,000 of size 100 is empty and keeps the category total'
             When call catalog_page fresh-boundary "$catalog_secondary" 1000000 100
             The status should be success
         End
 
-        It 'preserves a non-first page number for an absent category'
+        Example 'Then an absent category returns page seven as requested, with no items and zero matches'
             When call catalog_page absent-later "absent-${catalog_primary#cat-}" 7 3
             The status should be success
         End
     End
 
-    Describe 'Every query option is required once with a valid decoded value'
+    Context 'When a reader sends an invalid catalog query'
         Parameters
-            'missing category' missing-category 'page=1&size=2'
-            'missing page' missing-page 'category=books&size=2'
-            'missing size' missing-size 'category=books&page=1'
-            'extra option with a value' extra-option 'category=books&page=1&size=2&extra=1'
-            'extra bare option' extra-bare 'category=books&page=1&size=2&extra'
-            'uppercase option name' uppercase-option 'Category=books&page=1&size=2'
-            'repeated category with different values' repeated-category 'category=books&category=tools&page=1&size=2'
-            'repeated category with the same value' repeated-same 'category=books&category=books&page=1&size=2'
-            'bare category followed by a value' repeated-bare-first 'category&category=books&page=1&size=2'
-            'value followed by a bare category' repeated-bare-last 'category=books&category&page=1&size=2'
-            'repeated page with an encoded key' repeated-encoded 'category=books&page=1&p%61ge=2&size=2'
-            'repeated size' repeated-size 'category=books&page=1&size=2&size=1'
-            'empty category' empty-category 'category=&page=1&size=2'
-            'category without a value' bare-category 'category&page=1&size=2'
-            'uppercase category' uppercase-category 'category=Books&page=1&size=2'
-            'category starting with a digit' digit-category 'category=0books&page=1&size=2'
-            'category with an underscore' underscore-category 'category=book_s&page=1&size=2'
-            'category longer than 32 characters' long-category 'category=abcdefghijklmnopqrstuvwxyzabcdefg&page=1&size=2'
-            'zero page' zero-page 'category=books&page=0&size=2'
-            'page without a value' bare-page 'category=books&page&size=2'
-            'negative page' negative-page 'category=books&page=-1&size=2'
-            'plus-signed page' signed-page 'category=books&page=%2B1&size=2'
-            'page with a leading zero' padded-page 'category=books&page=01&size=2'
-            'fractional page' fractional-page 'category=books&page=1.5&size=2'
-            'out-of-range page' large-page 'category=books&page=1000001&size=2'
-            'page exceeding the integer range' overflowing-page 'category=books&page=2147483648&size=2'
-            'zero size' zero-size 'category=books&page=1&size=0'
-            'size without a value' bare-size 'category=books&page=1&size'
-            'negative size' negative-size 'category=books&page=1&size=-2'
+            'a missing category' missing-category 'page=1&size=2'
+            'a missing page' missing-page 'category=books&size=2'
+            'a missing size' missing-size 'category=books&page=1'
+            'an extra option with a value' extra-option 'category=books&page=1&size=2&extra=1'
+            'an extra bare option' extra-bare 'category=books&page=1&size=2&extra'
+            'an uppercase option name' uppercase-option 'Category=books&page=1&size=2'
+            'a repeated category with different values' repeated-category 'category=books&category=tools&page=1&size=2'
+            'a repeated category with the same value' repeated-same 'category=books&category=books&page=1&size=2'
+            'a bare category followed by a value' repeated-bare-first 'category&category=books&page=1&size=2'
+            'a value followed by a bare category' repeated-bare-last 'category=books&category&page=1&size=2'
+            'a repeated page with an encoded key' repeated-encoded 'category=books&page=1&p%61ge=2&size=2'
+            'a repeated size' repeated-size 'category=books&page=1&size=2&size=1'
+            'an empty category' empty-category 'category=&page=1&size=2'
+            'a category without a value' bare-category 'category&page=1&size=2'
+            'an uppercase category' uppercase-category 'category=Books&page=1&size=2'
+            'a category starting with a digit' digit-category 'category=0books&page=1&size=2'
+            'a category with an underscore' underscore-category 'category=book_s&page=1&size=2'
+            'a category longer than 32 characters' long-category 'category=abcdefghijklmnopqrstuvwxyzabcdefg&page=1&size=2'
+            'a zero page' zero-page 'category=books&page=0&size=2'
+            'a page without a value' bare-page 'category=books&page&size=2'
+            'a negative page' negative-page 'category=books&page=-1&size=2'
+            'a plus-signed page' signed-page 'category=books&page=%2B1&size=2'
+            'a page with a leading zero' padded-page 'category=books&page=01&size=2'
+            'a fractional page' fractional-page 'category=books&page=1.5&size=2'
+            'an out-of-range page' large-page 'category=books&page=1000001&size=2'
+            'a page exceeding the integer range' overflowing-page 'category=books&page=2147483648&size=2'
+            'a zero size' zero-size 'category=books&page=1&size=0'
+            'a size without a value' bare-size 'category=books&page=1&size'
+            'a negative size' negative-size 'category=books&page=1&size=-2'
             'a positive sign on an otherwise valid size' signed-size 'category=books&page=1&size=%2B2'
-            'size with a leading zero' padded-size 'category=books&page=1&size=02'
-            'out-of-range size' large-size 'category=books&page=1&size=101'
-            'out-of-range size for an absent category' absent-size 'category=games&page=1&size=101'
-            'out-of-range page for an absent category' absent-page 'category=games&page=1000001&size=2'
+            'a size with a leading zero' padded-size 'category=books&page=1&size=02'
+            'an out-of-range size' large-size 'category=books&page=1&size=101'
+            'an out-of-range size for an absent category' absent-size 'category=games&page=1&size=101'
+            'an out-of-range page for an absent category' absent-page 'category=games&page=1000001&size=2'
         End
 
-        It "returns 400 invalid_query for $1"
+        Example "Then the service returns 400 invalid_query for $1"
             When call catalog_response "$2" "$3" 400 "$catalog_invalid"
             The status should be success
         End
