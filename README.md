@@ -1,6 +1,6 @@
-# Reliable Benchmarks
+# Fair Benchmarks
 
-Reliable Benchmarks compares how HTTP frameworks handle the same work on a small Linux host. Each adapter uses its framework's usual APIs and runs with a pinned language runtime and dependency policy. The harness supplies the inputs, checks the results, and records enough evidence to inspect or replay a run.
+Fair Benchmarks compares how HTTP frameworks handle the same work on a small Linux host. Each adapter uses its framework's usual APIs and runs with a pinned language runtime and dependency policy. The harness supplies the inputs, checks the results, and records enough evidence to inspect or replay a run.
 
 ## Project status
 
@@ -83,4 +83,4 @@ jq '.window' evidence/manifest.json
 - [`java/`](java/) holds the Java runtime profile, Maven dependency policy, shared workload code, and five Java adapters.
 - [`python/`](python/) holds the Python runtime profile and aiohttp adapter.
 
-See the [workload contract](docs/benchmark-conformance.md) for exact requests and responses and [CONTRIBUTING.md](CONTRIBUTING.md) for submission and review rules.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workload contract, submission rules, and CI checks. The [ShellSpec suites](harness/conformance/) exercise the exact request and response cases.

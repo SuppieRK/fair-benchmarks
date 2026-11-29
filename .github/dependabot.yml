@@ -1,0 +1,47 @@
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      workflows:
+        patterns: ["*"]
+
+  - package-ecosystem: maven
+    directories:
+      - /java
+      - /java/javalin
+      - /java/jooby
+      - /java/shoostr
+      - /java/spring-web
+      - /java/spring-webflux
+      - /harness/gatling
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      maven-dependencies:
+        patterns: ["*"]
+        group-by: dependency-name
+
+  - package-ecosystem: pip
+    directory: /python/aiohttp
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      python-dependencies:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories: [/java, /python]
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      verifier-images:
+        patterns: ["*"]
+        group-by: dependency-name

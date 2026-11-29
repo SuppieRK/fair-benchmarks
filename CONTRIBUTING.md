@@ -1,6 +1,6 @@
 # Contributing
 
-Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The runner uses the same fixtures and ShellSpec checks for every adapter. The [workload contract](docs/benchmark-conformance.md) defines the requests, responses, and edge cases.
+Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared ShellSpec checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
 
 ## Java adapters
 
@@ -223,21 +223,21 @@ The local Jooby 4.6.0 pilot registers `/ws` through Jetty's own upgrade handler 
 Use Docker in Linux container mode on Windows, macOS, or Linux. Run these commands from the repository root so Docker can include the shared harness and current adapter source. Rebuild the image after editing the adapter. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
 
 ```bash
-docker build --file java/verify.Dockerfile --tag reliable-benchmarks-verify .
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario health
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario json
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario upload
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario download
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario catalog
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario webhook
-docker run --rm --init reliable-benchmarks-verify --adapter jooby --scenario websocket
-docker build --file python/verify.Dockerfile --tag reliable-benchmarks-python-verify .
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario upload
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario download
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario catalog
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario webhook
-docker run --rm --init reliable-benchmarks-python-verify --adapter aiohttp --scenario websocket
+docker build --file java/verify.Dockerfile --tag fair-benchmarks-verify .
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario health
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario json
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario upload
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario download
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario catalog
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario webhook
+docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario websocket
+docker build --file python/verify.Dockerfile --tag fair-benchmarks-python-verify .
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario upload
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario download
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario catalog
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario webhook
+docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario websocket
 ```
 
 The verifier checks dependencies, prepares the adapter, and runs ShellSpec on the container's loopback interface. It needs no host port or load generator. Omitting `--scenario` runs [health routing](harness/conformance/health_spec.sh) and [typed JSON ingestion](harness/conformance/json_spec.sh). To cover all seven, also run `upload`, `download`, `catalog`, `webhook`, and `websocket` explicitly, as in the examples above.
@@ -248,14 +248,14 @@ The [upload checks](harness/conformance/upload_spec.sh) read acknowledged files 
 
 ### Local Shoostr build
 
-The pilot pins Shoostr core `2026.11.27.1` and HTTP `2026.11.27.0`. Build them from the `benchmark-upload-content-type` branch of the Shoostr checkout with `./gradlew :http:publishToMavenLocal :core:publishToMavenLocal`. In the benchmark checkout, use `bash bench verify --adapter shoostr --scenario upload` with the pinned JDK.
+The pilot pins Shoostr core `2026.11.27.1` and HTTP `2026.11.27.0`. Run `JAVA_HOME=/path/to/jdk-21 bash java/shoostr/install-local-dependency.sh` to build them from the pinned upstream release with the multipart content-type patch used by CI. Then run `bash bench verify --adapter shoostr --scenario upload` with the benchmark's pinned JDK.
 
 For Docker, set `shoostr_artifacts` to the host path of `io/github/suppierk` under the Maven repository that received the local build. On Windows with a WSL build, use the corresponding WSL network path when calling Docker from PowerShell. The verifier copies the local artifacts before Maven resolves the remaining dependencies.
 
 ```bash
 shoostr_artifacts="$HOME/.m2/repository/io/github/suppierk"
 docker run --rm --init --mount "type=bind,source=$shoostr_artifacts,target=/shoostr-artifacts,readonly" \
-  --entrypoint bash reliable-benchmarks-verify -c '
+  --entrypoint bash fair-benchmarks-verify -c '
     mkdir -p /root/.m2/repository/io/github/suppierk &&
     cp -a /shoostr-artifacts/. /root/.m2/repository/io/github/suppierk &&
     exec bash bench verify --adapter shoostr --scenario upload'
@@ -264,10 +264,10 @@ docker run --rm --init --mount "type=bind,source=$shoostr_artifacts,target=/shoo
 To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
 
 ```bash
-docker create --init --name reliable-benchmarks-check reliable-benchmarks-verify --adapter jooby --scenario health
-docker start --attach reliable-benchmarks-check
-docker cp reliable-benchmarks-check:/workspace/benchmark-results/. ./benchmark-results
-docker rm --volumes reliable-benchmarks-check
+docker create --init --name fair-benchmarks-check fair-benchmarks-verify --adapter jooby --scenario health
+docker start --attach fair-benchmarks-check
+docker cp fair-benchmarks-check:/workspace/benchmark-results/. ./benchmark-results
+docker rm --volumes fair-benchmarks-check
 ```
 
 The verifier prints the run directory. Under `evidence/`, use `runtime-dependencies.json` to inspect resolved dependencies and `runtime-artifacts.txt` to inspect artifact hashes. Check `dependency-resolution.log` for resolution errors, `build.log` for source errors, and `shellspec/test.log` and `shellspec/adapter.log` for conformance or startup failures. Keep run output and generated lock files out of Git.
@@ -279,6 +279,14 @@ export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
 bash bench verify --language java --adapter jooby --scenario health
 bash bench verify --language java --adapter shoostr --scenario json
 ```
+
+## Branches and CI
+
+Open contribution PRs against `develop`. CI runs all seven conformance checks for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only changes skip adapter checks. A manual Conformance workflow run checks every adapter.
+
+Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
+
+SonarQube Cloud scans same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Fork and Dependabot PRs run conformance without the secret.
 
 ## Submission checklist
 

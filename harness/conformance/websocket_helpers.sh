@@ -8,7 +8,7 @@ ws_case() (
     mkdir -p -- "$ws_dir" || return
     base=$(base_url) || return
     ws_url="ws://${base#http://}/ws"
-    ws_control=$(mktemp -d /tmp/reliable-benchmarks-ws.XXXXXXXX) || return
+    ws_control=$(mktemp -d /tmp/fair-benchmarks-ws.XXXXXXXX) || return
     trap ws_reap EXIT
     "$@"
 )

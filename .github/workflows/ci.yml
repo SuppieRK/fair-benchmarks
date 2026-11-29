@@ -1,0 +1,101 @@
+name: Conformance
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Select changed adapters
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.selection.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select adapters
+        id: selection
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              base=$(jq -er '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
+              head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
+              base=$(git merge-base "$base" "$head")
+              ;;
+            push)
+              base=$(jq -er '.before' "$GITHUB_EVENT_PATH")
+              head=$GITHUB_SHA
+              ;;
+            *) base='' ;;
+          esac
+          if [[ -n $base ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            matrix=$(bash .github/scripts/changed-adapters.sh "$base" "$head")
+          else
+            matrix=$(bash .github/scripts/changed-adapters.sh)
+          fi
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$matrix"
+
+  verify:
+    name: Verify ${{ matrix.language }}/${{ matrix.adapter }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.matrix).include[0] != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    env:
+      PILOT_SHELLSPEC: /opt/shellspec/shellspec
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Temurin
+        if: matrix.language == 'java'
+        run: bash .github/scripts/setup-java.sh
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: matrix.language == 'python'
+        with:
+          python-version: '3.12.3'
+      - name: Install conformance tools
+        run: |
+          sudo bash harness/install-shellspec.sh
+          sudo bash harness/install-websocat.sh amd64
+          if ! command -v strace >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends strace
+          fi
+      - name: Build the pinned Shoostr dependency
+        if: matrix.adapter == 'shoostr'
+        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
+      - name: Verify all seven scenarios
+        env:
+          LANGUAGE: ${{ matrix.language }}
+          ADAPTER: ${{ matrix.adapter }}
+        run: |
+          for scenario in health json upload download catalog webhook websocket; do
+            printf '\n::group::%s\n' "$scenario"
+            bash bench verify --language "$LANGUAGE" --adapter "$ADAPTER" \
+              --scenario "$scenario" --out "$RUNNER_TEMP/conformance"
+            printf '::endgroup::\n'
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: conformance-${{ matrix.language }}-${{ matrix.adapter }}
+          path: |
+            ${{ runner.temp }}/conformance/*/evidence/*/*.log
+            ${{ runner.temp }}/conformance/*/evidence/*.log
+          if-no-files-found: ignore
+          retention-days: 7
