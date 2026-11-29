@@ -160,8 +160,11 @@ ws_disconnect() {
 
 ws_close_code() {
     local peer=$1 code=$2
-    until grep -Eq "The close message is .*status_code: $code([, }]|$)" "$ws_dir/$peer.log"; do
+    local pattern="The close message is .*status_code: $code([, }]|$)"
+    until grep -Eq "$pattern" "$ws_dir/$peer.log"; do
         if ! kill -0 "${ws_pids[$peer]}" 2>/dev/null || (( $(ws_ms) >= ws_deadline )); then
+            # The client can write the close frame and exit after the previous read.
+            if grep -Eq "$pattern" "$ws_dir/$peer.log"; then break; fi
             printf 'Expected close code %s on %s. See %s/%s.log\n' "$code" "$peer" "$ws_dir" "$peer" >&2
             return 1
         fi

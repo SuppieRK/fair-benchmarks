@@ -108,9 +108,7 @@ jobs:
         if: failure()
         with:
           name: conformance-${{ matrix.language }}-${{ matrix.adapter }}
-          path: |
-            ${{ runner.temp }}/conformance/*/evidence/*/*.log
-            ${{ runner.temp }}/conformance/*/evidence/*.log
+          path: ${{ runner.temp }}/conformance/*/evidence/**/*.log
           if-no-files-found: ignore
           retention-days: 7
 
