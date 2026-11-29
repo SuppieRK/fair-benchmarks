@@ -74,14 +74,15 @@ if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != u
 fi
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
-json_seed=${PILOT_JSON_SEED:-}
-upload_seed=${PILOT_UPLOAD_SEED:-}
-download_seed=${PILOT_DOWNLOAD_SEED:-}
-catalog_seed=${PILOT_CATALOG_SEED:-}
-webhook_seed=${PILOT_WEBHOOK_SEED:-}
-websocket_seed=${PILOT_WEBSOCKET_SEED:-}
+json_seed=${BENCH_JSON_SEED:-${PILOT_JSON_SEED:-}}
+upload_seed=${BENCH_UPLOAD_SEED:-${PILOT_UPLOAD_SEED:-}}
+download_seed=${BENCH_DOWNLOAD_SEED:-${PILOT_DOWNLOAD_SEED:-}}
+catalog_seed=${BENCH_CATALOG_SEED:-${PILOT_CATALOG_SEED:-}}
+webhook_seed=${BENCH_WEBHOOK_SEED:-${PILOT_WEBHOOK_SEED:-}}
+websocket_seed=${BENCH_WEBSOCKET_SEED:-${PILOT_WEBSOCKET_SEED:-}}
 download_tracer=${PILOT_DOWNLOAD_TRACE:-}
 unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED PILOT_WEBHOOK_SEED PILOT_WEBSOCKET_SEED
+unset BENCH_JSON_SEED BENCH_UPLOAD_SEED BENCH_DOWNLOAD_SEED BENCH_CATALOG_SEED BENCH_WEBHOOK_SEED BENCH_WEBSOCKET_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 unset BENCH_JACOCO_AGENT BENCH_PYTHON_COVERAGE BENCH_STARTUP_SIGNING_KEY_HEX
 if [[ $mode == verify ]]; then
@@ -129,7 +130,7 @@ fi
 if [[ $scenario == webhook ]]; then
     webhook_seed=${webhook_seed:-$(openssl rand -hex 16)}
     if [[ ! $webhook_seed =~ ^[0-9a-f]{32}$ ]]; then
-        printf 'PILOT_WEBHOOK_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        printf 'BENCH_WEBHOOK_SEED must contain 32 lowercase hexadecimal digits\n' >&2
         exit 2
     fi
     prepare_webhook_key "$BENCH_FIXTURE_DIR/signing-key" "$webhook_seed"
@@ -138,7 +139,7 @@ catalog_rows=0
 if [[ $scenario == catalog ]]; then
     catalog_seed=${catalog_seed:-$(openssl rand -hex 16)}
     if [[ ! $catalog_seed =~ ^[0-9a-f]{32}$ ]]; then
-        printf 'PILOT_CATALOG_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        printf 'BENCH_CATALOG_SEED must contain 32 lowercase hexadecimal digits\n' >&2
         exit 2
     fi
     prepare_catalog_fixture "$BENCH_FIXTURE_DIR/catalog.json" "$catalog_seed"
@@ -351,7 +352,7 @@ if [[ $scenario == json ]]; then
     if [[ $json_seed =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( json_seed <= 4294967295 )); then
         printf -v json_seed '%032x' "$json_seed"
     elif [[ ! $json_seed =~ ^[0-9a-f]{32}$ ]]; then
-        printf 'PILOT_JSON_SEED must contain 32 lowercase hexadecimal digits or be an unsigned 32-bit integer\n' >&2
+        printf 'BENCH_JSON_SEED must contain 32 lowercase hexadecimal digits or be an unsigned 32-bit integer\n' >&2
         exit 2
     fi
     # Disjoint input ranges leave headroom above zrk's planned 200 and 800 requests.
@@ -364,7 +365,7 @@ if [[ $scenario == json ]]; then
 elif [[ $scenario == upload ]]; then
     upload_seed=${upload_seed:-$(openssl rand -hex 16)}
     if [[ ! $upload_seed =~ ^[0-9a-f]{32}$ ]]; then
-        printf 'PILOT_UPLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        printf 'BENCH_UPLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
         exit 2
     fi
     prepare_upload_corpus "$window/warmup" "$upload_seed" 64 40 0
@@ -375,7 +376,7 @@ elif [[ $scenario == upload ]]; then
 elif [[ $scenario == download ]]; then
     download_seed=${download_seed:-$(openssl rand -hex 16)}
     if [[ ! $download_seed =~ ^[0-9a-f]{32}$ ]]; then
-        printf 'PILOT_DOWNLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+        printf 'BENCH_DOWNLOAD_SEED must contain 32 lowercase hexadecimal digits\n' >&2
         exit 2
     fi
     prepare_download_corpus "$window/warmup" "$BENCH_FIXTURE_DIR/files" "$download_seed" 64 40 0
@@ -402,7 +403,7 @@ elif [[ $scenario == webhook || $scenario == websocket ]]; then
     else
         websocket_seed=${websocket_seed:-$(openssl rand -hex 16)}
         if [[ ! $websocket_seed =~ ^[0-9a-f]{32}$ ]]; then
-            printf 'PILOT_WEBSOCKET_SEED must contain 32 lowercase hexadecimal digits\n' >&2
+            printf 'BENCH_WEBSOCKET_SEED must contain 32 lowercase hexadecimal digits\n' >&2
             exit 2
         fi
         prepare_websocket_corpus "$window" "$websocket_seed" "$rate"

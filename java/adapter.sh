@@ -88,7 +88,7 @@ runtime_inventory() {
 
 check_adapter_dependencies() {
     local adapter_dir=$1 build=$2 evidence=$3 java_version
-    export JAVA_HOME="${PILOT_JAVA_HOME:?Set PILOT_JAVA_HOME to Linux Temurin 27.0.1.1+4}"
+    export JAVA_HOME="${PILOT_JAVA_HOME:-${JAVA_HOME:?Set JAVA_HOME to Linux Temurin 27.0.1.1+4}}"
     export PATH="$JAVA_HOME/bin:$PATH"
     unset JDK_JAVA_OPTIONS JAVA_TOOL_OPTIONS _JAVA_OPTIONS CLASSPATH
     java_version=$("$JAVA_HOME/bin/java" -version 2>&1)
