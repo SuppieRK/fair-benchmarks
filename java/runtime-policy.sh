@@ -10,7 +10,7 @@ pin_java_artifacts() {
 }
 
 load_java_runtime_policy() {
-    local adapter=$1 jetty=12.1.15 jackson=3.3.0 logback=1.6.6 asm=9.11.1
+    local adapter=$1 jetty=12.1.15 jackson=3.3.0 logback=1.6.8 asm=9.11.1
     local -n pins=$2
     local -a compression_modules=(
         org.eclipse.jetty.compression:jetty-compression-common

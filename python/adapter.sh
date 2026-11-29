@@ -4,8 +4,8 @@ check_adapter_dependencies() {
     local adapter_dir=$1 build=$2 evidence=$3
     local interpreter="${PILOT_PYTHON:-python3}" requirements="$adapter_dir/requirements.txt"
     local python="$build/venv/bin/python" report="$evidence/runtime-dependencies.json"
-    if [[ $("$interpreter" -I -c 'import platform; print(platform.python_implementation(), platform.python_version())') != 'CPython 3.12.3' ]]; then
-        printf 'Set PILOT_PYTHON to Linux CPython 3.12.3\n' >&2
+    if [[ $("$interpreter" -I -c 'import platform; print(platform.python_implementation(), platform.python_version())') != 'CPython 3.15.2' ]]; then
+        printf 'Use Linux CPython 3.15.2 for Python submissions.\n' >&2
         return 1
     fi
     if [[ ! -s $requirements ]] || grep -Eqv '^[a-z0-9]+(-[a-z0-9]+)*==[0-9]+(\.[0-9]+)+$' "$requirements"; then

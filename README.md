@@ -20,7 +20,7 @@ JSON and multipart inputs use unique sizes across four bands. In the measured wi
 
 Use the Linux Docker images to verify a contribution on Windows, macOS, or Linux. The [contribution guide](CONTRIBUTING.md#verifying-locally) shows how to check all seven scenarios.
 
-Run the Bash harness on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For Java, install Maven and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. For Python, put CPython 3.12.3 with `venv` on `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
+Run the Bash harness on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For Java, install Maven 3.9 or newer and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. For Python, put CPython 3.15.2 with `venv` on `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 
 Set `language` to the submission's parent directory, `adapter` to the submission directory name, and `scenario` to one of the workload IDs above.
 
