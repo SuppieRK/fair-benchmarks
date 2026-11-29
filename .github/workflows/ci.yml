@@ -76,9 +76,6 @@ jobs:
             sudo apt-get update
             sudo apt-get install --yes --no-install-recommends strace
           fi
-      - name: Build the pinned Shoostr dependency
-        if: matrix.language == 'java' && contains(matrix.adapters, 'shoostr')
-        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
       - name: Install coverage tools
         run: bash .github/scripts/coverage.sh setup "$LANGUAGE"
       - name: Verify selected adapters and export coverage
@@ -116,8 +113,6 @@ jobs:
           persist-credentials: false
       - name: Install pinned Temurin
         run: bash .github/scripts/setup-java.sh
-      - name: Build the pinned Shoostr dependency
-        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
       - name: Compile Java sources for analysis
         run: |
           for pom in java/*/pom.xml harness/gatling/pom.xml; do

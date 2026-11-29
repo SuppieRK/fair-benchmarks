@@ -20,7 +20,7 @@ JSON and multipart inputs use unique sizes across four bands. In the measured wi
 
 Use the Linux Docker images to verify a contribution on Windows, macOS, or Linux. The [contribution guide](CONTRIBUTING.md#verifying-locally) shows how to check all seven scenarios.
 
-Run the Bash harness on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For Java, install Maven and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. For Python, put CPython 3.12.3 with `venv` on `PATH`. Check the submission directory for any setup notes. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
+Run the Bash harness on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For Java, install Maven and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. For Python, put CPython 3.12.3 with `venv` on `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 
 Set `language` to the submission's parent directory, `adapter` to the submission directory name, and `scenario` to one of the workload IDs above.
 
@@ -36,6 +36,10 @@ The dependency check resolves the runtime graph without building or launching th
 - Install OpenSSL for fixture generation and signing, `iconv` for encoding checks and catalog verification, and `gzip` for webhook checks. Install `strace` for download conformance. The verifier images include it.
 
 For a matched comparison, use the same seed across adapters for each workload. Set `BENCH_JSON_SEED`, `BENCH_UPLOAD_SEED`, `BENCH_DOWNLOAD_SEED`, `BENCH_CATALOG_SEED`, `BENCH_WEBHOOK_SEED`, or `BENCH_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
+
+### Shoostr dependency
+
+Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The upload adapter requires Shoostr's native API for reading the file part's `Content-Type`. On a clean checkout, verification depends on publication of the pinned `shoostr-core` artifact with that API. [Dependency pin](java/shoostr/pom.xml)
 
 ## Run evidence
 

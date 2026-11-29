@@ -7,7 +7,7 @@ Add the framework under its language directory and use that language's pinned ru
 1. Create `<language>/<adapter>/` under a supported language profile. Use a lowercase adapter ID matching `[a-z][a-z0-9-]*`. That directory name is the value of `--adapter`.
 2. Add `metadata.yaml` in the submission directory. Include the public project URL as `website`, the source repository URL as `repository`, or both.
 3. Follow the language profile's build and entry point conventions. Pin every direct and transitive dependency to an exact version and reuse shared pins. Justify changes to the resolved graph. Use the approved JSON codec and shared workload code. If the profile specifies a single JSON engine, the dependency graph must exclude other engines even when unused. [Java profile](java/adapter.sh) · [Python profile](python/adapter.sh)
-4. Implement all seven scenarios with the framework's native APIs. Put any submission-specific setup and integration exceptions in the submission directory. Explain how an exception affects ranking.
+4. Implement all seven scenarios with the framework's native APIs. Document setup in the root README and record integration exceptions and their ranking impact in this guide.
 
 ```yaml
 website: https://example.org/framework
@@ -114,7 +114,7 @@ Route each request through the framework and return the fixed text response with
 | Rejecting a legitimate GET because it includes an unused query parameter. | **ShellSpec.** A query with a generated name and value must preserve the exact health response. |
 | Rejecting a health GET that omits `Accept` or requests an acceptable media type. | **ShellSpec.** The first GET omits `Accept` as the measured generator does. The second sends `Accept: */*`. The generated-query GET sends `Accept: text/plain`. All three must preserve the exact health response. |
 | Emitting competing `Content-Type` fields. | **ShellSpec and measurement preflight.** Inspect raw headers. Each successful probe must have exactly one `Content-Type` field with the required value. |
-| Emitting extra `Cache-Control` fields or directives on a successful health response. | **ShellSpec and measurement preflight.** Inspect raw headers. Each successful probe must have exactly one `Cache-Control: no-store` field. |
+| Emitting extra `Cache-Control` fields or directives on a successful health response. | **Readiness, ShellSpec, and measurement preflight.** Inspect raw headers at each stage. Require exactly one `Cache-Control: no-store` field, regardless of header order. |
 | Cutting the benchmark connection short after a small fixed number of health requests. | **ShellSpec.** Three GETs, including the generated query, must succeed on one connection. |
 | Remembering that a keep-alive connection last served `/health` and reusing that handler without matching the next request. Repeated health GETs would all return the expected bytes. | **ShellSpec.** On one connection, follow successful health GETs with an unregistered sibling, another health GET and a POST to the exact health path. Require `404` for the sibling, the exact health response on return, and `404` or `405` for the POST. [Health probes](harness/conformance/health_spec.sh) |
 | Bypassing framework routing for benchmark traffic, including a shortcut keyed to `Accept-Encoding`, client identity, or a known request shape. | **Source review.** Inspect connector, middleware, and route code. A shortcut that preserves the externally observable response can pass HTTP conformance. |
@@ -232,6 +232,11 @@ Snapshot the selected room's open members at publish time and deliver once to ea
 | Counting current subscribers for the publish acknowledgment, then consulting live membership later for delivery. This avoids taking the required recipient snapshot. | **ShellSpec and source review.** Join a subscriber after the publisher receives its acknowledgment and before the original recipients read their deliveries. Check that the newcomer receives only subsequent publishes. Inspect the recipient snapshot for scheduling interleavings the wire cannot guarantee. [Room probes](harness/conformance/websocket_spec.sh) |
 | Changing the shared room lookup, fan-out, or buffering algorithm for one adapter, special-casing room names, or returning fixture-specific responses. | **Source review.** Check the native callbacks, room membership, recipient snapshot, and write path for generated and timed requests. Review changes to the shared algorithm or runtime settings as profile changes. |
 | Assigning subscriber, observer, or publisher roles by connection order and sending to fixed socket slots. Fresh room names can still yield the expected deliveries with a fixed connection order. | **ShellSpec and source review.** Connect the publisher first, vary subscription order, then reconnect a closed subscriber in a different occupied room. Check counts and deliveries on every socket. Review how the implementation associates connections with roles. [Room probes](harness/conformance/websocket_spec.sh) |
+
+## Integration exceptions
+
+- **Jooby WebSockets.** Jooby 4.6.0 uses the same callback for text and binary data. The adapter registers Jetty's upgrade handler on the Jooby server so it can distinguish the two and close binary messages with code `1003`. This WebSocket result is unranked.
+- **Jooby downloads.** For a zero-byte fixture, the adapter resolves the file and sends an explicit empty response because the native file sender uses chunked framing for that case. The nonempty measured files use Jooby's native file API. [Jooby adapter](java/jooby/src/main/java/bench/adapter/Main.java)
 
 ## Verifying locally
 
