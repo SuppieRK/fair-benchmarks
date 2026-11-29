@@ -1,59 +1,73 @@
 # Reliable Benchmarks
 
-Reliable Benchmarks compares HTTP frameworks on a small Linux host under shared workloads and correctness checks, with a pinned runtime profile for each language. The benchmark suite covers a healthcheck, typed JSON ingestion, multipart upload, native file download, a paginated catalog, mixed signed webhooks, and WebSocket room fan-out. Generated input sizes and contents vary while the offered workload stays comparable across frameworks.
-
-The planned leaderboard combines all seven workloads with startup readiness time, CPU use, and peak memory. Readers will be able to filter entries by submission metadata, compare individual measurements, and inspect the machine profile and run evidence behind each score.
+Reliable Benchmarks compares how HTTP frameworks handle the same work on a small Linux host. Each adapter uses its framework's usual APIs and runs with a pinned language runtime and dependency policy. The harness supplies the inputs, checks the results, and records enough evidence to inspect or replay a run.
 
 ## Project status
 
-The [Docker contribution checks](CONTRIBUTING.md#verifying-locally) cover dependency validation, source preparation, and conformance. The local pilot uses zrk for healthchecks, typed JSON ingestion, multipart uploads, native file downloads, and paginated catalog reads, and Gatling for mixed signed webhooks and WebSocket room fan-out. Upload verification compares files on disk before and after an application restart. Download verification checks current file bytes and provides an untimed Linux file-access trace. Remote host qualification and GitHub publication are paused.
+All six adapters implement the seven workloads below. Spring Web MVC and Spring WebFlux are separate entries with separate dependency profiles. The current runner measures one workload at a time on a local Linux host. These runs are unranked. Remote host qualification and GitHub publication are on hold.
 
-| Adapter ID | Framework profile | Local verification |
+| Adapter ID | Framework profile |
+| --- | --- |
+| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) |
+| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty |
+| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty |
+| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty |
+| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 |
+
+The planned leaderboard will rank frameworks on a 1–100 scale. The seven workloads account for 90% of the score and startup accounts for 10%. Startup uses readiness time, CPU-seconds, and peak RAM. Readers will be able to filter submissions, compare individual workloads, and inspect the machine and evidence behind each score.
+
+## Workloads
+
+| Scenario | Offered load | What the adapter does |
 | --- | --- | --- |
-| [`shoostr`](java/shoostr/) | Shoostr 2026.11.27.1 ([local build](CONTRIBUTING.md#local-shoostr-build)) | All seven scenarios |
-| [`jooby`](java/jooby/) | Jooby 4.6.0 on Jetty | All seven scenarios |
-| [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty | All seven scenarios |
-| [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty | All seven scenarios |
-| [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty | All seven scenarios |
-| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 | All seven scenarios |
+| `health` | 100 requests/s with zrk | Route `GET /health` and return the fixed text response. |
+| `json` | 100 requests/s with zrk | Decode a complete typed batch of eight events, validate it, and return the computed receipt. |
+| `upload` | 20 requests/s with zrk | Parse a multipart request, write and hash the whole file, and return its ID, byte count, and SHA-256. |
+| `download` | 20 requests/s with zrk | Serve the current fixture through the native file API. The harness warms the filesystem cache before each load phase and verifies every response byte. |
+| `catalog` | 100 requests/s with zrk | Look up a category in a 16,389-row catalog indexed at startup, then select and serialize the requested page. |
+| `webhook` | 100 requests/s with Gatling | Verify HMAC-SHA-256 over the raw body. Decode and acknowledge valid events, and reject invalid signatures. The mix is 80% valid and 20% invalid. |
+| `websocket` | 20 publishes/s with Gatling | Publish through a room membership map. The five-connection test expects 240 deliveries from 160 publishes across two subscribed rooms and an empty room. |
+
+JSON and multipart inputs use unique sizes across four bands. In the measured window, JSON request bodies average 5,490 bytes and multipart bodies average 87,895 bytes, including 87,552 file bytes on average. Download responses average 87,552 bytes. WebSocket payload strings span four size bands and average 1,696 bytes. Separate warmup inputs keep those checks from consuming the measured fixtures.
 
 ## Check dependencies locally
 
-Use Linux or WSL2 with Bash, Maven, jq, GNU coreutils, and Temurin HotSpot 27.0.1.1+4 for your machine architecture. The dependency command resolves and checks the runtime classpath without building or launching the adapter. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
+Use the Linux Docker images to verify a contribution on Windows, macOS, or Linux. The [contribution guide](CONTRIBUTING.md#verifying-locally) shows how to check all seven scenarios. Those checks cover dependency resolution, building the adapter, and ShellSpec conformance.
+
+Run the Bash harness directly on Linux or WSL2 with Bash, curl, jq, GNU coreutils, and the tools below. For a dependency-only check, use `bench dependencies`. It checks the resolved runtime dependencies without building or launching the adapter.
+
+Java requires Maven and Temurin HotSpot 27.0.1.1+4 for your architecture. Python requires CPython 3.12.3 with `venv`. Set `PILOT_PYTHON` to the interpreter path when it is outside `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 
 ```bash
 export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
 bash bench dependencies --language java --adapter shoostr
 bash bench dependencies --language java --adapter jooby
+bash bench dependencies --language python --adapter aiohttp
 ```
 
-The Python profile uses CPython 3.12.3 with `venv` and creates an isolated environment in each run's build directory. Set `PILOT_PYTHON` if your pinned interpreter is outside `PATH`.
+## Run a measurement
+
+Pass one scenario from the table to `bench run`. `--language` defaults to `java`. Results go to `benchmark-results/` unless you set `--out DIRECTORY`.
 
 ```bash
-bash bench dependencies --language python --adapter aiohttp
-bash bench verify --language python --adapter aiohttp
+bash bench run --adapter shoostr --scenario catalog
 bash bench run --language python --adapter aiohttp --scenario json
 ```
 
-Use `--scenario health` or `--scenario json` to measure a workload for either language. Measurement also uses curl, ShellSpec 0.28.1, and zrk 3.0.5. JSON conformance and timed catalog verification use `iconv`. Set `PILOT_SHELLSPEC` and `PILOT_ZRK` to executable paths if they are outside `PATH`. The wrapper writes to `benchmark-results/` by default. Use `--out DIRECTORY` to choose a different location. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+- Use ShellSpec 0.28.1 for all scenarios and zrk 3.0.5 for the first five. If either is outside `PATH`, set `PILOT_SHELLSPEC` or `PILOT_ZRK` to its executable path. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+- The harness builds Gatling 3.16.1 for webhooks and WebSockets using Maven and the pinned `PILOT_JAVA_HOME`, including for aiohttp runs. WebSocket conformance also uses Python 3 and websocat 1.14.1. Set `PILOT_WEBSOCAT` if websocat is outside `PATH`. [websocat release](https://github.com/vi/websocat/releases/tag/v1.14.1)
+- Install `iconv` for encoding checks and timed catalog verification, OpenSSL for fixture generation and signing, and `gzip` for webhook conformance. Install `strace` or set `PILOT_DOWNLOAD_TRACE` to capture download file access during conformance. The verifier images include `strace`. Timed downloads run without tracing.
 
-JSON and upload use OpenSSL to generate fresh content and unique request sizes in four bands, with disjoint fixtures for warmup and measurement. The measured mean is 5,490 bytes for JSON and 87,895 bytes for multipart, including an average of 87,552 file bytes. Each evidence manifest reports the observed size range and mean. JSON evidence also includes the exact request bodies and expected responses.
-
-Use `--scenario upload` with `verify` or `run` for multipart uploads on any adapter. zrk offers 20 requests per second. The bundle includes the raw multipart bodies, receipts, and a size and SHA-256 inventory of the acknowledged files on disk. To replay a seed or use the same inputs across adapters, set `PILOT_JSON_SEED` or `PILOT_UPLOAD_SEED` to the same 32 lowercase hexadecimal digits for that workload. Keep the seed private until all compared runs finish.
-
-Use `--scenario download` with `verify` or `run` for native file downloads on any adapter. zrk verifies each complete binary response at 20 requests per second. The harness reads the served corpus into the filesystem cache before each load phase. The measured responses average 87,552 bytes, and the bundle records the corpus, verified bytes, and byte rate. Set `PILOT_DOWNLOAD_SEED` to the same private 32-digit lowercase hexadecimal seed across compared runs.
-
-Both Docker verifiers include `strace`. On Linux or WSL2, install it on `PATH` or set `PILOT_DOWNLOAD_TRACE` to its executable path. The wrapper traces file-access checks during conformance and launches the measured adapter without tracing.
-
-Use `bash bench run --adapter shoostr --scenario catalog` for paginated catalog reads with any Java adapter, or `bash bench run --language python --adapter aiohttp --scenario catalog` for Python. The pilot indexes a 16,389-row catalog by category at startup and offers 100 requests per second across first, middle, last, out-of-range, and missing-category pages. The verifier checks every page against an independent oracle and stores the catalog, query sequence, expected pages, and actual response bytes. Reuse the same private 32-digit lowercase hexadecimal `PILOT_CATALOG_SEED` across compared runs.
-
-Use `--scenario webhook` for mixed signed webhooks. `verify` runs the shared ShellSpec suite. `run` uses Gatling 3.16.1 to send a seeded 80% valid and 20% invalid mix at 100 requests per second. The runner uses the pinned `PILOT_JAVA_HOME` and Maven even when the adapter is Python. It verifies the status and exact JSON result per request and reports each class's latency separately using Gatling's millisecond response times. The bundle includes the raw Gatling log, exact requests and responses, and replay seed. Reuse the same private 32-digit lowercase hexadecimal `PILOT_WEBHOOK_SEED` for compared runs and keep it private until they finish. The seed derives a benchmark-only signing key.
-
-Use `--scenario websocket` with `verify` or `run` for WebSocket room fan-out on any adapter. ShellSpec uses websocat 1.14.1 and Python 3 for the frame and backpressure checks. The Docker verifiers include both. For a local installation, set `PILOT_WEBSOCAT` if the executable is outside `PATH`. Gatling uses five connections and paces one publisher at 20 messages per second. The measured window expects 240 deliveries from 160 publications across two subscribed rooms and an empty room. The payload strings vary across four size bands and average 1,696 bytes. The bundle records exact acknowledgments and receipts, including a final drain to detect late duplicates and leakage. Reuse the same private 32-digit lowercase hexadecimal `PILOT_WEBSOCKET_SEED` across compared runs. [websocat release](https://github.com/vi/websocat/releases/tag/v1.14.1)
+For a matched comparison, use the same seed across adapters for each workload. Set `PILOT_JSON_SEED`, `PILOT_UPLOAD_SEED`, `PILOT_DOWNLOAD_SEED`, `PILOT_CATALOG_SEED`, `PILOT_WEBHOOK_SEED`, or `PILOT_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
 
 ## Run evidence
 
-A completed pilot measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle includes the manifest, conformance output, resolved dependencies and artifact hashes, startup measurements, sampled CPU and RAM, load-generator results, and a latency histogram. Verify a saved bundle from its run directory.
+A successful measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records the CPU, memory, kernel, and architecture of the Linux host, the resolved runtime and artifact hashes, the source hashes, and the ShellSpec results. It also records startup readiness time and process resource use, sampled CPU and RAM during the run, and the generator results and latency histogram.
+
+The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, ShellSpec checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks keep signed inputs, responses, and per-class latencies. WebSocket runs reconcile the acknowledgments and exact messages on each socket, including a final drain for late duplicates and cross-room delivery.
+
+Verify a saved bundle from its run directory.
 
 ```bash
 sha256sum -c evidence.tar.gz.sha256
@@ -65,8 +79,8 @@ jq '.window' evidence/manifest.json
 ## Repository layout
 
 - [`bench`](bench) selects the adapter and runs the shared checks and measurements.
-- [`harness/`](harness/) holds lifecycle and fixture helpers, ShellSpec conformance checks, and workload scripts.
-- [`java/`](java/) holds the Java runtime profile, Maven dependency policy, shared workload code, and framework adapters.
+- [`harness/`](harness/) holds lifecycle and fixture helpers, ShellSpec checks, and load scripts.
+- [`java/`](java/) holds the Java runtime profile, Maven dependency policy, shared workload code, and five Java adapters.
 - [`python/`](python/) holds the Python runtime profile and aiohttp adapter.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for submission and review rules.
+See the [workload contract](docs/benchmark-conformance.md) for exact requests and responses and [CONTRIBUTING.md](CONTRIBUTING.md) for submission and review rules.
