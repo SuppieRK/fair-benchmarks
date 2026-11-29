@@ -4,7 +4,7 @@ Fair Benchmarks compares how HTTP frameworks handle the same work on a small Lin
 
 ## Project status
 
-All six adapters implement the seven workloads below. Spring Web MVC and Spring WebFlux are separate entries with separate dependency profiles. The current runner measures one workload at a time on a local Linux host. These runs are unranked. Remote host qualification and GitHub publication are on hold.
+All six adapters implement the seven workloads below. Spring Web MVC and Spring WebFlux are separate entries with separate dependency profiles. The current runner measures one workload at a time on a local Linux host. These runs are unranked. Remote host qualification and results publication are on hold.
 
 | Adapter ID | Framework profile |
 | --- | --- |

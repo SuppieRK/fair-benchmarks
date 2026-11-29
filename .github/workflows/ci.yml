@@ -50,7 +50,8 @@ jobs:
     name: Verify ${{ matrix.language }}/${{ matrix.adapter }}
     needs: changes
     if: fromJSON(needs.changes.outputs.matrix).include[0] != null
-    runs-on: ubuntu-latest
+    # GitHub publishes the pinned CPython build for Ubuntu 24.04.
+    runs-on: ${{ matrix.language == 'python' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
