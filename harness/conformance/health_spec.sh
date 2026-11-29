@@ -75,6 +75,7 @@ Describe 'Healthcheck routing over HTTP/1.1'
             'a generated sibling' '/health-NONCE' miss
             'a generated child' '/health/NONCE' descendant
             'a generated nested child' '/health/NONCE/CHILD' nested-descendant
+            'a health leaf under an unregistered parent' '/NONCE/health' nested-health
             'the mixed-case path' '/HEaltH' mixed-case
         End
 

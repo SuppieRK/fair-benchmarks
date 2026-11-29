@@ -64,6 +64,7 @@ prepare_webhook_cases() {
     jq -c '.kind = "document.updated"' "$webhook_cases/canonical.json" > "$webhook_cases/wrong-kind.json" &&
         jq -c '.eventId = "WH-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-event-id.json" &&
         jq -c '.documentId = "../doc-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-document-id.json" &&
+        jq -c '.documentId = "doc-ID"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-document-suffix.json" &&
         jq -c '.extra = true' "$webhook_cases/canonical.json" > "$webhook_cases/extra-field.json" &&
         jq -c 'del(.detail)' "$webhook_cases/canonical.json" > "$webhook_cases/missing-field.json" &&
         jq -c '.detail = null' "$webhook_cases/canonical.json" > "$webhook_cases/null-field.json" &&
@@ -242,6 +243,7 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             'an unsupported event kind' wrong-kind
             'an invalid event ID' invalid-event-id
             'an invalid document ID' invalid-document-id
+            'an uppercase character after a valid document ID prefix' invalid-document-suffix
             'an unexpected extra field' extra-field
             'a missing required field' missing-field
             'a null required field' null-field

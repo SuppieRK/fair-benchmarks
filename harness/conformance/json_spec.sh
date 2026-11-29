@@ -189,7 +189,6 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
             'a missing field' missing-field 'del(.events[0].kind)'
             'a null field' null-field '.events[0].note = null'
             'a null event' null-event '.events[0] = null'
-            'an unknown event key' unknown-field '.events[0].extra = false'
             'an unknown root key' unknown-root '.extra = false'
             'a null root' null-root 'null'
             'an array root' array-root '.events'
@@ -197,6 +196,20 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
 
         It "returns 400 invalid_batch for $1"
             When call reject_changed_field "$2" "$3"
+            The status should be success
+        End
+    End
+
+    Describe 'Every event must have exactly the required fields and an integer duration'
+        Parameters:value 0 1 2 3 4 5 6 7
+
+        It "rejects an extra field in event $(($1 + 1))"
+            When call reject_changed_field "unknown-field-$1" ".events[$1].extra = false"
+            The status should be success
+        End
+
+        It "rejects an in-range fractional duration in event $(($1 + 1))"
+            When call reject_changed_field "fractional-duration-$1" ".events[$1].durationMs = 1.5"
             The status should be success
         End
     End

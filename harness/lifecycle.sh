@@ -75,10 +75,11 @@ json_response_valid() {
 }
 
 json_body_valid() {
-    # Streaming jq preserves repeated fields when comparing these flat response objects.
+    # Compare one complete JSON document, then its streamed fields because object binding collapses duplicates.
+    jq -se --argjson expected "$2" 'length == 1 and .[0] == $expected' "$1" > /dev/null || return
     jq --stream -ne --argjson expected "$2" '
         [inputs | select(length == 2)] | sort ==
-        ($expected | to_entries | map([[.key], .value]) | sort)
+        ([$expected | tostream | select(length == 2)] | sort)
     ' "$1" > /dev/null
 }
 

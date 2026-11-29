@@ -13,7 +13,7 @@ prepare_download_cases() {
     local -a sizes
     download_prefix="proof-$(openssl rand -hex 10)" || return
     mkdir -p -- "$download_cases" || return
-    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed relinked repeated; do
+    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed relinked repeated appearing; do
         nonce=$(openssl rand -hex 10) || return
         download_names[$label]="dl-$nonce.bin"
     done
@@ -161,6 +161,25 @@ check_removed_download() {
         check_rejected_download removed "$name"
 }
 
+check_appearing_download() {
+    local name="${download_names[appearing]}" fixture="$download_cases/appearing.expected"
+    check_rejected_download before-create "$name" &&
+        head -c 4096 /dev/urandom > "$fixture" &&
+        install -m 0444 -- "$fixture" "$download_files/$name" &&
+        download_request after-create "/files/$name" &&
+        expect_download after-create "$fixture"
+}
+
+check_download_name_length() {
+    local stem fixture="$download_cases/doc-001.bin.expected"
+    printf -v stem '%s-%0*d' "$download_prefix" "$((63 - ${#download_prefix}))" 0
+    install -m 0444 -- "$fixture" "$download_files/$stem.bin" &&
+        install -m 0444 -- "$fixture" "$download_files/${stem}x.bin" &&
+        download_request longest-name "/files/$stem.bin" &&
+        expect_download longest-name "$fixture" &&
+        check_rejected_download overlong-name "${stem}x.bin"
+}
+
 check_replaced_with_link() {
     local name="${download_names[relinked]}" fixture="$download_cases/link-original.expected"
     head -c 4096 /dev/urandom > "$fixture" &&
@@ -210,9 +229,12 @@ check_repeated_stream_release() {
 check_rejected_download() {
     local label=$1 name=$2 evidence="$download_cases/$1"
     name=${name//PROOF/$download_prefix}
-    download_request "$label" "/files/$name" &&
-        [[ $(<"$evidence.status") == 404 ]] &&
-        json_response_valid "$evidence.headers" "$evidence.body" "$download_missing"
+    download_request "$label" "/files/$name" || return
+    if [[ $(<"$evidence.status") != 404 ]]; then
+        printf 'Expected download case %s to return 404, got %s.\n' "$label" "$(<"$evidence.status")" >&2
+        return 1
+    fi
+    json_response_valid "$evidence.headers" "$evidence.body" "$download_missing"
 }
 
 check_no_outside_download() {
@@ -275,6 +297,16 @@ Describe 'Native full-file downloads over HTTP/1.1'
 
     It 'returns 404 file_not_found after an accepted path is removed while the process is running'
         When call check_removed_download
+        The status should be success
+    End
+
+    It 'serves a newly created file at a path that previously returned file_not_found'
+        When call check_appearing_download
+        The status should be success
+    End
+
+    It 'serves a 64-character file ID and rejects a 65-character ID even when both files exist'
+        When call check_download_name_length
         The status should be success
     End
 

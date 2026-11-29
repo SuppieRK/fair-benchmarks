@@ -10,18 +10,13 @@ expected_catalog_page() {
 }
 
 check_catalog_response() {
-    local evidence=$1 expected=$2 expected_leaves
+    local evidence=$1 expected=$2
     if ! response_headers_valid "$evidence.headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?'; then
         printf 'Unexpected catalog response headers in %s.headers.\n' "$evidence" >&2
         return 1
     fi
 
-    # Object binding collapses repeated keys. Compare both the complete document and its streamed fields.
-    expected_leaves=$(jq -c '[tostream | select(length == 2)] | sort' <<< "$expected") || return
-    if ! jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$evidence.body" > /dev/null ||
-        ! jq --stream -ne --argjson expected "$expected_leaves" '
-            ([inputs | select(length == 2)] | sort) == $expected
-        ' "$evidence.body" > /dev/null; then
+    if ! json_body_valid "$evidence.body" "$expected"; then
         printf 'Catalog response differs from its expected structure or repeats fields. See %s.body.\n' "$evidence" >&2
         return 1
     fi

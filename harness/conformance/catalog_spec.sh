@@ -47,6 +47,21 @@ catalog_page() {
     catalog_response "$label" "size=$size&category=$category&page=$page" 200 "$expected"
 }
 
+check_startup_catalog() (
+    local expected id replacement
+    expected=$(expected_catalog_page "$catalog_file" "$catalog_primary" 101 1) || return
+    id=$(jq -er '.items[0].id' <<< "$expected") || return
+    replacement=$(mktemp -- "$BENCH_FIXTURE_DIR/catalog-probe.XXXXXXXX") || return
+    trap 'rm -f -- "$replacement"' EXIT
+    jq --argjson id "$id" 'map(if .id == $id then .priceCents += 1 else . end)' \
+        "$catalog_file" > "$replacement" || return
+    chmod --reference="$catalog_file" -- "$replacement" || return
+    ln -- "$catalog_file" "$replacement.original" || return
+    trap 'mv -Tf -- "$replacement.original" "$catalog_file" && rm -f -- "$replacement" || exit 1' EXIT
+    mv -Tf -- "$replacement" "$catalog_file" || return
+    catalog_response startup-catalog "category=$catalog_primary&page=101&size=1" 200 "$expected"
+)
+
 concurrent_catalog_pages() {
     local url category evidence expected statuses
     local -a transfers=()
@@ -70,6 +85,11 @@ Describe 'Paginated catalog reads over HTTP/1.1'
     BeforeAll 'prepare_catalog_cases'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
+
+    It 'serves the startup record on the first catalog request after its source file is replaced'
+        When call check_startup_catalog
+        The status should be success
+    End
 
     Describe 'The canonical catalog filters before slicing in ascending ID order'
         Parameters
@@ -122,6 +142,11 @@ Describe 'Paginated catalog reads over HTTP/1.1'
             When call catalog_page fresh-boundary "$catalog_secondary" 1000000 100
             The status should be success
         End
+
+        It 'preserves a non-first page number for an absent category'
+            When call catalog_page absent-later "absent-${catalog_primary#cat-}" 7 3
+            The status should be success
+        End
     End
 
     Describe 'Every query option is required once with a valid decoded value'
@@ -155,6 +180,7 @@ Describe 'Paginated catalog reads over HTTP/1.1'
             'zero size' zero-size 'category=books&page=1&size=0'
             'size without a value' bare-size 'category=books&page=1&size'
             'negative size' negative-size 'category=books&page=1&size=-2'
+            'a positive sign on an otherwise valid size' signed-size 'category=books&page=1&size=%2B2'
             'size with a leading zero' padded-size 'category=books&page=1&size=02'
             'out-of-range size' large-size 'category=books&page=1&size=101'
             'out-of-range size for an absent category' absent-size 'category=games&page=1&size=101'

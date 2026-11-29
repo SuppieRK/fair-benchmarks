@@ -13,6 +13,8 @@ upload_too_large='{"error":"body_too_large"}'
 prepare_upload_cases() {
     mkdir -p "$upload_cases" || return
     printf abc > "$upload_cases/text"
+    printf '%s\n' '{"id":"doc-001","bytes":3}' \
+        '{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}' > "$upload_cases/split-receipt.json"
     printf '\000\012\377\102' > "$upload_cases/binary"
     : > "$upload_cases/empty"
     LC_ALL=C awk -v max="$max_upload_file" 'BEGIN {
@@ -45,6 +47,9 @@ create_upload_request() {
         missing-type) part_type='' ;;
         wrong-file-field) file_field=attachment ;;
         invalid-filename) filename='bad name.bin' ;;
+        punctuation-filename) filename='part+two.bin' ;;
+        longest-filename) printf -v filename 'A-_.%0124d' 0 ;;
+        overlong-filename) printf -v filename 'A-_.%0125d' 0 ;;
         empty-filename) filename='' ;;
         binary-first) filename=binary.bin ;;
     esac
@@ -54,7 +59,11 @@ create_upload_request() {
             upload_document_part documentId "$id"
             if [[ $variant == file-first-duplicate-id ]]; then upload_document_part documentId other-id; fi
         else
-            if [[ $variant != missing-id ]]; then upload_document_part documentId "$id"; fi
+            if [[ $variant == id-as-file ]]; then
+                upload_file_part documentId id.txt text/plain <(printf '%s' "$id") || return
+            elif [[ $variant != missing-id ]]; then
+                upload_document_part documentId "$id"
+            fi
             if [[ $variant == duplicate-id ]]; then upload_document_part documentId "$id"; fi
             if [[ $variant == extra-field ]]; then upload_document_part unknown value; fi
             if [[ $variant != missing-file ]]; then
@@ -131,10 +140,34 @@ upload_output_names() {
 reject_upload() {
     local name=$1 id=$2 variant=$3 content_type=$4 before
     before=$(upload_output_names) || return
-    create_upload_request "$name" "$id" "$upload_cases/binary" "$variant" check-boundary &&
+    create_upload_request "$name" "$id" "${7:-$upload_cases/binary}" "$variant" check-boundary &&
         send_upload "$name" "$content_type" &&
         expect_upload_response "$name" "$5" "$6" &&
         [[ $(upload_output_names) == "$before" ]]
+}
+
+expect_spool_cleanup() {
+    local marker=$1 deadline=$((SECONDS + $2)) matches status
+    while :; do
+        status=0
+        matches=$(LC_ALL=C grep -rslFa --devices=skip -- "$marker" "$BENCH_CONTEXT/spool") || status=$?
+        if (( status == 1 )); then return 0; fi
+        if (( SECONDS >= deadline )); then
+            printf 'Could not verify spool cleanup for %s (grep status %d). Matching files: %s\n' \
+                "$marker" "$status" "$matches" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+reject_after_file_part() {
+    local marker fixture="$upload_cases/rejected-staging.file"
+    marker=$(openssl rand -hex 32) || return
+    { printf '%s' "$marker" && cat -- "$upload_cases/interrupted.file"; } > "$fixture" &&
+        reject_upload file-first-duplicate-id invalid-file-first file-first-duplicate-id \
+            'multipart/form-data; boundary=check-boundary' 400 "$invalid_upload" "$fixture" &&
+        expect_spool_cleanup "$marker" 5
 }
 
 accept_sized_file() {
@@ -225,11 +258,15 @@ body_boundary_upload() {
 }
 
 duplicate_upload() {
-    accept_upload duplicate-original duplicate-check binary regular check-boundary &&
-        create_upload_request duplicate-replacement duplicate-check "$upload_cases/text" regular check-boundary &&
+    local marker fixture="$upload_cases/duplicate-replacement.file"
+    marker=$(openssl rand -hex 32) || return
+    printf '%s' "$marker" > "$fixture" &&
+        accept_upload duplicate-original duplicate-check binary regular check-boundary &&
+        create_upload_request duplicate-replacement duplicate-check "$fixture" regular check-boundary &&
         send_upload duplicate-replacement 'multipart/form-data; boundary=check-boundary' &&
         expect_upload_response duplicate-replacement 409 "$document_exists" &&
-        verify_upload_bytes duplicate-check "$upload_cases/binary"
+        verify_upload_bytes duplicate-check "$upload_cases/binary" &&
+        expect_spool_cleanup "$marker" 5
 }
 
 concurrent_duplicate_upload() {
@@ -259,10 +296,12 @@ concurrent_duplicate_upload() {
 }
 
 interrupt_upload() {
-    local name=$1 sent_offset=$2 declared_offset=$3 port socket length before status
+    local name=$1 sent_offset=$2 declared_offset=$3 port socket length before status marker
     local path="$upload_cases/$1"
     before=$(upload_output_names) || return
-    create_upload_request "$name" "$name" "$upload_cases/interrupted.file" regular check-boundary || return
+    marker=$(openssl rand -hex 32) || return
+    { printf '%s' "$marker" && cat -- "$upload_cases/interrupted.file"; } > "$path.file" &&
+        create_upload_request "$name" "$name" "$path.file" regular check-boundary || return
     if (( declared_offset > 0 )); then
         # Allow a parser to consume its epilogue lookahead and still leave the HTTP body incomplete.
         printf '%s\r\n' 'first epilogue line' 'second epilogue line' >> "$path.request" || return
@@ -283,7 +322,7 @@ interrupt_upload() {
         fi
     ) || return
     sleep 5
-    [[ $(upload_output_names) == "$before" ]]
+    [[ $(upload_output_names) == "$before" ]] && expect_spool_cleanup "$marker" 0
 }
 
 restart_upload_service() {
@@ -309,6 +348,12 @@ Describe 'Multipart document uploads'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
+    It 'rejects upload evidence that spreads one receipt across two JSON documents'
+        When call json_body_valid "$upload_cases/split-receipt.json" \
+            '{"id":"doc-001","bytes":3,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}'
+        The status should be failure
+    End
+
     It 'stores the canonical text upload and returns the digest of its exact bytes'
         When call accept_upload canonical-text doc-001 text regular bench-a
         The status should be success
@@ -321,6 +366,11 @@ Describe 'Multipart document uploads'
 
     It 'stores an empty file with the empty SHA-256 digest'
         When call accept_upload empty empty-check empty regular check-boundary
+        The status should be success
+    End
+
+    It 'accepts a 128-character filename with allowed punctuation'
+        When call accept_upload longest-filename check-longest-name binary longest-filename check-boundary
         The status should be success
     End
 
@@ -358,13 +408,16 @@ Describe 'Multipart document uploads'
         Parameters
             'a missing documentId field' missing-id invalid-missing-id missing-id 'multipart/form-data; boundary=check-boundary'
             'a duplicate documentId field' duplicate-id invalid-duplicate-id duplicate-id 'multipart/form-data; boundary=check-boundary'
-            'a second documentId after a file-first upload' file-first-duplicate-id invalid-file-first file-first-duplicate-id 'multipart/form-data; boundary=check-boundary'
+            'a filename-bearing documentId part containing a valid ID' id-as-file invalid-file-id id-as-file 'multipart/form-data; boundary=check-boundary'
             'an extra text field' extra-field invalid-extra-field extra-field 'multipart/form-data; boundary=check-boundary'
             'a missing file part' missing-file invalid-missing-file missing-file 'multipart/form-data; boundary=check-boundary'
             'a duplicate file part' duplicate-file invalid-duplicate-file duplicate-file 'multipart/form-data; boundary=check-boundary'
             'a different file field name' wrong-file-field invalid-wrong-file-field wrong-file-field 'multipart/form-data; boundary=check-boundary'
             'an invalid document ID' invalid-id 'Bad ID' regular 'multipart/form-data; boundary=check-boundary'
+            'an invalid character after a valid document ID prefix' id-suffix 'doc_ID' regular 'multipart/form-data; boundary=check-boundary'
             'an invalid filename' invalid-filename invalid-filename invalid-filename 'multipart/form-data; boundary=check-boundary'
+            'a plus sign inside a filename' punctuation-filename invalid-punctuation punctuation-filename 'multipart/form-data; boundary=check-boundary'
+            'a 129-character filename' overlong-filename invalid-length overlong-filename 'multipart/form-data; boundary=check-boundary'
             'an empty filename' empty-filename invalid-empty-filename empty-filename 'multipart/form-data; boundary=check-boundary'
             'a wrong file content type' wrong-type invalid-wrong-type wrong-type 'multipart/form-data; boundary=check-boundary'
             'a missing file content type' missing-type invalid-missing-type missing-type 'multipart/form-data; boundary=check-boundary'
@@ -380,6 +433,11 @@ Describe 'Multipart document uploads'
 
     It 'returns 415 unsupported_media_type for a non-multipart request'
         When call reject_upload media-type valid-id regular application/octet-stream 415 '{"error":"unsupported_media_type"}'
+        The status should be success
+    End
+
+    It 'rejects a second ID after the file part and releases its staged bytes'
+        When call reject_after_file_part
         The status should be success
     End
 
@@ -417,7 +475,7 @@ Describe 'Multipart document uploads'
         The status should be success
     End
 
-    It 'returns 409 to a replacement request and keeps the original bytes'
+    It 'returns 409 to a replacement request, keeps the original bytes, and cleans up the rejected file'
         When call duplicate_upload
         The status should be success
     End

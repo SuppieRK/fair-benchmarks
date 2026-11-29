@@ -32,14 +32,17 @@ generated_room_delivery() {
     other="${payload%a}b"
     outgoing=$(ws_request_body "$alpha" "$nonce-a" "$payload") || return
     delivery=$(ws_delivery_body "$alpha" "$nonce-a" "$payload") || return
-    ws_connect publisher && ws_connect c && ws_connect observer && ws_connect b && ws_connect a &&
+    ws_connect publisher && ws_connect c && ws_connect joining && ws_connect b && ws_connect a &&
         ws_subscribe a "$alpha" && ws_subscribe b "$alpha" && ws_subscribe c "$beta" &&
+        ws_publish joining "$beta" "$nonce-before-joining" "$other" c &&
         ws_send publisher "$outgoing" &&
         ws_expect publisher "{\"type\":\"published\",\"id\":\"$nonce-a\",\"recipients\":2}" &&
-        ws_subscribe observer "$alpha" && ws_expect a "$delivery" && ws_expect b "$delivery" &&
+        ws_subscribe joining "$alpha" && ws_expect a "$delivery" && ws_expect b "$delivery" &&
         ws_publish publisher "$beta" "$nonce-b" "$other" c &&
-        ws_publish publisher "$alpha" "$nonce-c" "$other" a b observer &&
+        ws_publish publisher "$alpha" "$nonce-c" "$other" a b joining &&
         ws_publish publisher "$beta" "$nonce-d" "$payload" c &&
+        ws_send joining "{\"type\":\"publish\",\"room\":\"$alpha\",\"id\":\"$nonce-blocked\",\"payload\":\"blocked\"}" &&
+        ws_expect joining '{"type":"error","code":"publisher_must_be_unsubscribed"}' &&
         ws_quiet
 }
 
@@ -111,10 +114,33 @@ websocket_size_contract() {
 }
 
 empty_room_validation() {
-    ws_connect publisher && ws_connect observer &&
-        ws_send publisher '{"type":"publish","room":"empty","id":"bad","payload":"line\nfeed"}' &&
-        ws_expect publisher "$ws_invalid" &&
-        ws_publish publisher empty accepted 'valid payload' && ws_quiet
+    local max_room room message
+    printf -v max_room 'empty-%058d' 1
+    ws_connect publisher && ws_connect observer || return
+    for room in 'empty/room' "${max_room}0"; do
+        message=$(ws_request_body "$room" "bad-room-${#room}" 'valid payload') || return
+        ws_send publisher "$message" && ws_expect publisher "$ws_invalid" || return
+    done
+    message=$(ws_request_body "$max_room" empty-bad-payload $'line\nfeed') || return
+    ws_send publisher "$message" && ws_expect publisher "$ws_invalid" &&
+        ws_publish publisher "$max_room" accepted 'valid payload' && ws_quiet
+}
+
+publisher_message_validation() {
+    local max_id id message payload
+    printf -v max_id '%064d' 1
+    ws_connect member && ws_subscribe member alpha && ws_connect publisher &&
+        ws_publish publisher alpha "$max_id" 'valid 64-character ID' member || return
+    for id in 'bad/id' "${max_id}0"; do
+        message=$(ws_request_body alpha "$id" 'invalid ID') || return
+        ws_send publisher "$message" && ws_expect publisher "$ws_invalid" || return
+    done
+    ws_send publisher '{"type":"publish","room":"alpha","id":"extra-field","payload":"valid","extra":0}' &&
+        ws_expect publisher "$ws_invalid" || return
+    printf -v payload '%8191s\t%8192s' '' ''
+    message=$(ws_request_body alpha bad-payload "$payload") || return
+    ws_send publisher "$message" && ws_expect publisher "$ws_invalid" &&
+        ws_publish publisher alpha after-errors 'still subscribed' member && ws_quiet
 }
 
 binary_close() {
@@ -141,7 +167,7 @@ Describe 'WebSocket room fan-out'
         The status should be success
     End
 
-    It 'routes by acknowledged memberships when the publisher connects first and a subscriber joins later'
+    It 'routes by acknowledged memberships when the first socket publishes and another publisher later subscribes'
         When call ws_case generated generated_room_delivery
         The status should be success
     End
@@ -161,8 +187,13 @@ Describe 'WebSocket room fan-out'
         The status should be success
     End
 
-    It 'validates the payload even when the published room has no members'
+    It 'validates the room name and payload before acknowledging an empty room'
         When call ws_case empty-room empty_room_validation
+        The status should be success
+    End
+
+    It 'validates publish fields on an unsubscribed sender before delivering to an occupied room'
+        When call ws_case publisher-validation publisher_message_validation
         The status should be success
     End
 
