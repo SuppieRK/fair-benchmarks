@@ -13,7 +13,7 @@ All six adapters implement the seven workloads below. Spring Web MVC and Spring 
 | [`spring-web`](java/spring-web/) | Spring Boot 4.2.0 Web MVC on Jetty |
 | [`spring-webflux`](java/spring-webflux/) | Spring Boot 4.2.0 WebFlux on Jetty |
 | [`javalin`](java/javalin/) | Javalin 7.3.0 on Jetty |
-| [`aiohttp`](python/aiohttp/) | aiohttp 3.13.5 on CPython 3.12.3 |
+| [`aiohttp`](python/aiohttp/) | aiohttp 3.14.4 on CPython 3.12.3 |
 
 The planned leaderboard will rank frameworks on a 1–100 scale. The seven workloads account for 90% of the score and startup accounts for 10%. Startup uses readiness time, CPU-seconds, and peak RAM. Readers will be able to filter submissions, compare individual workloads, and inspect the machine and evidence behind each score.
 
