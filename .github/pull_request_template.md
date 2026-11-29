@@ -1,6 +1,6 @@
 ## Review across scenarios
 
-Reviewer checklist. See [the contribution guide](https://github.com/SuppieRK/fair-benchmarks/blob/develop/CONTRIBUTING.md#review-across-scenarios) for the checks behind each item.
+Reviewer checklist. See the [review guide](https://github.com/SuppieRK/fair-benchmarks/blob/develop/REVIEW.md#review-across-scenarios) for the checks behind each item.
 
 - [ ] The serving process and its workers start with the adapter, stop with it, and are included in resource accounting.
 - [ ] Check that all seven routes are registered and adapter-owned setup finishes before health readiness. Review the fresh-launch probe evidence and trace setup order in source.

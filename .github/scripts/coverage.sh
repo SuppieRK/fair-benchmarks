@@ -28,8 +28,8 @@ case "$mode/$language" in
         printf 'PILOT_PYTHON_COVERAGE=%s\n' "$packages" >> "$GITHUB_ENV"
         ;;
     report/java)
-        executions=("$results"/*/evidence/shellspec/jacoco.exec)
-        classes=("$results"/*/build/classes)
+        executions=("$results"/*/*/*/evidence/shellspec/jacoco.exec)
+        classes=("$results"/*/health/*/build/classes)
         mkdir -p "$reports"
         java -jar "$tools/jacococli.jar" report "${executions[@]}" \
             --classfiles "${classes[0]}" --xml "$reports/jacoco.xml"
@@ -37,7 +37,7 @@ case "$mode/$language" in
     report/python)
         coverage="$tools/python/bin/coverage"
         mkdir -p "$reports"
-        "$coverage" combine --data-file "$reports/.coverage" "$results"/*/evidence/shellspec
+        "$coverage" combine --data-file "$reports/.coverage" "$results"/*/*/*/evidence/shellspec
         "$coverage" xml --data-file "$reports/.coverage" -o "$reports/python.xml"
         ;;
     *) printf 'Unknown coverage operation %s/%s\n' "$mode" "$language" >&2; exit 2 ;;

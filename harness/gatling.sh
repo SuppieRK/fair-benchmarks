@@ -8,6 +8,8 @@ prepare_gatling_runner() {
     JAVA_HOME="${gatling_java%/bin/java}" mvn -B -ntp -f "$project/pom.xml" \
         "-Dbench.build.directory=$build/gatling" "-Dmdep.outputFile=$build/gatling-classpath" \
         compile dependency:build-classpath > "$log" 2>&1 || return
+    # The benchmark driver reads the classpath after calling this function.
+    # shellcheck disable=SC2034
     gatling_classpath="$build/gatling/classes:$(<"$build/gatling-classpath")"
     tr ':' '\n' < "$build/gatling-classpath" | while IFS= read -r artifact || [[ -n $artifact ]]; do
         sha256sum -- "$artifact"

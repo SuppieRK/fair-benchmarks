@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 
+multipart_lines() {
+    printf '%s\r\n' "$@"
+}
+
 prepare_upload_corpus() {
     local directory=$1 seed=$2 count=$3 planned=$4 offset=$5
     local index hash id boundary file size digest envelope filename file_first
-    local line_format='%s\r\n'
     mkdir -p "$directory"
     payload_plan "$seed" "$count" "$planned" "$offset" '[5120,15360,66560,263168]' 64 |
         jq -r '[.slot,.size,.envelope] | @tsv' > "$directory/plan.tmp"
@@ -23,18 +26,18 @@ prepare_upload_corpus() {
             -iv "$(printf '%016x%016x' "$index" 0)" -out "$directory/payload.tmp"
         digest=$(sha256sum "$directory/payload.tmp")
         {
-            printf "$line_format" "--$boundary"
+            multipart_lines "--$boundary"
             if (( ! file_first )); then
-                printf "$line_format" 'Content-Disposition: form-data; name="documentId"' '' "$id" "--$boundary"
+                multipart_lines 'Content-Disposition: form-data; name="documentId"' '' "$id" "--$boundary"
             fi
-            printf "$line_format" "Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"" \
+            multipart_lines "Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"" \
                 'Content-Type: application/octet-stream' ''
             cat "$directory/payload.tmp"
             printf '\r\n'
             if (( file_first )); then
-                printf "$line_format" "--$boundary" 'Content-Disposition: form-data; name="documentId"' '' "$id"
+                multipart_lines "--$boundary" 'Content-Disposition: form-data; name="documentId"' '' "$id"
             fi
-            printf "$line_format" "--$boundary--"
+            multipart_lines "--$boundary--"
         } > "$file"
         printf '%s\t%s\t%s\t%s\t%s\n' "$id.multipart" "multipart/form-data; boundary=$boundary" \
             "$id" "$size" "${digest%% *}"

@@ -96,6 +96,8 @@ check_adapter_dependencies() {
     resolve_java_runtime "$adapter_dir" "$build" "$evidence"
     runtime_inventory "${adapter_dir##*/}" "$build/runtime.classpath" "$evidence/runtime-dependencies.json" \
         > "$evidence/runtime-artifacts.txt"
+    # Used by the benchmark driver when it writes the run manifest.
+    # shellcheck disable=SC2034
     adapter_version=$(jq -er '.version' "$evidence/runtime-dependencies.json")
 }
 
@@ -109,7 +111,8 @@ build_adapter() {
         printf 'Runtime classpath inventory changed during the build\n' >&2
         return 1
     fi
-    export BENCH_RUNTIME_CLASSPATH="$build/classes:$(<"$build/runtime.classpath")"
+    BENCH_RUNTIME_CLASSPATH="$build/classes:$(<"$build/runtime.classpath")"
+    export BENCH_RUNTIME_CLASSPATH
     jq -n --arg version "$("$JAVA_HOME/bin/java" -version 2>&1)" \
         '{language:"java",version:$version,flags:$ARGS.positional,spool_directory:"per launch"}' \
         --args -- "${java_flags[@]}" > "$evidence/runtime-profile.json"

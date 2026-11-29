@@ -72,7 +72,7 @@ request_concurrent_catalog_pages() {
         transfers+=("${http_options[@]}" -H 'Accept-Encoding: identity' -D "$evidence.headers" -o "$evidence.body"
             -w '%{http_code} %{num_connects}\n' "$url/catalog?category=$category&page=1&size=100")
     done
-    statuses=$(curl --parallel --parallel-immediate "${transfers[@]}") || return
+    statuses=$(curl --no-progress-meter --parallel --parallel-immediate "${transfers[@]}") || return
     printf '%s\n' "$statuses" > "$catalog_cases/concurrent.status"
 }
 

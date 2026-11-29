@@ -333,8 +333,12 @@ Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
 
     Context 'When a sender submits a deletion event for an existing file with valid and invalid signatures'
         BeforeAll 'prepare_webhook_canary'
+        # ShellSpec expands these references when it runs the hooks.
+        # shellcheck disable=SC2016
         BeforeAll 'send_webhook file-canary detail-3072 "$webhook_fresh_ack" valid "$webhook_media"'
+        # shellcheck disable=SC2016
         BeforeAll 'send_webhook rejected-canary detail-3072 "$webhook_invalid_signature" wrong-last "$webhook_media"'
+        # shellcheck disable=SC2016
         AfterAll 'rm -- "$canary"'
 
         Example 'Then the signed deletion is acknowledged with the fresh event ID'

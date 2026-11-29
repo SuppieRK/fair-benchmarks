@@ -51,6 +51,32 @@ http() {
     curl "${http_options[@]}" "$@"
 }
 
+probe_failure() {
+    printf 'Probe failed: %s\n  Sent: %s\n  Expected: %s\n  Observed: %s\n  Evidence: %s\n' "$@" >&2
+    return 1
+}
+
+probe_preview() {
+    local file=$1
+    if [[ -f $file ]]; then
+        head -c 256 -- "$file" | jq -Rsc .
+    else
+        printf 'unavailable\n'
+    fi
+}
+
+http_probe_failure() {
+    local probe=$1 request=$2 expected=$3 status=$4 headers=$5 body=$6 evidence=$7 kind=${8:-text}
+    local preview
+    if [[ $kind == binary && -f $body ]]; then
+        preview="$(wc -c < "$body") bytes, SHA-256 $(sha256sum < "$body" | cut -d ' ' -f 1)"
+    else
+        preview=$(probe_preview "$body")
+    fi
+    probe_failure "$probe" "$request" "$expected" \
+        "HTTP ${status:-unavailable}; headers $(probe_preview "$headers"); body $preview" "$evidence"
+}
+
 response_headers_valid() {
     local headers=$1 content_type=$2
     if [[ $(grep -Eic '^cache-control:' "$headers") != 1 ]] ||
@@ -114,6 +140,7 @@ verify_json_window() {
 start_adapter() {
     local readiness_probe=${1:-events}
     local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss expected port
+    local health_expected='HTTP 200, Content-Type: text/plain; charset=utf-8, Cache-Control: no-store, no Content-Encoding, body "ok\n"'
     if find_adapter; then
         printf 'Adapter already running in %s\n' "$BENCH_CONTEXT" >&2
         return 1
@@ -139,14 +166,17 @@ with socket.socket() as listener:
         export PORT="$port"
         export BENCH_SIGNING_KEY_FILE="$BENCH_FIXTURE_DIR/signing-key"
         # Test runners can pass capture pipes on descriptors other than stdin/out/err.
-        for descriptor in /proc/$BASHPID/fd/*; do
+        for descriptor in "/proc/$BASHPID/fd/"*; do
             fd=${descriptor##*/}
             if (( fd > 2 )); then exec {fd}>&-; fi
         done
         launch_adapter
     ) </dev/null >> "$BENCH_CONTEXT/adapter.log" 2>&1 &
     adapter_pid=$!
-    read_proc "$adapter_pid"
+    if ! read_proc "$adapter_pid"; then
+        probe_failure 'adapter startup' 'No request sent' 'A foreground adapter listening for health requests' \
+            'The process exited before the readiness probe; see adapter.log' "$BENCH_CONTEXT" || return
+    fi
     printf '%s %s\n' "$adapter_pid" "${proc_fields[19]}" > "$BENCH_CONTEXT/process"
 
     deadline=$((SECONDS + 15))
@@ -155,24 +185,32 @@ with socket.socket() as listener:
             -w '%{http_code}' "$(base_url)/health" 2>/dev/null) && [[ $status == 200 ]] &&
         cmp -s "$BENCH_CONTEXT/health.body" <(printf 'ok\n'); do
         if ! find_adapter || (( SECONDS >= deadline )); then
-            printf 'Health readiness failed. See %s/adapter.log\n' "$BENCH_CONTEXT" >&2
+            http_probe_failure 'health readiness' "GET http://127.0.0.1:$port/health" "$health_expected" \
+                "${status:-unavailable} (adapter exited or readiness timed out; see adapter.log)" \
+                "$BENCH_CONTEXT/health.headers" "$BENCH_CONTEXT/health.body" "$BENCH_CONTEXT" || :
             return 1
         fi
         sleep 0.05
     done
     health_time=$(uptime_s)
-    health_headers_valid "$BENCH_CONTEXT/health.headers"
+    health_headers_valid "$BENCH_CONTEXT/health.headers" || {
+        http_probe_failure 'health readiness' "GET http://127.0.0.1:$port/health" "$health_expected" \
+            "$status" "$BENCH_CONTEXT/health.headers" "$BENCH_CONTEXT/health.body" "$BENCH_CONTEXT" || return
+    }
     ready_time=$health_time
     if [[ $readiness_probe == events ]]; then
         status=$(http -H 'Content-Type: application/json' -H 'Accept-Encoding: identity' \
             --data-binary "@$BENCH_CONTEXT/ready-request.json" -D "$BENCH_CONTEXT/ready-response.headers" \
-            -o "$BENCH_CONTEXT/ready-response.json" -w '%{http_code}' "$(base_url)/events")
+            -o "$BENCH_CONTEXT/ready-response.json" -w '%{http_code}' "$(base_url)/events") ||
+            status="${status:-unavailable} (curl failed)"
         ready_time=$(uptime_s)
         expected=$(printf '{"accepted":8,"clicks":4,"durationMsTotal":28,"idSum":%s,"noteBytes":56}' \
             "$((8 * fixture_base + 28))")
         if [[ $status != 200 ]] || ! json_response_valid "$BENCH_CONTEXT/ready-response.headers" \
             "$BENCH_CONTEXT/ready-response.json" "$expected"; then
-            printf 'JSON readiness failed. See %s/ready-response.headers and .json\n' "$BENCH_CONTEXT" >&2
+            http_probe_failure 'JSON readiness' "POST /events with ready-request.json" \
+                "HTTP 200 and JSON receipt $expected" "$status" \
+                "$BENCH_CONTEXT/ready-response.headers" "$BENCH_CONTEXT/ready-response.json" "$BENCH_CONTEXT" || :
             return 1
         fi
     fi
