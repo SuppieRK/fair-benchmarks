@@ -231,7 +231,7 @@ public final class Workloads {
         Hook event;
         try {
             event = WEBHOOK_JSON.readValue(bytes, Hook.class);
-        } catch (JacksonException invalid) {
+        } catch (JacksonException _) {
             throw new Rejection(400, "invalid_event");
         }
         if (event == null || !DOCUMENT_ID.matcher(event.eventId()).matches()
@@ -362,7 +362,7 @@ public final class Workloads {
                 }
                 output.write(buffer, 0, read);
             }
-        } catch (FileAlreadyExistsException duplicate) {
+        } catch (FileAlreadyExistsException _) {
             throw new Rejection(409, "document_exists");
         } catch (IOException | Rejection failure) {
             if (created) {

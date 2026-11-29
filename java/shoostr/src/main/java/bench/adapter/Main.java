@@ -147,7 +147,7 @@ public final class Main {
                 if (value != null) {
                     return value;
                 }
-            } catch (JacksonException invalid) {
+            } catch (JacksonException _) {
                 throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
             }
             throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
@@ -176,9 +176,9 @@ public final class Main {
             json(response, 201, Workloads.store(uploads, id, file.content()));
         } catch (Rejection rejection) {
             json(response, rejection.status(), rejection.body());
-        } catch (ContentTooLargeException tooLarge) {
+        } catch (ContentTooLargeException _) {
             json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE));
-        } catch (BadRequestException malformed) {
+        } catch (BadRequestException _) {
             json(response, 400, Map.of(ERROR_FIELD, "invalid_upload"));
         }
     }

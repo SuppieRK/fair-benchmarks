@@ -8,6 +8,7 @@ import io.javalin.config.SizeUnit;
 import io.javalin.http.Context;
 import io.javalin.http.UploadedFile;
 import io.javalin.json.JsonMapper;
+import jakarta.servlet.ServletException;
 import org.eclipse.jetty.websocket.api.Callback;
 import tools.jackson.core.JacksonException;
 
@@ -17,6 +18,7 @@ import java.io.UncheckedIOException;
 import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -87,7 +89,8 @@ public final class Main {
         }
     }
 
-    private static void upload(Context ctx, Path uploads) throws Exception {
+    private static void upload(Context ctx, Path uploads)
+            throws IOException, ServletException, NoSuchAlgorithmException {
         ctx.header(CACHE_CONTROL, NO_STORE);
         try {
             Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "multipart/form-data");
@@ -143,7 +146,7 @@ public final class Main {
             try {
                 var bytes = Workloads.readBatchBody(input);
                 return mapper.readValue(bytes, mapper.constructType(type));
-            } catch (JacksonException invalid) {
+            } catch (JacksonException _) {
                 throw new Rejection(400, "invalid_batch");
             } catch (IOException failure) {
                 throw new UncheckedIOException(failure);

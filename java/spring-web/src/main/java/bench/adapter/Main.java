@@ -75,7 +75,7 @@ public class Main implements WebSocketConfigurer {
                 rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)), code -> {
                     try {
                         session.close(new CloseStatus(code));
-                    } catch (IOException ignored) {
+                    } catch (IOException _) {
                         // The transport may already have closed.
                     }
                 });
@@ -103,13 +103,13 @@ public class Main implements WebSocketConfigurer {
         }, "/ws");
     }
 
-    public static void main(String[] args) {
+    public static void main() {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
                 "spring.servlet.multipart.location", System.getenv("BENCH_SPOOL_DIR"),
                 "spring.servlet.multipart.max-file-size", Workloads.MAX_FILE_BYTES + "B",
                 "spring.servlet.multipart.max-request-size", Workloads.MAX_MULTIPART_BYTES + "B"));
-        application.run(args);
+        application.run();
     }
 
     @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")

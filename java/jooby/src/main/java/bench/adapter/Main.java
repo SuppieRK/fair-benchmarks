@@ -158,7 +158,7 @@ public final class Main {
             };
             try {
                 return super.decode(bounded, type);
-            } catch (JacksonException invalid) {
+            } catch (JacksonException _) {
                 throw new Rejection(400, "invalid_batch");
             }
         }

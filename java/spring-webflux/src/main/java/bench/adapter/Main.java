@@ -93,13 +93,13 @@ public class Main {
         return new SimpleUrlHandlerMapping(Map.of("/ws", handler), -1);
     }
 
-    public static void main(String[] args) {
+    public static void main() {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
                 "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B",
                 "spring.webflux.multipart.file-storage-directory", System.getenv("BENCH_SPOOL_DIR"),
                 "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"));
-        application.run(args);
+        application.run();
     }
 
     @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")

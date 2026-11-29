@@ -97,7 +97,7 @@ public final class Rooms {
         JsonNode input;
         try {
             input = Workloads.JSON.readTree(text);
-        } catch (JacksonException invalid) {
+        } catch (JacksonException _) {
             input = null;
         }
         synchronized (this) {
@@ -227,7 +227,10 @@ public final class Rooms {
                     synchronized (this) {
                         pending--;
                     }
-                } catch (Exception failed) {
+                } catch (Exception failure) {
+                    if (failure instanceof InterruptedException) {
+                        Thread.currentThread().interrupt();
+                    }
                     if (discard()) {
                         close.accept(1011);
                     }
