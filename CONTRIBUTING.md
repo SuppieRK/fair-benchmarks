@@ -100,9 +100,9 @@ From the repository root, run the verifier with Docker Compose in Linux containe
 docker compose run --build --rm java --adapter javalin --all
 ```
 
-Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies, builds the adapter, and reports one result for startup and each of the seven scenarios. It runs every check and exits nonzero if any fail.
+Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds the adapter before running each check. A setup failure stops the suite. A conformance failure still lets the remaining checks run. The command exits nonzero if any check fails.
 
-The command prints a host path under `benchmark-results/` containing the logs and probe evidence, including for failed checks. Each check has its own directory. On failure, start with the terminal output or that check's `check.log`. Keep generated evidence and lock files out of Git.
+The command prints a host path under `benchmark-results/` containing the logs and probe evidence. Each check has its own directory. For successful upload checks, Docker exports the responses and receipts and omits the generated request payloads and stored files. Failed upload checks retain those files for inspection. Start with the terminal output or the failed check's `check.log`. Keep generated evidence and lock files out of Git.
 
 Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. Startup starts a fresh process, waits for health readiness, exercises all seven routes, and stops the process. Each named non-health scenario checks the seven routes again at the end of its own conformance run.
 
@@ -112,7 +112,7 @@ On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) i
 
 Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
-ShellCheck runs on every CI invocation. It checks `bench` and all tracked `.sh` and `.bash` files.
+CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 

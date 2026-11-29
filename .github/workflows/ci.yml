@@ -22,8 +22,9 @@ jobs:
       - name: Lint Bash scripts
         shell: bash
         run: |
+          bash .github/scripts/install-shellcheck.sh "$RUNNER_TEMP/shellcheck"
           git ls-files -z -- bench '*.sh' '*.bash' |
-            xargs -0 shellcheck --shell=bash --external-sources --source-path=SCRIPTDIR --format=gcc
+            xargs -0 "$RUNNER_TEMP/shellcheck" --shell=bash --external-sources --source-path=SCRIPTDIR --format=gcc
 
   changes:
     name: Select changed adapters

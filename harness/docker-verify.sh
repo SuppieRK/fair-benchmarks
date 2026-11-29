@@ -20,10 +20,18 @@ runuser --user benchmark -- bash bench verify --language "$language" "$@" --out 
 
 (
     cd -- "$scratch"
-    # Export complete logs and probe evidence while leaving build outputs in the container.
+    # Keep logs and responses for successful uploads and retain all artifacts on failure.
     find . -type d \( -name build -o -name fixtures \) -prune -o \
-        \( -type d -name evidence -prune -o -type f -name check.log \) \
-        -exec cp -R --parents --target-directory="$export_dir" -- {} +
+        \( -type d -name evidence -prune -o -type f -name check.log \) -print0 |
+        while IFS= read -r -d '' path; do
+            if [[ -d $path/shellspec/upload-cases ]] && grep -Fxq passed "$path/verification-status"; then
+                tar -cf - --exclude="$path/shellspec/uploads" --exclude="$path/shellspec/upload-cases/pattern" \
+                    --exclude="$path/shellspec/upload-cases/*.file" --exclude="$path/shellspec/upload-cases/*.request" \
+                    -- "$path" | tar -xf - -C "$export_dir"
+            else
+                cp -R --parents --target-directory="$export_dir" -- "$path"
+            fi
+        done
 )
 chown -hR -- "$owner" "$export_dir"
 printf 'Host evidence: benchmark-results/%s\n' "${export_dir##*/}"
