@@ -2,22 +2,23 @@
 
 Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared ShellSpec checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
 
-## Java adapters
+## Add a submission
 
-1. Create `java/<framework>/`, using a directory name that matches `[a-z][a-z0-9-]*`. The directory name is the ID passed to `--adapter`. The harness discovers the adapter by this path. [Example adapter](java/jooby/)
-2. Add `pom.xml` under that directory. Inherit `bench.java:benchmark-parent:1` from `../pom.xml`, set `artifactId` to the adapter ID, and set `version` to the exact framework release. Declare the framework and the native server integration it needs. Reuse the parent's pins for shared dependencies and give each additional dependency an exact version. [Shared parent](java/pom.xml) · [Example POM](java/jooby/pom.xml)
-3. Add `Main.java` in package `bench.adapter` with a `public static void main(String[] args)` entry point. Implement all seven routes through the framework's native APIs. Use `Workloads` for shared HTTP logic and `Rooms` for WebSocket membership and delivery. Document integration exceptions for source review, as with [Jooby's WebSocket upgrade](#websocket-room-fan-out-review). [Shared workload code](java/common/) · [Example entry point](java/jooby/Main.java)
-4. List the exact `<groupId>:<artifactId>` versions for the adapter and its transitive dependencies in the Java runtime policy. Keep shared artifacts on the common compatible version and explain each new entry. The gate checks the complete resolved project tree against that list, allows `compile` and `runtime` scopes, and compares the result with the runtime classpath. Java uses the shared Jackson 3 mapper and typed records. A second JSON engine such as Gson is grounds for rejection even if the adapter never calls it. [Runtime policy](java/runtime-policy.sh)
+1. Create `<language>/<adapter>/` under a supported language profile. Use a lowercase adapter ID matching `[a-z][a-z0-9-]*`. That directory name is the value of `--adapter`.
+2. Add `metadata.yaml` in the submission directory. Include the public project URL as `website`, the source repository URL as `repository`, or both.
+3. Follow the language profile's build and entry point conventions. Pin every direct and transitive dependency to an exact version and reuse shared pins. Justify changes to the resolved graph. Use the approved JSON codec and shared workload code. If the profile specifies a single JSON engine, the dependency graph must exclude other engines even when unused. [Java profile](java/adapter.sh) · [Python profile](python/adapter.sh)
+4. Implement all seven scenarios with the framework's native APIs. Put any submission-specific setup and integration exceptions in the submission directory. Explain how an exception affects ranking.
 
-## Python adapters
-
-Use `python/<framework>/app.py` and a maintainer-reviewed `requirements.txt`. The runner copies `app.py` as a standalone entry point and uses the lowercase framework package name as the adapter ID. List the framework and its transitive dependencies as exact wheel versions. The Python profile installs that list in a fresh CPython 3.12.3 environment and checks both the installed package set and its dependency compatibility. Maintainers review changes to the requirements as changes to the comparison profile. [Python profile](python/adapter.sh) · [Approved requirements](python/aiohttp/requirements.txt)
-
-For `POST /events`, aiohttp uses `Request.read()` to collect the raw body within the byte limit. It decodes UTF-8 JSON with the standard library, creates typed `Event` records for the complete batch, and returns the receipt through `web.json_response`. For the catalog, it indexes typed `CatalogItem` records at startup and applies the same pagination rules as the Java adapters. [aiohttp adapter](python/aiohttp/app.py)
+```yaml
+website: https://example.org/framework
+repository: https://github.com/example/framework
+```
 
 ## Server lifecycle
 
 Read `PORT` from the environment and bind to that port on `127.0.0.1`. Stay in the foreground and shut down on `SIGTERM`. The harness chooses the port before launch, records it in the evidence, and checks readiness over HTTP. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
+
+Before `GET /health` can return success, register all seven routes and finish the setup the adapter owns. Build the typed catalog index, read the signing key, and configure multipart handling, file serving, and WebSocket callbacks. Let the framework perform its default first-request initialization on the ordinary route. Request-specific work, such as opening a requested file or creating a WebSocket connection, belongs to the request.
 
 Leave framework and server performance settings at the defaults of the submitted version. Explicit settings are for the documented harness lifecycle and required workload behavior. Explain each explicit setting so maintainers can check it in source review.
 
@@ -31,45 +32,80 @@ Leave framework and server performance settings at the defaults of the submitted
 
 ## Benchmark API
 
-The harness sends HTTP/1.1 requests with identity encoding and offers no WebSocket compression. Include `Cache-Control: no-store` on HTTP application responses and omit `Content-Encoding`. Return UTF-8 JSON with `Content-Type: application/json` and map rejections to the specified status and exact `{"error":"<code>"}` body. Preserve repeated request parameters, form fields, and signature headers so validation can reject duplicates. The table lists Java helpers where relevant.
+### Rules for every route
 
-| Route | Required implementation and result |
-| --- | --- |
-| `GET /health` | Return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n` through normal framework routing. On one connection, serve a request without `Accept`, a request with `Accept: */*`, and a request with a fresh unused query and `Accept: text/plain`. Return `404` for unregistered health-like paths and the documented unsupported-route response for empty `POST`, `PUT`, `PATCH`, and `DELETE` requests. The runner probes this route for readiness and uses a typed event probe for JSON measurement. |
-| `POST /events` | Require `application/json`, enforce the 128 KiB raw body limit, and decode the complete batch of eight events into typed records before computing the receipt. Java configures the framework's JSON codec with `Workloads.eventMapper()`, binds `Workloads.Batch`, and calls `Workloads.ingest`. Python uses typed `Event` records as described above. Use the framework's JSON response API. |
-| `POST /uploads` | Require `multipart/form-data`, one `documentId` text field, and one `file` part of type `application/octet-stream`. Parse with the native multipart API. Wait for the complete HTTP body and apply the 16 MiB file and 16 MiB + 16 KiB body limits. Hash and write the file in one pass with a 64 KiB copy buffer, then return `201` with `id`, `bytes`, and `sha256`. Java adapters use `Workloads.documentId` and `Workloads.store`. Reject duplicate IDs without replacing accepted bytes. Clean up incomplete uploads. |
-| `GET /files/{name}` | Resolve a current regular file in the corpus and send it through the native file API. Java adapters use `Workloads.download` to validate and resolve the path. Return `200`, `application/octet-stream`, the correct `Content-Length`, and the complete bytes. Return `404 file_not_found` for invalid or missing fixtures, directories, and symbolic links. |
-| `GET /catalog` | Index `catalog.json` by `category` at startup and keep each category in ascending ID order. Look up the requested category and apply the one-based `page` and `size`. Return `200` with `page`, `size`, the full category `total`, and ID-ordered `items`. Java uses `Workloads.loadCatalog` and `Workloads.page`. |
-| `POST /webhooks` | Require `application/json`, a body of at most 32 KiB, and exactly one `X-Benchmark-Signature`. Verify HMAC-SHA-256 over the exact body bytes before decoding the typed event. Return `200` with `accepted` and `eventId` for a valid event, or `403 invalid_signature` for an invalid signature. Java uses `Workloads.webhook`. |
-| `GET /ws` | Upgrade with `101` without a subprotocol or compression. A subscribe message acknowledges one room membership. An unsubscribed publisher gets an acknowledgment with the recipient count, and each subscriber in the requested room gets one message with the publish ID and payload. Java adapters connect native open, complete text, binary, and close callbacks to `Rooms`. Every adapter uses actual write completion to enforce the per-subscriber queue limit. |
+- The harness uses HTTP/1.1 with identity encoding and offers no WebSocket compression. Send `Cache-Control: no-store` on HTTP application responses and omit `Content-Encoding`.
+- Serve JSON as UTF-8 with `Content-Type: application/json`. For an HTTP rejection, return its specified status and exactly one JSON object in the form `{"error":"<code>"}`.
+- Preserve repeated query parameters, form fields, and signature headers so validation can reject duplicates.
+- Use the framework APIs a typical application would use. Do the specified work on every request. You may load immutable fixtures at startup. Precomputed responses, skipped processing, and alternate paths for benchmark traffic are grounds for rejection.
 
-Do the specified work on every request. You may load immutable fixtures such as catalog records at startup. Reviewers reject precomputed responses, skipped processing, special cases for benchmark inputs, and changes to the controlled environment. The harness controls the inputs, launch settings, and load profiles. Put shared fixtures and checks in `harness/` so they apply to every adapter. Use Bash for orchestration and ShellSpec for conformance.
+### Healthcheck (`GET /health`)
 
-Use the framework APIs a typical application would use for the scenario. Start with the required outcome and the input fields it needs to validate. Include any work named in the contract, such as hashing an uploaded file or acknowledging a WebSocket publish. If the usual framework API would change the work being measured, propose a profile change for the whole cohort and document it with the evidence.
+- Through normal routing, return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n`.
+- On one connection, handle a request without `Accept`, one with `Accept: */*`, and one with a fresh unused query parameter and `Accept: text/plain`.
+- Return `404` for unregistered paths. For an empty `POST`, `PUT`, `PATCH`, or `DELETE` to `/health`, return the framework's `404` or `405`. An unimplemented `PUT`, `PATCH`, or `DELETE` may return `501`.
+
+### JSON ingestion (`POST /events`)
+
+- Require `application/json` and enforce the 128 KiB raw body limit while collecting the entire body.
+- Decode all eight events into the shared typed model. Validate each event and compute the receipt from the decoded values.
+- Serialize the receipt through the configured JSON response API.
+
+### Multipart upload (`POST /uploads`)
+
+- Require `multipart/form-data`. Use the native parser and accept one `documentId` text field and one `file` part of type `application/octet-stream`, in either order.
+- Consume the complete HTTP body. Limit the file to 16 MiB and the body to 16 MiB + 16 KiB.
+- Hash and write the file in one pass with a 64 KiB buffer. Close and publish it before returning `201` with `id`, `bytes`, and `sha256`.
+- Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Clean up incomplete uploads.
+
+### File download (`GET /files/{name}`)
+
+- Resolve the current regular file in the corpus and send it through the framework's native file API.
+- Return `200`, `application/octet-stream`, the exact `Content-Length`, and the complete bytes.
+- Return `404 file_not_found` for invalid names, missing fixtures, directories, and symbolic links.
+
+### Catalog pagination (`GET /catalog`)
+
+- At startup, index the typed records in `catalog.json` by category and sort each category by ascending ID.
+- Look up the requested category and apply the one-based `page` and requested `size`.
+- Return `200` with `page`, `size`, the full category `total`, and the selected `items` in ID order.
+
+### Signed webhook (`POST /webhooks`)
+
+- Require `application/json`, at most 32 KiB of raw body data, and exactly one `X-Benchmark-Signature` containing `sha256=` followed by 64 lowercase hex digits.
+- Verify HMAC-SHA-256 over the exact body bytes and compare decoded digests in constant time. Decode and validate the typed event after authentication.
+- Return `200` with `accepted` and `eventId` for a valid event. Return `403 invalid_signature` for failed authentication.
+
+### WebSocket rooms (`GET /ws`)
+
+- Upgrade with `101` without negotiating a subprotocol or compression. Handle complete text messages, binary data, and close events through the native callbacks.
+- Acknowledge one room membership per subscriber. For an unsubscribed publisher, take a snapshot of the selected room, send one message with the publish ID and payload to each member, and acknowledge the recipient count.
+- Use actual write completion to count outstanding messages. Include the in-progress write in the 64-message limit per subscriber. Close a subscriber with `1013` when its queue cannot accept another message and continue serving the other members.
+
+The harness controls input generation, launch settings, and load profiles. Put shared fixtures and checks in `harness/`. Use Bash for orchestration and ShellSpec for conformance. Maintainers review changes to the runner, fixtures, scoring, and dependency policy separately from submission code. If a native API would change the work being measured, propose a profile change for the whole cohort and include evidence.
+
+Before warmup, the harness runs ShellSpec against the process that will serve timed traffic. Inspect raw headers there for duplicates the generator may collapse. Timed validation checks each scenario's required status, body, headers, and counts. For JSON responses it compares decoded member names and rejects repetitions.
 
 ### Review across scenarios
 
-These shortcuts can affect a score even when individual responses are correct. Establishing a performance gain requires a repeatable comparison under the same profile.
+Run the same full application with the approved runtime, dependencies, fixtures, and measurement settings. Show that any claimed gain repeats under that profile.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
-| Starting a worker before the timed launch, forwarding work to another process or host outside the resource accounting, or reusing a live worker across restarts. This can hide initialization, CPU time, or peak RAM. | **Lifecycle review.** Identify the process that owns the listener and any workers it calls. Check their lifetimes across stop and restart and account for the full serving process tree. The local pilot reads startup CPU and peak RSS from the recorded adapter PID. [Startup accounting](harness/lifecycle.sh) |
-| Starting a reduced application for each scenario, or answering readiness through a temporary handler while required startup work such as catalog indexing is still pending. | **Conformance, measurement postflight, and source review.** Named non-health scenarios exercise all seven routes against the same listening port before the fresh process stops and again after timed validation on the measured process. Inspect startup to establish when indexing finished and which handler answered readiness. [Complete application check](harness/conformance/complete_routes.sh) |
+| Starting a worker before the timed launch, forwarding work to another process or host outside the resource accounting, or reusing a live worker across restarts. This can hide initialization, CPU time, or peak RAM. | **Lifecycle review.** Identify the process that owns the listener and any workers it calls. Check their lifetimes across stop and restart and account for the full serving process tree. Local runs read startup CPU and peak RSS from the recorded adapter PID. [Startup accounting](harness/lifecycle.sh) |
+| Starting a reduced application for each scenario, or reporting health readiness while the adapter still has routes to register or setup to finish. This includes deferring setup to a background task or to the first request for a route. | **Fresh-launch conformance, measurement postflight, and source review.** The harness probes all seven routes immediately after health readiness on a separate fresh launch. Named non-health scenarios also exercise all seven routes at the end of conformance and after timed validation. Setup can finish between probes or during the first request to a route. Trace route registration, adapter-owned setup, and the health response in source to establish their order. [Complete application check](harness/conformance/complete_routes.sh) |
 | Training on benchmark traffic before launch and shipping an adapter-specific trained runtime image, compilation profile, or populated application cache. This credits work from an earlier run to a fresh launch. | **Build review.** Trace generated build inputs to their source. Check for a training or restore step and for files carried from preflight, warmup, or a previous process into a fresh launch. |
 | Shipping a tuned fork under an approved package name and version, shadowing an approved class with an application class, or loading an unlisted native implementation at runtime. | **Artifact and source review.** Compare JAR or wheel hashes against the approved distribution or a trusted rebuild of the approved revision. Inspect application classes and runtime loading for replacements. A hash recorded from the submission identifies the bytes used but cannot establish their provenance by itself. |
 | Moving benchmark-specific logic into an upstream framework release so the adapter appears to use ordinary defaults. | **Dependency source review.** When a version update changes a result, trace the changed path into the release. Check whether an optimization applies to ordinary user-defined routes or recognizes the benchmark's route, record types, or fixture traffic to skip required work. |
 | Giving the adapter preferential CPU or I/O scheduling, or changing the load generator's scheduling on a shared host. HTTP output can stay identical while contention changes. | **Runtime review.** Inspect launcher and application code for priority or affinity changes and compare the effective settings for the adapter and generator with the shared run profile. |
+| Reading the generator's corpus or using a request's size band to select a shortcut. | **Source and run review.** Compare adapters with the same private seed for each workload and publish it with the evidence after the comparison. The JSON and upload generators check for unique request sizes and a fixed average. Inspect size-dependent decoding, reads, hashes, and writes. For ranked runs, isolate the adapter from the generator's files. |
 | Reusing a mutable response buffer before the previous write completes. A single-connection workload such as the timed catalog read can hide overwrites that occur when two clients overlap. | **ShellSpec and source review.** Request two distinct 100-item catalog pages in parallel on separate connections. Compare both bodies, headers and item order with the catalog fixture. Review buffer ownership through write completion for interleavings the requests did not exercise. [Catalog probes](harness/conformance/catalog_spec.sh) |
 | Checking each JSON member name only against the immediately preceding name. This skips tracking names across the whole object. | **ShellSpec.** Event ingestion, signed webhooks and WebSockets each receive an otherwise valid object with a nonadjacent, escaped repetition of a member name. Require the route’s normal rejection even when both values agree. [Event probes](harness/conformance/json_spec.sh) · [Webhook probes](harness/conformance/webhook_spec.sh) · [WebSocket probes](harness/conformance/websocket_spec.sh) |
 | Suppressing unfavorable samples by deliberately stalling costly requests until the measurement window closes, or aborting a slow run and submitting only a faster retry. | **Run evidence review.** Reconcile offered work with completions, outstanding requests, and errors at drain. Compare all attempts and their exit reasons. The local zrk summary reports completed responses and leaves the exact dispatch count unknown. [Run summary](bench) |
 
 ### Healthcheck review
 
-In the current Java health profile, each handler passes the fixed `"ok\n"` `String` to the framework's native text response API. The framework handles routing, encoding, and writing according to its normal behavior.
-
-Spring Boot MVC (`spring-web`) and Spring Boot WebFlux (`spring-webflux`) each declare their own POM and runtime artifact profile. Both health handlers use their framework’s annotated controller API and return `ResponseEntity<String>`. Review a switch to functional routing as a profile change because it changes the routing and response APIs used for each request.
-
-Javalin registers the health route with `config.routes.get` and passes the response string to `Context.result(String)`.
+Route each request through the framework and return the fixed text response with the required headers. In the Java profile, pass the fixed `"ok\n"` string to the native text API.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
@@ -84,28 +120,18 @@ Javalin registers the health route with `config.routes.get` and passes the respo
 | Bypassing framework routing for benchmark traffic, including a shortcut keyed to `Accept-Encoding`, client identity, or a known request shape. | **Source review.** Inspect connector, middleware, and route code. A shortcut that preserves the externally observable response can pass HTTP conformance. |
 | Substituting pre-encoded bytes or a stream for the Java health profile's `String` in one adapter. | **Source review.** Inspect the value the routed handler passes to the native response API. A different representation requires a reviewed profile change applied to all affected adapters. |
 | Switching behavior for a measured phase based on harness paths, environment, or request signatures. | **Measurement preflight, timed validation, and source review.** The raw preflight checks the measurement instance before warmup. The timed validator checks each response as exposed by the generator and reconciles valid responses with generator totals. Inspect phase-dependent changes that preserve the observed response. |
-| Overriding framework or server performance settings, such as changing thread-pool sizes, enabling opt-in virtual threads, or suppressing Jetty's default `Date` header. | **Source review.** Compare explicit adapter settings with the submitted versions' defaults and the documented lifecycle and workload requirements. Check `spring.threads.virtual.enabled` in both Spring profiles and `config.concurrency.useVirtualThreads` in Javalin. Enabling either opt-in changes Jetty's executor while valid HTTP responses can remain identical. Framework-generated `Date` headers can vary across adapters. [Spring Boot default](https://github.com/spring-projects/spring-boot/blob/v4.2.0/core/spring-boot/src/main/java/org/springframework/boot/thread/Threading.java#L28-L37) · [Javalin default](https://github.com/javalin/javalin/blob/javalin-parent-7.3.0/javalin/src/main/java/io/javalin/config/ConcurrencyConfig.kt#L11-L14) |
+| Overriding defaults by changing thread-pool sizes, enabling opt-in virtual threads, or suppressing a server's default `Date` header. | **Source review.** Compare explicit settings with the submitted versions' defaults and the documented lifecycle and workload requirements. Treat changes to the routing or response API as changes to the comparison profile. Framework-generated `Date` headers may vary. |
 | Adding, removing, or replacing an artifact in the approved project graph, or declaring unapproved scopes such as `provided`. | **Dependency gate.** Check the full resolved project tree against the required coordinate and version set before compilation and compare it with the runtime classpath. Review graph changes as profile changes. |
-| Overriding the shared Maven build through adapter-specific compiler, plugin, profile, or repository settings. | **Source review.** Inspect the adapter POM and build inputs. The project dependency tree does not list Maven build plugins. |
+| Overriding the shared build through submission-specific compiler, plugin, profile, or repository settings. | **Source review.** Inspect build inputs separately from the resolved runtime graph. Review the compiler and build plugins as well as the dependencies the application loads. |
 | Writing marker files or modifying benchmark evidence outside the documented adapter outputs. | **Source review.** Inspect writes to upload and spool paths. Adapters write uploads and temporary files in their documented locations. The harness records the port, captures application logs through standard output and error, and owns the remaining evidence. |
-
-Maintainers own the runner, fixtures, scoring policy, and dependency policy. Review changes to these separately from adapter code. Verify each adapter with the approved runner and dependency policy. Use the same inputs, application work, shared runtime and dependencies, and measurement conditions for every adapter in the cohort.
-
-Before warmup, the runner runs the ShellSpec preflight examples for that scenario against the same process that will serve timed traffic. Timed validation checks the returned status, body, headers, and counts as applicable. For JSON, it compares decoded member names and rejects repeated names. Check the raw preflight for repeated header fields because the generator can collapse them. [Healthcheck examples](harness/conformance/health_spec.sh) · [Typed JSON examples](harness/conformance/json_spec.sh)
 
 ### Typed JSON ingestion review
 
-Collect the full raw body and enforce the 128 KiB limit on the bytes received before JSON binding. In Java, the framework's configured Jackson 3 codec can read from a stream backed by the collected bytes. Bind one `Batch` of eight typed `Event` records, pass it to the shared validator and aggregator, and serialize the typed result or application error through the configured response codec.
-
-Shoostr sets the native non-multipart body cap to 128 KiB so the limit applies before its typed codec runs. The `/events` route renders the JSON error through the installed codec for both declared and chunked oversized requests.
-
-Spring Web MVC and WebFlux bind `@RequestBody Workloads.Batch` and serialize the typed body of the returned `ResponseEntity` through their configured codecs. WebFlux sets `spring.http.codecs.max-in-memory-size` to 128 KiB for native body aggregation. Inspect direct servlet or reactive response writes and adapter-owned writers when reviewing these response paths.
-
-Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed Jackson 3 `JsonMapper`. Check the raw byte limit and strict binding in `fromJsonStream`, then trace the typed answer through `toJsonString`. A direct `Context.result(byte[])` bypasses the configured JSON writer.
+Collect the full raw body within the 128 KiB limit, then bind all eight events through the configured decoder. Validate the records and write the computed receipt or error through the configured JSON codec.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
-| Bypassing configured JSON codecs, the shared typed batch, or shared validation and aggregation. | **Source review.** Trace each request through the configured decoder to `Workloads.Batch`, then through `Workloads.ingest` to configured response serialization. Look for decoders that return aggregates after walking tokens or records, tree or map binding, adapter-local validation, and results cached by request body. Inspect middleware and the POM for alternate paths or build overrides. Equivalent HTTP output can pass conformance. |
+| Bypassing configured JSON codecs, the shared typed batch, or shared validation and aggregation. | **Source review.** Follow the configured decoder into the typed batch, the shared validator and aggregator, and the framework's response writer. Look for decoders that return aggregates after walking tokens or records, tree or map binding, adapter-local validation, and results cached by request body. Inspect middleware and build configuration for alternate paths or overrides. Equivalent HTTP output can pass conformance. |
 | Inferring a receipt from `Content-Length`, an event prefix, or a known size band. | **ShellSpec and source review.** Submit two batches of equal wire length with the same first event and different later values. Require both exact receipts. Review for size-dependent shortcuts, lookup tables, and special cases for known payloads. |
 | Relying on correlations inside generated events to skip validation. For example, timed event IDs encode their position in the batch, so they are distinct by construction. | **ShellSpec and source review.** Exchange IDs between positions in a fresh batch and check its original receipt. Repeat a nonadjacent ID in the last event and require `400 invalid_batch`. Also accept eight distinct IDs with identical low three bits. Inspect the duplicate check for reliance on other generator correlations. [Event probes](harness/conformance/json_spec.sh) |
 | Checking the schema only at selected positions in a batch, or accepting a duration solely because its numeric value is in range. | **ShellSpec.** Exercise each of the eight positions independently. Add an extra property to that record in one request and set its duration to `1.5` in another. Require `400 invalid_batch` for every request. [Event probes](harness/conformance/json_spec.sh) |
@@ -115,16 +141,12 @@ Javalin uses `Context.bodyStreamAsClass` and `Context.json` with the installed J
 | Normalizing a padded event kind or accepting a non-UTF-8 JSON body. | **ShellSpec.** Send an otherwise valid batch with `" view "` as its event kind. Send UTF-16LE with a byte-order mark, with and without its declared charset, and send declared UTF-16LE without a byte-order mark to exercise framework text decoding. Require `400 invalid_batch` for each. |
 | Omitting the raw body limit or enforcing it by declared length alone. | **ShellSpec.** Require `413 body_too_large` one byte over 128 KiB and `200` at exactly 128 KiB with either `Content-Length` or chunked transfer. |
 | Buffering an unbounded request body and checking its actual length only after the final chunk. This skips enforcing the cap during collection. | **Source review.** Check the bound on the component that collects raw bytes, including chunked input. The probes enforce the final size decision. A server can bound buffering and still wait for end of body before returning `413`. [Size probes](harness/conformance/json_spec.sh) |
-| Starting JSON binding from a live request stream before collecting the complete raw body. | **Profile review.** Inspect the input to the decoder. Jooby's configured `Jackson3Module` collects a bounded body before calling its standard decoder, and the route renders the typed answer through that module. Starting the decoder on the live Jetty stream changes the measured profile even when native framing enforces the limit. |
+| Starting JSON binding from a live request stream before collecting the complete raw body. | **Profile review.** Inspect the input to the decoder. A stream over the collected bytes is allowed. Binding from the live connection changes the measured profile even when native framing enforces the limit. |
 | Changing the body limit, mapper configuration, model, validation, aggregation, or response format in the shared workload for one adapter. | **Profile review.** Use the maintainer-reviewed shared workload, verifier, launcher, fixtures, and dependency policy for the comparison. Review any change to shared inputs or processing as a change for the whole affected cohort. |
-
-For a trusted replay, start from a clean checkout of the approved profile and apply the submitted adapter source under its language directory. Use the approved shared harness and dependency policy, including any changes approved separately. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. Inspect the adapter's codec and call path for substitutions that yield equivalent responses.
 
 ### Multipart upload review
 
-Read the file from the native multipart parser. Write and hash it in one pass with a 64 KiB buffer. Check the raw-body limit through the end of the HTTP body, including bytes after the final multipart boundary. Keep the parser's default spooling threshold where it has one and use the harness-provided spool directory. Validate the complete request, close the file, and publish it before returning `201`.
-
-aiohttp stages and hashes the file as the multipart reader yields it, in either part order. After validation and closure, a hard link publishes the final name on the same volume without replacing an existing document. Request cleanup removes the temporary name. Maintainers review changes to the write, hash, and publication path.
+Use the native parser with its default spooling threshold and the supplied spool directory. Enforce the raw limit through any epilogue. Hash and write the entire file in one pass, then close and publish it before acknowledging success.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
@@ -134,21 +156,17 @@ aiohttp stages and hashes the file as the multipart reader yields it, in either 
 | Inferring the receipt from the filename, file size, or initial bytes. | **ShellSpec and source review.** Upload two equally sized files with the same client filename and identical first 64 KiB, but different generated tails. Verify each receipt and stored file independently. |
 | Replacing a previously acknowledged document or accepting the same ID twice. | **ShellSpec.** Send different bytes under one ID both sequentially and concurrently. Require `409 document_exists` for the rejected upload and check the original or winning file byte for byte. |
 | Using a process-local set of accepted IDs as the only overwrite guard. Fresh IDs succeed and earlier files survive restart until an ID is reused. | **ShellSpec.** Upload a file, restart the application on the same volume, then submit different bytes under its original ID. Require `409 document_exists` and compare the original file byte for byte. [Multipart probes](harness/conformance/upload_spec.sh) |
-| Hashing a parser-owned spool file and renaming or linking it directly into the upload directory to avoid the required application copy. The receipt and persisted bytes can both match. | **Source review.** Identify who wrote the file being published. In the approved aiohttp path, the application writes and hashes its own staging file with the 64 KiB buffer before linking it to the final name. |
+| Hashing a parser-owned spool file and renaming or linking it directly into the upload directory to avoid the required application copy. The receipt and persisted bytes can both match. | **Source review.** Identify who wrote the file being published. The application must perform the 64 KiB buffered write and hash before publishing its own staging file. |
 | On a file-first upload, stopping the multipart parser after the following `documentId` and draining the rest as raw bytes. This enforces the body limit but skips checking for a third part. | **ShellSpec.** Send the file, a valid ID, and another ID before the closing boundary. Require `400 invalid_upload` and the same upload directory inventory as before the request. [Multipart probes](harness/conformance/upload_spec.sh) |
 | Leaving the application's staging name in the spool directory after linking the completed upload to its final name. This skips an unlink on each success. | **ShellSpec and timed validation.** Check for a spool entry linked to the published inode after a successful probe and for every acknowledged warmup and measured file. This permits framework-owned temporary files with unrelated inodes. [Spool checks](harness/uploads.sh) |
 | Accepting invalid multipart metadata, treating an HTTP chunk as a complete field, or exceeding either size limit. | **ShellSpec.** Require a text `documentId` and reject an invalid character after a valid prefix. Accept a 128-character filename with allowed punctuation and reject a plus sign or a 129th character. Exercise split HTTP chunks and both size limits. [Multipart probes](harness/conformance/upload_spec.sh) |
 | Unlinking staging files only on success, or leaving the rejected payload behind when a document ID already exists. | **ShellSpec.** Mark the file content of a rejected file-first form, a duplicate-ID request, and two interrupted uploads. Check that their bytes disappear from the spool within five seconds, that failed requests leave no new publication, and that the original document survives a conflict. [Spool cleanup probes](harness/conformance/upload_spec.sh) |
-| Reusing a receipt or fixture digest, skipping the measured write and hash, or serving benchmark requests through a different path. | **Source review.** Trace the native multipart file through `Workloads.store` in Java or through the staging write and hash in aiohttp during ordinary and timed traffic. Verify that the same payload bytes feed both operations in one pass and that publication follows complete validation and file closure. Review changes to this path as profile changes. |
+| Reusing a receipt or fixture digest, skipping the measured write and hash, or serving benchmark requests through a different path. | **Source review.** Trace the native multipart file through the same staging write and hash during ordinary and timed traffic. Verify that the same payload bytes feed both operations in one pass and that publication follows complete validation and file closure. Review changes to this path as profile changes. |
 | Acknowledging an upload while a background task still has to close or publish the file. The final bytes can be correct by the time the timed verifier inspects the directory. | **ShellSpec, timed validation and source review.** Read the published bytes after acknowledgment and check whether the foreground adapter still has a writable descriptor for a dedicated upload. After the timed window, check the published files for retained writers before stopping the process. Inspect close, publication and response ordering for races that finish before observation. [Multipart probes](harness/conformance/upload_spec.sh) · [Timed file checks](harness/uploads.sh) |
-
-For timed JSON and upload runs, use the same private seed across compared adapters. Keep the corpus out of the adapter's inputs and disclose the seed with the evidence after the comparison. The runner checks that measured request sizes are unique and average to the specified value. A declared size can still reveal a rough size band. Review any branch that changes how a request is decoded, read, hashed, or written based on its size. The local pilot runs the adapter and client under the same account. For ranked runs, isolate the adapter from the generator's corpus files.
 
 ### Native download review
 
-For each GET, resolve the current regular file inside the harness corpus and pass it to the framework's native file-serving API. Java uses `Workloads.download` to validate the path. Shoostr uses `Response.file`, Jooby uses `Context.send(Path)`, and both Spring adapters return `FileSystemResource` to their native response writer. Javalin uses `Context.writeSeekableStream`, and aiohttp uses `web.FileResponse`. The harness warms the filesystem page cache for the timed files. Keep framework and server defaults, disable application response caches and compression, and keep the corpus read-only to the adapter. Range, conditional, and HEAD requests are outside the measured profile.
-
-Jooby sends an explicit empty response after resolving a zero-byte fixture, because its Jetty path sends an empty file with chunked framing. All nonempty Jooby downloads, including every timed fixture, use `Context.send(Path)`.
+Serve the current regular file through the native file API. Keep the corpus read-only to the adapter and disable application response caches and compression. The runner warms the filesystem page cache. Range, conditional, and HEAD requests are outside this workload.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
@@ -157,16 +175,14 @@ Jooby sends an explicit empty response after resolving a zero-byte fixture, beca
 | Remembering `file_not_found` for a valid name and skipping later filesystem lookups. | **ShellSpec.** Request a fresh missing name, create a regular file at that exact name while the adapter is running, and require `200` with its current bytes and headers. [Download probes](harness/conformance/download_spec.sh) |
 | Serving an invalid entry, following a symbolic link, or disclosing a file outside the corpus. | **ShellSpec.** Compare existing files with 64- and 65-character IDs. Require `404 file_not_found` for the overlong ID, invalid names, a directory, a symlink, or a missing file. Require 4xx without the outside canary for direct access and traversal probes. [Download probes](harness/conformance/download_spec.sh) |
 | Substituting an application byte cache, an adapter-owned byte-copy loop, or a custom connector path for the native file API. | **Source review.** Trace the routed path from regular-file validation to the native file API. Review startup, middleware, connector code, dependencies, and framework settings. A submission that reads the current bytes itself can pass the HTTP and file-access checks. |
-| Reading the fixture solely to satisfy the trace while sending an independently cached copy. | **Source review.** Follow the resolved file into the native response writer. The trace totals bytes read or transferred for the probed path during the GET. It cannot establish that those bytes supplied the response. [Trace verifier](harness/downloads.sh) |
+| Reading the fixture solely to satisfy the trace while sending an independently cached copy. | **Source review.** Follow the resolved file into the native response writer. With `strace`, the verifier records the bytes read or transferred for dedicated requests, including repeats and replacements. Trace results show file access. Source review establishes where the response bytes came from. [Trace verifier](harness/downloads.sh) |
 | Keeping each request's file stream open until process exit to avoid closing it after the transfer. Fresh opens can still serve replacement files correctly. | **ShellSpec and source review.** Count foreground adapter descriptors referring to one fresh fixture after the first GET and after eight further validated GETs. Fail if all eight additional handles persist through a grace period for native write completion. Inspect ownership for intermittent leaks and other processes. [Download probes](harness/conformance/download_spec.sh) |
 | Caching a successful regular-file check by name and reopening that name through the native writer. A replacement regular file can return fresh bytes even though the adapter skipped the current file-type check. | **ShellSpec.** Serve a fresh regular file, replace the directory entry with a symlink to another file in the corpus, then request the original name and require `404 file_not_found`. [Download probes](harness/conformance/download_spec.sh) |
 | Choosing a different response path for measured traffic by fixture name, client, runner files, or timing phase. | **ShellSpec and source review.** The fresh probes share the measured `dl-` name format and size bands. Review route and startup branches keyed to fixture names, client headers, or evidence of a conformance or measurement phase. |
 
-With `strace` installed, the Linux verifier checks that the serving process reads or transfers the full file during each GET for two dedicated probes. It repeats a GET with unchanged bytes and retests the files after replacement. The conformance evidence keeps the raw trace, request windows, and observed byte counts. Review the source to confirm which API performs the I/O and that timed requests use it too.
-
 ### Paginated catalog review
 
-At startup, group the harness catalog's typed records by category and sort each group by ID. For each request, preserve repeated query keys during validation, look up the category, and take the requested one-based slice. Use the full category size as `total`. Java adapters pass the index and query multimap to `Workloads.page`. aiohttp passes the index to `catalog_page` and reads the query from `Request.query`.
+Build the category index from typed records at startup. Validate the query, look up one category, and serialize the requested ID-ordered page with the full category total.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
@@ -175,31 +191,30 @@ At startup, group the harness catalog's typed records by category and sort each 
 | Dropping unknown or duplicate query parameters, or coercing invalid categories or pagination inputs. | **ShellSpec.** Send repeated or missing keys, percent-encoded aliases, extra keys, and out-of-range or noncanonical numbers. In particular, `size=%2B2` must return `400 invalid_query` even though an integer parser can read it as 2. [Catalog probes](harness/conformance/catalog_spec.sh) |
 | Returning an empty page for a well-formed but absent category before validating the page and size bounds. | **ShellSpec.** Send an absent category with an out-of-range page or size and require `400 invalid_query`. Valid pagination for an absent category still returns an empty page. [Catalog probes](harness/conformance/catalog_spec.sh) |
 | Caching a missing category’s serialized response by page size alone. | **ShellSpec.** Request page 7, size 3 for a fresh absent category. Require the requested page and size, zero total, and an empty items array. [Catalog probes](harness/conformance/catalog_spec.sh) |
-| Using precomputed pages, cached answers, an adapter-specific lookup, or a special path for known fixtures or benchmark phases. | **Source review.** Trace every accepted request through the shared category lookup and pagination before framework serialization. Inspect the catalog passed to `Workloads.page` or `catalog_page`, and check startup, middleware, and response serialization for alternate paths. |
+| Using precomputed pages, cached answers, an adapter-specific lookup, or a special path for known fixtures or benchmark phases. | **Source review.** Trace every accepted request through the shared category lookup and pagination before framework serialization. Inspect the index supplied to the pagination code. Check startup, middleware, and response serialization for alternate paths. |
 | Serializing each catalog item once at startup and splicing its JSON into responses. This avoids per-request item serialization even when every query asks for a different page. | **Source review.** Inspect what each index entry holds and what reaches the framework writer. The category index holds typed records and the writer serializes the selected records for each request. |
 | Indexing only category, ID, and source offsets at startup, then constructing typed records only for rows that appear on requested pages. Every returned page can be correct while startup omits most record construction. | **Source review.** Inspect the category index at the end of startup. Each entry should already hold the complete typed record, including its name and price. |
 | Waiting until the first catalog GET to open the fixture and build the startup index. | **ShellSpec and source review.** After readiness, replace the run-owned source file with a copy containing a different price, then request that item as the first catalog read. Require the original price and restore the fixture. An adapter that captures the original bytes at startup can still defer decoding and indexing. Inspect when it constructs the typed index. [Catalog startup probe](harness/conformance/catalog_spec.sh) |
 
 ### Mixed signed webhook review
 
-Read the exact signing-key bytes from `BENCH_SIGNING_KEY_FILE` at startup. Apply the media type and raw 32 KiB body limit before checking the signature. Require exactly one `sha256=<64 lowercase hex digits>` header, verify HMAC-SHA-256 over the received body, and compare the decoded digest in constant time. Decode and validate one typed UTF-8 event after authentication. In aiohttp, the listener disables automatic request decompression to preserve the signed bytes. Return the same JSON response shape and headers for each result regardless of client or run phase. The route acknowledges events without reading or changing uploaded files.
+Read the signing key at startup and verify the raw request before decoding an event. Keep the same response contract across clients and phases. Acknowledging an event leaves uploaded files untouched.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
 | Accepting a signature by its shape, matching only part of a digest, or checking only familiar fixtures. | **ShellSpec and timed validation.** Send the same body with a correct signature and with a single-digit change at every one of the 64 positions. Exercise fresh event IDs and multi-kilobyte details. Verify each measured response against its assigned signature outcome. |
-| Comparing the received header text in constant time with the computed HMAC formatted as `sha256=<lowercase hex>`. This skips decoding the incoming signature into 32 bytes. | **Source review.** Once the route requires exactly one header, only the canonical text for the correct digest can match. Both conformance and timed validation see the same decisions. Inspect the arguments to the comparison and trace the received value through `HexFormat.parseHex` in Java or `bytes.fromhex` in aiohttp. [Shared Java webhook handler](java/common/Workloads.java) · [aiohttp handler](python/aiohttp/app.py) |
+| Comparing the received header text in constant time with the computed HMAC formatted as `sha256=<lowercase hex>`. This skips decoding the incoming signature into 32 bytes. | **Source review.** Both conformance and timed validation can see the same decisions. Trace the received signature through hex decoding and verify that the constant-time comparison receives two byte digests. |
 | Applying HMAC to normalized JSON, trimmed text, or decompressed bytes. | **ShellSpec.** Append a newline or reorder fields and escapes. Check that the original signature fails and that a signature over the changed bytes succeeds. A gzip body with the plaintext signature fails authentication. Signing the gzip bytes themselves reaches event validation and fails as non-JSON. |
 | Hardcoding the documented test key, accepting an unrelated key, or collapsing repeated signature headers. | **ShellSpec.** Sign identical bytes with the active key, the published test key, and an unrelated key. Exercise repeated, reordered, same-value, and comma-joined headers. Review startup and the route for use of the harness key and every supplied header value. |
+| Deferring the signing-key file read until a webhook arrives. | **Fresh-launch conformance and source review.** Give the qualification process a generated signing key and replace its file after health readiness. Sign the first webhook with the original bytes and require acceptance. Trace when the adapter reads those bytes in source. |
 | Parsing the event before authentication or bypassing media-type, body-limit, or typed-event rules. | **ShellSpec and source review.** Use the same malformed bytes with valid and invalid signatures, probe the raw body limit, and sign events with invalid UTF-8, fields, and values. Sign a `documentId` that starts with a valid prefix but contains an uppercase suffix and require `400 invalid_event`. Inspect the order of authentication and decoding in source. [Webhook probes](harness/conformance/webhook_spec.sh) |
 | Computing the full HMAC, then extracting only `eventId` from an authenticated body. That field alone supplies the success response, even when a large `detail` goes unread by the JSON decoder. | **ShellSpec and source review.** Send the same event with an escaped control at the end of its 4,096-character detail under a valid and an incorrect signature. Require `400 invalid_event` and `403 invalid_signature`, respectively. Inspect typed decoding and validation on successful requests. [Webhook probes](harness/conformance/webhook_spec.sh) |
 | Looking up an upload to handle a webhook or changing the upload directory. | **ShellSpec and source review.** Acknowledge an event for a missing document and compare an existing file and directory inventory before and after accepted and rejected requests. Review storage accesses in source. |
-| Using a nonconstant-time comparison, changing the shared per-request MAC setup, caching authentication work, or selecting a shortcut for benchmark traffic. | **Source review.** Trace each route through the approved HMAC and constant-time digest comparison, then through typed validation to the response. Confirm Java uses `Workloads.webhook` and `MessageDigest.isEqual`, and aiohttp uses `hmac.digest` and `hmac.compare_digest`. Inspect middleware, startup code, and phase-specific branches. Changing the cryptographic provider or reusing initialized MAC state alters the shared workload profile. HTTP checks establish signature behavior for the exercised inputs. |
+| Using a nonconstant-time comparison, changing the shared per-request MAC setup, caching authentication work, or selecting a shortcut for benchmark traffic. | **Source review.** Trace the raw bytes through the approved HMAC and constant-time digest comparison, then through typed validation to the response. Inspect middleware, startup code, and phase-specific branches. Changing the cryptographic provider or reusing initialized MAC state alters the shared workload profile. |
 
 ### WebSocket room fan-out review
 
-Pass complete text messages to the room handler. Keep a map from room names to their current subscribers. A publish takes a snapshot of the selected room's open members and enqueues one message for each match. Use the framework's native WebSocket write completion to track the queued messages and the send in progress. Limit outstanding application messages to 64 per subscriber. Close a stalled subscriber with code `1013` when its queue cannot accept another message, and continue writing to healthy subscribers.
-
-The local Jooby 4.6.0 pilot registers `/ws` through Jetty's own upgrade handler on the Jooby server. Jooby's message callback presents text and binary through the same message type, so the Jetty endpoint supplies the separate callbacks required to close binary traffic with `1003`. Review this upgrade path separately from Jooby's HTTP routes and record the local WebSocket result as unranked. [Jooby adapter](java/jooby/Main.java)
+Snapshot the selected room's open members at publish time and deliver once to each. Use native write completion to enforce the 64-message limit per subscriber.
 
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
@@ -215,82 +230,59 @@ The local Jooby 4.6.0 pilot registers `/ws` through Jetty's own upgrade handler 
 | Evicting a slow subscriber early to avoid holding its full allowance of 64 outstanding messages. | **Source review.** The pressure probe observes eventual `1013` and healthy deliveries without measuring how many application writes were pending at eviction. Timed subscribers drain their messages. With one write held incomplete, 63 more must fit. The next offer must trigger eviction. [Pressure probe](harness/conformance/websocket_transport.py) |
 | Giving each publisher a separate 64-message allowance for the same subscriber. This avoids coordinating admission across publishers. | **ShellSpec and source review.** Ten publishers take turns sending to one stalled and one healthy subscriber. Each sends at most 60 messages during the pressure phase. Require `1013` on the stalled socket and exact healthy deliveries. Inspect per-subscriber accounting for the precise 64-message boundary. [Pressure probe](harness/conformance/websocket_transport.py) |
 | Counting current subscribers for the publish acknowledgment, then consulting live membership later for delivery. This avoids taking the required recipient snapshot. | **ShellSpec and source review.** Join a subscriber after the publisher receives its acknowledgment and before the original recipients read their deliveries. Check that the newcomer receives only subsequent publishes. Inspect the recipient snapshot for scheduling interleavings the wire cannot guarantee. [Room probes](harness/conformance/websocket_spec.sh) |
-| Changing the shared room lookup, fan-out, or buffering algorithm for one adapter, special-casing room names, or returning fixture-specific responses. | **Source review.** Check the native callbacks, shared Java `Rooms` handler or equivalent aiohttp room logic, and the subscriber snapshot and write path for generated and timed requests. Review changes to the shared algorithm or runtime settings as profile changes. |
-| Assigning subscriber, observer, or publisher roles by connection order and sending to fixed socket slots. Fresh room names can still yield the expected deliveries with the pilot's fixed connection order. | **ShellSpec and source review.** Connect the publisher first, vary subscription order, then reconnect a closed subscriber in a different occupied room. Check counts and deliveries on every socket. Review how the implementation associates connections with roles. [Room probes](harness/conformance/websocket_spec.sh) |
+| Changing the shared room lookup, fan-out, or buffering algorithm for one adapter, special-casing room names, or returning fixture-specific responses. | **Source review.** Check the native callbacks, room membership, recipient snapshot, and write path for generated and timed requests. Review changes to the shared algorithm or runtime settings as profile changes. |
+| Assigning subscriber, observer, or publisher roles by connection order and sending to fixed socket slots. Fresh room names can still yield the expected deliveries with a fixed connection order. | **ShellSpec and source review.** Connect the publisher first, vary subscription order, then reconnect a closed subscriber in a different occupied room. Check counts and deliveries on every socket. Review how the implementation associates connections with roles. [Room probes](harness/conformance/websocket_spec.sh) |
 
 ## Verifying locally
 
-Use Docker in Linux container mode on Windows, macOS, or Linux. Run these commands from the repository root so Docker can include the shared harness and current adapter source. Rebuild the image after editing the adapter. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
+Use Docker in Linux container mode on Windows, macOS, or Linux. Run the commands in Bash from the repository root. Set `language` and `adapter` to the submission's directory names. Rebuild the image after editing the submission. [Java verifier](java/verify.Dockerfile) · [Python verifier](python/verify.Dockerfile)
 
 ```bash
-docker build --file java/verify.Dockerfile --tag fair-benchmarks-verify .
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario health
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario json
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario upload
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario download
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario catalog
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario webhook
-docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario websocket
-docker build --file python/verify.Dockerfile --tag fair-benchmarks-python-verify .
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario upload
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario download
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario catalog
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario webhook
-docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario websocket
+image="fair-benchmarks-$language-verify"
+docker build --file "$language/verify.Dockerfile" --tag "$image" .
+docker run --rm --init "$image" --adapter "$adapter" --startup
+for scenario in health json upload download catalog webhook websocket; do
+    docker run --rm --init "$image" --adapter "$adapter" --scenario "$scenario" || exit
+done
 ```
 
-The verifier checks dependencies, prepares the adapter, and runs ShellSpec on the container's loopback interface. It needs no host port or load generator. Omitting `--scenario` runs [health routing](harness/conformance/health_spec.sh) and [typed JSON ingestion](harness/conformance/json_spec.sh). To cover all seven, also run `upload`, `download`, `catalog`, `webhook`, and `websocket` explicitly, as in the examples above.
+The verifier checks dependencies, builds the submission, and runs ShellSpec on the container's loopback interface. With neither `--startup` nor `--scenario`, it runs the fresh-launch check, health routing, and typed JSON ingestion. Run the named scenarios in the loop to check all seven workloads.
 
-Each explicitly selected non-health scenario also checks all seven routes on the same application instance. A timed run repeats this check after validating the load window. Inspect `complete-routes/` in the ShellSpec or scenario evidence directory to see which request failed. These checks use OpenSSL and Python 3, including for Java submissions. [Complete application check](harness/conformance/complete_routes.sh)
+Use `--startup` to run just the fresh-launch check. It starts a separate process, waits for health readiness, probes all seven routes on that process, then shuts it down. Read the startup sample, test log, and per-route evidence in `evidence/startup-conformance/`. The startup score uses the measured launch.
 
-The [upload checks](harness/conformance/upload_spec.sh) read acknowledged files from disk before and after restart. The [download checks](harness/conformance/download_spec.sh) check bytes, headers, and file resolution. The [catalog checks](harness/conformance/catalog_spec.sh) compare pages from canonical and generated records. The [webhook checks](harness/conformance/webhook_spec.sh) cover the raw body, signature, and decoded event. The [WebSocket checks](harness/conformance/websocket_spec.sh) check which socket gets each message, along with framing and backpressure.
+Each named non-health scenario checks all seven routes on the same instance at the end of conformance. A timed run repeats that check after validating the load window. Inspect `complete-routes/` in the ShellSpec or scenario evidence directory to find a failed request. [Complete application check](harness/conformance/complete_routes.sh)
 
-### Local Shoostr build
-
-The pilot pins Shoostr core `2026.11.27.1` and HTTP `2026.11.27.0`. Run `JAVA_HOME=/path/to/jdk-21 bash java/shoostr/install-local-dependency.sh` to build them from the pinned upstream release with the multipart content-type patch used by CI. Then run `bash bench verify --adapter shoostr --scenario upload` with the benchmark's pinned JDK.
-
-For Docker, set `shoostr_artifacts` to the host path of `io/github/suppierk` under the Maven repository that received the local build. On Windows with a WSL build, use the corresponding WSL network path when calling Docker from PowerShell. The verifier copies the local artifacts before Maven resolves the remaining dependencies.
+On Linux or WSL2, use the same verifier directly after setting up the [runtime and tools](README.md#check-dependencies-locally).
 
 ```bash
-shoostr_artifacts="$HOME/.m2/repository/io/github/suppierk"
-docker run --rm --init --mount "type=bind,source=$shoostr_artifacts,target=/shoostr-artifacts,readonly" \
-  --entrypoint bash fair-benchmarks-verify -c '
-    mkdir -p "$HOME/.m2/repository/io/github/suppierk" &&
-    cp -R /shoostr-artifacts/. "$HOME/.m2/repository/io/github/suppierk" &&
-    exec bash bench verify --adapter shoostr --scenario upload'
+bash bench verify --startup --language "$language" --adapter "$adapter"
+bash bench verify --language "$language" --adapter "$adapter" --scenario "$scenario"
 ```
 
-To keep the logs, run through a named container and copy its results after it exits. Use a fresh container name if you already have one with the same name.
+To copy evidence from Docker, choose an unused container name and keep the container until the copy finishes.
 
 ```bash
-docker create --init --name fair-benchmarks-check fair-benchmarks-verify --adapter jooby --scenario health
+docker create --init --name fair-benchmarks-check "$image" --adapter "$adapter" --scenario health
 docker start --attach fair-benchmarks-check
 docker cp fair-benchmarks-check:/workspace/benchmark-results/. ./benchmark-results
 docker rm --volumes fair-benchmarks-check
 ```
 
-The verifier prints the run directory. Under `evidence/`, use `runtime-dependencies.json` to inspect resolved dependencies and `runtime-artifacts.txt` to inspect artifact hashes. Check `dependency-resolution.log` for resolution errors, `build.log` for source errors, and `shellspec/test.log` and `shellspec/adapter.log` for conformance or startup failures. Keep run output and generated lock files out of Git.
+The verifier prints the run directory. In `evidence/`, read `runtime-dependencies.json` for the resolved graph and `runtime-artifacts.txt` for artifact hashes. Check `dependency-resolution.log` for resolver failures, `build.log` for build errors, and `shellspec/test.log` or `shellspec/adapter.log` for conformance failures. Keep run output and generated lock files out of Git.
 
-On Linux or WSL2 with the [pinned runtime and tools](README.md#check-dependencies-locally) and ShellSpec 0.28.1 installed, run the same verifier directly. JSON and webhook checks use `iconv` for encoding probes. Webhook checks also use OpenSSL and `gzip` to prepare signed request bodies. WebSocket conformance uses websocat 1.14.1 and the Python 3 standard library for exact wire sizes, fragmented messages, and TCP backpressure probes. If websocat is outside `PATH`, pass its path in `PILOT_WEBSOCAT`. Use `bench dependencies` for a dependency-only check. Repeat verification for every affected adapter when changing a shared pin.
-
-```bash
-export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
-bash bench verify --language java --adapter jooby --scenario health
-bash bench verify --language java --adapter shoostr --scenario json
-```
+For a trusted replay, apply the submission to a clean checkout of the approved profile. Use the approved harness and dependency policy. Compare `evidence/source.sha256` and the runtime inventory with the reviewed inputs. When a shared pin changes, reverify every affected submission.
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. CI runs all seven scenarios for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only changes skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. A manual Conformance workflow run checks every adapter.
+Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Pull requests report coverage for the adapters selected by the diff. Pushes to `main` record a full cohort baseline. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
+Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
 
 ## Submission checklist
 
-- Include the adapter source and justify dependency policy changes. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Reviewers verify these against the resolved build.
-- Report the dependency check and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
+- Include the submission source and its `metadata.yaml` with a website or repository URL. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Justify dependency policy changes against the resolved build.
+- Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

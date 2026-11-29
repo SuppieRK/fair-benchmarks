@@ -21,7 +21,10 @@ import static io.gatling.javaapi.http.HttpDsl.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class RoomFanoutSimulation extends Simulation {
-    private static final List<String> SOCKETS = List.of("a", "b", "c", "observer", "publisher");
+    private static final String PUBLISHER = "publisher";
+    private static final String ANSWER = "answer";
+
+    private static final List<String> SOCKETS = List.of("a", "b", "c", "observer", PUBLISHER);
     private static final int BUFFER_LIMIT = 4096;
     private final DefaultClock clock = new DefaultClock();
     private final PrintWriter subscriptions;
@@ -53,12 +56,12 @@ public final class RoomFanoutSimulation extends Simulation {
                 .exitHereIfFailed();
 
         var publish = pace(Duration.ofMillis(1000 / rate))
-                .exec(drain("publisher"))
+                .exec(drain(PUBLISHER))
                 .feed(fixtures.iterator())
-                .exec(session -> session.remove("answer").set("dispatch", clock.nowMillis()))
-                .exec(ws("send-publish", "publisher").sendText("#{body}")
+                .exec(session -> session.remove(ANSWER).set("dispatch", clock.nowMillis()))
+                .exec(ws("send-publish", PUBLISHER).sendText("#{body}")
                         .await(5).on(ws.checkTextMessage("publish-ack")
-                                .check(jsonPath("$.type").is("published"), bodyString().saveAs("answer"))))
+                                .check(jsonPath("$.type").is("published"), bodyString().saveAs(ANSWER))))
                 .exec(this::recordPublish);
         var finish = pause(Duration.ofSeconds(1));
         for (var socket : SOCKETS) {
@@ -112,11 +115,11 @@ public final class RoomFanoutSimulation extends Simulation {
     }
 
     private Session recordPublish(Session session) {
-        if (!session.contains("answer")) {
+        if (!session.contains(ANSWER)) {
             return session.markAsFailed();
         }
         publishes.println(session.getString("publishId") + "\t" + session.getLong("dispatch")
-                + "\t" + clock.nowMillis() + "\t" + encode(session.getString("answer")));
+                + "\t" + clock.nowMillis() + "\t" + encode(session.getString(ANSWER)));
         return session;
     }
 

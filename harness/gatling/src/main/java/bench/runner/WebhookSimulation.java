@@ -18,6 +18,10 @@ import static io.gatling.javaapi.http.HttpDsl.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class WebhookSimulation extends Simulation {
+    private static final String ACTUAL_STATUS = "actualStatus";
+    private static final String ACTUAL_BODY = "actualBody";
+    private static final String LATENCY_MILLIS = "latencyMillis";
+
     private final PrintWriter warmupResponses;
     private final PrintWriter measuredResponses;
 
@@ -63,21 +67,21 @@ public final class WebhookSimulation extends Simulation {
                         .header("X-Benchmark-Signature", "#{signature}")
                         .body(StringBody(session -> session.getString("rawBody"))).asJson()
                         .requestTimeout(Duration.ofSeconds(3))
-                        .check(status().saveAs("actualStatus"),
+                        .check(status().saveAs(ACTUAL_STATUS),
                                 status().is(session -> session.getInt("expectedStatus")),
                                 header("Cache-Control").is("no-store"), header("Content-Encoding").notExists(),
                                 headerRegex("Content-Type", "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$").exists(),
-                                bodyBytes().saveAs("actualBody"), responseTimeInMillis().saveAs("latencyMillis")))
-                .exec(session -> record(session, responses));
+                                bodyBytes().saveAs(ACTUAL_BODY), responseTimeInMillis().saveAs(LATENCY_MILLIS)))
+                .exec(session -> recordResponse(session, responses));
     }
 
-    private static Session record(Session session, PrintWriter responses) {
-        if (!session.contains("actualBody") || !session.contains("actualStatus") || !session.contains("latencyMillis")) {
+    private static Session recordResponse(Session session, PrintWriter responses) {
+        if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
             return session.markAsFailed();
         }
-        var body = Base64.getEncoder().encodeToString(session.get("actualBody"));
-        responses.println(session.getString("requestId") + "\t" + session.getInt("actualStatus") + "\t" + body
-                + "\t" + session.getLong("dispatchMillis") + "\t" + monotonicMillis() + "\t" + session.getInt("latencyMillis"));
+        var body = Base64.getEncoder().encodeToString(session.get(ACTUAL_BODY));
+        responses.println(session.getString("requestId") + "\t" + session.getInt(ACTUAL_STATUS) + "\t" + body
+                + "\t" + session.getLong("dispatchMillis") + "\t" + monotonicMillis() + "\t" + session.getInt(LATENCY_MILLIS));
         return session;
     }
 

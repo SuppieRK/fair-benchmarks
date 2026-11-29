@@ -23,6 +23,7 @@ else
                 else
                     shared[$language]=1
                 fi ;;
+            *) ;;
         esac
     done < "$changes"
 fi

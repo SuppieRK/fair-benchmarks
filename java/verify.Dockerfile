@@ -6,9 +6,12 @@ ARG TARGETARCH
 RUN case "$TARGETARCH" in \
         amd64) ln -s "$JAVA_HOME" /opt/bench-jdk ;; \
         arm64) \
-            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output /tmp/bench-jdk.tar.gz \
-                https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_aarch64_linux_hotspot_27.0.1.1_4.tar.gz \
-            && printf '%s  %s\n' fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d /tmp/bench-jdk.tar.gz | sha256sum --check --strict \
+            base=https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4 \
+            && curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+                --output /tmp/bench-jdk.tar.gz "$base/OpenJDK27U-jdk_aarch64_linux_hotspot_27.0.1.1_4.tar.gz" \
+            && printf '%s  %s\n' \
+                fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d /tmp/bench-jdk.tar.gz \
+                | sha256sum --check --strict \
             && mkdir /opt/bench-jdk \
             && tar -xzf /tmp/bench-jdk.tar.gz --strip-components=1 -C /opt/bench-jdk \
             && rm /tmp/bench-jdk.tar.gz ;; \

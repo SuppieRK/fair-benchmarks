@@ -26,14 +26,12 @@ WEBHOOK_SIGNATURE = "X-Benchmark-Signature"
 NO_STORE = {"Cache-Control": "no-store"}
 NOTE = re.compile(r"[ -~]{0,2048}")
 CATALOG_CATEGORY = re.compile(r"[a-z][a-z0-9-]{0,31}")
-CATALOG_PAGE = re.compile(r"[1-9][0-9]{0,6}")
-CATALOG_SIZE = re.compile(r"[1-9][0-9]{0,2}")
-WEBHOOK_ID = re.compile(r"[a-z0-9-]{1,64}")
+CATALOG_PAGE = re.compile(r"[1-9]\d{0,6}", re.ASCII)
+CATALOG_SIZE = re.compile(r"[1-9]\d{0,2}", re.ASCII)
+IDENTIFIER = re.compile(r"[a-z0-9-]{1,64}")
 WEBHOOK_DETAIL = re.compile(r"[ -~]{0,4096}")
 SIGNATURE_FORMAT = re.compile(r"sha256=[0-9a-f]{64}")
-ROOM_TOKEN = re.compile(r"[a-z0-9-]{1,64}")
 ROOM_PAYLOAD = re.compile(r"[ -~]{0,16384}")
-DOCUMENT_ID = re.compile(r"[a-z0-9-]{1,64}")
 UPLOAD_FILENAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
 DOWNLOAD_FILENAME = re.compile(r"[a-z0-9-]{1,64}\.bin")
 
@@ -84,9 +82,9 @@ class WebhookEvent:
             raise ValueError("Invalid webhook fields")
         event_id, kind, document_id, detail = value["eventId"], value["kind"], value["documentId"], value["detail"]
         if (
-            not isinstance(event_id, str) or not WEBHOOK_ID.fullmatch(event_id)
+            not isinstance(event_id, str) or not IDENTIFIER.fullmatch(event_id)
             or kind not in ("document.uploaded", "document.deleted")
-            or not isinstance(document_id, str) or not WEBHOOK_ID.fullmatch(document_id)
+            or not isinstance(document_id, str) or not IDENTIFIER.fullmatch(document_id)
             or not isinstance(detail, str) or not WEBHOOK_DETAIL.fullmatch(detail)
         ):
             raise ValueError("Invalid webhook values")
@@ -123,6 +121,12 @@ def load_catalog() -> dict[str, list[CatalogItem]]:
     return categories
 
 
+routes = web.RouteTableDef()
+CATALOG = web.AppKey("catalog", dict[str, list[CatalogItem]])
+FILES = web.AppKey("files", Path)
+
+
+@routes.get("/health")
 async def health(_request: web.Request) -> web.Response:
     return web.Response(text="ok\n", headers=NO_STORE)
 
@@ -150,7 +154,8 @@ async def ingest(request: web.Request) -> web.Response:
     )
 
 
-async def catalog_page(catalog: dict[str, list[CatalogItem]], request: web.Request) -> web.Response:
+@routes.get("/catalog")
+async def catalog_page(request: web.Request) -> web.Response:
     query = request.query
     category = query.get("category", "")
     page_text = query.get("page", "")
@@ -167,7 +172,7 @@ async def catalog_page(catalog: dict[str, list[CatalogItem]], request: web.Reque
         return web.json_response({"error": "invalid_query"}, status=400, headers=NO_STORE)
 
     offset = (page - 1) * size
-    matches = catalog.get(category, ())
+    matches = request.app[CATALOG].get(category, ())
 
     return web.json_response(
         {
@@ -215,46 +220,55 @@ def check_upload_length(length: int) -> None:
 async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int, str]:
     reader = await request.multipart()
     document_id = None
-    has_file = False
-    size = 0
-    digest = hashlib.sha256()
+    file = None
     async for part in reader:
         check_upload_length(request.content.total_raw_bytes)
         if not isinstance(part, BodyPartReader):
             raise ValueError("Expected a form part")
         if part.name == "documentId" and document_id is None and part.filename is None:
-            identifier = bytearray()
-            while not part.at_eof():
-                chunk = await part.read_chunk(COPY_BUFFER_BYTES)
-                check_upload_length(request.content.total_raw_bytes)
-                identifier.extend(chunk)
-                if len(identifier) > 64:
-                    raise ValueError("Invalid document ID")
-            document_id = identifier.decode("ascii")
-            if not DOCUMENT_ID.fullmatch(document_id):
-                raise ValueError("Invalid document ID")
-        elif (part.name == "file" and not has_file and part.filename is not None
+            document_id = await read_document_id(request, part)
+        elif (part.name == "file" and file is None and part.filename is not None
               and UPLOAD_FILENAME.fullmatch(part.filename)
               and part.headers.get("Content-Type", "").lower() == "application/octet-stream"):
-            has_file = True
-            while not part.at_eof():
-                chunk = await part.read_chunk(COPY_BUFFER_BYTES)
-                size += len(chunk)
-                check_upload_length(request.content.total_raw_bytes)
-                if size > MAX_FILE_BYTES:
-                    raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE_BYTES, actual_size=size)
-                if chunk:
-                    await asyncio.to_thread(staged.write, chunk)
-                    digest.update(chunk)
+            file = await stage_file_part(request, part, staged)
         else:
             raise ValueError("Unexpected form part")
     # Multipart can finish before the HTTP body does. Charge legal epilogue bytes to the raw limit.
     while await request.content.read(COPY_BUFFER_BYTES):
         check_upload_length(request.content.total_raw_bytes)
     check_upload_length(request.content.total_raw_bytes)
-    if document_id is None or not has_file:
+    if document_id is None or file is None:
         raise ValueError("Missing form part")
-    return document_id, size, digest.hexdigest()
+    return document_id, *file
+
+
+async def read_document_id(request: web.Request, part: BodyPartReader) -> str:
+    identifier = bytearray()
+    while not part.at_eof():
+        chunk = await part.read_chunk(COPY_BUFFER_BYTES)
+        check_upload_length(request.content.total_raw_bytes)
+        identifier.extend(chunk)
+        if len(identifier) > 64:
+            raise ValueError("Invalid document ID")
+    document_id = identifier.decode("ascii")
+    if not IDENTIFIER.fullmatch(document_id):
+        raise ValueError("Invalid document ID")
+    return document_id
+
+
+async def stage_file_part(request: web.Request, part: BodyPartReader, staged: BinaryIO) -> tuple[int, str]:
+    size = 0
+    digest = hashlib.sha256()
+    while not part.at_eof():
+        chunk = await part.read_chunk(COPY_BUFFER_BYTES)
+        size += len(chunk)
+        check_upload_length(request.content.total_raw_bytes)
+        if size > MAX_FILE_BYTES:
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE_BYTES, actual_size=size)
+        if chunk:
+            await asyncio.to_thread(staged.write, chunk)
+            digest.update(chunk)
+    return size, digest.hexdigest()
 
 
 async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Response:
@@ -294,10 +308,11 @@ def discard_staged_upload(staged) -> None:
         os.unlink(staged.name)
 
 
-async def download(files: Path, request: web.Request) -> web.StreamResponse:
+@routes.get("/files/{name}", allow_head=False)
+async def download(request: web.Request) -> web.StreamResponse:
     name = request.match_info["name"]
     if DOWNLOAD_FILENAME.fullmatch(name):
-        path = files / name
+        path = request.app[FILES] / name
         try:
             if stat.S_ISREG(path.lstat().st_mode):
                 return web.FileResponse(path, headers={**NO_STORE, "Content-Type": "application/octet-stream"})
@@ -358,19 +373,14 @@ def room_message(rooms: dict[str, set[RoomPeer]], sender: RoomPeer, text: str) -
     if not isinstance(message, dict):
         return invalid
     room = message.get("room")
-    if not isinstance(room, str) or not ROOM_TOKEN.fullmatch(room):
+    if not isinstance(room, str) or not IDENTIFIER.fullmatch(room):
         return invalid
     match message.get("type"):
         case "subscribe" if message.keys() == {"type", "room"}:
-            if sender.room is not None and sender.room != room:
-                return {"type": "error", "code": "already_subscribed"}
-            if sender.room is None:
-                sender.room = room
-                rooms.setdefault(room, set()).add(sender)
-            return {"type": "subscribed", "room": room}
+            return subscribe(rooms, sender, room)
         case "publish" if message.keys() == {"type", "room", "id", "payload"}:
             event_id, payload = message["id"], message["payload"]
-            if (not isinstance(event_id, str) or not ROOM_TOKEN.fullmatch(event_id)
+            if (not isinstance(event_id, str) or not IDENTIFIER.fullmatch(event_id)
                     or not isinstance(payload, str) or not ROOM_PAYLOAD.fullmatch(payload)):
                 return invalid
             if sender.room is not None:
@@ -382,6 +392,15 @@ def room_message(rooms: dict[str, set[RoomPeer]], sender: RoomPeer, text: str) -
             return {"type": "published", "id": event_id, "recipients": len(recipients)}
         case _:
             return invalid
+
+
+def subscribe(rooms: dict[str, set[RoomPeer]], sender: RoomPeer, room: str) -> dict:
+    if sender.room is not None and sender.room != room:
+        return {"type": "error", "code": "already_subscribed"}
+    if sender.room is None:
+        sender.room = room
+        rooms.setdefault(room, set()).add(sender)
+    return {"type": "subscribed", "room": room}
 
 
 async def websocket(rooms: dict[str, set[RoomPeer]], request: web.Request) -> web.WebSocketResponse:
@@ -415,16 +434,14 @@ async def serve() -> None:
         raise ValueError("PORT must be between 1 and 65535")
     catalog = load_catalog()
     webhook_key = Path(os.environ["BENCH_SIGNING_KEY_FILE"]).read_bytes()
-    # aiohttp rejects at its configured size. The contract accepts exactly 128 KiB.
     # Keep the request bytes unchanged for webhook signature verification.
-    app = web.Application(client_max_size=MAX_BATCH_BYTES + 1, handler_args={"auto_decompress": False})
-    app.router.add_get("/health", health)
+    app = web.Application(client_max_size=MAX_BATCH_BYTES, handler_args={"auto_decompress": False})
+    app[CATALOG] = catalog
+    app[FILES] = Path(os.environ["BENCH_FIXTURE_DIR"]) / "files"
+    app.add_routes(routes)
     app.router.add_post("/events", ingest)
     app.router.add_post("/uploads", partial(upload, Path(os.environ["BENCH_UPLOAD_DIR"]),
                                           Path(os.environ["BENCH_SPOOL_DIR"])))
-    app.router.add_get("/files/{name}", partial(download, Path(os.environ["BENCH_FIXTURE_DIR"]) / "files"),
-                       allow_head=False)
-    app.router.add_get("/catalog", partial(catalog_page, catalog))
     app.router.add_post("/webhooks", partial(webhook, webhook_key))
     app.router.add_get("/ws", partial(websocket, {}), allow_head=False)
     runner = web.AppRunner(app)

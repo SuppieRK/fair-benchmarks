@@ -19,7 +19,6 @@ import org.eclipse.jetty.websocket.server.WebSocketUpgradeHandler;
 import tools.jackson.core.JacksonException;
 
 import java.io.EOFException;
-import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -28,7 +27,15 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 public final class Main {
-    public static void main(String[] args) throws Exception {
+    private static final String CACHE_CONTROL = "Cache-Control";
+    private static final String NO_STORE = "no-store";
+    private static final String CONTENT_TYPE = "Content-Type";
+    private static final String JSON_MEDIA_TYPE = "application/json";
+
+    private Main() {
+    }
+
+    public static void main() throws Exception {
         var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
         var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
         var catalog = Workloads.loadCatalog(fixtures);
@@ -39,14 +46,14 @@ public final class Main {
         var app = new Jooby();
         app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
         app.install(new EventJacksonModule());
-        app.get("/health", ctx -> ctx.setResponseHeader("Cache-Control", "no-store")
+        app.get("/health", ctx -> ctx.setResponseHeader(CACHE_CONTROL, NO_STORE)
                 .setResponseType("text/plain; charset=utf-8").send("ok\n"));
         app.post("/events", Main::ingest);
         app.post("/uploads", ctx -> upload(ctx, uploads));
         app.get("/files/{name}", ctx -> {
             try {
                 var file = Workloads.download(fixtures, ctx.path("name").value());
-                ctx.setResponseHeader("Cache-Control", "no-store").setResponseType("application/octet-stream");
+                ctx.setResponseHeader(CACHE_CONTROL, NO_STORE).setResponseType("application/octet-stream");
                 // Jooby 4.6.0 otherwise forces chunking when its native file sender sees zero bytes.
                 return Files.size(file) == 0 ? ctx.send(new byte[0]) : ctx.send(file);
             } catch (Rejection rejection) {
@@ -62,7 +69,7 @@ public final class Main {
         });
         app.post("/webhooks", ctx -> {
             try {
-                Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
+                Workloads.requireMediaType(ctx.header(CONTENT_TYPE, "").value(), JSON_MEDIA_TYPE);
                 return json(ctx, 200, Workloads.webhook(ctx.body().stream(), key,
                         ctx.header(Workloads.WEBHOOK_SIGNATURE).toList()));
             } catch (Rejection rejection) {
@@ -122,9 +129,9 @@ public final class Main {
     }
 
     private static Context ingest(Context ctx) {
-        ctx.setResponseHeader("Cache-Control", "no-store").setResponseType(MediaType.json);
+        ctx.setResponseHeader(CACHE_CONTROL, NO_STORE).setResponseType(MediaType.json);
         try {
-            Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "application/json");
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE, "").value(), JSON_MEDIA_TYPE);
             return ctx.render(Workloads.ingest(ctx.body(Workloads.Batch.class)));
         } catch (Rejection rejection) {
             return ctx.setResponseCode(rejection.status()).render(rejection.body());
@@ -151,7 +158,7 @@ public final class Main {
             };
             try {
                 return super.decode(bounded, type);
-            } catch (JacksonException invalid) {
+            } catch (JacksonException _) {
                 throw new Rejection(400, "invalid_batch");
             }
         }
@@ -159,7 +166,7 @@ public final class Main {
 
     private static Context upload(Context ctx, Path uploads) throws Exception {
         try {
-            Workloads.requireMediaType(ctx.header("Content-Type", "").value(), "multipart/form-data");
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE, "").value(), "multipart/form-data");
             var form = uploadForm(ctx);
             var matching = form.files("file");
             if (form.files().size() != 1 || matching.size() != 1) {
@@ -176,7 +183,7 @@ public final class Main {
         }
     }
 
-    private static Formdata uploadForm(Context ctx) throws Exception {
+    private static Formdata uploadForm(Context ctx) {
         try {
             return ctx.form();
         } catch (Exception failure) {
@@ -196,7 +203,7 @@ public final class Main {
     }
 
     private static Context json(Context ctx, int status, Object value) {
-        return ctx.setResponseCode(status).setResponseHeader("Cache-Control", "no-store")
-                .setResponseType("application/json").render(value);
+        return ctx.setResponseCode(status).setResponseHeader(CACHE_CONTROL, NO_STORE)
+                .setResponseType(JSON_MEDIA_TYPE).render(value);
     }
 }

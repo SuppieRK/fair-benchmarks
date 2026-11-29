@@ -144,7 +144,7 @@ public final class Workloads {
         var page = parameter(query, "page");
         var size = parameter(query, "size");
         if (query.size() != 3 || !category.matches("[a-z][a-z0-9-]{0,31}")
-                || !page.matches("[1-9][0-9]{0,6}") || !size.matches("[1-9][0-9]{0,2}")) {
+                || !page.matches("[1-9]\\d{0,6}") || !size.matches("[1-9]\\d{0,2}")) {
             throw new Rejection(400, "invalid_query");
         }
         int number = Integer.parseInt(page);
@@ -231,7 +231,7 @@ public final class Workloads {
         Hook event;
         try {
             event = WEBHOOK_JSON.readValue(bytes, Hook.class);
-        } catch (JacksonException invalid) {
+        } catch (JacksonException _) {
             throw new Rejection(400, "invalid_event");
         }
         if (event == null || !DOCUMENT_ID.matcher(event.eventId()).matches()
@@ -279,7 +279,7 @@ public final class Workloads {
                 throw new Rejection(400, "invalid_batch");
             }
             idSum += event.id();
-            clicks += event.kind() == Kind.click ? 1 : 0;
+            clicks += event.kind() == Kind.CLICK ? 1 : 0;
             duration += event.durationMs();
             noteBytes += event.note().length();
         }
@@ -362,7 +362,7 @@ public final class Workloads {
                 }
                 output.write(buffer, 0, read);
             }
-        } catch (FileAlreadyExistsException duplicate) {
+        } catch (FileAlreadyExistsException _) {
             throw new Rejection(409, "document_exists");
         } catch (IOException | Rejection failure) {
             if (created) {
@@ -422,13 +422,13 @@ public final class Workloads {
 
     /** Event categories accepted by the ingestion workload. */
     public enum Kind {
-        view, click;
+        VIEW, CLICK;
 
         @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
         static Kind fromJson(String value) {
             return switch (value) {
-                case "view" -> view;
-                case "click" -> click;
+                case "view" -> VIEW;
+                case "click" -> CLICK;
                 case null, default -> throw new IllegalArgumentException("Invalid event kind");
             };
         }

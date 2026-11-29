@@ -55,10 +55,14 @@ check_uploads() {
 }
 
 check_files() {
-    if [[ -f "$BENCH_FIXTURE_DIR/files/doc-001.bin" && ! -L "$BENCH_FIXTURE_DIR/files/doc-001.bin" ]]; then
+    local fixture="$BENCH_FIXTURE_DIR/files/doc-001.bin"
+    if [[ -f $fixture && ! -L $fixture ]]; then
         request /files/doc-001.bin 200
         response_headers_valid "$evidence/files.headers" 'application/octet-stream'
-        cmp -- "$BENCH_FIXTURE_DIR/files/doc-001.bin" "$evidence/files.body"
+        cmp -- "$fixture" "$evidence/files.body"
+    elif [[ -n ${BENCH_STARTUP_SIGNING_KEY_HEX:-} ]]; then
+        printf 'Expected a regular startup download fixture at %s.\n' "$fixture" >&2
+        return 1
     else
         request /files/doc-001.bin 404
         check_json '{"error":"file_not_found"}'
@@ -73,10 +77,12 @@ check_catalog() {
 }
 
 check_webhooks() {
-    local key signature
+    local key=${BENCH_STARTUP_SIGNING_KEY_HEX:-} signature
     printf '{"eventId":"%s","kind":"document.uploaded","documentId":"%s","detail":"created"}' \
         "$document" "$document" > "$evidence/webhook.input"
-    key=$(od -An -v -tx1 "$BENCH_FIXTURE_DIR/signing-key" | tr -d '[:space:]')
+    if [[ -z $key ]]; then
+        key=$(od -An -v -tx1 "$BENCH_FIXTURE_DIR/signing-key" | tr -d '[:space:]')
+    fi
     signature=$(openssl dgst -sha256 -mac HMAC -macopt "hexkey:$key" -r "$evidence/webhook.input")
     request /webhooks 200 -H 'Content-Type: application/json' -H "X-Benchmark-Signature: sha256=${signature%% *}" \
         --data-binary "@$evidence/webhook.input"
