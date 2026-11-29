@@ -78,11 +78,11 @@ mutate_webhook_signature() {
     printf '%s%s%s\n' "${signature:0:position}" "$digit" "${signature:position+1}"
 }
 
-webhook_response() {
-    local label=$1 fixture=$2 status=$3 expected=$4 mode=$5 media=$6 current wrong hex actual
+send_webhook() {
+    local label=$1 expected=$3 mode=$4 media=$5 current wrong hex actual
     local evidence="$webhook_cases/$1" body="$webhook_cases/$2.json"
     local -a signatures=()
-    shift 6
+    shift 5
     current=$(webhook_hmac "$body" "$webhook_key") || return
     wrong=$(mutate_webhook_signature "$current" 63) || return
     case "$mode" in
@@ -116,6 +116,11 @@ webhook_response() {
         -H "Content-Type: $media" "${headers[@]}" "$@" --data-binary "@$body" \
         -D "$evidence.headers" -o "$evidence.body" -w '%{http_code}' "$(base_url)/webhooks") || return
     printf '%s\n' "$actual" > "$evidence.status" || return
+}
+
+expect_webhook_response() {
+    local label=$1 status=$2 expected=$3 evidence="$webhook_cases/$1" actual
+    actual=$(<"$evidence.status") || return
     if [[ $actual != "$status" ]]; then
         printf 'Expected webhook case %s to return %s, got %s. See %s.body.\n' "$label" "$status" "$actual" "$evidence" >&2
         return 1
@@ -124,31 +129,25 @@ webhook_response() {
         jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$evidence.body" > /dev/null
 }
 
-verify_documented_key() {
-    if [[ $webhook_key == "$webhook_vector_key" ]]; then
-        webhook_response documented-key canonical 200 "$webhook_ack" documented-key "$webhook_media"
-    else
-        webhook_response documented-key canonical 403 "$webhook_invalid_signature" documented-key "$webhook_media"
-    fi
+webhook_response() {
+    local label=$1 fixture=$2 status=$3 expected=$4
+    shift 4
+    send_webhook "$label" "$fixture" "$expected" "$@" &&
+        expect_webhook_response "$label" "$status" "$expected"
 }
 
-verify_each_webhook_digest_position() {
-    local position
-    for ((position = 0; position < 64; position++)); do
-        webhook_response "digest-position-$position" detail-3072 403 "$webhook_invalid_signature" \
-            "wrong-position:$position" "$webhook_media" || return
-    done
-}
-
-assert_no_webhook_file_changes() {
-    local uploads="$BENCH_CONTEXT/uploads" canary="$BENCH_CONTEXT/uploads/$webhook_doc_id.bin" before after
+prepare_webhook_canary() {
+    canary_directory="$BENCH_CONTEXT/uploads"
+    canary="$canary_directory/$webhook_doc_id.bin"
     printf 'independent upload fixture\n' > "$webhook_cases/upload-canary.bin" &&
-        cp -- "$webhook_cases/upload-canary.bin" "$canary" || return
-    before=$(find "$uploads" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) || return
-    webhook_response file-canary detail-3072 200 "$webhook_fresh_ack" valid "$webhook_media" &&
-        webhook_response rejected-canary detail-3072 403 "$webhook_invalid_signature" wrong-last "$webhook_media" || return
-    after=$(find "$uploads" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) || return
-    [[ $before == "$after" ]] && cmp -s "$canary" "$webhook_cases/upload-canary.bin" && rm -- "$canary"
+        cp -- "$webhook_cases/upload-canary.bin" "$canary" &&
+        canary_names=$(find "$canary_directory" -mindepth 1 -printf '%P\n' | LC_ALL=C sort)
+}
+
+verify_webhook_canary() {
+    local names
+    names=$(find "$canary_directory" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) &&
+        [[ $names == "$canary_names" ]] && cmp -- "$canary" "$webhook_cases/upload-canary.bin"
 }
 
 Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
@@ -164,8 +163,15 @@ Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
     End
 
     Context 'When a sender uses the documented example signature'
-        Example 'Then the endpoint acknowledges the event if the example key is active and otherwise returns 403 invalid_signature'
-            When call verify_documented_key
+        Example 'Then the active example key authenticates the event'
+            Skip if 'A different signing key is active' test "$webhook_key" != "$webhook_vector_key"
+            When call webhook_response documented-key canonical 200 "$webhook_ack" documented-key "$webhook_media"
+            The status should be success
+        End
+
+        Example 'Then a different active key makes the documented signature return 403 invalid_signature'
+            Skip if 'The documented signing key is active' test "$webhook_key" = "$webhook_vector_key"
+            When call webhook_response documented-key canonical 403 "$webhook_invalid_signature" documented-key "$webhook_media"
             The status should be success
         End
     End
@@ -211,8 +217,15 @@ Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
     End
 
     Context 'When a sender changes one hex digit in the digest of a fresh large event'
-        Example 'Then each of the 64 single-digit changes gets 403 invalid_signature'
-            When call verify_each_webhook_digest_position
+        Parameters:dynamic
+            for ((position = 0; position < 64; position++)); do
+                %data "$position"
+            done
+        End
+
+        Example "Then changing hex digit $(($1 + 1)) of 64 gets 403 invalid_signature"
+            When call webhook_response "digest-position-$1" detail-3072 403 "$webhook_invalid_signature" \
+                "wrong-position:$1" "$webhook_media"
             The status should be success
         End
     End
@@ -319,8 +332,23 @@ Describe 'Given an HTTP/1.1 webhook endpoint configured with a signing key'
     End
 
     Context 'When a sender submits a deletion event for an existing file with valid and invalid signatures'
-        Example 'Then the valid request gets 200, the invalid one gets 403 and the upload directory entries and file bytes stay the same'
-            When call assert_no_webhook_file_changes
+        BeforeAll 'prepare_webhook_canary'
+        BeforeAll 'send_webhook file-canary detail-3072 "$webhook_fresh_ack" valid "$webhook_media"'
+        BeforeAll 'send_webhook rejected-canary detail-3072 "$webhook_invalid_signature" wrong-last "$webhook_media"'
+        AfterAll 'rm -- "$canary"'
+
+        Example 'Then the signed deletion is acknowledged with the fresh event ID'
+            When call expect_webhook_response file-canary 200 "$webhook_fresh_ack"
+            The status should be success
+        End
+
+        Example 'Then the same deletion with a changed signature gets 403 invalid_signature'
+            When call expect_webhook_response rejected-canary 403 "$webhook_invalid_signature"
+            The status should be success
+        End
+
+        Example 'Then the existing upload retains its exact bytes and the directory retains its entries'
+            When call verify_webhook_canary
             The status should be success
         End
     End

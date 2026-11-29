@@ -13,6 +13,36 @@ ws_case() (
     "$@"
 )
 
+# Each named check runs on the same live sockets as the steps before and after it.
+# Save its exit status so ShellSpec can report the steps individually after the final drain.
+record_ws_session() {
+    local dir="$BENCH_CONTEXT/websocket-cases/$1" status=0
+    mkdir -p -- "$dir" && : > "$dir/checks.tsv" || return
+    ws_case "$@" > "$dir/session.log" 2>&1 || status=$?
+    printf 'complete\t%d\n' "$status" >> "$dir/checks.tsv"
+}
+
+ws_step() {
+    local label=$1 status=0
+    shift
+    "$@" || status=$?
+    printf '%s\t%d\n' "$label" "$status" >> "$ws_dir/checks.tsv" || return
+    return "$status"
+}
+
+expect_ws_step() {
+    local dir="$BENCH_CONTEXT/websocket-cases/$1" status
+    status=$(awk -F '\t' -v label="$2" '$1 == label { print $2 }' "$dir/checks.tsv") || return
+    if [[ $status == 0 ]]; then return 0; fi
+    if [[ -z $status ]]; then
+        printf 'WebSocket session stopped before this check: %s\n' "$2" >&2
+    else
+        printf 'WebSocket check failed: %s (exit %s)\n' "$2" "$status" >&2
+    fi
+    cat -- "$dir/session.log" >&2
+    return 1
+}
+
 ws_reap() {
     local fd pid
     for fd in "${ws_inputs[@]}"; do

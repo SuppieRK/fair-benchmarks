@@ -62,8 +62,8 @@ check_startup_catalog() (
     catalog_response startup-catalog "category=$catalog_primary&page=101&size=1" 200 "$expected"
 )
 
-concurrent_catalog_pages() {
-    local url category evidence expected statuses
+request_concurrent_catalog_pages() {
+    local url category evidence statuses
     local -a transfers=()
     url=$(base_url) || return
     for category in "$catalog_primary" "$catalog_secondary"; do
@@ -74,11 +74,12 @@ concurrent_catalog_pages() {
     done
     statuses=$(curl --parallel --parallel-immediate "${transfers[@]}") || return
     printf '%s\n' "$statuses" > "$catalog_cases/concurrent.status"
-    [[ $statuses == $'200 1\n200 1' ]] || return 1
-    for category in "$catalog_primary" "$catalog_secondary"; do
-        expected=$(expected_catalog_page "$catalog_file" "$category" 1 100) || return
-        check_catalog_response "$catalog_cases/concurrent-$category" "$expected" || return
-    done
+}
+
+check_concurrent_page() {
+    local category=$1 expected
+    expected=$(expected_catalog_page "$catalog_file" "$category" 1 100) &&
+        check_catalog_response "$catalog_cases/concurrent-$category" "$expected"
 }
 
 Describe 'Given an HTTP/1.1 service with a catalog loaded at startup'
@@ -110,8 +111,20 @@ Describe 'Given an HTTP/1.1 service with a catalog loaded at startup'
     End
 
     Context 'When two connections request different categories at the same time'
-        Example 'Then each gets only its own category page and total'
-            When call concurrent_catalog_pages
+        BeforeAll 'request_concurrent_catalog_pages'
+
+        Example 'Then each parallel transfer opens one connection and gets 200'
+            When call cat "$catalog_cases/concurrent.status"
+            The output should equal $'200 1\n200 1'
+        End
+
+        Example 'Then the first connection gets the primary category page and total'
+            When call check_concurrent_page "$catalog_primary"
+            The status should be success
+        End
+
+        Example 'Then the other connection gets the secondary category page and total'
+            When call check_concurrent_page "$catalog_secondary"
             The status should be success
         End
     End

@@ -183,16 +183,12 @@ accept_generated_file() {
         accept_upload generated "fresh-$suffix" generated.file regular check-boundary
 }
 
-accept_equal_length_uploads() {
-    local boundary=check-boundary type='multipart/form-data; boundary=check-boundary'
+prepare_equal_length_uploads() {
+    local boundary=check-boundary
     # The longer filename replaces one byte of file content in the request body.
     create_upload_request equal-a equal-a "$upload_cases/binary" regular "$boundary" sample.bin &&
         create_upload_request equal-b equal-b "$upload_cases/text" regular "$boundary" samples.bin &&
-        [[ $(wc -c < "$upload_cases/equal-a.request") == "$(wc -c < "$upload_cases/equal-b.request")" ]] &&
-        send_upload equal-a "$type" &&
-        expect_saved_upload equal-a equal-a "$upload_cases/binary" &&
-        send_upload equal-b "$type" &&
-        expect_saved_upload equal-b equal-b "$upload_cases/text"
+        [[ $(wc -c < "$upload_cases/equal-a.request") == "$(wc -c < "$upload_cases/equal-b.request")" ]]
 }
 
 check_upload_staging_cleanup() {
@@ -205,15 +201,13 @@ check_upload_writer_closed() {
         check_upload_writers_closed "$upload_directory/check-closed.bin"
 }
 
-accept_uploads_with_shared_prefix() {
+prepare_shared_prefix_files() {
     local first="$upload_cases/shared-prefix-first.file" second="$upload_cases/shared-prefix-second.file"
     head -c 65536 /dev/urandom > "$first" &&
         cp -- "$first" "$second" &&
         head -c 4097 /dev/urandom >> "$first" &&
         head -c 4097 /dev/urandom >> "$second" &&
-        ! cmp -s -- "$first" "$second" &&
-        accept_upload shared-prefix-first shared-prefix-first shared-prefix-first.file regular check-boundary &&
-        accept_upload shared-prefix-second shared-prefix-second shared-prefix-second.file regular check-boundary
+        ! cmp -s -- "$first" "$second"
 }
 
 accept_fragmented_id() {
@@ -257,20 +251,17 @@ body_boundary_upload() {
     fi
 }
 
-duplicate_upload() {
-    local marker fixture="$upload_cases/duplicate-replacement.file"
-    marker=$(openssl rand -hex 32) || return
-    printf '%s' "$marker" > "$fixture" &&
+send_replacement_upload() {
+    local fixture="$upload_cases/duplicate-replacement.file"
+    replacement_marker=$(openssl rand -hex 32) || return
+    printf '%s' "$replacement_marker" > "$fixture" &&
         accept_upload duplicate-original duplicate-check binary regular check-boundary &&
         create_upload_request duplicate-replacement duplicate-check "$fixture" regular check-boundary &&
-        send_upload duplicate-replacement 'multipart/form-data; boundary=check-boundary' &&
-        expect_upload_response duplicate-replacement 409 "$document_exists" &&
-        verify_upload_bytes duplicate-check "$upload_cases/binary" &&
-        expect_spool_cleanup "$marker" 5
+        send_upload duplicate-replacement 'multipart/form-data; boundary=check-boundary'
 }
 
-concurrent_duplicate_upload() {
-    local one_pid two_pid one_status two_status one_result=0 two_result=0
+send_concurrent_duplicates() {
+    local one_pid two_pid one_result=0 two_result=0
     create_upload_request race-one race-check "$upload_cases/text" regular check-boundary &&
         create_upload_request race-two race-check "$upload_cases/binary" regular check-boundary || return
     send_upload race-one 'multipart/form-data; boundary=check-boundary' &
@@ -280,25 +271,22 @@ concurrent_duplicate_upload() {
     wait "$one_pid" || one_result=$?
     wait "$two_pid" || two_result=$?
     (( one_result == 0 && two_result == 0 )) || return
-    one_status=$(<"$upload_cases/race-one.status")
-    two_status=$(<"$upload_cases/race-two.status")
-    case "$one_status/$two_status" in
-        201/409)
-            expect_saved_upload race-one race-check "$upload_cases/text" &&
-                expect_upload_response race-two 409 "$document_exists"
-            ;;
-        409/201)
-            expect_saved_upload race-two race-check "$upload_cases/binary" &&
-                expect_upload_response race-one 409 "$document_exists"
-            ;;
-        *) printf 'Concurrent duplicate expected 201 and 409, got %s and %s.\n' "$one_status" "$two_status" >&2; return 1 ;;
-    esac
+    if [[ $(<"$upload_cases/race-two.status") == 201 ]]; then
+        race_winner=race-two
+        race_loser=race-one
+        race_fixture="$upload_cases/binary"
+    else
+        race_winner=race-one
+        race_loser=race-two
+        race_fixture="$upload_cases/text"
+    fi
 }
 
 interrupt_upload() {
-    local name=$1 sent_offset=$2 declared_offset=$3 port socket length before status marker
-    local path="$upload_cases/$1"
-    before=$(upload_output_names) || return
+    local name=$1 sent_offset=$2 declared_offset=$3 port socket length status marker
+    interrupted_path="$upload_cases/$1"
+    local path=$interrupted_path
+    upload_output_names > "$path.before" && : > "$path.status" || return
     marker=$(openssl rand -hex 32) || return
     { printf '%s' "$marker" && cat -- "$upload_cases/interrupted.file"; } > "$path.file" &&
         create_upload_request "$name" "$name" "$path.file" regular check-boundary || return
@@ -315,24 +303,28 @@ interrupt_upload() {
         head -c "$((length + sent_offset))" "$path.request" >&"$socket" || exit
         if IFS= read -r -t 0.25 status <&"$socket"; then
             printf '%s\n' "$status" > "$path.status"
-            if [[ $status == HTTP/*\ 2[0-9][0-9]\ * ]]; then
-                printf 'The adapter acknowledged an incomplete upload: %s\n' "$status" >&2
-                exit 1
-            fi
         fi
     ) || return
-    sleep 5
-    [[ $(upload_output_names) == "$before" ]] && expect_spool_cleanup "$marker" 0
+    sleep 5 && upload_output_names > "$path.after" || return
+    interrupted_spool_status=0
+    expect_spool_cleanup "$marker" 0 > "$path.spool.log" 2>&1 || interrupted_spool_status=$?
 }
 
 restart_upload_service() {
-    local id fixture
+    if upload_measurement_preflight; then return 0; fi
     accept_upload restart restart-check binary regular check-boundary &&
         bash "$BENCH_DRIVER" step stop &&
-        bash "$BENCH_DRIVER" step start-health || return
+        bash "$BENCH_DRIVER" step start-health
+}
+
+verify_acknowledged_uploads() {
+    local id fixture
     while IFS=$'\t' read -r id fixture; do
         verify_upload_bytes "$id" "$fixture" || return
     done < "$upload_cases/acknowledged.tsv"
+}
+
+replace_after_restart() {
     create_upload_request restart-replacement restart-check "$upload_cases/text" regular check-boundary &&
         send_upload restart-replacement 'multipart/form-data; boundary=check-boundary' &&
         expect_upload_response restart-replacement 409 "$document_exists" &&
@@ -396,15 +388,27 @@ Describe 'Given a multipart document upload service and its receipt verifier'
     End
 
     Context 'When two equal-size multipart bodies carry files of different lengths'
-        Example 'Then each receipt gives the length and digest of its own stored file'
-            When call accept_equal_length_uploads
+        BeforeAll 'prepare_equal_length_uploads'
+
+        Parameters
+            equal-a binary 'four-byte binary file with the shorter filename'
+            equal-b text 'three-byte text file with the longer filename'
+        End
+
+        Example "Then the $3 is stored with its own length and digest"
+            When call send_upload "$1" 'multipart/form-data; boundary=check-boundary'
             The status should be success
+            Assert expect_saved_upload "$1" "$1" "$upload_cases/$2"
         End
     End
 
     Context 'When two files share a filename, length and the first 64 KiB'
-        Example 'Then both files retain their distinct tails on disk and each receipt has the matching digest'
-            When call accept_uploads_with_shared_prefix
+        BeforeAll 'prepare_shared_prefix_files'
+
+        Parameters:value first second
+
+        Example "Then the $1 file retains its own tail on disk and its receipt gives the matching digest"
+            When call accept_upload "shared-prefix-$1" "shared-prefix-$1" "shared-prefix-$1.file" regular check-boundary
             The status should be success
         End
     End
@@ -498,35 +502,89 @@ Describe 'Given a multipart document upload service and its receipt verifier'
     End
 
     Context 'When a client uploads a replacement for an existing document ID'
-        Example 'Then the service returns 409 document_exists, keeps the original file and discards the staged replacement'
-            When call duplicate_upload
+        BeforeAll 'send_replacement_upload'
+
+        Example 'Then the replacement gets 409 document_exists'
+            When call expect_upload_response duplicate-replacement 409 "$document_exists"
+            The status should be success
+        End
+
+        Example 'Then the original file still contains the acknowledged bytes'
+            When call verify_upload_bytes duplicate-check "$upload_cases/binary"
+            The status should be success
+        End
+
+        Example 'Then the staged replacement disappears within five seconds'
+            When call expect_spool_cleanup "$replacement_marker" 5
             The status should be success
         End
     End
 
     Context 'When two clients concurrently upload different files under the same new ID'
-        Example 'Then one gets 201, one gets 409 and only the successful upload supplies the stored bytes'
-            When call concurrent_duplicate_upload
+        BeforeAll 'send_concurrent_duplicates'
+
+        Example 'Then one request gets 201 with a receipt and stored bytes matching its own upload'
+            When call expect_saved_upload "$race_winner" race-check "$race_fixture"
+            The status should be success
+        End
+
+        Example 'Then the competing request gets 409 document_exists'
+            When call expect_upload_response "$race_loser" 409 "$document_exists"
             The status should be success
         End
     End
 
-    Context 'When a client disconnects before sending the full declared body'
-        Example 'Then a file cut short during transfer leaves no published or staged output after five seconds'
-            When call interrupt_upload interrupted-file -64 0
+    Context 'When a client disconnects partway through the file'
+        BeforeAll 'interrupt_upload interrupted-file -64 0'
+
+        Example 'Then the incomplete request receives no early success acknowledgement'
+            When call cat "$interrupted_path.status"
+            The output should not match pattern 'HTTP/* 2[0-9][0-9] *'
+        End
+
+        Example 'Then no file has been published five seconds after the disconnect'
+            When call cmp -- "$interrupted_path.before" "$interrupted_path.after"
             The status should be success
         End
 
-        Example 'Then a complete closing boundary followed by a truncated epilogue also leaves no published or staged output'
-            When call interrupt_upload interrupted-epilogue 0 64
+        Example 'Then the staged bytes have been discarded within five seconds'
+            When call cat "$interrupted_path.spool.log"
+            The output should be blank
+            Assert test "$interrupted_spool_status" -eq 0
+        End
+    End
+
+    Context 'When a client sends the closing multipart boundary but disconnects before the declared body ends'
+        BeforeAll 'interrupt_upload interrupted-epilogue 0 64'
+
+        Example 'Then the incomplete request receives no early success acknowledgement'
+            When call cat "$interrupted_path.status"
+            The output should not match pattern 'HTTP/* 2[0-9][0-9] *'
+        End
+
+        Example 'Then no file has been published five seconds after the disconnect'
+            When call cmp -- "$interrupted_path.before" "$interrupted_path.after"
             The status should be success
+        End
+
+        Example 'Then the staged bytes have been discarded within five seconds'
+            When call cat "$interrupted_path.spool.log"
+            The output should be blank
+            Assert test "$interrupted_spool_status" -eq 0
         End
     End
 
     Context 'When the service restarts after acknowledging uploads'
-        Example 'Then the files retain their bytes and a replacement for a pre-restart ID gets 409'
-            Skip if 'The measurement process stays running during preflight' upload_measurement_preflight
-            When call restart_upload_service
+        Skip if 'The measurement process stays running during preflight' upload_measurement_preflight
+        BeforeAll 'restart_upload_service'
+
+        Example 'Then every acknowledged upload still has its original bytes'
+            When call verify_acknowledged_uploads
+            The status should be success
+        End
+
+        Example 'Then replacing a pre-restart ID gets 409 and preserves the original bytes'
+            When call replace_after_restart
             The status should be success
         End
     End

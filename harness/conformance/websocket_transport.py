@@ -143,6 +143,7 @@ def text_limits(port, mode):
             else:
                 require(size <= 32768 and response == {"type": "subscribed", "room": room},
                         f"Incorrect response to {mode} {size}-byte message")
+                print("subscribed unpadded" if size == len(body) else f"subscribed {size} bytes")
         print(f"Accepted {mode} text through 32768 bytes and closed at 32769 with 1009")
 
 
@@ -153,6 +154,7 @@ def multibyte_text_limit(port):
         peer.send_frame(1, at_limit)
         require(peer.receive_json() == {"type": "error", "code": "invalid_message"},
                 "An in-limit message with a non-ASCII room must reject the field and stay open")
+        print("invalid_message at 32768 bytes")
         # One extra ASCII byte makes 32,769 UTF-8 bytes but only 32,768 characters.
         peer.send_frame(1, at_limit, final=False)
         peer.send_frame(0, b" ")
@@ -194,6 +196,7 @@ def pressure(port):
             deliveries.append(expected)
             if count == 1:
                 break
+        print(f"Healthy subscriber received all {len(deliveries)} acknowledged pressure messages")
 
         for index in range(len(deliveries) + 1):
             try:

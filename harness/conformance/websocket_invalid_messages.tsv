@@ -1,0 +1,14 @@
+truncated JSON	{
+a null message	null
+an array as the message	[]
+an uppercase room name	{"type":"subscribe","room":"ALPHA"}
+a numeric room	{"type":"subscribe","room":3}
+a duplicate room field	{"type":"subscribe","room":"alpha","room":"beta"}
+a nonadjacent escaped duplicate room field	{"room":"alpha","type":"subscribe","r\u006fom":"alpha"}
+a trailing JSON object	{"type":"subscribe","room":"alpha"}{}
+an extra subscribe field	{"type":"subscribe","room":"alpha","extra":0}
+the unknown unsubscribe message type	{"type":"unsubscribe","room":"alpha"}
+a publish ID containing a slash	{"type":"publish","room":"alpha","id":"../bad","payload":"hello"}
+a boolean payload	{"type":"publish","room":"alpha","id":"good","payload":false}
+a decoded newline in the payload	{"type":"publish","room":"alpha","id":"good","payload":"line\nfeed"}
+a non-ASCII payload	{"type":"publish","room":"alpha","id":"good","payload":"caf\u00e9"}

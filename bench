@@ -213,12 +213,17 @@ case "$scenario" in
         ;;
 esac
 run_specs() {
-    if ! (
-        cd "$root/harness/conformance"
+    local result=0
+    (
+        cd "$root/harness/conformance" || exit
         timeout --kill-after=5s 90s "$shellspec" --format documentation "$@"
-    ) > "$BENCH_CONTEXT/test.log" 2>&1; then
+    ) > "$BENCH_CONTEXT/test.log" 2>&1 || result=$?
+    if [[ -f $BENCH_CONTEXT/complete-routes.log ]]; then
+        cat "$BENCH_CONTEXT/complete-routes.log" >> "$BENCH_CONTEXT/test.log" || return
+    fi
+    if (( result )); then
         cat "$BENCH_CONTEXT/test.log" >&2
-        return 1
+        return "$result"
     fi
 }
 

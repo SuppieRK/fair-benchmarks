@@ -107,7 +107,7 @@ check_fresh_download() {
         expect_download "$label" "$fixture"
 }
 
-check_same_length_downloads() {
+prepare_paired_downloads() {
     local name_a="${download_names[pair-a]}" name_b="${download_names[pair-b]}" bytes="${download_sizes[pair-a]}"
     local fixture_a="$download_cases/pair-a.expected" fixture_b="$download_cases/pair-b.expected"
     local prefix_bytes=$((bytes / 2))
@@ -116,14 +116,10 @@ check_same_length_downloads() {
         head -c "$((bytes - prefix_bytes))" /dev/urandom >> "$fixture_b" &&
         ! cmp -s -- "$fixture_a" "$fixture_b" &&
         install -m 0444 -- "$fixture_a" "$download_files/$name_a" &&
-        install -m 0444 -- "$fixture_b" "$download_files/$name_b" &&
-        download_request pair-a "/files/$name_a" &&
-        expect_download pair-a "$fixture_a" &&
-        download_request pair-b "/files/$name_b" &&
-        expect_download pair-b "$fixture_b"
+        install -m 0444 -- "$fixture_b" "$download_files/$name_b"
 }
 
-check_replaced_download() {
+capture_replaced_download() {
     local label=$1 name="${download_names[$1]}" bytes="${download_sizes[$1]}" previous current
     local live="$download_files/$name"
     local original="$download_cases/$1-original.expected" replacement="$download_cases/$1-replaced.expected"
@@ -133,11 +129,9 @@ check_replaced_download() {
     fi
     head -c "$bytes" /dev/urandom > "$replacement" &&
         ! cmp -s -- "$original" "$replacement" &&
-        download_request "$label-original" "/files/$name" &&
-        expect_download "$label-original" "$original" || return
+        download_request "$label-original" "/files/$name" || return
     if [[ $label == current ]]; then
-        download_request current-repeated "/files/$name" &&
-            expect_download current-repeated "$original" || return
+        download_request current-repeated "/files/$name" || return
     fi
     previous=$(stat -c '%s %y' -- "$live") || return
     install -m 0444 -- "$replacement" "$live.replacement" &&
@@ -146,49 +140,42 @@ check_replaced_download() {
     current=$(stat -c '%s %y' -- "$live") || return
     printf 'before\t%s\nafter\t%s\n' "$previous" "$current" > "$download_cases/$label-replaced.metadata" &&
         [[ $previous == "$current" ]] &&
-        download_request "$label-replaced" "/files/$name" &&
-        expect_download "$label-replaced" "$replacement"
+        download_request "$label-replaced" "/files/$name"
 }
 
-check_removed_download() {
+capture_removed_download() {
     local name="${download_names[removed]}" fixture="$download_cases/removed-original.expected"
     local live="$download_files/$name"
     head -c "${download_sizes[removed]}" /dev/urandom > "$fixture" &&
         install -m 0444 -- "$fixture" "$live" &&
         download_request removed-original "/files/$name" &&
-        expect_download removed-original "$fixture" &&
         rm -f -- "$live" &&
-        check_rejected_download removed "$name"
+        download_request removed "/files/$name"
 }
 
-check_appearing_download() {
+capture_appearing_download() {
     local name="${download_names[appearing]}" fixture="$download_cases/appearing.expected"
-    check_rejected_download before-create "$name" &&
+    download_request before-create "/files/$name" &&
         head -c 4096 /dev/urandom > "$fixture" &&
         install -m 0444 -- "$fixture" "$download_files/$name" &&
-        download_request after-create "/files/$name" &&
-        expect_download after-create "$fixture"
+        download_request after-create "/files/$name"
 }
 
-check_download_name_length() {
-    local stem fixture="$download_cases/doc-001.bin.expected"
+prepare_download_name_lengths() {
+    local fixture="$download_cases/doc-001.bin.expected"
     printf -v stem '%s-%0*d' "$download_prefix" "$((63 - ${#download_prefix}))" 0
     install -m 0444 -- "$fixture" "$download_files/$stem.bin" &&
-        install -m 0444 -- "$fixture" "$download_files/${stem}x.bin" &&
-        download_request longest-name "/files/$stem.bin" &&
-        expect_download longest-name "$fixture" &&
-        check_rejected_download overlong-name "${stem}x.bin"
+        install -m 0444 -- "$fixture" "$download_files/${stem}x.bin"
 }
 
-check_replaced_with_link() {
+capture_replaced_with_link() {
     local name="${download_names[relinked]}" fixture="$download_cases/link-original.expected"
     head -c 4096 /dev/urandom > "$fixture" &&
         install -m 0444 -- "$fixture" "$download_files/$name" &&
         download_request before-link "/files/$name" &&
-        expect_download before-link "$fixture" &&
         ln -s -- doc-001.bin "$download_files/$name.replacement" &&
         mv -Tf -- "$download_files/$name.replacement" "$download_files/$name" &&
-        check_rejected_download now-link "$name"
+        download_request now-link "/files/$name"
 }
 
 count_fixture_descriptors() {
@@ -200,36 +187,36 @@ count_fixture_descriptors() {
     printf '%d\n' "$count"
 }
 
-check_repeated_stream_release() {
+capture_repeated_downloads() {
     local name="${download_names[repeated]}" fixture="$download_cases/repeated.expected"
     local live="$download_files/$name" initial remaining i deadline
     head -c 4096 /dev/urandom > "$fixture" &&
         install -m 0444 -- "$fixture" "$live" &&
-        download_request repeated-initial "/files/$name" &&
-        expect_download repeated-initial "$fixture" || return
+        download_request repeated-initial "/files/$name" || return
     initial=$(count_fixture_descriptors "$live") || return
     for (( i = 1; i <= 8; i++ )); do
-        download_request "repeated-$i" "/files/$name" &&
-            expect_download "repeated-$i" "$fixture" || return
+        download_request "repeated-$i" "/files/$name" || return
     done
     # Native writers may close asynchronously after delivering the response.
     deadline=$((SECONDS + 3))
     while :; do
         remaining=$(count_fixture_descriptors "$live") || return
         printf '%d\t%d\n' "$initial" "$remaining" >> "$download_cases/repeated.descriptors.tsv" || return
-        if (( remaining < initial + 8 )); then return 0; fi
-        if (( SECONDS >= deadline )); then
-            printf 'Eight completed GETs grew open fixture descriptors from %d to %d\n' "$initial" "$remaining" >&2
-            return 1
-        fi
+        descriptor_growth=$((remaining - initial))
+        if (( descriptor_growth < 8 || SECONDS >= deadline )); then break; fi
         sleep 0.1
     done
 }
 
 check_rejected_download() {
-    local label=$1 name=$2 evidence="$download_cases/$1"
+    local label=$1 name=$2
     name=${name//PROOF/$download_prefix}
     download_request "$label" "/files/$name" || return
+    expect_missing_download "$label"
+}
+
+expect_missing_download() {
+    local label=$1 evidence="$download_cases/$1"
     if [[ $(<"$evidence.status") != 404 ]]; then
         printf 'Expected download case %s to return 404, got %s.\n' "$label" "$(<"$evidence.status")" >&2
         return 1
@@ -283,55 +270,121 @@ Describe 'Given an HTTP/1.1 service that serves files from its download director
     End
 
     Context 'When a client downloads two equal-length files with a common prefix'
-        Example 'Then each response contains the distinct tail of the requested file'
-            When call check_same_length_downloads
+        BeforeAll 'prepare_paired_downloads'
+
+        Parameters:value pair-a pair-b
+
+        Example "Then the response for $1 includes its own tail"
+            When call download_request "$1" "/files/${download_names[$1]}"
+            The status should be success
+            Assert expect_download "$1" "$download_cases/$1.expected"
+        End
+    End
+
+    Context 'When a file created after startup is fetched and replaced with the same size and modification time'
+        BeforeAll 'capture_replaced_download current'
+
+        Example 'Then the initial GET returns the original bytes'
+            When call expect_download current-original "$download_cases/current-original.expected"
+            The status should be success
+        End
+
+        Example 'Then a second GET before replacement still returns the original bytes'
+            When call expect_download current-repeated "$download_cases/current-original.expected"
+            The status should be success
+        End
+
+        Example 'Then the first GET after replacement returns the new bytes'
+            When call expect_download current-replaced "$download_cases/current-replaced.expected"
             The status should be success
         End
     End
 
-    Context 'When a previously served file is replaced without changing its size or modification time'
-        Example 'Then the next GET for a file created after startup returns the replacement bytes'
-            When call check_replaced_download current
+    Context 'When a file present at startup is fetched and replaced with the same size and modification time'
+        BeforeAll 'capture_replaced_download startup'
+
+        Example 'Then the initial GET returns the original bytes'
+            When call expect_download startup-original "$download_cases/startup-original.expected"
             The status should be success
         End
 
-        Example 'Then the next GET for a file present at startup returns the replacement bytes'
-            When call check_replaced_download startup
+        Example 'Then the first GET after replacement returns the new bytes'
+            When call expect_download startup-replaced "$download_cases/startup-replaced.expected"
             The status should be success
         End
     End
 
     Context 'When a previously served file is removed'
-        Example 'Then the next GET returns 404 file_not_found'
-            When call check_removed_download
+        BeforeAll 'capture_removed_download'
+
+        Example 'Then the GET before removal returns the original bytes'
+            When call expect_download removed-original "$download_cases/removed-original.expected"
+            The status should be success
+        End
+
+        Example 'Then the GET after removal returns 404 file_not_found'
+            When call expect_missing_download removed
             The status should be success
         End
     End
 
     Context 'When a file is created at a path that returned 404'
-        Example 'Then the next GET returns 200 with the new file bytes'
-            When call check_appearing_download
+        BeforeAll 'capture_appearing_download'
+
+        Example 'Then the GET before creation returns 404 file_not_found'
+            When call expect_missing_download before-create
+            The status should be success
+        End
+
+        Example 'Then the GET after creation returns the new file bytes'
+            When call expect_download after-create "$download_cases/appearing.expected"
             The status should be success
         End
     End
 
     Context 'When a client requests existing files with 64-character and 65-character IDs'
-        Example 'Then the shorter ID serves the file and the longer ID returns 404 file_not_found'
-            When call check_download_name_length
+        BeforeAll 'prepare_download_name_lengths'
+
+        Example 'Then the 64-character ID returns 200 with the file bytes'
+            When call download_request longest-name "/files/$stem.bin"
+            The status should be success
+            Assert expect_download longest-name "$download_cases/doc-001.bin.expected"
+        End
+
+        Example 'Then the 65-character ID returns 404 file_not_found'
+            When call check_rejected_download overlong-name "${stem}x.bin"
             The status should be success
         End
     End
 
     Context 'When a previously served file is replaced by a symlink to another downloadable file'
-        Example 'Then the next GET returns 404 file_not_found'
-            When call check_replaced_with_link
+        BeforeAll 'capture_replaced_with_link'
+
+        Example 'Then the GET before replacement returns the regular file bytes'
+            When call expect_download before-link "$download_cases/link-original.expected"
+            The status should be success
+        End
+
+        Example 'Then the GET after symlink replacement returns 404 file_not_found'
+            When call expect_missing_download now-link
             The status should be success
         End
     End
 
     Context 'When a client completes eight more downloads of the same file'
-        Example 'Then all eight bodies match and fewer than eight additional file descriptors remain open after cleanup'
-            When call check_repeated_stream_release
+        BeforeAll 'capture_repeated_downloads'
+
+        Context 'When comparing each response to the original file'
+            Parameters:value initial 1 2 3 4 5 6 7 8
+
+            Example "Then download $1 returns the exact file and its headers"
+                When call expect_download "repeated-$1" "$download_cases/repeated.expected"
+                The status should be success
+            End
+        End
+
+        Example 'Then fewer than eight additional descriptors remain open within three seconds'
+            When call test "$descriptor_growth" -lt 8
             The status should be success
         End
     End

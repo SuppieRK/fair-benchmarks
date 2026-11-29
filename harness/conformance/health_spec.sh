@@ -1,7 +1,7 @@
 Include ./service.sh
 
 health_requests_on_one_connection() {
-    local url nonce query name
+    local url nonce query
     local -a request=(-H 'Accept-Encoding: identity' -w '%{http_code} %{num_connects}\n')
     url=$(base_url) || return
     nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
@@ -20,16 +20,14 @@ health_requests_on_one_connection() {
         -D "$BENCH_CONTEXT/health-again.headers" -o "$BENCH_CONTEXT/health-again.body" "$url/health" \
         --next "${http_options[@]}" "${request[@]}" -H 'Accept:' -X POST \
         -o "$BENCH_CONTEXT/health-reused-post.body" "$url/health" \
-        > "$BENCH_CONTEXT/health-repeated.status" || return
+        > "$BENCH_CONTEXT/health-repeated.status"
+}
 
-    for name in first second query again; do
-        if ! cmp -s "$BENCH_CONTEXT/health-$name.body" <(printf 'ok\n') ||
-            ! health_headers_valid "$BENCH_CONTEXT/health-$name.headers"; then
-            printf 'Unexpected health body or headers for the %s probe.\n' "$name" >&2
-            return 1
-        fi
-    done
-    cat "$BENCH_CONTEXT/health-repeated.status"
+health_response_on_connection() {
+    local name=$1 line=$2
+    cmp -s "$BENCH_CONTEXT/health-$name.body" <(printf 'ok\n') &&
+        health_headers_valid "$BENCH_CONTEXT/health-$name.headers" &&
+        sed -n "${line}p" "$BENCH_CONTEXT/health-repeated.status"
 }
 
 health_status() {
@@ -64,11 +62,31 @@ Describe 'Given an HTTP/1.1 service with a GET /health route'
     AfterAll 'stop_conformance_service'
 
     Context 'When a client requests /health with and without a query, then tries a missing path and a POST on the same connection'
-        Example 'Then the health GETs return 200 with an "ok" line, the missing path returns 404 and the POST returns 404 or 405'
-            # curl reports the status and number of newly opened connections for every request.
-            When call health_requests_on_one_connection
-            The status should be success
-            The output should match pattern $'200 1\n200 0\n200 0\n404 0\n200 0\n40[45] 0'
+        BeforeAll 'health_requests_on_one_connection'
+
+        Context 'When the client sends a health GET'
+            Parameters
+                'the first GET without Accept' first 1 1
+                'the repeated GET accepting any media type' second 2 0
+                'the GET with a fresh query accepting text/plain' query 3 0
+                'the GET after the missing path' again 5 0
+            End
+
+            Example "Then $1 returns the ok line and health headers with status 200 and $4 new connections"
+                When call health_response_on_connection "$2" "$3"
+                The status should be success
+                The output should equal "200 $4"
+            End
+        End
+
+        Example 'Then the missing path returns 404 on the original connection'
+            When call sed -n '4p' "$BENCH_CONTEXT/health-repeated.status"
+            The output should equal '404 0'
+        End
+
+        Example 'Then POST returns 404 or 405 as the sixth and final response on the original connection'
+            When call tail -n +6 "$BENCH_CONTEXT/health-repeated.status"
+            The output should match pattern '40[45] 0'
         End
     End
 

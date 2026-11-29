@@ -84,25 +84,19 @@ reject_changed_field() {
     assert_json_response "$name" "$payload" 400 "$invalid_batch" application/json
 }
 
-accept_generated_batches() {
-    local body answer i=0
-    while (( i < 8 )) && IFS=$'\t' read -r body answer; do
-        printf '%s' "$body" > "$json_cases/generated-$i.json"
-        assert_json_response "generated-$i" "$json_cases/generated-$i.json" 200 "$answer" application/json || return
-        (( i += 1 ))
-    done < "$json_cases/generated.tsv"
-    [[ $i == 8 ]]
+accept_generated_batch() {
+    local index=$1 body answer
+    IFS=$'\t' read -r body answer < <(sed -n "$((index + 1))p" "$json_cases/generated.tsv") || return
+    printf '%s' "$body" > "$json_cases/generated-$index.json" &&
+        assert_json_response "generated-$index" "$json_cases/generated-$index.json" 200 "$answer" application/json
 }
 
-check_generated_ids() {
-    local body answer payload="$json_cases/reordered-ids.json"
-    IFS=$'\t' read -r body answer < "$json_cases/generated.tsv" || return
-    # IDs contribute their sum. Permuting them preserves the independently generated receipt.
+prepare_generated_ids() {
+    local body
+    IFS=$'\t' read -r body reordered_answer < "$json_cases/generated.tsv" || return
     jq -c '.events[1].id as $id | .events[1].id = .events[7].id | .events[7].id = $id' \
-        <<< "$body" > "$payload" || return
-    assert_json_response reordered-ids "$payload" 200 "$answer" application/json || return
-    jq -c '.events[7].id = .events[1].id' "$payload" > "$json_cases/nonadjacent-ids.json" || return
-    assert_json_response nonadjacent-ids "$json_cases/nonadjacent-ids.json" 400 "$invalid_batch" application/json
+        <<< "$body" > "$json_cases/reordered-ids.json" &&
+        jq -c '.events[7].id = .events[1].id' "$json_cases/reordered-ids.json" > "$json_cases/nonadjacent-ids.json"
 }
 
 accept_ids_with_shared_low_bits() {
@@ -115,15 +109,12 @@ accept_ids_with_shared_low_bits() {
     assert_json_response shared-low-bits "$json_cases/shared-low-bits.json" 200 "$answer" application/json
 }
 
-accept_equal_length_batches() {
+prepare_equal_length_batches() {
     local original="$json_cases/canonical.json" changed="$json_cases/equal-length.json"
     # Four JSON whitespace bytes replace the four removed note bytes.
     sed 's/"id":8,"kind":"click","durationMs":8,"note":"last"/"id":9,"kind":"click","durationMs":9,"note":""    /' \
         "$original" > "$changed" || return
-    [[ $(wc -c < "$original") == "$(wc -c < "$changed")" ]] &&
-        assert_json_response equal-length-original "$original" 200 "$canonical_answer" application/json &&
-        assert_json_response equal-length-changed "$changed" 200 \
-            '{"accepted":8,"clicks":4,"durationMsTotal":37,"idSum":37,"noteBytes":15}' application/json
+    [[ $(wc -c < "$original") == "$(wc -c < "$changed")" ]]
 }
 
 Describe 'Given a service that accepts JSON event batches at POST /events'
@@ -147,15 +138,24 @@ Describe 'Given a service that accepts JSON event batches at POST /events'
     End
 
     Context 'When a client posts eight fresh batches with different event values and note lengths'
-        Example 'Then each receipt reports the counts and totals for its own batch'
-            When call accept_generated_batches
+        Parameters:value 0 1 2 3 4 5 6 7
+
+        Example "Then batch $(($1 + 1)) returns its independently calculated counts and totals"
+            When call accept_generated_batch "$1"
             The status should be success
         End
     End
 
     Context 'When a client permutes distinct IDs and then repeats an earlier ID in the last event'
-        Example 'Then the permutation keeps the original totals and the duplicate gets 400 invalid_batch'
-            When call check_generated_ids
+        BeforeAll 'prepare_generated_ids'
+
+        Example 'Then the permuted IDs keep the original totals'
+            When call assert_json_response reordered-ids "$json_cases/reordered-ids.json" 200 "$reordered_answer" application/json
+            The status should be success
+        End
+
+        Example 'Then the nonadjacent duplicate in the last event gets 400 invalid_batch'
+            When call assert_json_response nonadjacent-ids "$json_cases/nonadjacent-ids.json" 400 "$invalid_batch" application/json
             The status should be success
         End
     End
@@ -168,8 +168,16 @@ Describe 'Given a service that accepts JSON event batches at POST /events'
     End
 
     Context 'When two batches have the same length and first event but different last events'
-        Example 'Then each receipt includes the contribution of its own last event'
-            When call accept_equal_length_batches
+        BeforeAll 'prepare_equal_length_batches'
+
+        Example 'Then the original last event contributes to 36 ms and 19 note bytes'
+            When call assert_json_response equal-length-original "$json_cases/canonical.json" 200 "$canonical_answer" application/json
+            The status should be success
+        End
+
+        Example 'Then the changed last event produces 37 ms, an ID sum of 37 and 15 note bytes'
+            When call assert_json_response equal-length-changed "$json_cases/equal-length.json" 200 \
+                '{"accepted":8,"clicks":4,"durationMsTotal":37,"idSum":37,"noteBytes":15}' application/json
             The status should be success
         End
     End

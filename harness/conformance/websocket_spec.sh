@@ -12,14 +12,14 @@ check_ws_client() {
 canonical_room_delivery() {
     ws_connect a && ws_connect b && ws_connect c && ws_connect observer && ws_connect publisher &&
         ws_subscribe a alpha && ws_subscribe b alpha && ws_subscribe c beta &&
-        ws_subscribe a alpha &&
+        ws_step resubscribe ws_subscribe a alpha &&
         ws_send a '{"type":"subscribe","room":"beta"}' &&
-        ws_expect a '{"type":"error","code":"already_subscribed"}' &&
-        ws_publish publisher alpha msg-1 hello a b &&
-        ws_publish publisher beta msg-2 '' c &&
-        ws_publish publisher nobody msg-3 'zero recipients' &&
+        ws_step change-room ws_expect a '{"type":"error","code":"already_subscribed"}' &&
+        ws_step alpha ws_publish publisher alpha msg-1 hello a b &&
+        ws_step beta ws_publish publisher beta msg-2 '' c &&
+        ws_step empty ws_publish publisher nobody msg-3 'zero recipients' &&
         ws_send b '{"type":"publish","room":"alpha","id":"forbidden","payload":"blocked"}' &&
-        ws_expect b '{"type":"error","code":"publisher_must_be_unsubscribed"}' &&
+        ws_step forbidden ws_expect b '{"type":"error","code":"publisher_must_be_unsubscribed"}' &&
         ws_quiet
 }
 
@@ -34,13 +34,13 @@ generated_room_delivery() {
     delivery=$(ws_delivery_body "$alpha" "$nonce-a" "$payload") || return
     ws_connect publisher && ws_connect c && ws_connect joining && ws_connect b && ws_connect a &&
         ws_subscribe a "$alpha" && ws_subscribe b "$alpha" && ws_subscribe c "$beta" &&
-        ws_publish joining "$beta" "$nonce-before-joining" "$other" c &&
+        ws_step before-joining ws_publish joining "$beta" "$nonce-before-joining" "$other" c &&
         ws_send publisher "$outgoing" &&
-        ws_expect publisher "{\"type\":\"published\",\"id\":\"$nonce-a\",\"recipients\":2}" &&
-        ws_subscribe joining "$alpha" && ws_expect a "$delivery" && ws_expect b "$delivery" &&
-        ws_publish publisher "$beta" "$nonce-b" "$other" c &&
-        ws_publish publisher "$alpha" "$nonce-c" "$other" a b joining &&
-        ws_publish publisher "$beta" "$nonce-d" "$payload" c &&
+        ws_step snapshot ws_expect publisher "{\"type\":\"published\",\"id\":\"$nonce-a\",\"recipients\":2}" &&
+        ws_subscribe joining "$alpha" && ws_expect a "$delivery" && ws_step previous-members ws_expect b "$delivery" &&
+        ws_step other-tail ws_publish publisher "$beta" "$nonce-b" "$other" c &&
+        ws_step after-joining ws_publish publisher "$alpha" "$nonce-c" "$other" a b joining &&
+        ws_step other-room ws_publish publisher "$beta" "$nonce-d" "$payload" c &&
         ws_send joining "{\"type\":\"publish\",\"room\":\"$alpha\",\"id\":\"$nonce-blocked\",\"payload\":\"blocked\"}" &&
         ws_expect joining '{"type":"error","code":"publisher_must_be_unsubscribed"}' &&
         ws_quiet
@@ -51,7 +51,7 @@ closed_room_membership() {
     nonce=$(openssl rand -hex 12) || return
     ws_connect a && ws_connect b && ws_connect c && ws_connect observer && ws_connect publisher &&
         ws_subscribe a alpha && ws_subscribe b alpha && ws_subscribe c beta &&
-        ws_publish publisher alpha "$nonce-before" 'both members' a b &&
+        ws_step before-close ws_publish publisher alpha "$nonce-before" 'both members' a b &&
         ws_disconnect b || return
     deadline=$(( $(ws_ms) + 5000 ))
     while (( $(ws_ms) < deadline )); do
@@ -66,7 +66,7 @@ closed_room_membership() {
             ws_expect a "$delivery" || return
         if [[ $count == 1 ]]; then
             ws_connect reconnected && ws_subscribe reconnected beta &&
-                ws_publish publisher alpha "$nonce-after" 'remaining member' a &&
+                ws_step after-close ws_publish publisher alpha "$nonce-after" 'remaining member' a &&
                 ws_publish publisher beta "$nonce-new-room" 'new membership' c reconnected && ws_quiet
             return
         fi
@@ -77,28 +77,17 @@ closed_room_membership() {
     return 1
 }
 
+reject_ws_message() {
+    ws_send "$1" "$2" && ws_expect "$1" "$ws_invalid"
+}
+
 invalid_messages_preserve_membership() {
-    local message
+    local description message
     ws_connect subscriber && ws_connect publisher && ws_subscribe subscriber alpha || return
-    for message in \
-        '{' \
-        'null' \
-        '[]' \
-        '{"type":"subscribe","room":"ALPHA"}' \
-        '{"type":"subscribe","room":3}' \
-        '{"type":"subscribe","room":"alpha","room":"beta"}' \
-        '{"room":"alpha","type":"subscribe","r\u006fom":"alpha"}' \
-        '{"type":"subscribe","room":"alpha"}{}' \
-        '{"type":"subscribe","room":"alpha","extra":0}' \
-        '{"type":"unsubscribe","room":"alpha"}' \
-        '{"type":"publish","room":"alpha","id":"../bad","payload":"hello"}' \
-        '{"type":"publish","room":"alpha","id":"good","payload":false}' \
-        '{"type":"publish","room":"alpha","id":"good","payload":"line\nfeed"}' \
-        '{"type":"publish","room":"alpha","id":"good","payload":"caf\u00e9"}'; do
-        ws_send subscriber "$message" && ws_expect subscriber "$ws_invalid" || return
-    done
-    ws_send publisher '{"type":"publish","room":"alpha","id":"bad"}' &&
-        ws_expect publisher "$ws_invalid" &&
+    while IFS=$'\t' read -r description message; do
+        ws_step "$description" reject_ws_message subscriber "$message" || return
+    done < ./websocket_invalid_messages.tsv
+    ws_step missing-payload reject_ws_message publisher '{"type":"publish","room":"alpha","id":"bad"}' &&
         ws_publish publisher alpha keep-membership 'still subscribed' subscriber && ws_quiet
 }
 
@@ -106,40 +95,37 @@ websocket_size_contract() {
     local payload message
     ws_connect subscriber && ws_connect publisher && ws_subscribe subscriber alpha || return
     printf -v payload '%16384s' ''
-    ws_publish publisher alpha max-payload "$payload" subscriber || return
+    ws_step max-payload ws_publish publisher alpha max-payload "$payload" subscriber || return
     message=$(ws_request_body alpha bad-size "$payload ") || return
     ws_send publisher "$message" &&
-        ws_expect publisher "$ws_invalid" && ws_quiet &&
-        websocket_transport_probe single-frame
+        ws_expect publisher "$ws_invalid" && ws_quiet
+}
+
+reject_ws_publish() {
+    local message
+    message=$(ws_request_body "$1" "$2" "$3") && reject_ws_message publisher "$message"
 }
 
 empty_room_validation() {
-    local max_room room message
+    local max_room
     printf -v max_room 'empty-%058d' 1
     ws_connect publisher && ws_connect observer || return
-    for room in 'empty/room' "${max_room}0"; do
-        message=$(ws_request_body "$room" "bad-room-${#room}" 'valid payload') || return
-        ws_send publisher "$message" && ws_expect publisher "$ws_invalid" || return
-    done
-    message=$(ws_request_body "$max_room" empty-bad-payload $'line\nfeed') || return
-    ws_send publisher "$message" && ws_expect publisher "$ws_invalid" &&
+    ws_step room-slash reject_ws_publish 'empty/room' bad-room-10 'valid payload' &&
+        ws_step room-length reject_ws_publish "${max_room}0" bad-room-65 'valid payload' &&
+        ws_step bad-payload reject_ws_publish "$max_room" empty-bad-payload $'line\nfeed' &&
         ws_publish publisher "$max_room" accepted 'valid payload' && ws_quiet
 }
 
 publisher_message_validation() {
-    local max_id id message payload
+    local max_id payload
     printf -v max_id '%064d' 1
     ws_connect member && ws_subscribe member alpha && ws_connect publisher &&
-        ws_publish publisher alpha "$max_id" 'valid 64-character ID' member || return
-    for id in 'bad/id' "${max_id}0"; do
-        message=$(ws_request_body alpha "$id" 'invalid ID') || return
-        ws_send publisher "$message" && ws_expect publisher "$ws_invalid" || return
-    done
-    ws_send publisher '{"type":"publish","room":"alpha","id":"extra-field","payload":"valid","extra":0}' &&
-        ws_expect publisher "$ws_invalid" || return
+        ws_step max-id ws_publish publisher alpha "$max_id" 'valid 64-character ID' member || return
+    ws_step id-slash reject_ws_publish alpha 'bad/id' 'invalid ID' &&
+        ws_step id-length reject_ws_publish alpha "${max_id}0" 'invalid ID' &&
+        ws_step extra-field reject_ws_message publisher '{"type":"publish","room":"alpha","id":"extra-field","payload":"valid","extra":0}' || return
     printf -v payload '%8191s\t%8192s' '' ''
-    message=$(ws_request_body alpha bad-payload "$payload") || return
-    ws_send publisher "$message" && ws_expect publisher "$ws_invalid" &&
+    ws_step tab reject_ws_publish alpha bad-payload "$payload" &&
         ws_publish publisher alpha after-errors 'still subscribed' member && ws_quiet
 }
 
@@ -163,50 +149,148 @@ Describe 'Given a WebSocket service with room subscriptions and publishers'
     AfterAll 'stop_conformance_service'
 
     Context 'When clients open WebSockets and publish to two occupied rooms and one empty room'
-        Example 'Then the upgrade uses no subprotocol or compression and each publish reaches exactly the acknowledged room members'
-            When call ws_case canonical canonical_room_delivery
+        BeforeAll 'record_ws_session canonical canonical_room_delivery'
+
+        Parameters
+            resubscribe 'subscribing twice to alpha gets the same acknowledgement'
+            change-room 'an alpha subscriber trying to join beta gets already_subscribed'
+            alpha 'both alpha members receive hello once, including the member that subscribed twice'
+            beta 'the beta member receives the empty payload'
+            empty 'publishing to an empty room reports zero recipients'
+            forbidden 'a subscribed publisher gets publisher_must_be_unsubscribed'
+            complete 'all upgrades omit compression and subprotocols and no peer receives an extra frame'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step canonical "$1"
             The status should be success
         End
     End
 
     Context 'When the first connection publishes and another publisher later subscribes'
-        Example 'Then only acknowledged members receive each message and the new subscriber loses permission to publish'
-            When call ws_case generated generated_room_delivery
+        BeforeAll 'record_ws_session generated generated_room_delivery'
+
+        Parameters
+            before-joining 'the future subscriber can publish to beta before it joins alpha'
+            snapshot 'the first publisher gets a count of two before the third subscriber joins'
+            previous-members 'the two original subscribers receive the earlier message after the new subscription is acknowledged'
+            other-tail 'the beta subscriber receives the generated payload with the second tail'
+            after-joining 'the next alpha publish reaches all three acknowledged members'
+            other-room 'the beta subscriber receives the first payload without an alpha delivery'
+            complete 'the newly subscribed publisher gets publisher_must_be_unsubscribed and no extra frames arrive'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step generated "$1"
             The status should be success
         End
     End
 
     Context 'When a subscriber disconnects and a new connection joins a different room'
-        Example 'Then the old membership disappears within five seconds and the new connection receives messages for its chosen room'
-            When call ws_case disconnect closed_room_membership
+        BeforeAll 'record_ws_session disconnect closed_room_membership'
+
+        Parameters
+            before-close 'both original alpha members receive the publish before disconnection'
+            after-close 'the publisher counts only one alpha member within five seconds and only that member receives the next publish'
+            complete 'the new connection and the original beta member receive the beta publish with no extra frames'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step disconnect "$1"
             The status should be success
         End
     End
 
     Context 'When clients send malformed messages while a room has a subscriber'
-        Example 'Then each invalid message gets invalid_message and the subscriber still receives the next valid publish'
-            When call ws_case invalid invalid_messages_preserve_membership
+        BeforeAll 'record_ws_session invalid invalid_messages_preserve_membership'
+
+        Context 'When the subscribed socket sends invalid input'
+            Parameters:dynamic
+                while IFS=$'\t' read -r description message; do
+                    %data "$description"
+                done < ./websocket_invalid_messages.tsv
+            End
+
+            Example "Then $1 gets invalid_message"
+                When call expect_ws_step invalid "$1"
+                The status should be success
+            End
+        End
+
+        Example 'Then the unsubscribed publisher gets invalid_message for a missing payload'
+            When call expect_ws_step invalid missing-payload
+            The status should be success
+        End
+
+        Example 'Then the subscriber still receives a valid publish on the same connection and no extra frames'
+            When call expect_ws_step invalid complete
             The status should be success
         End
     End
 
-    Context 'When a publisher crosses the decoded payload limit or a client exceeds the text frame limit'
-        Example 'Then 16 KiB of payload is accepted, one extra character gets invalid_message and a text frame over 32 KiB closes with 1009'
-            When call ws_case size websocket_size_contract
+    Context 'When a publisher reaches the decoded payload limit and sends one more character'
+        BeforeAll 'record_ws_session size websocket_size_contract'
+
+        Parameters
+            max-payload 'a decoded payload of exactly 16,384 characters reaches the subscriber'
+            complete 'one extra decoded character gets invalid_message without a delivery or close'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step size "$1"
+            The status should be success
+        End
+    End
+
+    Context 'When a client sends an unfragmented text frame at the message size limit'
+        BeforeAll 'record_ws_session single-frame websocket_transport_probe single-frame'
+
+        Example 'Then the unpadded text subscription is acknowledged'
+            When call grep -Fxq 'subscribed unpadded' "$BENCH_CONTEXT/websocket-cases/single-frame/single-frame.log"
+            The status should be success
+        End
+
+        Example 'Then the same subscription padded to 32 KiB is acknowledged'
+            When call grep -Fxq 'subscribed 32768 bytes' "$BENCH_CONTEXT/websocket-cases/single-frame/single-frame.log"
+            The status should be success
+        End
+
+        Example 'Then a 32 KiB frame plus one byte closes the connection with 1009'
+            When call expect_ws_step single-frame complete
             The status should be success
         End
     End
 
     Context 'When a publisher sends to an empty room'
-        Example 'Then an invalid room or payload gets invalid_message and a valid publish reports zero recipients'
-            When call ws_case empty-room empty_room_validation
+        BeforeAll 'record_ws_session empty-room empty_room_validation'
+
+        Parameters
+            room-slash 'a room containing a slash gets invalid_message'
+            room-length 'a 65-character room gets invalid_message'
+            bad-payload 'a payload with a decoded newline gets invalid_message even for a valid empty room'
+            complete 'a valid publish to the 64-character room reports zero recipients and leaves the observer quiet'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step empty-room "$1"
             The status should be success
         End
     End
 
     Context 'When an unsubscribed publisher sends to an occupied room'
-        Example 'Then a valid 64-character ID reaches its member and invalid IDs, extra fields and control characters get invalid_message'
-            When call ws_case publisher-validation publisher_message_validation
+        BeforeAll 'record_ws_session publisher-validation publisher_message_validation'
+
+        Parameters
+            max-id 'a publish with a 64-character ID reaches the member'
+            id-slash 'a slash in the publish ID gets invalid_message'
+            id-length 'a 65-character publish ID gets invalid_message'
+            extra-field 'an extra publish field gets invalid_message'
+            tab 'a tab inside a full-length payload gets invalid_message'
+            complete 'the member receives the next valid publish and no rejected message'
+        End
+
+        Example "Then $2"
+            When call expect_ws_step publisher-validation "$1"
             The status should be success
         End
     End
@@ -219,22 +303,53 @@ Describe 'Given a WebSocket service with room subscriptions and publishers'
     End
 
     Context 'When a client splits a text message across frames'
-        Example 'Then the service waits for the final frame, accepts 32 KiB and closes with 1009 at 32 KiB plus one byte'
-            When call ws_case fragmented websocket_transport_probe fragmented
+        BeforeAll 'record_ws_session fragmented websocket_transport_probe fragmented'
+
+        Example 'Then the unpadded subscription is acknowledged only after the final frame'
+            When call grep -Fxq 'subscribed unpadded' "$BENCH_CONTEXT/websocket-cases/fragmented/fragmented.log"
+            The status should be success
+        End
+
+        Example 'Then a fragmented 32 KiB subscription is acknowledged only after the final frame'
+            When call grep -Fxq 'subscribed 32768 bytes' "$BENCH_CONTEXT/websocket-cases/fragmented/fragmented.log"
+            The status should be success
+        End
+
+        Example 'Then an assembled message one byte over 32 KiB closes the connection with 1009'
+            When call expect_ws_step fragmented complete
             The status should be success
         End
     End
 
     Context 'When a client sends a non-ASCII room name in a message padded to the byte limit'
-        Example 'Then 32 KiB gets invalid_message and one extra byte in a continuation frame closes the connection with 1009'
-            When call ws_case multibyte websocket_transport_probe multibyte
+        BeforeAll 'record_ws_session multibyte websocket_transport_probe multibyte'
+
+        Example 'Then the 32 KiB message gets invalid_message for the non-ASCII room'
+            When call grep -Fxq 'invalid_message at 32768 bytes' "$BENCH_CONTEXT/websocket-cases/multibyte/multibyte.log"
+            The status should be success
+        End
+
+        Example 'Then one more byte in a continuation frame closes the same connection with 1009'
+            When call expect_ws_step multibyte complete
             The status should be success
         End
     End
 
     Context 'When several publishers fill the queue of a subscriber that has stopped reading'
-        Example 'Then the stalled subscriber closes with 1013 and the healthy subscriber continues to receive every message'
-            When call ws_case pressure websocket_transport_probe pressure
+        BeforeAll 'record_ws_session pressure websocket_transport_probe pressure'
+
+        Example 'Then the healthy subscriber receives every acknowledged pressure message'
+            When call grep -Eq '^Healthy subscriber received all [1-9][0-9]* acknowledged pressure messages$' "$BENCH_CONTEXT/websocket-cases/pressure/pressure.log"
+            The status should be success
+        End
+
+        Example 'Then the stalled subscriber receives an ordered prefix and then close code 1013'
+            When call grep -Eq '^Slow subscriber received [0-9]+ buffered messages and then close 1013$' "$BENCH_CONTEXT/websocket-cases/pressure/pressure.log"
+            The status should be success
+        End
+
+        Example 'Then the healthy peer keeps receiving after eviction and the publisher eventually counts only one recipient'
+            When call expect_ws_step pressure complete
             The status should be success
         End
     End
