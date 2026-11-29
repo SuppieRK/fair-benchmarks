@@ -7,8 +7,8 @@ uptime_s() {
 }
 
 read_proc() {
-    local stat
-    read -r stat 2>/dev/null < "/proc/$1/stat" || return 1
+    local pid=$1 stat
+    read -r stat 2>/dev/null < "/proc/$pid/stat" || return 1
     read -ra proc_fields <<< "${stat##*) }"
     [[ ${proc_fields[0]} != Z ]]
 }
@@ -65,7 +65,8 @@ response_headers_valid() {
 }
 
 health_headers_valid() {
-    response_headers_valid "$1" 'text/plain[[:space:]]*;[[:space:]]*charset=utf-8'
+    local headers=$1
+    response_headers_valid "$headers" 'text/plain[[:space:]]*;[[:space:]]*charset=utf-8'
 }
 
 json_response_valid() {
@@ -75,12 +76,13 @@ json_response_valid() {
 }
 
 json_body_valid() {
+    local body=$1 expected=$2
     # Compare one complete JSON document, then its streamed fields because object binding collapses duplicates.
-    jq -se --argjson expected "$2" 'length == 1 and .[0] == $expected' "$1" > /dev/null || return
-    jq --stream -ne --argjson expected "$2" '
+    jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$body" > /dev/null || return
+    jq --stream -ne --argjson expected "$expected" '
         [inputs | select(length == 2)] | sort ==
         ([$expected | tostream | select(length == 2)] | sort)
-    ' "$1" > /dev/null
+    ' "$body" > /dev/null
 }
 
 verify_json_window() {

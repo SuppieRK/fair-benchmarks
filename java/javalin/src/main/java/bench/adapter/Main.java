@@ -23,7 +23,14 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 public final class Main {
-    public static void main(String[] args) throws IOException {
+    private static final String CACHE_CONTROL = "Cache-Control";
+    private static final String NO_STORE = "no-store";
+    private static final String CONTENT_TYPE = "Content-Type";
+
+    private Main() {
+    }
+
+    public static void main() throws IOException {
         var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
         var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
         var catalog = Workloads.loadCatalog(fixtures);
@@ -33,13 +40,13 @@ public final class Main {
             config.jsonMapper(new Jackson3JsonMapper());
             config.jetty.multipartConfig.cacheDirectory(System.getenv("BENCH_SPOOL_DIR"));
             config.jetty.multipartConfig.maxTotalRequestSize(Workloads.MAX_MULTIPART_BYTES, SizeUnit.BYTES);
-            config.routes.get("/health", ctx -> ctx.header("Cache-Control", "no-store")
+            config.routes.get("/health", ctx -> ctx.header(CACHE_CONTROL, NO_STORE)
                     .contentType("text/plain; charset=utf-8").result("ok\n"));
             config.routes.post("/events", Main::ingest);
             config.routes.post("/uploads", ctx -> upload(ctx, uploads));
             config.routes.get("/files/{name}", ctx -> download(ctx, fixtures));
             config.routes.get("/catalog", ctx -> {
-                ctx.header("Cache-Control", "no-store");
+                ctx.header(CACHE_CONTROL, NO_STORE);
                 try {
                     ctx.json(Workloads.page(catalog, ctx.queryParamMap()));
                 } catch (Rejection rejection) {
@@ -47,9 +54,9 @@ public final class Main {
                 }
             });
             config.routes.post("/webhooks", ctx -> {
-                ctx.header("Cache-Control", "no-store");
+                ctx.header(CACHE_CONTROL, NO_STORE);
                 try {
-                    Workloads.requireMediaType(ctx.header("Content-Type"), "application/json");
+                    Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "application/json");
                     ctx.json(Workloads.webhook(ctx.req().getInputStream(), key,
                             Collections.list(ctx.req().getHeaders(Workloads.WEBHOOK_SIGNATURE))));
                 } catch (Rejection rejection) {
@@ -71,9 +78,9 @@ public final class Main {
     }
 
     private static void ingest(Context ctx) {
-        ctx.header("Cache-Control", "no-store");
+        ctx.header(CACHE_CONTROL, NO_STORE);
         try {
-            Workloads.requireMediaType(ctx.header("Content-Type"), "application/json");
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "application/json");
             ctx.json(Workloads.ingest(ctx.bodyStreamAsClass(Workloads.Batch.class)));
         } catch (Rejection rejection) {
             ctx.status(rejection.status()).json(rejection.body());
@@ -81,9 +88,9 @@ public final class Main {
     }
 
     private static void upload(Context ctx, Path uploads) throws Exception {
-        ctx.header("Cache-Control", "no-store");
+        ctx.header(CACHE_CONTROL, NO_STORE);
         try {
-            Workloads.requireMediaType(ctx.header("Content-Type"), "multipart/form-data");
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "multipart/form-data");
             Workloads.requireUploadSize(ctx.req().getContentLengthLong());
             var files = uploadFiles(ctx);
             if (files.size() != 1 || !files.containsKey("file") || files.get("file").size() != 1) {
@@ -118,7 +125,7 @@ public final class Main {
     }
 
     private static void download(Context ctx, Path fixtures) throws IOException {
-        ctx.header("Cache-Control", "no-store");
+        ctx.header(CACHE_CONTROL, NO_STORE);
         try {
             var file = Workloads.download(fixtures, ctx.pathParam("name"));
             var size = Files.size(file);

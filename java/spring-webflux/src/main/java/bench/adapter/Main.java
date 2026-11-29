@@ -53,6 +53,9 @@ import java.util.concurrent.atomic.AtomicLong;
 @SpringBootApplication
 @RestController
 public class Main {
+    private static final String BODY_TOO_LARGE = "body_too_large";
+    private static final String DOCUMENT_ID = "documentId";
+
     private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(
             MultiValueMap.class, String.class, Part.class);
     private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
@@ -124,7 +127,7 @@ public class Main {
         return request.getBody().<DataBuffer>handle((buffer, sink) -> {
                     if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
                         DataBufferUtils.release(buffer);
-                        sink.error(new Workloads.Rejection(413, "body_too_large"));
+                        sink.error(new Workloads.Rejection(413, BODY_TOO_LARGE));
                     } else {
                         sink.next(buffer);
                     }
@@ -142,22 +145,22 @@ public class Main {
                             parts -> Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable)
                                     .flatMap(Part::delete).then());
                 }, 1).doOnDiscard(DataBuffer.class, DataBufferUtils::release).single()
-                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, "body_too_large"))
+                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, BODY_TOO_LARGE))
                 .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, "invalid_upload"))
                 .map(answer -> ResponseEntity.status(201).cacheControl(CacheControl.noStore())
                         .contentType(MediaType.APPLICATION_JSON).body(answer));
     }
 
     private Mono<Workloads.UploadAnswer> store(MultiValueMap<String, Part> parts) {
-        if (!parts.keySet().equals(Set.of("documentId", "file"))
-                || parts.get("documentId").size() != 1 || parts.get("file").size() != 1
-                || !(parts.getFirst("documentId") instanceof FormFieldPart field)
+        if (!parts.keySet().equals(Set.of(DOCUMENT_ID, "file"))
+                || parts.get(DOCUMENT_ID).size() != 1 || parts.get("file").size() != 1
+                || !(parts.getFirst(DOCUMENT_ID) instanceof FormFieldPart field)
                 || !(parts.getFirst("file") instanceof FilePart file)
                 || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(
                         file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
             return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
         }
-        var id = Workloads.documentId(Map.of("documentId", List.of(field.value())), file.filename());
+        var id = Workloads.documentId(Map.of(DOCUMENT_ID, List.of(field.value())), file.filename());
         return Mono.fromCallable(() -> Workloads.store(uploads, id,
                         DataBufferUtils.subscriberInputStream(file.content(), 1)))
                 .subscribeOn(Schedulers.boundedElastic());
@@ -181,7 +184,7 @@ public class Main {
                 MediaType.APPLICATION_JSON_VALUE);
         var signatures = request.getHeaders().getOrEmpty(Workloads.WEBHOOK_SIGNATURE);
         return DataBufferUtils.join(request.getBody(), Workloads.MAX_WEBHOOK_BYTES)
-                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, "body_too_large"))
+                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, BODY_TOO_LARGE))
                 .map(buffer -> {
                     try {
                         var bytes = new byte[buffer.readableByteCount()];
@@ -216,7 +219,7 @@ public class Main {
 
         @ExceptionHandler(ContentTooLargeException.class)
         ResponseEntity<Map<String, String>> bodyTooLarge() {
-            return rejected(new Workloads.Rejection(413, "body_too_large"));
+            return rejected(new Workloads.Rejection(413, BODY_TOO_LARGE));
         }
     }
 }

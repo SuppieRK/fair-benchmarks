@@ -3,6 +3,7 @@ package bench.workload;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.HashMap;
@@ -10,6 +11,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.function.IntConsumer;
 
 /**
@@ -34,9 +36,11 @@ public final class Rooms {
          * for it to return before sending the next message on the same connection.
          *
          * @param value serialized JSON message
-         * @throws Exception if the send fails, causing the handler to request a close with code 1011
+         * @throws IOException if the transport cannot write the message
+         * @throws ExecutionException if an asynchronous write fails
+         * @throws InterruptedException if waiting for a write is interrupted
          */
-        void text(String value) throws Exception;
+        void text(String value) throws IOException, ExecutionException, InterruptedException;
     }
 
     /**
@@ -106,15 +110,7 @@ public final class Rooms {
             var id = field(input, "id");
             var payload = field(input, "payload");
             if ("subscribe".equals(type) && input.size() == 2 && token(room)) {
-                if (sender.room != null && !sender.room.equals(room)) {
-                    response = error("already_subscribed");
-                } else {
-                    if (sender.room == null) {
-                        sender.room = room;
-                        membersByRoom.computeIfAbsent(room, ignored -> new HashSet<>()).add(sender);
-                    }
-                    response = Map.of("type", "subscribed", "room", room);
-                }
+                response = subscribe(sender, room);
             } else if ("publish".equals(type) && input.size() == 4 && token(room)
                     && token(id) && payload != null && payload.matches("[ -~]{0,16384}")) {
                 if (sender.room != null) {
@@ -133,6 +129,18 @@ public final class Rooms {
             recipient.offer(message);
         }
         sender.offer(Workloads.JSON.writeValueAsString(response));
+    }
+
+    // Called under the room lock so membership takes effect before the acknowledgement.
+    private Map<String, Object> subscribe(Peer sender, String room) {
+        if (sender.room != null && !sender.room.equals(room)) {
+            return error("already_subscribed");
+        }
+        if (sender.room == null) {
+            sender.room = room;
+            membersByRoom.computeIfAbsent(room, ignored -> new HashSet<>()).add(sender);
+        }
+        return Map.of("type", "subscribed", "room", room);
     }
 
     private void close(Object key, int code) {

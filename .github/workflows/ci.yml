@@ -111,6 +111,7 @@ jobs:
     name: SonarQube Cloud
     needs: verify
     if: >-
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
@@ -148,5 +149,6 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >-
+            -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
             -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml

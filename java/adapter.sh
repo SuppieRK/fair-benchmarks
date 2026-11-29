@@ -35,6 +35,7 @@ runtime_inventory() {
                 com.fasterxml.jackson.datatype:*|com.fasterxml.jackson.dataformat:*)
                     printf 'Forbidden runtime dependency: %s\n' "$key" >&2
                     return 1 ;;
+                *) ;;
             esac
             if [[ $type != jar || -n $classifier || ! $scope =~ ^(compile|runtime)$ ]]; then
                 printf 'Unapproved runtime artifact type, classifier or scope: %s\n' "$key" >&2

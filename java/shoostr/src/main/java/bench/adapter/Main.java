@@ -10,6 +10,7 @@ import io.github.suppierk.shoostr.Response;
 import io.github.suppierk.shoostr.Shoostr;
 import io.github.suppierk.shoostr.http.exceptions.BadRequestException;
 import io.github.suppierk.shoostr.http.exceptions.ContentTooLargeException;
+import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
@@ -20,7 +21,17 @@ import java.util.List;
 import java.util.Map;
 
 public final class Main {
-    public static void main(String[] args) throws Exception {
+    private static final String CACHE_CONTROL = "Cache-Control";
+    private static final String NO_STORE = "no-store";
+    private static final String CONTENT_TYPE = "Content-Type";
+    private static final String JSON_MEDIA_TYPE = "application/json";
+    private static final String ERROR_FIELD = "error";
+    private static final String BODY_TOO_LARGE = "body_too_large";
+
+    private Main() {
+    }
+
+    public static void main() throws Exception {
         var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
         var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
         var catalog = Workloads.loadCatalog(fixtures);
@@ -37,15 +48,15 @@ public final class Main {
         var app = new Shoostr(options)
                 .routes(routes -> routes
                         .get("/health", (request, response) ->
-                                response.setHeader("Cache-Control", "no-store").text("ok\n"))
+                                response.setHeader(CACHE_CONTROL, NO_STORE).text("ok\n"))
                         .path("/uploads", documents -> documents
                                 .exception(ContentTooLargeException.class,
                                         (failure, request, response) ->
-                                                json(response, 413, Map.of("error", "body_too_large")))
+                                                json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE)))
                                 .post((request, response) -> upload(request, response, uploads)))
                         .get("/files/{name}", (request, response) -> {
                             try {
-                                response.setHeader("Cache-Control", "no-store").file(
+                                response.setHeader(CACHE_CONTROL, NO_STORE).file(
                                         Workloads.download(fixtures, request.pathParam("name").orElse(null)),
                                         "application/octet-stream");
                             } catch (Rejection rejection) {
@@ -79,14 +90,14 @@ public final class Main {
             try {
                 app.close();
             } catch (IOException failure) {
-                failure.printStackTrace(System.err);
+                LoggerFactory.getLogger(Main.class).warn("Shoostr shutdown failed", failure);
             }
         }));
     }
 
     private static void webhook(Request request, Response response, byte[] key) throws IOException {
         try {
-            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+            Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), JSON_MEDIA_TYPE);
             json(response, 200, Workloads.webhook(request.input(), key, request.headers(Workloads.WEBHOOK_SIGNATURE)));
         } catch (Rejection rejection) {
             json(response, rejection.status(), rejection.body());
@@ -95,35 +106,35 @@ public final class Main {
 
     private static void rejectOversizedWebhook(Request request, Response response) {
         try {
-            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
-            json(response, 413, Map.of("error", "body_too_large"));
+            Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), JSON_MEDIA_TYPE);
+            json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE));
         } catch (Rejection rejection) {
             json(response, rejection.status(), rejection.body());
         }
     }
 
     private static void ingest(Request.Typed request, Response.Typed response) throws Exception {
-        response.setHeader("Cache-Control", "no-store");
+        response.setHeader(CACHE_CONTROL, NO_STORE);
         try {
-            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+            Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), JSON_MEDIA_TYPE);
             var batch = request.body(Workloads.Batch.class);
-            response.body("application/json", Workloads.ingest(batch));
+            response.body(JSON_MEDIA_TYPE, Workloads.ingest(batch));
         } catch (Rejection rejection) {
-            response.status(rejection.status()).body("application/json", rejection.body());
+            response.status(rejection.status()).body(JSON_MEDIA_TYPE, rejection.body());
         }
     }
 
     private static void rejectOversizedBatch(Request request, Response response, JsonCodec codec) {
         int status = 413;
-        var body = Map.of("error", "body_too_large");
+        var body = Map.of(ERROR_FIELD, BODY_TOO_LARGE);
         try {
-            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "application/json");
+            Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), JSON_MEDIA_TYPE);
         } catch (Rejection rejection) {
             status = rejection.status();
             body = rejection.body();
         }
-        response.status(status).setHeader("Cache-Control", "no-store")
-                .body("application/json", codec.write(body));
+        response.status(status).setHeader(CACHE_CONTROL, NO_STORE)
+                .body(JSON_MEDIA_TYPE, codec.write(body));
     }
 
     private static final class JsonCodec implements Codec {
@@ -150,7 +161,7 @@ public final class Main {
 
     private static void upload(Request request, Response response, Path uploads) throws Exception {
         try {
-            Workloads.requireMediaType(request.header("Content-Type").orElse(null), "multipart/form-data");
+            Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), "multipart/form-data");
             var fields = request.formParamMap();
             var files = request.files();
             var matching = files.getOrDefault("file", List.of());
@@ -166,14 +177,14 @@ public final class Main {
         } catch (Rejection rejection) {
             json(response, rejection.status(), rejection.body());
         } catch (ContentTooLargeException tooLarge) {
-            json(response, 413, Map.of("error", "body_too_large"));
+            json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE));
         } catch (BadRequestException malformed) {
-            json(response, 400, Map.of("error", "invalid_upload"));
+            json(response, 400, Map.of(ERROR_FIELD, "invalid_upload"));
         }
     }
 
     private static void json(Response response, int status, Object value) {
-        response.status(status).setHeader("Cache-Control", "no-store")
-                .body("application/json", Workloads.JSON.writeValueAsBytes(value));
+        response.status(status).setHeader(CACHE_CONTROL, NO_STORE)
+                .body(JSON_MEDIA_TYPE, Workloads.JSON.writeValueAsBytes(value));
     }
 }

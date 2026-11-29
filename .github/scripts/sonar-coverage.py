@@ -7,10 +7,11 @@ from xml.etree import ElementTree as ET
 
 
 def java_lines(report):
-    directories = {"bench/adapter": Path("java", report.parent.name), "bench/workload": Path("java/common")}
+    modules = {"bench/adapter": report.parent.name, "bench/workload": "common"}
     for package in ET.parse(report).getroot().findall("package"):
+        name = package.attrib["name"]
         for source in package.findall("sourcefile"):
-            path = directories[package.attrib["name"]] / source.attrib["name"]
+            path = Path("java", modules[name], "src/main/java", name, source.attrib["name"])
             for line in source.findall("line"):
                 yield path, int(line.attrib["nr"]), int(line.attrib["ci"]) > 0
 

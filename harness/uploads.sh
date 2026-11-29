@@ -3,6 +3,7 @@
 prepare_upload_corpus() {
     local directory=$1 seed=$2 count=$3 planned=$4 offset=$5
     local index hash id boundary file size digest envelope filename file_first
+    local line_format='%s\r\n'
     mkdir -p "$directory"
     payload_plan "$seed" "$count" "$planned" "$offset" '[5120,15360,66560,263168]' 64 |
         jq -r '[.slot,.size,.envelope] | @tsv' > "$directory/plan.tmp"
@@ -22,18 +23,18 @@ prepare_upload_corpus() {
             -iv "$(printf '%016x%016x' "$index" 0)" -out "$directory/payload.tmp"
         digest=$(sha256sum "$directory/payload.tmp")
         {
-            printf '%s\r\n' "--$boundary"
+            printf "$line_format" "--$boundary"
             if (( ! file_first )); then
-                printf '%s\r\n' 'Content-Disposition: form-data; name="documentId"' '' "$id" "--$boundary"
+                printf "$line_format" 'Content-Disposition: form-data; name="documentId"' '' "$id" "--$boundary"
             fi
-            printf '%s\r\n' "Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"" \
+            printf "$line_format" "Content-Disposition: form-data; name=\"file\"; filename=\"$filename\"" \
                 'Content-Type: application/octet-stream' ''
             cat "$directory/payload.tmp"
             printf '\r\n'
             if (( file_first )); then
-                printf '%s\r\n' "--$boundary" 'Content-Disposition: form-data; name="documentId"' '' "$id"
+                printf "$line_format" "--$boundary" 'Content-Disposition: form-data; name="documentId"' '' "$id"
             fi
-            printf '%s\r\n' "--$boundary--"
+            printf "$line_format" "--$boundary--"
         } > "$file"
         printf '%s\t%s\t%s\t%s\t%s\n' "$id.multipart" "multipart/form-data; boundary=$boundary" \
             "$id" "$size" "${digest%% *}"
@@ -79,12 +80,12 @@ check_upload_writers_closed() {
 }
 
 verify_upload_window() {
-    local directory=$1 acknowledged=$2 uploads=$3 spool=$4 file type id size digest receipt expected path actual
+    local directory=$1 acknowledged=$2 uploads=$3 spool=$4 file _type id size digest receipt expected path actual
     local checked=0
     mkdir -p "$directory/receipts"
     {
         printf 'id\tbytes\tsha256\n'
-        while (( checked < acknowledged )) && IFS=$'\t' read -r file type id size digest; do
+        while (( checked < acknowledged )) && IFS=$'\t' read -r file _type id size digest; do
             if ! IFS= read -r -d '' receipt <&3; then
                 printf 'Missing timed upload receipt for %s\n' "$id" >&2
                 return 1
