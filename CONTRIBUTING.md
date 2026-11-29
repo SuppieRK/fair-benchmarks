@@ -19,6 +19,8 @@ For `POST /events`, aiohttp uses `Request.read()` to collect the raw body within
 
 Read `PORT` from the environment and bind to that port on `127.0.0.1`. Stay in the foreground and shut down on `SIGTERM`. The harness chooses the port before launch, records it in the evidence, and checks readiness over HTTP. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
 
+Before `GET /health` can return success, register all seven routes and finish the setup the adapter owns. Build the typed catalog index, read the signing key, and configure multipart handling, file serving, and WebSocket callbacks. Let the framework perform its default first-request initialization on the ordinary route. Request-specific work, such as opening a requested file or creating a WebSocket connection, belongs to the request.
+
 Leave framework and server performance settings at the defaults of the submitted version. Explicit settings are for the documented harness lifecycle and required workload behavior. Explain each explicit setting so maintainers can check it in source review.
 
 | Environment variable | Adapter responsibility |
@@ -54,7 +56,7 @@ These shortcuts can affect a score even when individual responses are correct. E
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
 | Starting a worker before the timed launch, forwarding work to another process or host outside the resource accounting, or reusing a live worker across restarts. This can hide initialization, CPU time, or peak RAM. | **Lifecycle review.** Identify the process that owns the listener and any workers it calls. Check their lifetimes across stop and restart and account for the full serving process tree. The local pilot reads startup CPU and peak RSS from the recorded adapter PID. [Startup accounting](harness/lifecycle.sh) |
-| Starting a reduced application for each scenario, or answering readiness through a temporary handler while required startup work such as catalog indexing is still pending. | **Conformance, measurement postflight, and source review.** Named non-health scenarios exercise all seven routes against the same listening port before the fresh process stops and again after timed validation on the measured process. Inspect startup to establish when indexing finished and which handler answered readiness. [Complete application check](harness/conformance/complete_routes.sh) |
+| Starting a reduced application for each scenario, or reporting health readiness while the adapter still has routes to register or setup to finish. This includes deferring setup to a background task or to the first request for a route. | **Fresh-launch conformance, measurement postflight, and source review.** The harness probes all seven routes immediately after health readiness on a separate fresh launch. Named non-health scenarios also exercise all seven routes at the end of conformance and after timed validation. Setup can finish between probes or during the first request to a route. Trace route registration, adapter-owned setup, and the health response in source to establish their order. [Complete application check](harness/conformance/complete_routes.sh) |
 | Training on benchmark traffic before launch and shipping an adapter-specific trained runtime image, compilation profile, or populated application cache. This credits work from an earlier run to a fresh launch. | **Build review.** Trace generated build inputs to their source. Check for a training or restore step and for files carried from preflight, warmup, or a previous process into a fresh launch. |
 | Shipping a tuned fork under an approved package name and version, shadowing an approved class with an application class, or loading an unlisted native implementation at runtime. | **Artifact and source review.** Compare JAR or wheel hashes against the approved distribution or a trusted rebuild of the approved revision. Inspect application classes and runtime loading for replacements. A hash recorded from the submission identifies the bytes used but cannot establish their provenance by itself. |
 | Moving benchmark-specific logic into an upstream framework release so the adapter appears to use ordinary defaults. | **Dependency source review.** When a version update changes a result, trace the changed path into the release. Check whether an optimization applies to ordinary user-defined routes or recognizes the benchmark's route, record types, or fixture traffic to skip required work. |
@@ -190,6 +192,7 @@ Read the exact signing-key bytes from `BENCH_SIGNING_KEY_FILE` at startup. Apply
 | Comparing the received header text in constant time with the computed HMAC formatted as `sha256=<lowercase hex>`. This skips decoding the incoming signature into 32 bytes. | **Source review.** Once the route requires exactly one header, only the canonical text for the correct digest can match. Both conformance and timed validation see the same decisions. Inspect the arguments to the comparison and trace the received value through `HexFormat.parseHex` in Java or `bytes.fromhex` in aiohttp. [Shared Java webhook handler](java/common/src/main/java/bench/workload/Workloads.java) · [aiohttp handler](python/aiohttp/app.py) |
 | Applying HMAC to normalized JSON, trimmed text, or decompressed bytes. | **ShellSpec.** Append a newline or reorder fields and escapes. Check that the original signature fails and that a signature over the changed bytes succeeds. A gzip body with the plaintext signature fails authentication. Signing the gzip bytes themselves reaches event validation and fails as non-JSON. |
 | Hardcoding the documented test key, accepting an unrelated key, or collapsing repeated signature headers. | **ShellSpec.** Sign identical bytes with the active key, the published test key, and an unrelated key. Exercise repeated, reordered, same-value, and comma-joined headers. Review startup and the route for use of the harness key and every supplied header value. |
+| Deferring the signing-key file read until a webhook arrives. | **Fresh-launch conformance and source review.** Give the qualification process a generated signing key and replace its file after health readiness. Sign the first webhook with the original bytes and require acceptance. Trace when the adapter reads those bytes in source. |
 | Parsing the event before authentication or bypassing media-type, body-limit, or typed-event rules. | **ShellSpec and source review.** Use the same malformed bytes with valid and invalid signatures, probe the raw body limit, and sign events with invalid UTF-8, fields, and values. Sign a `documentId` that starts with a valid prefix but contains an uppercase suffix and require `400 invalid_event`. Inspect the order of authentication and decoding in source. [Webhook probes](harness/conformance/webhook_spec.sh) |
 | Computing the full HMAC, then extracting only `eventId` from an authenticated body. That field alone supplies the success response, even when a large `detail` goes unread by the JSON decoder. | **ShellSpec and source review.** Send the same event with an escaped control at the end of its 4,096-character detail under a valid and an incorrect signature. Require `400 invalid_event` and `403 invalid_signature`, respectively. Inspect typed decoding and validation on successful requests. [Webhook probes](harness/conformance/webhook_spec.sh) |
 | Looking up an upload to handle a webhook or changing the upload directory. | **ShellSpec and source review.** Acknowledge an event for a missing document and compare an existing file and directory inventory before and after accepted and rejected requests. Review storage accesses in source. |
@@ -224,6 +227,7 @@ Use Docker in Linux container mode on Windows, macOS, or Linux. Run these comman
 
 ```bash
 docker build --file java/verify.Dockerfile --tag fair-benchmarks-verify .
+docker run --rm --init fair-benchmarks-verify --adapter jooby --startup
 docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario health
 docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario json
 docker run --rm --init fair-benchmarks-verify --adapter jooby --scenario upload
@@ -240,7 +244,9 @@ docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenari
 docker run --rm --init fair-benchmarks-python-verify --adapter aiohttp --scenario websocket
 ```
 
-The verifier checks dependencies, prepares the adapter, and runs ShellSpec on the container's loopback interface. It needs no host port or load generator. Omitting `--scenario` runs [health routing](harness/conformance/health_spec.sh) and [typed JSON ingestion](harness/conformance/json_spec.sh). To cover all seven, also run `upload`, `download`, `catalog`, `webhook`, and `websocket` explicitly, as in the examples above.
+The verifier checks dependencies, prepares the adapter, and runs ShellSpec on the container's loopback interface. It needs no host port or load generator. With neither `--startup` nor `--scenario`, it runs the fresh-launch check, [health routing](harness/conformance/health_spec.sh), and [typed JSON ingestion](harness/conformance/json_spec.sh). To cover all seven scenario suites, also run `upload`, `download`, `catalog`, `webhook`, and `websocket` explicitly, as in the examples above.
+
+Use `--startup` to run just the fresh-launch check. It starts a separate application process, waits for health readiness, then probes all seven routes on that process and shuts it down. Look in `evidence/startup-conformance/` for the readiness sample, probe log, and per-route evidence. This launch is for conformance. The startup score uses the measured launch.
 
 Each explicitly selected non-health scenario also checks all seven routes on the same application instance. A timed run repeats this check after validating the load window. Inspect `complete-routes/` in the ShellSpec or scenario evidence directory to see which request failed. These checks use OpenSSL and Python 3, including for Java submissions. [Complete application check](harness/conformance/complete_routes.sh)
 
@@ -276,13 +282,14 @@ On Linux or WSL2 with the [pinned runtime and tools](README.md#check-dependencie
 
 ```bash
 export PILOT_JAVA_HOME=/path/to/jdk-27.0.1.1+4
+bash bench verify --startup --language java --adapter jooby
 bash bench verify --language java --adapter jooby --scenario health
 bash bench verify --language java --adapter shoostr --scenario json
 ```
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. PR conformance runs all seven scenarios for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
+Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
@@ -291,6 +298,6 @@ Each CI conformance job uploads line coverage from the adapter processes exercis
 ## Submission checklist
 
 - Include the adapter source and justify dependency policy changes. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Reviewers verify these against the resolved build.
-- Report the dependency check and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
+- Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

@@ -28,6 +28,7 @@ case "$mode" in
     *)
         printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook|websocket [--out DIRECTORY]\n' >&2
         printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook|websocket] [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify --startup [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -35,9 +36,15 @@ esac
 
 adapter=''
 scenario=''
+startup_only=0
 language=java
 out="$root/benchmark-results"
 while (( $# )); do
+    if [[ $1 == --startup ]]; then
+        startup_only=1
+        shift
+        continue
+    fi
     if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
     case "$1" in
         --adapter) adapter=$2 ;;
@@ -51,6 +58,10 @@ done
 if [[ ! $language =~ ^[a-z][a-z0-9-]*$ || ! $adapter =~ ^[a-z][a-z0-9-]*$ ||
       ! -f "$root/$language/adapter.sh" || ! -d "$root/$language/$adapter" ]]; then
     printf 'Unknown adapter %s/%s\n' "$language" "$adapter" >&2
+    exit 2
+fi
+if (( startup_only )) && [[ $mode != verify || -n $scenario ]]; then
+    printf 'Use --startup with verify and omit --scenario.\n' >&2
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
@@ -72,7 +83,7 @@ websocket_seed=${PILOT_WEBSOCKET_SEED:-}
 download_tracer=${PILOT_DOWNLOAD_TRACE:-}
 unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED PILOT_WEBHOOK_SEED PILOT_WEBSOCKET_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
-unset BENCH_JACOCO_AGENT BENCH_PYTHON_COVERAGE
+unset BENCH_JACOCO_AGENT BENCH_PYTHON_COVERAGE BENCH_STARTUP_SIGNING_KEY_HEX
 if [[ $mode == verify ]]; then
     export BENCH_JACOCO_AGENT=${PILOT_JACOCO_AGENT:-}
     export BENCH_PYTHON_COVERAGE=${PILOT_PYTHON_COVERAGE:-}
@@ -84,7 +95,11 @@ run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
 evidence="$run/evidence"
 build="$run/build"
 window="$evidence/${scenario:-health}"
-mkdir -p "$build" "$evidence/shellspec" "$window"
+startup_context="$evidence/startup-conformance"
+mkdir -p "$build" "$evidence"
+if (( ! startup_only )); then
+    mkdir -p "$evidence/shellspec" "$window"
+fi
 export BENCH_DRIVER="$root/bench"
 export BENCH_LANGUAGE_PROFILE="$root/$language/adapter.sh"
 source "$BENCH_LANGUAGE_PROFILE"
@@ -136,7 +151,7 @@ cleanup() {
     local context
     if [[ -n $generator_pid ]]; then kill "$generator_pid" 2>/dev/null || :; fi
     if [[ -n $sampler ]]; then kill "$sampler" 2>/dev/null || :; wait "$sampler" 2>/dev/null || :; fi
-    for context in "$evidence/shellspec" "$window"; do
+    for context in "$startup_context" "$evidence/shellspec" "$window"; do
         BENCH_CONTEXT="$context" stop_adapter || :
     done
 }
@@ -241,6 +256,27 @@ collect_generator() {
     phase drained
 }
 
+verify_startup() {
+    local original_fixtures=$BENCH_FIXTURE_DIR signing_key
+    local -x BENCH_CONTEXT="$startup_context"
+    local -x BENCH_FIXTURE_DIR="$BENCH_CONTEXT/fixtures"
+    local -x BENCH_JACOCO_AGENT='' BENCH_PYTHON_COVERAGE=''
+    mkdir -p -- "$BENCH_CONTEXT"
+    cp -R -- "$original_fixtures" "$BENCH_FIXTURE_DIR"
+    openssl rand 16 > "$BENCH_FIXTURE_DIR/signing-key"
+    signing_key=$(od -An -v -tx1 "$BENCH_FIXTURE_DIR/signing-key" | tr -d '[:space:]')
+    openssl rand 16 > "$BENCH_CONTEXT/replacement-key"
+    printf 'Running ShellSpec startup conformance\n'
+    start_adapter health
+    # Require the process to use the signing key it read during startup.
+    mv -fT -- "$BENCH_CONTEXT/replacement-key" "$BENCH_FIXTURE_DIR/signing-key"
+    phase startup-conformance
+    BENCH_STARTUP_SIGNING_KEY_HEX="$signing_key" run_specs shared/complete_routes_spec.sh
+    stop_adapter
+    cat "$BENCH_CONTEXT/test.log"
+    printf 'Startup conformance passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$BENCH_CONTEXT"
+}
+
 run_gatling() {
     local workload_key=$1 simulation=$2 target=$3
     "$gatling_java" --add-opens=java.base/java.lang=ALL-UNNAMED --enable-native-access=ALL-UNNAMED \
@@ -254,6 +290,10 @@ run_gatling() {
     compgen -G "$window/gatling/*/simulation.log" > /dev/null
 }
 
+if [[ $mode == verify && -z $scenario ]]; then
+    verify_startup
+    if (( startup_only )); then exit; fi
+fi
 printf 'Running ShellSpec %s\n' "$conformance_scope"
 download_trace=''
 if [[ $scenario == download ]]; then

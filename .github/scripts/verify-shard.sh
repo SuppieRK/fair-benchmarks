@@ -6,11 +6,16 @@ adapters=$(jq -er '.[]' <<< "$2")
 failed=0
 
 verify_adapter() {
-    local adapter=$1 scenario
-    for scenario in health json upload download catalog webhook websocket; do
-        printf '\n::group::%s/%s %s\n' "$language" "$adapter" "$scenario"
+    local adapter=$1 check
+    local -a options
+    for check in startup health json upload download catalog webhook websocket; do
+        case "$check" in
+            startup) options=(--startup) ;;
+            *) options=(--scenario "$check") ;;
+        esac
+        printf '\n::group::%s/%s %s\n' "$language" "$adapter" "$check"
         bash bench verify --language "$language" --adapter "$adapter" \
-            --scenario "$scenario" --out "$RUNNER_TEMP/conformance/$adapter" || {
+            "${options[@]}" --out "$RUNNER_TEMP/conformance/$adapter" || {
             printf '::endgroup::\n'
             return 1
         }
