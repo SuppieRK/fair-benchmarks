@@ -34,14 +34,6 @@ jobs:
               head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
               base=$(git merge-base "$base" "$head")
               ;;
-            push)
-              if [[ $GITHUB_REF == refs/heads/main ]]; then
-                base=''
-              else
-                base=$(jq -er '.before' "$GITHUB_EVENT_PATH")
-              fi
-              head=$GITHUB_SHA
-              ;;
             *) base='' ;;
           esac
           if [[ -n $base ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -112,7 +104,7 @@ jobs:
     needs: verify
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
     runs-on: ubuntu-latest

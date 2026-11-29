@@ -282,11 +282,11 @@ bash bench verify --language java --adapter shoostr --scenario json
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. CI runs all seven scenarios for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only changes skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. A manual Conformance workflow run checks every adapter.
+Open contribution PRs against `develop`. PR conformance runs all seven scenarios for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Pull requests report coverage for the adapters selected by the diff. Pushes to `main` record a full cohort baseline. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
+Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
 
 ## Submission checklist
 
