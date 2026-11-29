@@ -29,7 +29,7 @@ public final class Main {
         var catalog = Workloads.loadCatalog(fixtures);
         var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
         var rooms = new Rooms();
-        var app = Javalin.create(config -> {
+        Javalin.create(config -> {
             config.jsonMapper(new Jackson3JsonMapper());
             config.jetty.multipartConfig.cacheDirectory(System.getenv("BENCH_SPOOL_DIR"));
             config.jetty.multipartConfig.maxTotalRequestSize(Workloads.MAX_MULTIPART_BYTES, SizeUnit.BYTES);
@@ -67,8 +67,7 @@ public final class Main {
                 ws.onClose(ctx -> rooms.closed(ctx.sessionId()));
                 ws.onError(ctx -> rooms.closed(ctx.sessionId()));
             });
-        }).start("127.0.0.1", 0);
-        Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
+        }).start("127.0.0.1", Workloads.port());
     }
 
     private static void ingest(Context ctx) {

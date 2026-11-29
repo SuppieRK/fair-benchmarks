@@ -34,7 +34,7 @@ public final class Main {
         var catalog = Workloads.loadCatalog(fixtures);
         var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
         var rooms = new Rooms();
-        var options = new ServerOptions().setHost("127.0.0.1").setPort(0)
+        var options = new ServerOptions().setHost("127.0.0.1").setPort(Workloads.port())
                 .setMaxRequestSize(Workloads.MAX_MULTIPART_BYTES);
         var app = new Jooby();
         app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
@@ -80,7 +80,6 @@ public final class Main {
         server.init(app);
         server.start(app);
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(server::stop));
-        Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), server.getOptions().getPort() + "\n");
     }
 
     public static final class RoomEndpoint implements Session.Listener.AutoDemanding {

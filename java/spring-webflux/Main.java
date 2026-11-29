@@ -4,7 +4,6 @@ import bench.workload.Workloads;
 import bench.workload.Rooms;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.web.server.reactive.context.ReactiveWebServerApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.core.ResolvableType;
 import org.springframework.core.codec.DecodingException;
@@ -91,14 +90,13 @@ public class Main {
         return new SimpleUrlHandlerMapping(Map.of("/ws", handler), -1);
     }
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) {
         var application = new SpringApplication(Main.class);
-        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", "0",
+        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
                 "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B",
                 "spring.webflux.multipart.file-storage-directory", System.getenv("BENCH_SPOOL_DIR"),
                 "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"));
-        var context = (ReactiveWebServerApplicationContext) application.run(args);
-        Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), context.getWebServer().getPort() + "\n");
+        application.run(args);
     }
 
     @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")

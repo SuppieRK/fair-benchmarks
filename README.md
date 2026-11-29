@@ -35,7 +35,7 @@ JSON and multipart inputs use unique sizes across four bands. In the measured wi
 
 Use the Linux Docker images to verify a contribution on Windows, macOS, or Linux. The [contribution guide](CONTRIBUTING.md#verifying-locally) shows how to check all seven scenarios. Those checks cover dependency resolution, building the adapter, and ShellSpec conformance.
 
-Run the Bash harness directly on Linux or WSL2 with Bash, curl, jq, GNU coreutils, and the tools below. For a dependency-only check, use `bench dependencies`. It checks the resolved runtime dependencies without building or launching the adapter.
+Run the Bash harness directly on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For a dependency-only check, use `bench dependencies`. It checks the resolved runtime dependencies without building or launching the adapter.
 
 Java requires Maven and Temurin HotSpot 27.0.1.1+4 for your architecture. Python requires CPython 3.12.3 with `venv`. Set `PILOT_PYTHON` to the interpreter path when it is outside `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 
@@ -56,7 +56,7 @@ bash bench run --language python --adapter aiohttp --scenario json
 ```
 
 - Use ShellSpec 0.28.1 for all scenarios and zrk 3.0.5 for the first five. If either is outside `PATH`, set `PILOT_SHELLSPEC` or `PILOT_ZRK` to its executable path. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
-- The harness builds Gatling 3.16.1 for webhooks and WebSockets using Maven and the pinned `PILOT_JAVA_HOME`, including for aiohttp runs. Install Python 3 for the WebSocket subscription in each named non-health scenario’s complete-application check. WebSocket conformance also uses websocat 1.14.1. Set `PILOT_WEBSOCAT` if websocat is outside `PATH`. [websocat release](https://github.com/vi/websocat/releases/tag/v1.14.1)
+- The harness builds Gatling 3.16.1 for webhooks and WebSockets using Maven and the pinned `PILOT_JAVA_HOME`, including for aiohttp runs. WebSocket conformance also uses websocat 1.14.1. Set `PILOT_WEBSOCAT` if websocat is outside `PATH`. [websocat release](https://github.com/vi/websocat/releases/tag/v1.14.1)
 - Install `iconv` for encoding checks and timed catalog verification, OpenSSL for fixture generation and signing, and `gzip` for webhook conformance. Install `strace` or set `PILOT_DOWNLOAD_TRACE` to capture download file access during conformance. The verifier images include `strace`. Timed downloads run without tracing.
 
 For a matched comparison, use the same seed across adapters for each workload. Set `PILOT_JSON_SEED`, `PILOT_UPLOAD_SEED`, `PILOT_DOWNLOAD_SEED`, `PILOT_CATALOG_SEED`, `PILOT_WEBHOOK_SEED`, or `PILOT_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.

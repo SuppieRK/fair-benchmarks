@@ -28,7 +28,7 @@ public final class Main {
         var rooms = new Rooms();
         var options = new Options();
         options.setHost("127.0.0.1");
-        options.setPort(0);
+        options.setPort(Workloads.port());
         options.setMaxRequestBytes(Workloads.MAX_BATCH_BYTES);
         options.getMultipart().setTemporaryDirectory(Path.of(System.getenv("BENCH_SPOOL_DIR")));
         options.getMultipart().setMaxBytes((long) Workloads.MAX_MULTIPART_BYTES);
@@ -82,7 +82,6 @@ public final class Main {
                 failure.printStackTrace(System.err);
             }
         }));
-        Files.writeString(Path.of(System.getenv("BENCH_PORT_FILE")), app.port() + "\n");
     }
 
     private static void webhook(Request request, Response response, byte[] key) throws IOException {

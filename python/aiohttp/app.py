@@ -410,6 +410,9 @@ async def websocket(rooms: dict[str, set[RoomPeer]], request: web.Request) -> we
 
 
 async def serve() -> None:
+    port = int(os.environ["PORT"])
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be between 1 and 65535")
     catalog = load_catalog()
     webhook_key = Path(os.environ["BENCH_SIGNING_KEY_FILE"]).read_bytes()
     # aiohttp rejects at its configured size. The contract accepts exactly 128 KiB.
@@ -429,8 +432,7 @@ async def serve() -> None:
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
     await runner.setup()
     try:
-        await web.TCPSite(runner, "127.0.0.1", 0).start()
-        Path(os.environ["BENCH_PORT_FILE"]).write_text(f"{runner.addresses[0][1]}\n", encoding="ascii")
+        await web.TCPSite(runner, "127.0.0.1", port).start()
         await stopped.wait()
     finally:
         await runner.cleanup()

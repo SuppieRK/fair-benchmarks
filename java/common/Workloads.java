@@ -94,6 +94,15 @@ public final class Workloads {
     private Workloads() {
     }
 
+    /** Returns the nonzero loopback port supplied by the benchmark harness. */
+    public static int port() {
+        int port = Integer.parseInt(System.getenv("PORT"));
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("PORT must be between 1 and 65535");
+        }
+        return port;
+    }
+
     /**
      * Loads and indexes the catalog fixture at application startup.
      *

@@ -111,13 +111,17 @@ verify_json_window() {
 
 start_adapter() {
     local readiness_probe=${1:-events}
-    local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss expected
+    local launch_time health_time ready_time deadline status fixture_base cpu_ticks peak_rss expected port
     if find_adapter; then
         printf 'Adapter already running in %s\n' "$BENCH_CONTEXT" >&2
         return 1
     fi
     mkdir -p "$BENCH_CONTEXT/uploads" "$BENCH_CONTEXT/spool"
-    : > "$BENCH_CONTEXT/port"
+    port=$(python3 -I -c 'import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    print(listener.getsockname()[1])') || return
+    printf '%s\n' "$port" > "$BENCH_CONTEXT/port"
     if [[ $readiness_probe == events ]]; then
         fixture_base=$(od -An -N4 -tu4 /dev/urandom)
         fixture_base=$((fixture_base % 100000000 + 1))
@@ -130,7 +134,7 @@ start_adapter() {
     (
         export BENCH_UPLOAD_DIR="$BENCH_CONTEXT/uploads"
         export BENCH_SPOOL_DIR="$BENCH_CONTEXT/spool"
-        export BENCH_PORT_FILE="$BENCH_CONTEXT/port"
+        export PORT="$port"
         export BENCH_SIGNING_KEY_FILE="$BENCH_FIXTURE_DIR/signing-key"
         # Test runners can pass capture pipes on descriptors other than stdin/out/err.
         for descriptor in /proc/$BASHPID/fd/*; do
@@ -144,7 +148,7 @@ start_adapter() {
     printf '%s %s\n' "$adapter_pid" "${proc_fields[19]}" > "$BENCH_CONTEXT/process"
 
     deadline=$((SECONDS + 15))
-    until [[ -s "$BENCH_CONTEXT/port" ]] &&
+    until find_adapter &&
         status=$(http -o "$BENCH_CONTEXT/health.body" -D "$BENCH_CONTEXT/health.headers" \
             -w '%{http_code}' "$(base_url)/health" 2>/dev/null) && [[ $status == 200 ]] &&
         cmp -s "$BENCH_CONTEXT/health.body" <(printf 'ok\n'); do

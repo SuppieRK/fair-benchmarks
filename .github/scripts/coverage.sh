@@ -4,8 +4,11 @@ set -euo pipefail
 mode=$1
 language=$2
 tools="$RUNNER_TEMP/coverage-tools"
-results="$RUNNER_TEMP/conformance"
-reports="$RUNNER_TEMP/coverage-reports"
+if [[ $mode == report ]]; then
+    adapter=$3
+    results="$RUNNER_TEMP/conformance/$adapter"
+    reports="$RUNNER_TEMP/coverage-reports/$language/$adapter"
+fi
 
 case "$mode/$language" in
     setup/java)

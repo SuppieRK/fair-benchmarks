@@ -2,9 +2,7 @@
 set -euo pipefail
 
 all=0
-java=0
-python=0
-declare -A selected=()
+declare -A selected=() shared=()
 if (( $# == 0 )); then
     all=1
 else
@@ -15,21 +13,15 @@ else
         case "$path" in
             bench|harness/*|.gitattributes|.github/scripts/*|.github/workflows/ci.yml)
                 all=1 ;;
-            java/common/*|java/*)
-                relative=${path#java/}
+            java/*|python/*)
+                language=${path%%/*}
+                relative=${path#*/}
                 adapter=${relative%%/*}
-                if [[ -f java/$adapter/pom.xml ]]; then
-                    selected[java/$adapter]=1
+                if [[ -f java/$adapter/pom.xml && $language == java ]] ||
+                    [[ -f python/$adapter/requirements.txt && $language == python ]]; then
+                    selected[$language/$adapter]=1
                 else
-                    java=1
-                fi ;;
-            python/*)
-                relative=${path#python/}
-                adapter=${relative%%/*}
-                if [[ -f python/$adapter/requirements.txt ]]; then
-                    selected[python/$adapter]=1
-                else
-                    python=1
+                    shared[$language]=1
                 fi ;;
         esac
     done < "$changes"
@@ -39,9 +31,17 @@ for manifest in java/*/pom.xml python/*/requirements.txt; do
     [[ -f $manifest ]] || continue
     path=${manifest%/*}
     language=${path%%/*}
-    adapter=${path#*/}
-    if (( all )) || [[ $language == java && $java == 1 ]] || [[ $language == python && $python == 1 ]] ||
-        [[ ${selected[$path]:-0} == 1 ]]; then
-        printf '%s\t%s\n' "$language" "$adapter"
+    if (( all )) || [[ ${shared[$language]:-0} == 1 || ${selected[$path]:-0} == 1 ]]; then
+        printf '%s\t%s\n' "$language" "${path#*/}"
     fi
-done | jq -Rnc '[inputs | split("\t") | {language:.[0], adapter:.[1]}] | {include:.}'
+done | jq -Rnc '
+    [inputs | split("\t")] | group_by(.[0]) |
+    {include: [
+        .[] | .[0][0] as $language | map(.[1]) as $adapters |
+        ([4, ($adapters | length)] | min) as $count |
+        range($count) as $shard |
+        {language: $language, shard: ($shard + 1), adapters: [
+            range($shard; ($adapters | length); $count) as $i | $adapters[$i]
+        ]}
+    ]}
+'

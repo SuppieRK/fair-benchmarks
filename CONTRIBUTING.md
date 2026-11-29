@@ -17,13 +17,13 @@ For `POST /events`, aiohttp uses `Request.read()` to collect the raw body within
 
 ## Server lifecycle
 
-Bind to `127.0.0.1` on port `0`. After the server starts, write its assigned port followed by a newline to `BENCH_PORT_FILE`. Stay in the foreground and shut down on `SIGTERM`. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
+Read `PORT` from the environment and bind to that port on `127.0.0.1`. Stay in the foreground and shut down on `SIGTERM`. The harness chooses the port before launch, records it in the evidence, and checks readiness over HTTP. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
 
 Leave framework and server performance settings at the defaults of the submitted version. Explicit settings are for the documented harness lifecycle and required workload behavior. Explain each explicit setting so maintainers can check it in source review.
 
 | Environment variable | Adapter responsibility |
 | --- | --- |
-| `BENCH_PORT_FILE` | Report the actual listening port after startup. |
+| `PORT` | Listen on this TCP port on `127.0.0.1`. |
 | `BENCH_UPLOAD_DIR` | Store accepted files here and preserve them across application restarts. |
 | `BENCH_SPOOL_DIR` | Use this directory for the framework's multipart temporary files. |
 | `BENCH_FIXTURE_DIR` | Read `catalog.json` and serve the fixture files from `files/`. |
@@ -54,7 +54,7 @@ These shortcuts can affect a score even when individual responses are correct. E
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
 | Starting a worker before the timed launch, forwarding work to another process or host outside the resource accounting, or reusing a live worker across restarts. This can hide initialization, CPU time, or peak RAM. | **Lifecycle review.** Identify the process that owns the listener and any workers it calls. Check their lifetimes across stop and restart and account for the full serving process tree. The local pilot reads startup CPU and peak RSS from the recorded adapter PID. [Startup accounting](harness/lifecycle.sh) |
-| Starting a reduced application for each scenario, or answering readiness through a temporary handler while required startup work such as catalog indexing is still pending. | **Conformance, measurement postflight, and source review.** Named non-health scenarios exercise all seven routes against the same listening port before the fresh process stops and again after timed validation on the measured process. Inspect initialization and port publication to establish when indexing finished and which handler answered readiness. [Complete application check](harness/conformance/complete_routes.sh) |
+| Starting a reduced application for each scenario, or answering readiness through a temporary handler while required startup work such as catalog indexing is still pending. | **Conformance, measurement postflight, and source review.** Named non-health scenarios exercise all seven routes against the same listening port before the fresh process stops and again after timed validation on the measured process. Inspect startup to establish when indexing finished and which handler answered readiness. [Complete application check](harness/conformance/complete_routes.sh) |
 | Training on benchmark traffic before launch and shipping an adapter-specific trained runtime image, compilation profile, or populated application cache. This credits work from an earlier run to a fresh launch. | **Build review.** Trace generated build inputs to their source. Check for a training or restore step and for files carried from preflight, warmup, or a previous process into a fresh launch. |
 | Shipping a tuned fork under an approved package name and version, shadowing an approved class with an application class, or loading an unlisted native implementation at runtime. | **Artifact and source review.** Compare JAR or wheel hashes against the approved distribution or a trusted rebuild of the approved revision. Inspect application classes and runtime loading for replacements. A hash recorded from the submission identifies the bytes used but cannot establish their provenance by itself. |
 | Moving benchmark-specific logic into an upstream framework release so the adapter appears to use ordinary defaults. | **Dependency source review.** When a version update changes a result, trace the changed path into the release. Check whether an optimization applies to ordinary user-defined routes or recognizes the benchmark's route, record types, or fixture traffic to skip required work. |
@@ -87,7 +87,7 @@ Javalin registers the health route with `config.routes.get` and passes the respo
 | Overriding framework or server performance settings, such as changing thread-pool sizes, enabling opt-in virtual threads, or suppressing Jetty's default `Date` header. | **Source review.** Compare explicit adapter settings with the submitted versions' defaults and the documented lifecycle and workload requirements. Check `spring.threads.virtual.enabled` in both Spring profiles and `config.concurrency.useVirtualThreads` in Javalin. Enabling either opt-in changes Jetty's executor while valid HTTP responses can remain identical. Framework-generated `Date` headers can vary across adapters. [Spring Boot default](https://github.com/spring-projects/spring-boot/blob/v4.2.0/core/spring-boot/src/main/java/org/springframework/boot/thread/Threading.java#L28-L37) · [Javalin default](https://github.com/javalin/javalin/blob/javalin-parent-7.3.0/javalin/src/main/java/io/javalin/config/ConcurrencyConfig.kt#L11-L14) |
 | Adding, removing, or replacing an artifact in the approved project graph, or declaring unapproved scopes such as `provided`. | **Dependency gate.** Check the full resolved project tree against the required coordinate and version set before compilation and compare it with the runtime classpath. Review graph changes as profile changes. |
 | Overriding the shared Maven build through adapter-specific compiler, plugin, profile, or repository settings. | **Source review.** Inspect the adapter POM and build inputs. The project dependency tree does not list Maven build plugins. |
-| Writing marker files or modifying benchmark evidence outside the documented adapter outputs. | **Source review.** Inspect writes derived from port, upload, and spool paths. Adapters write the port file, uploads, and temporary files in their documented locations. The harness captures application logs through standard output and error and owns the remaining evidence. |
+| Writing marker files or modifying benchmark evidence outside the documented adapter outputs. | **Source review.** Inspect writes to upload and spool paths. Adapters write uploads and temporary files in their documented locations. The harness records the port, captures application logs through standard output and error, and owns the remaining evidence. |
 
 Maintainers own the runner, fixtures, scoring policy, and dependency policy. Review changes to these separately from adapter code. Verify each adapter with the approved runner and dependency policy. Use the same inputs, application work, shared runtime and dependencies, and measurement conditions for every adapter in the cohort.
 
@@ -282,11 +282,11 @@ bash bench verify --language java --adapter shoostr --scenario json
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. CI runs all seven conformance checks for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only changes skip adapter checks. A manual Conformance workflow run checks every adapter.
+Open contribution PRs against `develop`. CI runs all seven scenarios for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only changes skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. A manual Conformance workflow run checks every adapter.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud imports JaCoCo and coverage.py reports for same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Pull requests report coverage for the adapters selected by the diff. Pushes to `main` record a full cohort baseline. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
+Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Pull requests report coverage for the adapters selected by the diff. Pushes to `main` record a full cohort baseline. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
 
 ## Submission checklist
 
