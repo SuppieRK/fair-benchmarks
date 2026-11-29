@@ -1,8 +1,9 @@
 package bench.adapter;
 
+import bench.workload.JsonCodecs;
+import bench.workload.Rooms;
 import bench.workload.Workloads;
 import bench.workload.Workloads.Rejection;
-import bench.workload.Rooms;
 import io.jooby.Body;
 import io.jooby.Context;
 import io.jooby.Formdata;
@@ -19,6 +20,7 @@ import org.eclipse.jetty.websocket.server.WebSocketUpgradeHandler;
 import tools.jackson.core.JacksonException;
 
 import java.io.EOFException;
+import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -26,12 +28,12 @@ import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
-public final class Main {
-    private static final String CACHE_CONTROL = "Cache-Control";
-    private static final String NO_STORE = "no-store";
-    private static final String CONTENT_TYPE = "Content-Type";
-    private static final String JSON_MEDIA_TYPE = "application/json";
+import static bench.workload.HttpFields.CACHE_CONTROL;
+import static bench.workload.HttpFields.CONTENT_TYPE;
+import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
+import static bench.workload.HttpFields.NO_STORE;
 
+public final class Main {
     private Main() {
     }
 
@@ -46,47 +48,32 @@ public final class Main {
         var app = new Jooby();
         app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
         app.install(new EventJacksonModule());
-        app.get("/health", ctx -> ctx.setResponseHeader(CACHE_CONTROL, NO_STORE)
-                .setResponseType("text/plain; charset=utf-8").send("ok\n"));
-        app.post("/events", Main::ingest);
-        app.post("/uploads", ctx -> upload(ctx, uploads));
-        app.get("/files/{name}", ctx -> {
-            try {
-                var file = Workloads.download(fixtures, ctx.path("name").value());
-                ctx.setResponseHeader(CACHE_CONTROL, NO_STORE).setResponseType("application/octet-stream");
-                // Jooby 4.6.0 otherwise forces chunking when its native file sender sees zero bytes.
-                return Files.size(file) == 0 ? ctx.send(new byte[0]) : ctx.send(file);
-            } catch (Rejection rejection) {
-                return json(ctx, rejection.status(), rejection.body());
-            }
-        });
-        app.get("/catalog", ctx -> {
-            try {
-                return json(ctx, 200, Workloads.page(catalog, ctx.query().toMultimap()));
-            } catch (Rejection rejection) {
-                return json(ctx, rejection.status(), rejection.body());
-            }
-        });
-        app.post("/webhooks", ctx -> {
-            try {
-                Workloads.requireMediaType(ctx.header(CONTENT_TYPE, "").value(), JSON_MEDIA_TYPE);
-                return json(ctx, 200, Workloads.webhook(ctx.body().stream(), key,
-                        ctx.header(Workloads.WEBHOOK_SIGNATURE).toList()));
-            } catch (Rejection rejection) {
-                return json(ctx, rejection.status(), rejection.body());
-            }
-        });
-        app.onStarting(() -> {
-            // Jooby 4.6.0 drops the opcode in its message callback. Upgrade at its Jetty connector.
-            var jetty = app.getServices().get(org.eclipse.jetty.server.Server.class);
-            var context = (ContextHandler) jetty.getHandler();
-            context.insertHandler(WebSocketUpgradeHandler.from(jetty, context, container ->
-                    container.addMapping("/ws", (request, response, callback) -> new RoomEndpoint(rooms))));
-        });
+        registerHttpRoutes(app, fixtures, uploads, catalog, key);
+        app.onStarting(() -> installRoomUpgrade(app, rooms));
+
         var server = new JettyServer(options);
         server.init(app);
         server.start(app);
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(server::stop));
+    }
+
+    private static void registerHttpRoutes(Jooby app, Path fixtures, Path uploads,
+                                          Workloads.Catalog catalog, byte[] key) {
+        app.get("/health", ctx -> ctx.setResponseHeader(CACHE_CONTROL, NO_STORE)
+                .setResponseType("text/plain; charset=utf-8").send("ok\n"));
+        app.post("/events", Main::ingest);
+        app.post("/uploads", ctx -> upload(ctx, uploads));
+        app.get("/files/{name}", ctx -> download(ctx, fixtures));
+        app.get("/catalog", ctx -> catalog(ctx, catalog));
+        app.post("/webhooks", ctx -> webhook(ctx, key));
+    }
+
+    private static void installRoomUpgrade(Jooby app, Rooms rooms) {
+        // Jooby 4.6.0 drops the opcode in its message callback. Upgrade at its Jetty connector.
+        var jetty = app.getServices().get(org.eclipse.jetty.server.Server.class);
+        var context = (ContextHandler) jetty.getHandler();
+        context.insertHandler(WebSocketUpgradeHandler.from(jetty, context, container ->
+                container.addMapping("/ws", (request, response, callback) -> new RoomEndpoint(rooms))));
     }
 
     public static final class RoomEndpoint implements Session.Listener.AutoDemanding {
@@ -98,11 +85,7 @@ public final class Main {
 
         @Override
         public void onWebSocketOpen(Session session) {
-            rooms.open(this, value -> {
-                var completion = new CompletableFuture<Void>();
-                session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
-                completion.get();
-            }, code -> session.close(code, "", Callback.NOOP));
+            rooms.open(this, value -> sendText(session, value), code -> session.close(code, "", Callback.NOOP));
         }
 
         @Override
@@ -126,6 +109,12 @@ public final class Main {
         public void onWebSocketError(Throwable error) {
             rooms.closed(this);
         }
+
+        private static void sendText(Session session, String value) throws ExecutionException, InterruptedException {
+            var completion = new CompletableFuture<Void>();
+            session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
+            completion.get();
+        }
     }
 
     private static Context ingest(Context ctx) {
@@ -140,7 +129,7 @@ public final class Main {
 
     private static final class EventJacksonModule extends Jackson3Module {
         private EventJacksonModule() {
-            super(Workloads.eventMapper());
+            super(JsonCodecs.httpMapper());
         }
 
         @Override
@@ -199,6 +188,35 @@ public final class Main {
                 }
             }
             throw failure;
+        }
+    }
+
+    private static Context download(Context ctx, Path fixtures) throws IOException {
+        try {
+            var file = Workloads.download(fixtures, ctx.path("name").value());
+            ctx.setResponseHeader(CACHE_CONTROL, NO_STORE).setResponseType("application/octet-stream");
+            // Jooby 4.6.0 otherwise forces chunking when its native file sender sees zero bytes.
+            return Files.size(file) == 0 ? ctx.send(new byte[0]) : ctx.send(file);
+        } catch (Rejection rejection) {
+            return json(ctx, rejection.status(), rejection.body());
+        }
+    }
+
+    private static Context catalog(Context ctx, Workloads.Catalog catalog) {
+        try {
+            return json(ctx, 200, Workloads.page(catalog, ctx.query().toMultimap()));
+        } catch (Rejection rejection) {
+            return json(ctx, rejection.status(), rejection.body());
+        }
+    }
+
+    private static Context webhook(Context ctx, byte[] key) throws IOException {
+        try {
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE, "").value(), JSON_MEDIA_TYPE);
+            return json(ctx, 200, Workloads.webhook(ctx.body().stream(), key,
+                    ctx.header(Workloads.WEBHOOK_SIGNATURE).toList()));
+        } catch (Rejection rejection) {
+            return json(ctx, rejection.status(), rejection.body());
         }
     }
 

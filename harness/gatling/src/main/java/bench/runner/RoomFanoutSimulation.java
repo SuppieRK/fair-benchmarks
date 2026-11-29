@@ -36,6 +36,19 @@ public final class RoomFanoutSimulation extends Simulation {
         var target = System.getProperty("bench.websocket.target");
         var rate = Integer.getInteger("bench.websocket.rate");
         var roomNames = Files.readString(directory.resolve("rooms.tsv"), UTF_8).strip().split("\t");
+        var fixtures = readFixtures(directory, rate);
+        subscriptions = new PrintWriter(Files.newBufferedWriter(directory.resolve("subscriptions.tsv"), UTF_8));
+        publishes = new PrintWriter(Files.newBufferedWriter(directory.resolve("published.tsv"), UTF_8));
+        received = new PrintWriter(Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8));
+
+        setUp(scenario("room-fanout").exec(connectAndSubscribe(roomNames))
+                .repeat(fixtures.size()).on(publishAndDrain(fixtures, rate).exitHereIfFailed())
+                .exec(drainAndClose()).injectOpen(atOnceUsers(1)))
+                .protocols(http.wsBaseUrl(target).disableWarmUp().wsUnmatchedInboundMessageBufferSize(BUFFER_LIMIT))
+                .assertions(global().failedRequests().count().is(0L));
+    }
+
+    private static List<Map<String, Object>> readFixtures(Path directory, int rate) throws IOException {
         var fixtures = new ArrayList<Map<String, Object>>();
         for (var line : Files.readAllLines(directory.resolve("corpus.tsv"), UTF_8)) {
             var fields = line.split("\t", 4);
@@ -44,17 +57,19 @@ public final class RoomFanoutSimulation extends Simulation {
         if (fixtures.size() != rate * 10) {
             throw new IllegalArgumentException("WebSocket corpus differs from the paced publish count");
         }
-        subscriptions = new PrintWriter(Files.newBufferedWriter(directory.resolve("subscriptions.tsv"), UTF_8));
-        publishes = new PrintWriter(Files.newBufferedWriter(directory.resolve("published.tsv"), UTF_8));
-        received = new PrintWriter(Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8));
+        return fixtures;
+    }
 
+    private ChainBuilder connectAndSubscribe(String[] roomNames) {
         var setup = exec(ws("connect-a", "a").connect("/ws"));
         for (var socket : SOCKETS.subList(1, SOCKETS.size())) {
             setup = setup.exec(ws("connect-" + socket, socket).connect("/ws"));
         }
-        setup = setup.exec(subscribe("a", roomNames[0]), subscribe("b", roomNames[0]), subscribe("c", roomNames[1]))
+        return setup.exec(subscribe("a", roomNames[0]), subscribe("b", roomNames[0]), subscribe("c", roomNames[1]))
                 .exitHereIfFailed();
+    }
 
+    private ChainBuilder publishAndDrain(List<Map<String, Object>> fixtures, int rate) {
         var publish = pace(Duration.ofMillis(1000 / rate))
                 .exec(drain(PUBLISHER))
                 .feed(fixtures.iterator())
@@ -63,20 +78,22 @@ public final class RoomFanoutSimulation extends Simulation {
                         .await(5).on(ws.checkTextMessage("publish-ack")
                                 .check(jsonPath("$.type").is("published"), bodyString().saveAs(ANSWER))))
                 .exec(this::recordPublish);
-        var finish = pause(Duration.ofSeconds(1));
         for (var socket : SOCKETS) {
             publish = publish.exec(drain(socket));
+        }
+        return publish;
+    }
+
+    private ChainBuilder drainAndClose() {
+        var finish = pause(Duration.ofSeconds(1));
+        for (var socket : SOCKETS) {
             finish = finish.exec(drain(socket));
         }
         for (var socket : SOCKETS) {
             finish = finish.exec(ws("close-" + socket, socket).close());
         }
 
-        setUp(scenario("room-fanout").exec(setup)
-                .repeat(fixtures.size()).on(publish.exitHereIfFailed())
-                .exec(finish).injectOpen(atOnceUsers(1)))
-                .protocols(http.wsBaseUrl(target).disableWarmUp().wsUnmatchedInboundMessageBufferSize(BUFFER_LIMIT))
-                .assertions(global().failedRequests().count().is(0L));
+        return finish;
     }
 
     private ChainBuilder subscribe(String socket, String room) {

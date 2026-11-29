@@ -39,6 +39,8 @@ Leave framework and server performance settings at the defaults of the submitted
 - Preserve repeated query parameters, form fields, and signature headers so validation can reject duplicates.
 - Use the framework APIs a typical application would use. Do the specified work on every request. You may load immutable fixtures at startup. Precomputed responses, skipped processing, and alternate paths for benchmark traffic are grounds for rejection.
 
+In Java, install the shared Jackson policy in the framework's HTTP codec and send response objects through that codec. Keep workload rules in the shared Java code and use `ReentrantLock` for explicit locking. Release the lock in a `finally` block.
+
 ### Healthcheck (`GET /health`)
 
 - Through normal routing, return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n`.
