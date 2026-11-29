@@ -57,8 +57,9 @@ probe_failure() {
 }
 
 probe_preview() {
-    if [[ -f $1 ]]; then
-        head -c 256 -- "$1" | jq -Rsc .
+    local file=$1
+    if [[ -f $file ]]; then
+        head -c 256 -- "$file" | jq -Rsc .
     else
         printf 'unavailable\n'
     fi

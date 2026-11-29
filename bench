@@ -47,6 +47,7 @@ while (( $# )); do
     case "$1" in
         --startup) startup_only=1; shift; continue ;;
         --all) all_checks=1; shift; continue ;;
+        *) ;;
     esac
     if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
     case "$1" in
