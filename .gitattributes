@@ -6,6 +6,5 @@ harness/conformance/.shellspec text eol=lf
 harness/conformance/*.tsv text eol=lf
 harness/**/*.sh text eol=lf
 java/**/*.sh text eol=lf
-java/shoostr/*.patch text eol=lf
 python/**/*.sh text eol=lf
 python/**/requirements.txt text eol=lf

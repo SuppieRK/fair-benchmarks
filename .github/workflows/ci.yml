@@ -18,7 +18,7 @@ jobs:
     outputs:
       matrix: ${{ steps.selection.outputs.matrix }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -58,16 +58,16 @@ jobs:
       PILOT_SHELLSPEC: /opt/shellspec/shellspec
       LANGUAGE: ${{ matrix.language }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install pinned Temurin
         if: matrix.language == 'java'
         run: bash .github/scripts/setup-java.sh
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.language == 'python'
         with:
-          python-version: '3.12.3'
+          python-version: '3.15.2'
       - name: Install conformance tools
         run: |
           sudo bash harness/install-shellspec.sh
@@ -76,9 +76,6 @@ jobs:
             sudo apt-get update
             sudo apt-get install --yes --no-install-recommends strace
           fi
-      - name: Build the pinned Shoostr dependency
-        if: matrix.language == 'java' && contains(matrix.adapters, 'shoostr')
-        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
       - name: Install coverage tools
         run: bash .github/scripts/coverage.sh setup "$LANGUAGE"
       - name: Verify selected adapters and export coverage
@@ -110,14 +107,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install pinned Temurin
         run: bash .github/scripts/setup-java.sh
-      - name: Build the pinned Shoostr dependency
-        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
       - name: Compile Java sources for analysis
         run: |
           for pom in java/*/pom.xml harness/gatling/pom.xml; do
@@ -131,7 +126,7 @@ jobs:
       - name: Combine adapter line coverage
         run: python3 -I .github/scripts/sonar-coverage.py "$RUNNER_TEMP/coverage"
       - name: Cache SonarQube packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar

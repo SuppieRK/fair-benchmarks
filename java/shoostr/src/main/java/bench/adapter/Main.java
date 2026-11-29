@@ -169,7 +169,7 @@ public final class Main {
                 throw new Rejection(400, "invalid_upload");
             }
             var file = matching.getFirst();
-            if (file.contentType().filter("application/octet-stream"::equalsIgnoreCase).isEmpty()) {
+            if (file.header(CONTENT_TYPE).filter("application/octet-stream"::equalsIgnoreCase).isEmpty()) {
                 throw new Rejection(400, "invalid_upload");
             }
             var id = Workloads.documentId(fields, file.fileName());
