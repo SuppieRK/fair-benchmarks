@@ -141,6 +141,7 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >-
+            ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && '-Dsonar.branch.name=develop' || '' }}
             -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
             -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml
