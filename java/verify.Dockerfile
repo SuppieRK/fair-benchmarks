@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-FROM maven:3.10.0-eclipse-temurin-27-resolute@sha256:a83dca2f65c72ace081f55a63231adbd6d88741caa4fdc68f7d5c9e450d1070c
+FROM maven:3-eclipse-temurin-27-resolute@sha256:3d8de45e72f62c97735db13bbae86445966001d5c05c2c8a137d062c5e8379b2
 
 # The Arm64 Maven image bundles an older Temurin patch than the amd64 image.
 ARG TARGETARCH
