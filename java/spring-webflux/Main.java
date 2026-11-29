@@ -1,0 +1,222 @@
+package bench.adapter;
+
+import bench.workload.Workloads;
+import bench.workload.Rooms;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.ResolvableType;
+import org.springframework.core.codec.DecodingException;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.buffer.DataBuffer;
+import org.springframework.core.io.buffer.DataBufferLimitException;
+import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.codec.ServerCodecConfigurer;
+import org.springframework.http.codec.multipart.FilePart;
+import org.springframework.http.codec.multipart.FormFieldPart;
+import org.springframework.http.codec.multipart.MultipartHttpMessageReader;
+import org.springframework.http.codec.multipart.Part;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.server.ContentTooLargeException;
+import org.springframework.web.server.ServerWebInputException;
+import org.springframework.web.server.UnsupportedMediaTypeStatusException;
+import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
+import org.springframework.web.reactive.socket.CloseStatus;
+import org.springframework.web.reactive.socket.WebSocketMessage;
+import org.springframework.web.reactive.socket.WebSocketHandler;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+import tools.jackson.databind.json.JsonMapper;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
+@SpringBootApplication
+@RestController
+public class Main {
+    private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(
+            MultiValueMap.class, String.class, Part.class);
+    private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
+    private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
+    private final Workloads.Catalog catalog;
+    private final byte[] webhookKey;
+    private final MultipartHttpMessageReader multipart;
+    private final Rooms rooms = new Rooms();
+
+    public Main(ServerCodecConfigurer codecs) throws IOException {
+        catalog = Workloads.loadCatalog(fixtures);
+        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+        multipart = codecs.getReaders().stream().filter(MultipartHttpMessageReader.class::isInstance)
+                .map(MultipartHttpMessageReader.class::cast).findFirst().orElseThrow();
+    }
+
+    @Bean
+    SimpleUrlHandlerMapping roomWebSockets() {
+        WebSocketHandler handler = session -> {
+            var id = session.getId();
+            rooms.open(id, text -> session.send(Mono.just(session.textMessage(text))).block(),
+                    code -> session.close(new CloseStatus(code)).onErrorComplete().subscribe());
+            return session.receive().doOnNext(message -> {
+                try {
+                    if (message.getType() == WebSocketMessage.Type.TEXT) {
+                        rooms.text(id, message.getPayloadAsText());
+                    } else if (message.getType() == WebSocketMessage.Type.BINARY) {
+                        rooms.binary(id);
+                    }
+                } finally {
+                    message.release();
+                }
+            }).doFinally(ignored -> rooms.closed(id)).then();
+        };
+        return new SimpleUrlHandlerMapping(Map.of("/ws", handler), -1);
+    }
+
+    public static void main(String[] args) {
+        var application = new SpringApplication(Main.class);
+        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
+                "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B",
+                "spring.webflux.multipart.file-storage-directory", System.getenv("BENCH_SPOOL_DIR"),
+                "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"));
+        application.run(args);
+    }
+
+    @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")
+    public ResponseEntity<String> health() {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body("ok\n");
+    }
+
+    @Bean
+    static JsonMapper jsonMapper() {
+        return Workloads.eventMapper();
+    }
+
+    @PostMapping(value = "/events", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(Workloads.ingest(batch));
+    }
+
+    @PostMapping("/uploads")
+    public Mono<ResponseEntity<Workloads.UploadAnswer>> upload(ServerHttpRequest request) {
+        Workloads.requireMediaType(request.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
+                MediaType.MULTIPART_FORM_DATA_VALUE);
+        Workloads.requireUploadSize(request.getHeaders().getContentLength());
+        var bytes = new AtomicLong();
+        return request.getBody().<DataBuffer>handle((buffer, sink) -> {
+                    if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
+                        DataBufferUtils.release(buffer);
+                        sink.error(new Workloads.Rejection(413, "body_too_large"));
+                    } else {
+                        sink.next(buffer);
+                    }
+                }).publish(body -> {
+                    var bounded = new ServerHttpRequestDecorator(request) {
+                        @Override
+                        public Flux<DataBuffer> getBody() {
+                            return body;
+                        }
+                    };
+                    // Spring finishes parsing at the MIME delimiter. The second subscription consumes
+                    // any epilogue from the same HTTP stream before storage can start.
+                    return Mono.usingWhen(multipart.readMono(FORM_TYPE, bounded, Map.of()),
+                            parts -> body.doOnNext(DataBufferUtils::release).then(Mono.defer(() -> store(parts))),
+                            parts -> Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable)
+                                    .flatMap(Part::delete).then());
+                }, 1).doOnDiscard(DataBuffer.class, DataBufferUtils::release).single()
+                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, "body_too_large"))
+                .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, "invalid_upload"))
+                .map(answer -> ResponseEntity.status(201).cacheControl(CacheControl.noStore())
+                        .contentType(MediaType.APPLICATION_JSON).body(answer));
+    }
+
+    private Mono<Workloads.UploadAnswer> store(MultiValueMap<String, Part> parts) {
+        if (!parts.keySet().equals(Set.of("documentId", "file"))
+                || parts.get("documentId").size() != 1 || parts.get("file").size() != 1
+                || !(parts.getFirst("documentId") instanceof FormFieldPart field)
+                || !(parts.getFirst("file") instanceof FilePart file)
+                || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(
+                        file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
+            return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
+        }
+        var id = Workloads.documentId(Map.of("documentId", List.of(field.value())), file.filename());
+        return Mono.fromCallable(() -> Workloads.store(uploads, id,
+                        DataBufferUtils.subscriberInputStream(file.content(), 1)))
+                .subscribeOn(Schedulers.boundedElastic());
+    }
+
+    @GetMapping("/files/{name}")
+    public ResponseEntity<FileSystemResource> download(@PathVariable("name") String name) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .body(new FileSystemResource(Workloads.download(fixtures, name)));
+    }
+
+    @GetMapping("/catalog")
+    public ResponseEntity<Workloads.CatalogPage> catalog(ServerHttpRequest request) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(Workloads.page(catalog, request.getQueryParams()));
+    }
+
+    @PostMapping("/webhooks")
+    public Mono<ResponseEntity<Workloads.HookAnswer>> webhook(ServerHttpRequest request) {
+        Workloads.requireMediaType(request.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
+                MediaType.APPLICATION_JSON_VALUE);
+        var signatures = request.getHeaders().getOrEmpty(Workloads.WEBHOOK_SIGNATURE);
+        return DataBufferUtils.join(request.getBody(), Workloads.MAX_WEBHOOK_BYTES)
+                .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, "body_too_large"))
+                .map(buffer -> {
+                    try {
+                        var bytes = new byte[buffer.readableByteCount()];
+                        buffer.read(bytes);
+                        return bytes;
+                    } finally {
+                        DataBufferUtils.release(buffer);
+                    }
+                })
+                .defaultIfEmpty(new byte[0])
+                .map(bytes -> ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                        .contentType(MediaType.APPLICATION_JSON).body(Workloads.webhook(bytes, webhookKey, signatures)));
+    }
+
+    @RestControllerAdvice
+    static class EventErrors {
+        @ExceptionHandler(Workloads.Rejection.class)
+        ResponseEntity<Map<String, String>> rejected(Workloads.Rejection rejection) {
+            return ResponseEntity.status(rejection.status()).cacheControl(CacheControl.noStore())
+                    .contentType(MediaType.APPLICATION_JSON).body(rejection.body());
+        }
+
+        @ExceptionHandler(ServerWebInputException.class)
+        ResponseEntity<Map<String, String>> invalidBatch() {
+            return rejected(new Workloads.Rejection(400, "invalid_batch"));
+        }
+
+        @ExceptionHandler(UnsupportedMediaTypeStatusException.class)
+        ResponseEntity<Map<String, String>> unsupportedMediaType() {
+            return rejected(new Workloads.Rejection(415, "unsupported_media_type"));
+        }
+
+        @ExceptionHandler(ContentTooLargeException.class)
+        ResponseEntity<Map<String, String>> bodyTooLarge() {
+            return rejected(new Workloads.Rejection(413, "body_too_large"));
+        }
+    }
+}

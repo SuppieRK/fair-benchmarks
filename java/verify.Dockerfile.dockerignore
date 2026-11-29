@@ -1,0 +1,8 @@
+**
+!bench
+!harness/
+!harness/**
+!java/
+!java/**
+java/**/target/
+java/**/*.lock
