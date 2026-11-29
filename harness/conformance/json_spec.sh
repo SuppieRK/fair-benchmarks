@@ -51,6 +51,9 @@ JSON
 
     sed 's/"id":1/"id":1.0/' "$json_cases/canonical.json" > "$json_cases/float-id.json"
     sed 's/"id":1/"id":1,"id":1/' "$json_cases/canonical.json" > "$json_cases/duplicate-key.json"
+    # Keep the duplicate in the raw JSON. Object binding would collapse the two spellings.
+    sed 's/"note":"last"/"note":"last","\\u0069d":8/' "$json_cases/canonical.json" \
+        > "$json_cases/nonadjacent-key.json" || return
     printf '{"events":[' > "$json_cases/malformed.json"
     cat "$json_cases/canonical.json" > "$json_cases/trailing.json"
     printf '{}' >> "$json_cases/trailing.json"
@@ -91,6 +94,27 @@ accept_generated_batches() {
     [[ $i == 8 ]]
 }
 
+check_generated_ids() {
+    local body answer payload="$json_cases/reordered-ids.json"
+    IFS=$'\t' read -r body answer < "$json_cases/generated.tsv" || return
+    # IDs contribute their sum. Permuting them preserves the independently generated receipt.
+    jq -c '.events[1].id as $id | .events[1].id = .events[7].id | .events[7].id = $id' \
+        <<< "$body" > "$payload" || return
+    assert_json_response reordered-ids "$payload" 200 "$answer" application/json || return
+    jq -c '.events[7].id = .events[1].id' "$payload" > "$json_cases/nonadjacent-ids.json" || return
+    assert_json_response nonadjacent-ids "$json_cases/nonadjacent-ids.json" 400 "$invalid_batch" application/json
+}
+
+accept_ids_with_shared_low_bits() {
+    local body answer base
+    IFS=$'\t' read -r body answer < "$json_cases/generated.tsv" || return
+    base=$(jq -er '.events[0].id % 100000000 + 100000000' <<< "$body") || return
+    jq -c --argjson base "$base" '.events |= [to_entries[] | .value + {id:($base + 8 * .key)}]' \
+        <<< "$body" > "$json_cases/shared-low-bits.json" || return
+    answer=$(jq -c --argjson sum "$((8 * base + 224))" '.idSum = $sum' <<< "$answer") || return
+    assert_json_response shared-low-bits "$json_cases/shared-low-bits.json" 200 "$answer" application/json
+}
+
 accept_equal_length_batches() {
     local original="$json_cases/canonical.json" changed="$json_cases/equal-length.json"
     # Four JSON whitespace bytes replace the four removed note bytes.
@@ -123,6 +147,16 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
         The status should be success
     End
 
+    It 'accepts permuted fresh IDs and rejects a nonadjacent duplicate in the last event'
+        When call check_generated_ids
+        The status should be success
+    End
+
+    It 'accepts eight distinct large IDs with the same low three bits'
+        When call accept_ids_with_shared_low_bits
+        The status should be success
+    End
+
     It 'returns different totals for equal-size batches with an identical first event and a different last event'
         When call accept_equal_length_batches
         The status should be success
@@ -148,6 +182,7 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
             'a duration over 60000 ms' large-duration '.events[0].durationMs = 60001'
             'a 2049-character note' long-note '.events[0].note = ("x" * 2049)'
             'an escaped control character' control-note '.events[0].note = "\u001f"'
+            'a control character at the end of the eighth note' late-control '.events[7].note = (("x" * 2047) + "\u001f")'
             'a non-ASCII note' non-ascii-note '.events[0].note = "\u00e9"'
             'a string ID' string-id '.events[0].id = "1"'
             'a numeric note' numeric-note '.events[0].note = 123'
@@ -170,6 +205,7 @@ Describe 'POST /events returns one UTF-8 JSON Content-Type and one no-store fiel
         Parameters
             'an integral-looking float' float-id float-id application/json
             'a repeated object key' duplicate-key duplicate-key application/json
+            'a repeated member after other fields, with its name escaped' nonadjacent-key nonadjacent-key application/json
             'a truncated document' malformed malformed application/json
             'a trailing JSON value' trailing trailing application/json
             'a UTF-16LE BOM and body' utf16-body utf16-body application/json

@@ -39,6 +39,8 @@ prepare_webhook_cases() {
     : > "$webhook_cases/empty.json" || return
     printf '%s' '{"eventId":"wh-001","eventId":"wh-001","kind":"document.uploaded","documentId":"doc-001","detail":"created"}' \
         > "$webhook_cases/duplicate-key.json" || return
+    sed 's/"detail":/"\\u0065ventId":"wh-001","detail":/' "$webhook_cases/canonical.json" \
+        > "$webhook_cases/nonadjacent-key.json" || return
     printf '%s %s' "$canonical" '{}' > "$webhook_cases/trailing-value.json" || return
     printf '%s' "$canonical" | iconv -f UTF-8 -t UTF-16LE > "$webhook_cases/utf16.json" || return
     {
@@ -57,6 +59,8 @@ prepare_webhook_cases() {
             {eventId:$event,kind:"document.deleted",documentId:$document,detail:("x" * $bytes)}
         ' > "$webhook_cases/detail-$bytes.json" || return
     done
+    jq -c '.detail |= (.[:-1] + "\u001f")' "$webhook_cases/detail-4096.json" \
+        > "$webhook_cases/invalid-detail-tail.json" || return
     jq -c '.kind = "document.updated"' "$webhook_cases/canonical.json" > "$webhook_cases/wrong-kind.json" &&
         jq -c '.eventId = "WH-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-event-id.json" &&
         jq -c '.documentId = "../doc-001"' "$webhook_cases/canonical.json" > "$webhook_cases/invalid-document-id.json" &&
@@ -217,6 +221,7 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             'the same valid signature appears twice' repeated-same canonical repeated-same
             'one header contains a comma-separated list' comma-signatures canonical comma-list
             'malformed JSON also has an incorrect signature' unauthenticated-malformed malformed wrong-last
+            'the last detail character is invalid and the signature is incorrect' unauthenticated-tail invalid-detail-tail wrong-last
         End
 
         It "returns 403 invalid_signature when $1"
@@ -230,6 +235,7 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             'malformed JSON' malformed
             'an empty body' empty
             'a duplicate JSON field' duplicate-key
+            'a nonadjacent escaped duplicate of eventId' nonadjacent-key
             'a second JSON value' trailing-value
             'UTF-16LE JSON' utf16
             'UTF-16LE JSON with a byte order mark' utf16-bom
@@ -241,6 +247,7 @@ Describe 'Mixed signed webhooks over HTTP/1.1'
             'a null required field' null-field
             'a numeric detail' numeric-detail
             'a decoded control character' invalid-detail
+            'an escaped control at the end of a 4,096-character detail' invalid-detail-tail
             '4,097 decoded detail characters' detail-4097
         End
 

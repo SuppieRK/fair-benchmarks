@@ -260,7 +260,9 @@ if [[ $scenario == download ]]; then
         "$BENCH_DOWNLOAD_TRACER" --version > "$BENCH_CONTEXT/strace-version.txt"
     fi
 fi
-BENCH_PREFLIGHT=0 run_specs "${specs[@]}"
+complete_routes=0
+if [[ -n $scenario && $scenario != health ]]; then complete_routes=1; fi
+BENCH_CHECK_COMPLETE_ROUTES=$complete_routes BENCH_PREFLIGHT=0 run_specs "${specs[@]}"
 stop_adapter
 if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
     verify_download_trace "$BENCH_CONTEXT"
@@ -414,8 +416,9 @@ if [[ $scenario == upload || $scenario == download || $scenario == catalog ]]; t
 fi
 if [[ $scenario == upload ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87895 87552 "$window/measurement/payload-sizes.tsv")
-    verify_upload_window "$window/warmup" "$warmed" "$window/uploads"
-    verify_upload_window "$window/measurement" "$verified" "$window/uploads"
+    verify_upload_window "$window/warmup" "$warmed" "$window/uploads" "$window/spool"
+    verify_upload_window "$window/measurement" "$verified" "$window/uploads" "$window/spool"
+    check_upload_writers_closed "$window/uploads/"*.bin
 fi
 if [[ $scenario == download ]]; then
     payload_sizes=$(record_payload_sizes "$((rate * 8))" "$verified" 87552 0 "$window/measurement/payload-sizes.tsv")
@@ -435,6 +438,10 @@ if [[ $scenario == catalog ]]; then
     cmp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
     catalog_mix=$(head -n "$verified" "$window/measurement/corpus.tsv" | cut -f3 |
         jq -Rnc '[inputs] | group_by(.) | map({key:.[0], value:length}) | from_entries')
+fi
+if (( complete_routes )); then
+    phase postflight
+    bash "$root/harness/conformance/complete_routes.sh"
 fi
 stop_adapter
 if [[ $scenario == json ]]; then printf '%s\n' "$json_seed" > "$window/seed.txt"; fi

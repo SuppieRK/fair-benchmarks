@@ -1,5 +1,7 @@
 Include ./service.sh
 
+source "${BENCH_DRIVER%/*}/harness/uploads.sh"
+
 upload_cases="$BENCH_CONTEXT/upload-cases"
 upload_directory="$BENCH_CONTEXT/uploads"
 max_upload_file=$((16 * 1024 * 1024))
@@ -47,9 +49,10 @@ create_upload_request() {
         binary-first) filename=binary.bin ;;
     esac
     {
-        if [[ $variant == binary-first ]]; then
+        if [[ $variant == binary-first || $variant == file-first-duplicate-id ]]; then
             upload_file_part "$file_field" "$filename" "$part_type" "$fixture" || return
             upload_document_part documentId "$id"
+            if [[ $variant == file-first-duplicate-id ]]; then upload_document_part documentId other-id; fi
         else
             if [[ $variant != missing-id ]]; then upload_document_part documentId "$id"; fi
             if [[ $variant == duplicate-id ]]; then upload_document_part documentId "$id"; fi
@@ -157,6 +160,16 @@ accept_equal_length_uploads() {
         expect_saved_upload equal-a equal-a "$upload_cases/binary" &&
         send_upload equal-b "$type" &&
         expect_saved_upload equal-b equal-b "$upload_cases/text"
+}
+
+check_upload_staging_cleanup() {
+    accept_sized_file check-spool 65537 &&
+        check_upload_spool_link "$BENCH_CONTEXT/spool" "$upload_directory/check-spool.bin"
+}
+
+check_upload_writer_closed() {
+    accept_sized_file check-closed 65537 &&
+        check_upload_writers_closed "$upload_directory/check-closed.bin"
 }
 
 accept_uploads_with_shared_prefix() {
@@ -281,6 +294,10 @@ restart_upload_service() {
     while IFS=$'\t' read -r id fixture; do
         verify_upload_bytes "$id" "$fixture" || return
     done < "$upload_cases/acknowledged.tsv"
+    create_upload_request restart-replacement restart-check "$upload_cases/text" regular check-boundary &&
+        send_upload restart-replacement 'multipart/form-data; boundary=check-boundary' &&
+        expect_upload_response restart-replacement 409 "$document_exists" &&
+        verify_upload_bytes restart-check "$upload_cases/binary"
 }
 
 upload_measurement_preflight() {
@@ -312,6 +329,16 @@ Describe 'Multipart document uploads'
         The status should be success
     End
 
+    It 'releases the staging name after publishing an upload'
+        When call check_upload_staging_cleanup
+        The status should be success
+    End
+
+    It 'closes the writer before acknowledging the published file'
+        When call check_upload_writer_closed
+        The status should be success
+    End
+
     It 'records different file lengths and digests on disk for equal-size multipart request bodies'
         When call accept_equal_length_uploads
         The status should be success
@@ -331,6 +358,7 @@ Describe 'Multipart document uploads'
         Parameters
             'a missing documentId field' missing-id invalid-missing-id missing-id 'multipart/form-data; boundary=check-boundary'
             'a duplicate documentId field' duplicate-id invalid-duplicate-id duplicate-id 'multipart/form-data; boundary=check-boundary'
+            'a second documentId after a file-first upload' file-first-duplicate-id invalid-file-first file-first-duplicate-id 'multipart/form-data; boundary=check-boundary'
             'an extra text field' extra-field invalid-extra-field extra-field 'multipart/form-data; boundary=check-boundary'
             'a missing file part' missing-file invalid-missing-file missing-file 'multipart/form-data; boundary=check-boundary'
             'a duplicate file part' duplicate-file invalid-duplicate-file duplicate-file 'multipart/form-data; boundary=check-boundary'
@@ -409,7 +437,7 @@ Describe 'Multipart document uploads'
         The status should be success
     End
 
-    It 'keeps every acknowledged file byte-for-byte across an application restart'
+    It 'keeps acknowledged files across restart and rejects replacement of a pre-restart ID'
         Skip if 'The measurement process stays running during preflight' upload_measurement_preflight
         When call restart_upload_service
         The status should be success

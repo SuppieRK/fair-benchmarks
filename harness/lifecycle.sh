@@ -19,6 +19,20 @@ find_adapter() {
     read_proc "$adapter_pid" && [[ ${proc_fields[19]} == "$start" ]]
 }
 
+adapter_descriptor_directory() {
+    local adapter_pid descriptor
+    if find_adapter; then
+        for descriptor in /proc/"$adapter_pid"/fd/*; do
+            if [[ -e $descriptor ]]; then
+                printf '%s\n' "${descriptor%/*}"
+                return 0
+            fi
+        done
+    fi
+    printf 'Cannot inspect file descriptors for the foreground adapter in %s\n' "$BENCH_CONTEXT" >&2
+    return 1
+}
+
 phase() {
     printf '%s\n' "$1" > "$BENCH_CONTEXT/phase"
     printf '%s\t%s\t%s\n' "$(uptime_s)" "$(date -u +%FT%TZ)" "$1" >> "$BENCH_CONTEXT/phases.tsv"
@@ -46,7 +60,7 @@ response_headers_valid() {
     fi
 
     [[ $(grep -Eic '^content-type:' "$headers") == 1 ]] &&
-        grep -Eiq "^content-type:[[:space:]]*$content_type[[:space:]]*$" "$headers" &&
+        grep -Eiq "^content-type:[[:space:]]*${content_type}[[:space:]]*$" "$headers" &&
         ! grep -Eiq '^content-encoding:' "$headers"
 }
 

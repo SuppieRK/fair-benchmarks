@@ -1,5 +1,32 @@
 #!/usr/bin/env bash
 
+expected_catalog_page() {
+    local fixture=$1 category=$2 page=$3 size=$4
+    jq -ce --arg category "$category" --argjson page "$page" --argjson size "$size" '
+        map(select(.category == $category)) | sort_by(.id) |
+        (($page - 1) * $size) as $start |
+        {page:$page, size:$size, total:length, items:.[$start:($start + $size)]}
+    ' "$fixture"
+}
+
+check_catalog_response() {
+    local evidence=$1 expected=$2 expected_leaves
+    if ! response_headers_valid "$evidence.headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?'; then
+        printf 'Unexpected catalog response headers in %s.headers.\n' "$evidence" >&2
+        return 1
+    fi
+
+    # Object binding collapses repeated keys. Compare both the complete document and its streamed fields.
+    expected_leaves=$(jq -c '[tostream | select(length == 2)] | sort' <<< "$expected") || return
+    if ! jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$evidence.body" > /dev/null ||
+        ! jq --stream -ne --argjson expected "$expected_leaves" '
+            ([inputs | select(length == 2)] | sort) == $expected
+        ' "$evidence.body" > /dev/null; then
+        printf 'Catalog response differs from its expected structure or repeats fields. See %s.body.\n' "$evidence" >&2
+        return 1
+    fi
+}
+
 catalog_entropy() {
     local seed=$1 stream=$2 rows=$3
     # A 32-byte row stays aligned across GNU and uutils od block boundaries.

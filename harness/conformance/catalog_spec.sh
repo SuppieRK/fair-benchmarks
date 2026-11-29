@@ -1,4 +1,5 @@
 Include ./service.sh
+Include ../catalog.sh
 
 catalog_file="$BENCH_FIXTURE_DIR/catalog.json"
 catalog_cases="$BENCH_CONTEXT/catalog-cases"
@@ -26,7 +27,7 @@ prepare_catalog_cases() {
 }
 
 catalog_response() {
-    local label=$1 query=$2 status=$3 expected=$4 actual expected_leaves
+    local label=$1 query=$2 status=$3 expected=$4 actual
     local evidence="$catalog_cases/$1"
     printf '%s\n' "$query" > "$evidence.query" || return
     printf '%s\n' "$expected" > "$evidence.expected.json" || return
@@ -37,28 +38,32 @@ catalog_response() {
         printf 'Expected catalog case %s to return %s, got %s.\n' "$label" "$status" "$actual" >&2
         return 1
     fi
-    response_headers_valid "$evidence.headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?' || return
-
-    # Compare one complete JSON value, then compare leaves because jq object binding collapses duplicate keys.
-    expected_leaves=$(jq -c '[tostream | select(length == 2)] | sort' <<< "$expected") || return
-    if ! jq -se --argjson expected "$expected" 'length == 1 and .[0] == $expected' "$evidence.body" > /dev/null ||
-        ! jq --stream -ne --argjson expected "$expected_leaves" '
-            ([inputs | select(length == 2)] | sort) == $expected
-        ' "$evidence.body" > /dev/null; then
-        printf 'Catalog response %s differs from its expected structure or repeats fields. See %s.body.\n' \
-            "$label" "$evidence" >&2
-        return 1
-    fi
+    check_catalog_response "$evidence" "$expected"
 }
 
 catalog_page() {
     local label=$1 category=$2 page=$3 size=$4 expected
-    expected=$(jq -ce --arg category "$category" --argjson page "$page" --argjson size "$size" '
-        map(select(.category == $category)) | sort_by(.id) |
-        (($page - 1) * $size) as $start |
-        {page:$page, size:$size, total:length, items:.[$start:($start + $size)]}
-    ' "$catalog_file") || return
+    expected=$(expected_catalog_page "$catalog_file" "$category" "$page" "$size") || return
     catalog_response "$label" "size=$size&category=$category&page=$page" 200 "$expected"
+}
+
+concurrent_catalog_pages() {
+    local url category evidence expected statuses
+    local -a transfers=()
+    url=$(base_url) || return
+    for category in "$catalog_primary" "$catalog_secondary"; do
+        evidence="$catalog_cases/concurrent-$category"
+        if (( ${#transfers[@]} )); then transfers+=(--next); fi
+        transfers+=("${http_options[@]}" -H 'Accept-Encoding: identity' -D "$evidence.headers" -o "$evidence.body"
+            -w '%{http_code} %{num_connects}\n' "$url/catalog?category=$category&page=1&size=100")
+    done
+    statuses=$(curl --parallel --parallel-immediate "${transfers[@]}") || return
+    printf '%s\n' "$statuses" > "$catalog_cases/concurrent.status"
+    [[ $statuses == $'200 1\n200 1' ]] || return 1
+    for category in "$catalog_primary" "$catalog_secondary"; do
+        expected=$(expected_catalog_page "$catalog_file" "$category" 1 100) || return
+        check_catalog_response "$catalog_cases/concurrent-$category" "$expected" || return
+    done
 }
 
 Describe 'Paginated catalog reads over HTTP/1.1'
@@ -83,6 +88,11 @@ Describe 'Paginated catalog reads over HTTP/1.1'
     End
 
     Describe 'Fresh catalog categories use the same filter and pagination contract'
+        It 'keeps the pages for two concurrent connections independent'
+            When call concurrent_catalog_pages
+            The status should be success
+        End
+
         It 'counts all matches even when only the first matching item is returned'
             When call catalog_page fresh-first "$catalog_primary" 1 1
             The status should be success
@@ -147,6 +157,8 @@ Describe 'Paginated catalog reads over HTTP/1.1'
             'negative size' negative-size 'category=books&page=1&size=-2'
             'size with a leading zero' padded-size 'category=books&page=1&size=02'
             'out-of-range size' large-size 'category=books&page=1&size=101'
+            'out-of-range size for an absent category' absent-size 'category=games&page=1&size=101'
+            'out-of-range page for an absent category' absent-page 'category=games&page=1000001&size=2'
         End
 
         It "returns 400 invalid_query for $1"

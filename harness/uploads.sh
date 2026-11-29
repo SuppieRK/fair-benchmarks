@@ -42,8 +42,44 @@ prepare_upload_corpus() {
     rm -f -- "$directory/payload.tmp" "$directory/plan.tmp"
 }
 
+check_upload_spool_link() {
+    local spool=$1 saved=$2 staging_name
+    staging_name=$(find "$spool" -type f -samefile "$saved" -print -quit) || return
+    if [[ -n $staging_name ]]; then
+        printf 'Published file %s still has a staging name in the spool: %s\n' "$saved" "$staging_name" >&2
+        return 1
+    fi
+}
+
+# An open staging descriptor may refer to a published inode through a different name.
+check_upload_writers_closed() {
+    local directory descriptor field value flags saved
+    directory=$(adapter_descriptor_directory) || return
+    for descriptor in "$directory"/*; do
+        [[ -f $descriptor ]] || continue
+        flags=''
+        while read -r field value; do
+            if [[ $field == flags: ]]; then flags=$value; break; fi
+        done 2>/dev/null < "${directory%/*}/fdinfo/${descriptor##*/}" || :
+        [[ -f $descriptor ]] || continue
+        if [[ ! $flags =~ ^[0-7]+$ ]]; then
+            printf 'Cannot read open flags for %s\n' "$descriptor" >&2
+            return 1
+        fi
+        if (( 8#$flags & 3 )); then
+            for saved do
+                if [[ $descriptor -ef $saved ]]; then
+                    printf 'Acknowledged upload still has a writable descriptor: %s\n' "$saved" >&2
+                    return 1
+                fi
+            done
+        fi
+    done
+    return 0
+}
+
 verify_upload_window() {
-    local directory=$1 acknowledged=$2 uploads=$3 file type id size digest receipt expected path actual
+    local directory=$1 acknowledged=$2 uploads=$3 spool=$4 file type id size digest receipt expected path actual
     local checked=0
     mkdir -p "$directory/receipts"
     {
@@ -69,6 +105,7 @@ verify_upload_window() {
                 printf 'Acknowledged upload %s has the wrong SHA-256 on disk\n' "$id" >&2
                 return 1
             fi
+            check_upload_spool_link "$spool" "$path" || return
             printf '%s\t%s\t%s\n' "$id" "$size" "$digest"
             (( checked += 1 ))
         done

@@ -1,6 +1,6 @@
 Include ./service.sh
 
-health_gets_on_one_connection() {
+health_requests_on_one_connection() {
     local url nonce query name
     local -a request=(-H 'Accept-Encoding: identity' -w '%{http_code} %{num_connects}\n')
     url=$(base_url) || return
@@ -14,9 +14,15 @@ health_gets_on_one_connection() {
         -D "$BENCH_CONTEXT/health-second.headers" -o "$BENCH_CONTEXT/health-second.body" "$url/health" \
         --next "${http_options[@]}" "${request[@]}" -H 'Accept: text/plain' \
         -D "$BENCH_CONTEXT/health-query.headers" -o "$BENCH_CONTEXT/health-query.body" "$url$query" \
+        --next "${http_options[@]}" "${request[@]}" -H 'Accept:' \
+        -o "$BENCH_CONTEXT/health-miss.body" "$url/health-$nonce" \
+        --next "${http_options[@]}" "${request[@]}" -H 'Accept:' \
+        -D "$BENCH_CONTEXT/health-again.headers" -o "$BENCH_CONTEXT/health-again.body" "$url/health" \
+        --next "${http_options[@]}" "${request[@]}" -H 'Accept:' -X POST \
+        -o "$BENCH_CONTEXT/health-reused-post.body" "$url/health" \
         > "$BENCH_CONTEXT/health-repeated.status" || return
 
-    for name in first second query; do
+    for name in first second query again; do
         if ! cmp -s "$BENCH_CONTEXT/health-$name.body" <(printf 'ok\n') ||
             ! health_headers_valid "$BENCH_CONTEXT/health-$name.headers"; then
             printf 'Unexpected health body or headers for the %s probe.\n' "$name" >&2
@@ -57,12 +63,11 @@ Describe 'Healthcheck routing over HTTP/1.1'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    It 'returns ok plus LF, one UTF-8 text/plain Content-Type, one Cache-Control no-store field, and no Content-Encoding'
-        # Three GETs omit Accept, ask for */*, then ask for text/plain with a generated unused query.
-        # The second number in each result is the count of newly opened connections.
-        When call health_gets_on_one_connection
+    It 'routes each path and method after a successful health GET on the same connection'
+        # curl reports the status and number of newly opened connections for every request.
+        When call health_requests_on_one_connection
         The status should be success
-        The output should equal $'200 1\n200 0\n200 0'
+        The output should match pattern $'200 1\n200 0\n200 0\n404 0\n200 0\n40[45] 0'
     End
 
     Describe 'Unregistered health-like paths'

@@ -146,11 +146,30 @@ def text_limits(port, mode):
         print(f"Accepted {mode} text through 32768 bytes and closed at 32769 with 1009")
 
 
+def multibyte_text_limit(port):
+    body = '{"type":"subscribe","room":"é"}'.encode("utf-8")
+    at_limit = body.ljust(32768, b" ")
+    with closing(WireSocket(port)) as peer:
+        peer.send_frame(1, at_limit)
+        require(peer.receive_json() == {"type": "error", "code": "invalid_message"},
+                "An in-limit message with a non-ASCII room must reject the field and stay open")
+        # One extra ASCII byte makes 32,769 UTF-8 bytes but only 32,768 characters.
+        peer.send_frame(1, at_limit, final=False)
+        peer.send_frame(0, b" ")
+        try:
+            response = peer.receive_json()
+        except WebSocketClosed as closed:
+            require(closed.code == 1009, f"Expected 1009 for oversized multibyte text, got {closed.code}")
+        else:
+            raise AssertionError(f"Oversized multibyte text returned {response} instead of closing")
+
+
 def pressure(port):
     with ExitStack() as sockets:
         slow = sockets.enter_context(closing(WireSocket(port, 4096)))
         healthy = sockets.enter_context(closing(WireSocket(port)))
-        publisher = sockets.enter_context(closing(WireSocket(port)))
+        # At most 60 publishes per sender. No sender alone can fill a 64-message queue.
+        publishers = [sockets.enter_context(closing(WireSocket(port))) for _ in range(10)]
         nonce = os.urandom(8).hex()
         room = "pressure-" + nonce
         slow.subscribe(room)
@@ -159,9 +178,10 @@ def pressure(port):
         deliveries = []
         deadline = time.monotonic() + 20
 
-        # Continue reading both healthy sockets, but leave the small receive-window peer unread.
+        # Read each acknowledgment and healthy delivery, leaving the small receive-window peer unread.
         for index in range(600):
             require(time.monotonic() < deadline, "Timed out inducing pressure on the stalled subscriber")
+            publisher = publishers[index % len(publishers)]
             event_id = f"{nonce}-{index}"
             publisher.send_json({"type": "publish", "room": room, "id": event_id, "payload": payload})
             ack = publisher.receive_json()
@@ -181,6 +201,8 @@ def pressure(port):
             except WebSocketClosed as closed:
                 require(closed.code == 1013, f"Expected slow close 1013, got {closed.code}")
                 break
+            except TimeoutError as timeout:
+                raise AssertionError("Stalled subscriber stayed open under multi-publisher pressure") from timeout
             require(index < len(deliveries) and buffered == deliveries[index], "Incorrect stalled subscriber delivery")
         else:
             raise AssertionError("Stalled subscriber stayed open under pressure")
@@ -200,7 +222,7 @@ def pressure(port):
                 "type": "published", "id": event_id, "recipients": count
             }, f"Incorrect post-close acknowledgment for {event_id}")
             if count == 1:
-                quiet(1, publisher, healthy)
+                quiet(1, healthy, *publishers)
                 print(f"Healthy peer received all {len(deliveries)} pressure deliveries and the post-close probe")
                 return
             time.sleep(0.1)
@@ -209,7 +231,12 @@ def pressure(port):
 
 if __name__ == "__main__":
     mode, local_port = sys.argv[1:]
-    if mode == "pressure":
+    if mode == "subscribe":
+        with closing(WireSocket(int(local_port))) as peer:
+            peer.subscribe("routes-" + os.urandom(8).hex())
+    elif mode == "pressure":
         pressure(int(local_port))
+    elif mode == "multibyte":
+        multibyte_text_limit(int(local_port))
     else:
         text_limits(int(local_port), mode)

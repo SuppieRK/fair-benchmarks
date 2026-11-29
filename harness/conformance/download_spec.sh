@@ -13,7 +13,7 @@ prepare_download_cases() {
     local -a sizes
     download_prefix="proof-$(openssl rand -hex 10)" || return
     mkdir -p -- "$download_cases" || return
-    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed; do
+    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed relinked repeated; do
         nonce=$(openssl rand -hex 10) || return
         download_names[$label]="dl-$nonce.bin"
     done
@@ -78,7 +78,7 @@ expect_download() {
     fi
     if ! response_headers_valid "$evidence.headers" 'application/octet-stream' ||
         [[ $(grep -Eic '^content-length:' "$evidence.headers") != 1 ]] ||
-        ! grep -Eiq "^content-length:[[:space:]]*$expected_size[[:space:]]*$" "$evidence.headers" ||
+        ! grep -Eiq "^content-length:[[:space:]]*${expected_size}[[:space:]]*$" "$evidence.headers" ||
         grep -Eiq '^transfer-encoding:' "$evidence.headers"; then
         printf 'Unexpected headers for download case %s. See %s.headers.\n' "$label" "$evidence" >&2
         return 1
@@ -161,6 +161,52 @@ check_removed_download() {
         check_rejected_download removed "$name"
 }
 
+check_replaced_with_link() {
+    local name="${download_names[relinked]}" fixture="$download_cases/link-original.expected"
+    head -c 4096 /dev/urandom > "$fixture" &&
+        install -m 0444 -- "$fixture" "$download_files/$name" &&
+        download_request before-link "/files/$name" &&
+        expect_download before-link "$fixture" &&
+        ln -s -- doc-001.bin "$download_files/$name.replacement" &&
+        mv -Tf -- "$download_files/$name.replacement" "$download_files/$name" &&
+        check_rejected_download now-link "$name"
+}
+
+count_fixture_descriptors() {
+    local fixture=$1 directory descriptor count=0
+    directory=$(adapter_descriptor_directory) || return
+    for descriptor in "$directory"/*; do
+        if [[ $descriptor -ef $fixture ]]; then (( count += 1 )); fi
+    done
+    printf '%d\n' "$count"
+}
+
+check_repeated_stream_release() {
+    local name="${download_names[repeated]}" fixture="$download_cases/repeated.expected"
+    local live="$download_files/$name" initial remaining i deadline
+    head -c 4096 /dev/urandom > "$fixture" &&
+        install -m 0444 -- "$fixture" "$live" &&
+        download_request repeated-initial "/files/$name" &&
+        expect_download repeated-initial "$fixture" || return
+    initial=$(count_fixture_descriptors "$live") || return
+    for (( i = 1; i <= 8; i++ )); do
+        download_request "repeated-$i" "/files/$name" &&
+            expect_download "repeated-$i" "$fixture" || return
+    done
+    # Native writers may close asynchronously after delivering the response.
+    deadline=$((SECONDS + 3))
+    while :; do
+        remaining=$(count_fixture_descriptors "$live") || return
+        printf '%d\t%d\n' "$initial" "$remaining" >> "$download_cases/repeated.descriptors.tsv" || return
+        if (( remaining < initial + 8 )); then return 0; fi
+        if (( SECONDS >= deadline )); then
+            printf 'Eight completed GETs grew open fixture descriptors from %d to %d\n' "$initial" "$remaining" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
 check_rejected_download() {
     local label=$1 name=$2 evidence="$download_cases/$1"
     name=${name//PROOF/$download_prefix}
@@ -229,6 +275,16 @@ Describe 'Native full-file downloads over HTTP/1.1'
 
     It 'returns 404 file_not_found after an accepted path is removed while the process is running'
         When call check_removed_download
+        The status should be success
+    End
+
+    It 'rejects a previously served regular file after replacement with a corpus symlink'
+        When call check_replaced_with_link
+        The status should be success
+    End
+
+    It 'releases file descriptors across repeated completed downloads'
+        When call check_repeated_stream_release
         The status should be success
     End
 
