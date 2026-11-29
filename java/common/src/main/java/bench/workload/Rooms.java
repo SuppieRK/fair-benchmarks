@@ -99,6 +99,10 @@ public final class Rooms {
             return;
         }
         var input = readMessage(text);
+        if (input == null) {
+            rejectMessage(key);
+            return;
+        }
         switch (field(input, "type")) {
             case "subscribe" -> subscribe(key, input);
             case "publish" -> publish(key, input);
@@ -233,7 +237,7 @@ public final class Rooms {
     }
 
     private static String field(JsonNode node, String key) {
-        var value = node == null ? null : node.get(key);
+        var value = node.get(key);
         return value != null && value.isString() ? value.asString() : null;
     }
 
