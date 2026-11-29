@@ -6,7 +6,7 @@ ARG TARGETARCH
 RUN case "$TARGETARCH" in \
         amd64) ln -s "$JAVA_HOME" /opt/bench-jdk ;; \
         arm64) \
-            curl --fail --location --retry 3 --output /tmp/bench-jdk.tar.gz \
+            curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output /tmp/bench-jdk.tar.gz \
                 https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/OpenJDK27U-jdk_aarch64_linux_hotspot_27.0.1.1_4.tar.gz \
             && printf '%s  %s\n' fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d /tmp/bench-jdk.tar.gz | sha256sum --check --strict \
             && mkdir /opt/bench-jdk \
@@ -19,7 +19,9 @@ RUN case "$TARGETARCH" in \
 ENV JAVA_HOME=/opt/bench-jdk \
     PATH=/opt/bench-jdk/bin:$PATH \
     PILOT_JAVA_HOME=/opt/bench-jdk \
-    PILOT_SHELLSPEC=/opt/shellspec/shellspec
+    PILOT_SHELLSPEC=/opt/shellspec/shellspec \
+    HOME=/home/benchmark \
+    MAVEN_CONFIG=/home/benchmark/.m2
 
 COPY --from=ghcr.io/jqlang/jq:1.8.1@sha256:4f34c6d23f4b1372ac789752cc955dc67c2ae177eb1b5860b75cdc5091ce6f91 /jq /usr/local/bin/jq
 RUN --mount=type=bind,source=harness/install-shellspec.sh,target=/tmp/install-shellspec.sh \
@@ -30,8 +32,11 @@ RUN --mount=type=bind,source=harness/install-websocat.sh,target=/tmp/install-web
 WORKDIR /workspace
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends strace=6.19+ds-0ubuntu5 python3=3.14.3-0ubuntu2 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 10001 --create-home benchmark \
+    && install -d -o benchmark -g benchmark /workspace/benchmark-results
 COPY bench ./
 COPY harness/ harness/
 COPY java/ java/
+USER benchmark
 ENTRYPOINT ["bash", "bench", "verify", "--language", "java"]

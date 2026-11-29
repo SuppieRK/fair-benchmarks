@@ -115,8 +115,11 @@ build_adapter() {
 }
 
 launch_adapter() {
-    local -a command=("$JAVA_HOME/bin/java" "${java_flags[@]}" -Djava.io.tmpdir="$BENCH_SPOOL_DIR"
-        -cp "$BENCH_RUNTIME_CLASSPATH" bench.adapter.Main)
+    local -a command=("$JAVA_HOME/bin/java" "${java_flags[@]}" -Djava.io.tmpdir="$BENCH_SPOOL_DIR")
+    if [[ -n ${BENCH_JACOCO_AGENT:-} ]]; then
+        command+=("-javaagent:$BENCH_JACOCO_AGENT=destfile=$BENCH_CONTEXT/jacoco.exec,append=true,includes=bench.*")
+    fi
+    command+=(-cp "$BENCH_RUNTIME_CLASSPATH" bench.adapter.Main)
     if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
         trace_download_adapter "${command[@]}"
         return

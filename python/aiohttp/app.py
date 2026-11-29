@@ -260,7 +260,9 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int,
 async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Response:
     if request.content_type != "multipart/form-data":
         return web.json_response({"error": "unsupported_media_type"}, status=415, headers=NO_STORE)
-    with tempfile.NamedTemporaryFile(mode="wb", dir=spool, delete_on_close=False) as staged:
+    opening = asyncio.create_task(asyncio.to_thread(tempfile.NamedTemporaryFile, mode="wb", dir=spool, delete=False))
+    try:
+        staged = await asyncio.shield(opening)
         try:
             if request.content_length is not None:
                 check_upload_length(request.content_length)
@@ -269,13 +271,27 @@ async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Respon
             return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
         except (ValueError, AssertionError, ConnectionError, web.HTTPBadRequest):
             return web.json_response({"error": "invalid_upload"}, status=400, headers=NO_STORE)
-        staged.close()
         try:
-            # The harness puts both directories on one volume. Linking creates the final name only if it is unused.
-            os.link(staged.name, uploads / f"{document_id}.bin")
+            await asyncio.to_thread(publish_upload, staged, uploads / f"{document_id}.bin")
         except FileExistsError:
             return web.json_response({"error": "document_exists"}, status=409, headers=NO_STORE)
+    finally:
+        # Wait for creation even if the request was cancelled while the worker was opening the file.
+        await asyncio.to_thread(discard_staged_upload, await opening)
     return web.json_response({"id": document_id, "bytes": size, "sha256": digest}, status=201, headers=NO_STORE)
+
+
+def publish_upload(staged, destination: Path) -> None:
+    staged.close()
+    # Both directories are on one volume. Linking preserves a document already at this path.
+    os.link(staged.name, destination)
+
+
+def discard_staged_upload(staged) -> None:
+    try:
+        staged.close()
+    finally:
+        os.unlink(staged.name)
 
 
 async def download(files: Path, request: web.Request) -> web.StreamResponse:

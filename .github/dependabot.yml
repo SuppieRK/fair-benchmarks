@@ -11,14 +11,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: maven
-    directories:
-      - /java
-      - /java/javalin
-      - /java/jooby
-      - /java/shoostr
-      - /java/spring-web
-      - /java/spring-webflux
-      - /harness/gatling
+    directories: ["/java", "/java/**", "/harness/**"]
     target-branch: develop
     schedule:
       interval: weekly
@@ -28,7 +21,7 @@ updates:
         group-by: dependency-name
 
   - package-ecosystem: pip
-    directory: /python/aiohttp
+    directories: ["/python/**"]
     target-branch: develop
     schedule:
       interval: weekly
@@ -37,7 +30,7 @@ updates:
         patterns: ["*"]
 
   - package-ecosystem: docker
-    directories: [/java, /python]
+    directories: ["/java", "/java/**", "/python", "/python/**"]
     target-branch: develop
     schedule:
       interval: weekly

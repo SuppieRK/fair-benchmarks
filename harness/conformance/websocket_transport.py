@@ -61,7 +61,9 @@ class WireSocket:
                 require(bool(line), "Incomplete upgrade headers")
                 name, value = line.split(b":", 1)
                 headers[name.lower()] = value.strip()
-        checksum = hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        # RFC 6455 requires SHA-1 for this public protocol challenge.
+        challenge = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+        checksum = hashlib.sha1(challenge, usedforsecurity=False).digest()
         require(headers.get(b"sec-websocket-accept") == base64.b64encode(checksum), "Incorrect upgrade proof")
         require(b"sec-websocket-extensions" not in headers and b"sec-websocket-protocol" not in headers,
                 "Unexpected extension or subprotocol")

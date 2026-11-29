@@ -33,7 +33,11 @@ jobs:
               base=$(git merge-base "$base" "$head")
               ;;
             push)
-              base=$(jq -er '.before' "$GITHUB_EVENT_PATH")
+              if [[ $GITHUB_REF == refs/heads/main ]]; then
+                base=''
+              else
+                base=$(jq -er '.before' "$GITHUB_EVENT_PATH")
+              fi
               head=$GITHUB_SHA
               ;;
             *) base='' ;;
@@ -58,6 +62,8 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
     env:
       PILOT_SHELLSPEC: /opt/shellspec/shellspec
+      LANGUAGE: ${{ matrix.language }}
+      ADAPTER: ${{ matrix.adapter }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -80,10 +86,9 @@ jobs:
       - name: Build the pinned Shoostr dependency
         if: matrix.adapter == 'shoostr'
         run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
+      - name: Install coverage tools
+        run: bash .github/scripts/coverage.sh setup "$LANGUAGE"
       - name: Verify all seven scenarios
-        env:
-          LANGUAGE: ${{ matrix.language }}
-          ADAPTER: ${{ matrix.adapter }}
         run: |
           for scenario in health json upload download catalog webhook websocket; do
             printf '\n::group::%s\n' "$scenario"
@@ -91,6 +96,14 @@ jobs:
               --scenario "$scenario" --out "$RUNNER_TEMP/conformance"
             printf '::endgroup::\n'
           done
+      - name: Export coverage
+        run: bash .github/scripts/coverage.sh report "$LANGUAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.language }}-${{ matrix.adapter }}
+          path: ${{ runner.temp }}/coverage-reports/*.xml
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -100,3 +113,48 @@ jobs:
             ${{ runner.temp }}/conformance/*/evidence/*.log
           if-no-files-found: ignore
           retention-days: 7
+
+  sonar:
+    name: SonarQube Cloud
+    needs: verify
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Temurin
+        run: bash .github/scripts/setup-java.sh
+      - name: Build the pinned Shoostr dependency
+        run: JAVA_HOME="$JAVA_HOME_21_X64" bash java/shoostr/install-local-dependency.sh
+      - name: Compile Java sources for analysis
+        run: |
+          for pom in java/*/pom.xml harness/gatling/pom.xml; do
+            mvn -B -ntp -f "$pom" compile dependency:copy-dependencies \
+              -DincludeScope=runtime "-DoutputDirectory=$RUNNER_TEMP/sonar-libs"
+          done
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          path: ${{ runner.temp }}/coverage
+      - name: Combine Java line coverage
+        run: python3 -I .github/scripts/sonar-java-coverage.py "$RUNNER_TEMP/coverage"
+      - name: Cache SonarQube packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+      - name: Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/*.jar
+            -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/java.xml
+            -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/coverage/coverage-python-*/python.xml

@@ -39,7 +39,8 @@ build_adapter() {
     local adapter_dir=$1 build=$2 evidence=$3
     export BENCH_PYTHON="$build/venv/bin/python"
     export BENCH_PYTHON_ENTRY="$build/app.py"
-    cp "$adapter_dir/app.py" "$BENCH_PYTHON_ENTRY"
+    export BENCH_PYTHON_SOURCE="$adapter_dir/app.py"
+    cp "$BENCH_PYTHON_SOURCE" "$BENCH_PYTHON_ENTRY"
     "$BENCH_PYTHON" -Im py_compile "$BENCH_PYTHON_ENTRY" > "$evidence/build.log" 2>&1
     jq -n --arg version "$("$BENCH_PYTHON" -IV)" \
         '{language:"python",version:$version,flags:["-I"]}' > "$evidence/runtime-profile.json"
@@ -47,9 +48,14 @@ build_adapter() {
 
 launch_adapter() {
     unset AIOHTTP_NOSENDFILE
+    local -a command=("$BENCH_PYTHON" -I "$BENCH_PYTHON_ENTRY")
+    if [[ -n ${BENCH_PYTHON_COVERAGE:-} ]]; then
+        command=("$BENCH_PYTHON" -I "${BENCH_DRIVER%/*}/harness/coverage-python.py"
+            "$BENCH_PYTHON_COVERAGE" "$BENCH_CONTEXT/.coverage" "$BENCH_PYTHON_SOURCE")
+    fi
     if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
-        trace_download_adapter "$BENCH_PYTHON" -I "$BENCH_PYTHON_ENTRY"
+        trace_download_adapter "${command[@]}"
         return
     fi
-    exec "$BENCH_PYTHON" -I "$BENCH_PYTHON_ENTRY"
+    exec "${command[@]}"
 }

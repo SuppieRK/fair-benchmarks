@@ -256,8 +256,8 @@ For Docker, set `shoostr_artifacts` to the host path of `io/github/suppierk` und
 shoostr_artifacts="$HOME/.m2/repository/io/github/suppierk"
 docker run --rm --init --mount "type=bind,source=$shoostr_artifacts,target=/shoostr-artifacts,readonly" \
   --entrypoint bash fair-benchmarks-verify -c '
-    mkdir -p /root/.m2/repository/io/github/suppierk &&
-    cp -a /shoostr-artifacts/. /root/.m2/repository/io/github/suppierk &&
+    mkdir -p "$HOME/.m2/repository/io/github/suppierk" &&
+    cp -R /shoostr-artifacts/. "$HOME/.m2/repository/io/github/suppierk" &&
     exec bash bench verify --adapter shoostr --scenario upload'
 ```
 
@@ -286,7 +286,7 @@ Open contribution PRs against `develop`. CI runs all seven conformance checks fo
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-SonarQube Cloud scans same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Fork and Dependabot PRs run conformance without the secret.
+Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud imports JaCoCo and coverage.py reports for same-repository PRs and pushes to `main` using the repository's `SONAR_TOKEN` secret. Pull requests report coverage for the adapters selected by the diff. Pushes to `main` record a full cohort baseline. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
 
 ## Submission checklist
 

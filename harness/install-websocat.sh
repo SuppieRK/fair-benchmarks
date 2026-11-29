@@ -8,7 +8,7 @@ case "$1" in
 esac
 binary=$(mktemp)
 trap 'rm -f -- "$binary"' EXIT
-curl --fail --location --retry 3 --output "$binary" \
+curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output "$binary" \
     "https://github.com/vi/websocat/releases/download/v1.14.1/websocat.$arch-unknown-linux-musl"
 printf '%s  %s\n' "$hash" "$binary" | sha256sum --check --strict
 install -m 0755 "$binary" /usr/local/bin/websocat
