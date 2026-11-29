@@ -112,7 +112,7 @@ On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) i
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
+Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI groups selected adapters by language and fills each job with up to four adapters before opening another job. Each job checks its adapters sequentially. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation.
 
