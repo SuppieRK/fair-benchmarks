@@ -301,6 +301,8 @@ def sonar_compile():
                 "mvn",
                 "-B",
                 "-ntp",
+                # Retry missing releases even if Maven cached an earlier miss.
+                "-U",
                 "-Daether.syncContext.named.factory=file-lock",
                 "-Daether.syncContext.named.nameMapper=file-gav",
                 "-f",
