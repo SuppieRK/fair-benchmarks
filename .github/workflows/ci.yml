@@ -88,12 +88,12 @@ jobs:
           import sys
 
           subprocess.run([sys.executable, "-m", "harness.automation", "setup-ci"], check=True)
-      - name: Cache pinned Maven artifacts
+      - name: Restore pinned Maven artifacts
         if: matrix.language == 'java'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ matrix.adapter }}-${{ hashFiles('java/pom.xml', format('java/{0}/pom.xml', matrix.adapter), 'java/runtime-policy.json') }}
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
       - name: Verify adapter
         run: |
           import subprocess
@@ -131,6 +131,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+      - name: Cache the Maven artifacts used for analysis and verification
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
       - name: Install pinned Temurin
         run: |
           import subprocess

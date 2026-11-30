@@ -85,7 +85,7 @@ def action_jacoco(tools):
     action_file("GITHUB_ENV", [f"PILOT_JACOCO_AGENT={tools / 'jacocoagent.jar'}"])
 
 
-def test_tools():
+def pip_install(*requirements):
     subprocess.run(
         [
             sys.executable,
@@ -95,37 +95,25 @@ def test_tools():
             "--disable-pip-version-check",
             "--only-binary=:all:",
             "-q",
-            "-r",
-            ROOT / "requirements-test.txt",
+            *requirements,
         ],
         check=True,
     )
+
+
+def test_tools():
+    pip_install("-r", ROOT / "requirements-test.txt")
 
 
 def install_coverage(tools):
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--only-binary=:all:",
-            "--no-deps",
-            "-q",
-            "--target",
-            tools,
-            "coverage==7.17.5",
-        ],
-        check=True,
-    )
+    pip_install("--no-deps", "--target", tools, "coverage==7.17.5")
 
 
 def action_setup():
     require_python()
     java = os.environ["LANGUAGE"] == "java"
     tools = Path(os.environ["RUNNER_TEMP"]) / "coverage-tools"
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(4) as pool:
         tasks = [pool.submit(test_tools), pool.submit(install_coverage, tools)]
         if java:
             tasks.append(pool.submit(action_java))
@@ -171,20 +159,7 @@ def action_verify():
 def action_harness_checks():
     require_python()
     runner = Path(os.environ["RUNNER_TEMP"])
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-            "--only-binary=:all:",
-            "-q",
-            "-r",
-            ROOT / "requirements-lint.txt",
-        ],
-        check=True,
-    )
+    pip_install("-r", ROOT / "requirements-lint.txt")
     for args in (("check",), ("format", "--check")):
         subprocess.run(
             [sys.executable, "-m", "ruff", *args, "--no-cache", "harness", ".github", "python"],

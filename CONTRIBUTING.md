@@ -120,7 +120,7 @@ Adapter verification starts after the Python harness checks and adapter selectio
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-Each CI conformance job uploads line coverage from the adapter processes exercised by pytest-bdd. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
+CI collects line coverage from the adapter processes and Python verification code. SonarQube Cloud combines the reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. The timed runner and environment setup are exercised separately in integration checks.
 
 ## Submission checklist
 
