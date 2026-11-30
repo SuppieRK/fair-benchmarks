@@ -16,6 +16,8 @@ def test_selects_individual_adapters_and_shared_changes(tmp_path):
     first = {"language": "java", "adapter": "sample-001"}
     assert adapter_matrix(tmp_path, ["java/sample-001/Main.java"]) == {"include": [first]}
     mixed = [first, {"language": "python", "adapter": "sample-080"}]
-    assert adapter_matrix(tmp_path, ["java/sample-001/Main.java", "python/sample-080/app.py"]) == {"include": mixed}
+    assert adapter_matrix(tmp_path, ["java/sample-001/Main.java", "python/sample-080/app.py"]) == {
+        "include": mixed
+    }
     assert adapter_matrix(tmp_path, ["java/pom.xml"])["include"] == full["include"][:79]
     assert adapter_matrix(tmp_path, ["harness/verify.py"]) == full

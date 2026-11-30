@@ -2,14 +2,16 @@
 
 from pathlib import Path
 
-
 SCENARIOS = ("health", "json", "download", "catalog", "webhook", "websocket", "upload")
 SPEC = {"json": "events"}
 SUITE = Path(__file__).parent / "conformance"
 
 
-def run_checks(names, *, language, adapter, workspace=None, review=False, target=None, measurement=False):
+def run_checks(
+    names, *, language, adapter, workspace=None, review=False, target=None, measurement=False
+):
     import pytest
+
     from harness.conformance.conftest import RUNNING_TARGET
 
     args = ["-q", "-p", "no:cacheprovider", "--strict-config", "--strict-markers", "--tb=short"]

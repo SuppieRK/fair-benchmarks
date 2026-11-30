@@ -1,16 +1,21 @@
 """Exercise independent room sessions concurrently on one adapter."""
 
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from pathlib import Path
 from secrets import token_hex
-import time
 
 import pytest
 from pytest_bdd import parsers, scenarios, then
 
 from harness.conformance.websocket_transport import (
-    WebSocketClosed, WireSocket, multibyte_text_limit, pressure, quiet, text_limits,
+    WebSocketClosed,
+    WireSocket,
+    multibyte_text_limit,
+    pressure,
+    quiet,
+    text_limits,
 )
 
 scenarios("features/websocket.feature")
@@ -159,7 +164,9 @@ def publisher_ids(session):
     publish(publisher, session.alpha, "1" * 64, "valid 64-character ID", member)
     assert push(publisher, session.alpha, "bad/id", "invalid ID") == INVALID
     assert push(publisher, session.alpha, "1" * 65, "invalid ID") == INVALID
-    publisher.send_json({"type": "publish", "room": session.alpha, "id": "bad", "payload": "", "extra": 0})
+    publisher.send_json(
+        {"type": "publish", "room": session.alpha, "id": "bad", "payload": "", "extra": 0}
+    )
     assert publisher.receive_json() == INVALID
     assert push(publisher, session.alpha, "bad-payload", " " * 8191 + "\t" + " " * 8192) == INVALID
     publish(publisher, session.alpha, "after-errors", "still subscribed", member)
@@ -182,18 +189,27 @@ def room_probe(port, check):
 @pytest.fixture(scope="module")
 def sessions(target):
     checks = {
-        "fan-out": fanout, "join snapshot": join_snapshot, "disconnect": disconnect,
-        "invalid JSON": invalid_json, "payload limits": payload_limits, "empty room": empty_room,
-        "publisher IDs": publisher_ids, "binary": binary_frame,
+        "fan-out": fanout,
+        "join snapshot": join_snapshot,
+        "disconnect": disconnect,
+        "invalid JSON": invalid_json,
+        "payload limits": payload_limits,
+        "empty room": empty_room,
+        "publisher IDs": publisher_ids,
+        "binary": binary_frame,
     }
     with ThreadPoolExecutor(6) as pool:
-        futures = {name: pool.submit(room_probe, target.port, check) for name, check in checks.items()}
-        futures.update({
-            "single frame": pool.submit(text_limits, target.port, "single-frame"),
-            "fragmented": pool.submit(text_limits, target.port, "fragmented"),
-            "multibyte": pool.submit(multibyte_text_limit, target.port),
-            "backpressure": pool.submit(pressure, target.port),
-        })
+        futures = {
+            name: pool.submit(room_probe, target.port, check) for name, check in checks.items()
+        }
+        futures.update(
+            {
+                "single frame": pool.submit(text_limits, target.port, "single-frame"),
+                "fragmented": pool.submit(text_limits, target.port, "fragmented"),
+                "multibyte": pool.submit(multibyte_text_limit, target.port),
+                "backpressure": pool.submit(pressure, target.port),
+            }
+        )
         yield futures
 
 

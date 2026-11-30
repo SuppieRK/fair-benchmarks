@@ -1,8 +1,8 @@
 """Downloads compare file contents and verify the source is looked up on every request."""
 
 import os
-from secrets import token_hex
 import time
+from secrets import token_hex
 
 from pytest_bdd import parsers, scenarios, then
 
@@ -47,7 +47,9 @@ def canonical_or_fresh(target, fixture):
         path = file_path(target, fixture)
         expected = path.read_bytes()
     else:
-        size = {"small": 5217, "medium": 15423, "large": 66601, "largest": 263257, "empty": 0}[fixture]
+        size = {"small": 5217, "medium": 15423, "large": 66601, "largest": 263257, "empty": 0}[
+            fixture
+        ]
         expected = os.urandom(size)
         path = file_path(target)
         save(path, expected)
@@ -117,7 +119,9 @@ def replaced_with_link(target):
     get(target, path).expect_json(404, MISSING)
 
 
-@then("nine repeated transfers return the correct bytes and do not retain all eight additional descriptors")
+@then(
+    "nine repeated transfers return the correct bytes and do not retain all eight additional descriptors"
+)
 def releases_descriptors(target):
     data = os.urandom(4096)
     path = file_path(target)

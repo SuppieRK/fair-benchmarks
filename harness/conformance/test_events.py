@@ -12,7 +12,7 @@ scenarios("features/events.feature")
 
 def post_events(target, payload, media="application/json", *, chunked=False):
     if chunked:
-        payload = tuple(payload[index:index + 8192] for index in range(0, len(payload), 8192))
+        payload = tuple(payload[index : index + 8192] for index in range(0, len(payload), 8192))
     return target.request("POST", "/events", payload, (("Content-Type", media),), chunked=chunked)
 
 
@@ -57,10 +57,19 @@ def bad_batch(defect):
     data = {"events": events}
     body = wire(data)
     assignments = {
-        "zero ID": ("id", 0), "oversized ID": ("id", 2147483648), "case-changed kind": ("kind", "View"),
-        "padded kind": ("kind", " view "), "ordinal kind": ("kind", 0), "negative duration": ("durationMs", -1),
-        "oversized duration": ("durationMs", 60001), "long note": ("note", "x" * 2049), "control note": ("note", "\x1f"),
-        "non-ASCII note": ("note", "é"), "string ID": ("id", "1"), "numeric note": ("note", 123), "null field": ("note", None),
+        "zero ID": ("id", 0),
+        "oversized ID": ("id", 2147483648),
+        "case-changed kind": ("kind", "View"),
+        "padded kind": ("kind", " view "),
+        "ordinal kind": ("kind", 0),
+        "negative duration": ("durationMs", -1),
+        "oversized duration": ("durationMs", 60001),
+        "long note": ("note", "x" * 2049),
+        "control note": ("note", "\x1f"),
+        "non-ASCII note": ("note", "é"),
+        "string ID": ("id", "1"),
+        "numeric note": ("note", 123),
+        "null field": ("note", None),
     }
     fragments = {
         "floating-point ID": body.replace(b'"id":1', b'"id":1.0', 1),

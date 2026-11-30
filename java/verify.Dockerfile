@@ -13,7 +13,6 @@ WORKDIR /workspace
 COPY .python-version requirements-test.txt ./
 COPY harness/ harness/
 RUN ["python", "-m", "harness.automation", "docker-java"]
-RUN ["python", "-m", "harness.automation", "setup-docker"]
 COPY java/ java/
 
 USER benchmark

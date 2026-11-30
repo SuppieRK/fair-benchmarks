@@ -1,10 +1,10 @@
 """Catalog fixture generation and independent page expectations."""
 
+import json
+import tempfile
 from collections import defaultdict
 from contextlib import contextmanager
-import json
 from pathlib import Path
-import tempfile
 
 from harness.events import wire
 from harness.lifecycle import CATALOG
@@ -16,7 +16,8 @@ def records_from_words(words):
         {
             "id": 1000 + (row[0] % 1048576) * 16384 + i,
             "category": categories[row[1] % 32 if row[1] % 32 < 16 else row[1] % 8],
-            "name": f"Item {row[2]} " + ("edition", '"special"', "part\\kit", "set\tpack")[row[3] % 4],
+            "name": f"Item {row[2]} "
+            + ("edition", '"special"', "part\\kit", "set\tpack")[row[3] % 4],
             "priceCents": 100 + row[4] % 100000,
         }
         for i, row in enumerate(words[16:])
@@ -27,13 +28,15 @@ def group_catalog(records):
     groups = defaultdict(list)
     for record in records:
         groups[record["category"]].append(record)
-    return {category: sorted(items, key=lambda row: row["id"]) for category, items in groups.items()}
+    return {
+        category: sorted(items, key=lambda row: row["id"]) for category, items in groups.items()
+    }
 
 
 def page_of(groups, category, page, size):
     items = groups.get(category, [])
     start = (page - 1) * size
-    return {"page": page, "size": size, "total": len(items), "items": items[start:start + size]}
+    return {"page": page, "size": size, "total": len(items), "items": items[start : start + size]}
 
 
 @contextmanager

@@ -1,7 +1,7 @@
 """Signed webhook messages, independent of the adapter."""
 
-from hashlib import sha256
 import hmac
+from hashlib import sha256
 
 from harness.events import wire
 
@@ -21,7 +21,7 @@ def send_webhook(target, body, signatures, media="application/json", headers=(),
     fields.extend((SIGNATURE, value) for value in signatures)
     fields.extend(headers)
     if chunked:
-        body = tuple(body[index:index + 4096] for index in range(0, len(body), 4096))
+        body = tuple(body[index : index + 4096] for index in range(0, len(body), 4096))
     return target.request("POST", "/webhooks", body, fields, chunked=chunked)
 
 

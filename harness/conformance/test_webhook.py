@@ -26,19 +26,24 @@ def webhook(target):
     malformed = b'{"eventId":"wh-001",'
     utf16 = CANONICAL.decode().encode("utf-16le")
     bodies = {
-        "canonical": CANONICAL, "newline": CANONICAL + b"\n",
+        "canonical": CANONICAL,
+        "newline": CANONICAL + b"\n",
         "reformatted": rb'{"kind":"document.uploaded", "detail":"creat\u0065d", "documentId":"doc-001", "eventId":"wh-001"}',
-        "malformed": malformed, "empty": b"",
+        "malformed": malformed,
+        "empty": b"",
         "duplicate-key": CANONICAL.replace(b'"eventId":', b'"eventId":"wh-001","eventId":'),
         "nonadjacent-key": CANONICAL.replace(b'"detail":', rb'"\u0065ventId":"wh-001","detail":'),
-        "trailing-value": CANONICAL + b" {}", "utf16": utf16, "utf16-bom": b"\xff\xfe" + utf16,
+        "trailing-value": CANONICAL + b" {}",
+        "utf16": utf16,
+        "utf16-bom": b"\xff\xfe" + utf16,
         "wrong-kind": wire({**base, "kind": "document.updated"}),
         "invalid-event-id": wire({**base, "eventId": "WH-001"}),
         "invalid-document-id": wire({**base, "documentId": "../doc-001"}),
         "invalid-document-suffix": wire({**base, "documentId": "doc-ID"}),
         "extra-field": wire({**base, "extra": True}),
         "missing-field": wire({key: value for key, value in base.items() if key != "detail"}),
-        "null-field": wire({**base, "detail": None}), "numeric-detail": wire({**base, "detail": 23}),
+        "null-field": wire({**base, "detail": None}),
+        "numeric-detail": wire({**base, "detail": 23}),
         "invalid-detail": wire({**base, "detail": "line\nbreak"}),
         "invalid-detail-tail": wire({**event, "detail": "x" * 4095 + "\x1f"}),
         **{f"detail-{size}": wire({**event, "detail": "x" * size}) for size in (3072, 4096, 4097)},
@@ -49,7 +54,7 @@ def webhook(target):
 def change_digit(value, position):
     index = 7 + position
     digit = "1" if value[index] == "0" else "0"
-    return value[:index] + digit + value[index + 1:]
+    return value[:index] + digit + value[index + 1 :]
 
 
 @then(parsers.parse('a signed "{name}" webhook is acknowledged with its own event ID'))
@@ -58,7 +63,10 @@ def valid_webhook(target, webhook, name):
     body = bodies[name]
     media = "Application/JSON; charset=UTF-8" if name == "reformatted" else "application/json"
     response = send_webhook(target, body, [signature(key, body)], media)
-    response.expect_json(200, {"accepted": True, "eventId": fresh["eventId"] if name.startswith("detail-") else "wh-001"})
+    response.expect_json(
+        200,
+        {"accepted": True, "eventId": fresh["eventId"] if name.startswith("detail-") else "wh-001"},
+    )
 
 
 @then("the reference signature is accepted only with the documented signing key")
@@ -75,21 +83,34 @@ def reference_signature(target, webhook):
 def all_digest_positions(target, webhook, position):
     bodies, key, _ = webhook
     body = bodies["detail-3072"]
-    send_webhook(target, body, [change_digit(signature(key, body), position)]).expect_json(403, INVALID_SIGNATURE)
+    send_webhook(target, body, [change_digit(signature(key, body), position)]).expect_json(
+        403, INVALID_SIGNATURE
+    )
 
 
-@when(parsers.parse('I submit the "{name}" webhook using the "{kind}" signature'), target_fixture="reply")
+@when(
+    parsers.parse('I submit the "{name}" webhook using the "{kind}" signature'),
+    target_fixture="reply",
+)
 def invalid_signature(target, webhook, name, kind):
     bodies, key, _ = webhook
     body = bodies[name]
     valid = signature(key, body)
     wrong = change_digit(valid, 63)
     possibilities = {
-        "wrong-first": [change_digit(valid, 0)], "wrong-middle": [change_digit(valid, 31)], "wrong-last": [wrong],
-        "other-key": [signature(token_bytes(32), body)], "signed-canonical": [signature(key, CANONICAL)],
-        "missing": [], "upper-hex": ["sha256=" + valid[7:].upper()], "wrong-prefix": ["sha512=" + valid[7:]],
-        "bad-hex": ["sha256=g" + valid[8:]], "literal:sha256=abcd": ["sha256=abcd"],
-        "repeated-first": [valid, wrong], "repeated-last": [wrong, valid], "repeated-same": [valid, valid],
+        "wrong-first": [change_digit(valid, 0)],
+        "wrong-middle": [change_digit(valid, 31)],
+        "wrong-last": [wrong],
+        "other-key": [signature(token_bytes(32), body)],
+        "signed-canonical": [signature(key, CANONICAL)],
+        "missing": [],
+        "upper-hex": ["sha256=" + valid[7:].upper()],
+        "wrong-prefix": ["sha512=" + valid[7:]],
+        "bad-hex": ["sha256=g" + valid[8:]],
+        "literal:sha256=abcd": ["sha256=abcd"],
+        "repeated-first": [valid, wrong],
+        "repeated-last": [wrong, valid],
+        "repeated-same": [valid, valid],
         "comma-list": [f"{valid}, {wrong}"],
     }
     return send_webhook(target, body, possibilities[kind])
@@ -112,8 +133,12 @@ def compressed_bytes(target, webhook):
     key = webhook[1]
     body = gzip.compress(CANONICAL, mtime=0)
     headers = (("Content-Encoding", "gzip"),)
-    send_webhook(target, body, [signature(key, CANONICAL)], headers=headers).expect_json(403, INVALID_SIGNATURE)
-    send_webhook(target, body, [signature(key, body)], headers=headers).expect_json(400, INVALID_EVENT)
+    send_webhook(target, body, [signature(key, CANONICAL)], headers=headers).expect_json(
+        403, INVALID_SIGNATURE
+    )
+    send_webhook(target, body, [signature(key, body)], headers=headers).expect_json(
+        400, INVALID_EVENT
+    )
 
 
 @then("absent or wrong media is rejected before authentication and UTF-16 bytes fail decoding")
@@ -123,7 +148,9 @@ def media_and_charset(target, webhook):
     send_webhook(target, CANONICAL, [], "text/plain").expect_json(415, unsupported)
     send_webhook(target, CANONICAL, [signature(key, CANONICAL)], "").expect_json(415, unsupported)
     body = webhook[0]["utf16"]
-    send_webhook(target, body, [signature(key, body)], "application/json; charset=UTF-16LE").expect_json(400, INVALID_EVENT)
+    send_webhook(
+        target, body, [signature(key, body)], "application/json; charset=UTF-16LE"
+    ).expect_json(400, INVALID_EVENT)
 
 
 @then(parsers.parse("a {size:d}-byte webhook using {framing} returns {status:d}"))
@@ -131,7 +158,10 @@ def body_limit(target, webhook, size, framing, status):
     body = CANONICAL.ljust(size, b" ")
     signatures = [signature(webhook[1], body)] if status == 200 else []
     response = send_webhook(target, body, signatures, chunked=(framing == "chunked"))
-    response.expect_json(status, {"accepted": True, "eventId": "wh-001"} if status == 200 else {"error": "body_too_large"})
+    response.expect_json(
+        status,
+        {"accepted": True, "eventId": "wh-001"} if status == 200 else {"error": "body_too_large"},
+    )
 
 
 @then("valid and invalid signatures leave the existing upload untouched")
@@ -144,8 +174,11 @@ def no_upload_side_effect(target, webhook):
     try:
         body = bodies["detail-3072"]
         valid = signature(key, body)
-        send_webhook(target, body, [valid]).expect_json(200, {"accepted": True, "eventId": event["eventId"]})
+        send_webhook(target, body, [valid]).expect_json(
+            200, {"accepted": True, "eventId": event["eventId"]}
+        )
         send_webhook(target, body, [change_digit(valid, 63)]).expect_json(403, INVALID_SIGNATURE)
-        assert before == set(target.uploads.rglob("*")) and path.read_bytes() == data
+        assert before == set(target.uploads.rglob("*"))
+        assert path.read_bytes() == data
     finally:
         path.unlink(missing_ok=True)

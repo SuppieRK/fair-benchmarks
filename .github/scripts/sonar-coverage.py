@@ -26,7 +26,7 @@ def python_lines(report):
 def main():
     reports = Path(sys.argv[1])
     lines_by_path = defaultdict(dict)
-    readers = {"jacoco.xml": java_lines, "python.xml": python_lines}
+    readers = {"jacoco.xml": java_lines, "python.xml": python_lines, "harness.xml": python_lines}
     for report in sorted(reports.glob("coverage-*/*/*/*.xml")):
         for path, number, covered in readers[report.name](report):
             if path.is_absolute() or not path.is_file():

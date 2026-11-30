@@ -44,7 +44,7 @@ function response(status, headers, body)
         incorrect = incorrect + 1
         return
     end
-    -- One HTTP/1.1 connection publishes receipts in fixture order. Bash checks their bodies and files.
+    -- One HTTP/1.1 connection publishes receipts in fixture order for after-window validation.
     assert(responses:write(body, "\0"))
     correct = correct + 1
 end

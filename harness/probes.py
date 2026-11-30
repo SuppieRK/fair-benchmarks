@@ -1,12 +1,12 @@
 """A whole-application proof for fresh launches and measurement postflight."""
 
-from contextlib import closing, contextmanager
 import hashlib
 import json
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
 from random import Random
 from secrets import randbits, token_bytes, token_hex
-import tempfile
-from pathlib import Path
 
 from harness.catalog import changed_price, group_catalog, page_of
 from harness.conformance.websocket_transport import WireSocket
@@ -48,31 +48,44 @@ def check_catalog(target, startup):
 def complete_routes(target, *, startup=False):
     key_path = target.fixtures / "signing-key"
     loaded_key = key_path.read_bytes()
+    if startup:
+        with replaced_key(key_path):
+            check_routes(target, loaded_key, startup=True)
+    else:
+        check_routes(target, loaded_key, startup=False)
+
+
+def check_routes(target, loaded_key, *, startup):
     check_catalog(target, startup)
     expect_health(target.request("GET", "/health"))
     events = generated_events(Random(randbits(128)))
     target.request(
-        "POST", "/events", wire({"events": events}), (("Content-Type", "application/json"),),
+        "POST",
+        "/events",
+        wire({"events": events}),
+        (("Content-Type", "application/json"),),
     ).expect_json(200, event_receipt(events))
     document = "routes-" + token_hex(16)
     payload = token_bytes(32)
     boundary = "route-proof"
     target.request(
-        "POST", "/uploads", multipart(document, payload, boundary=boundary),
+        "POST",
+        "/uploads",
+        multipart(document, payload, boundary=boundary),
         (("Content-Type", f"multipart/form-data; boundary={boundary}"),),
-    ).expect_json(201, {"id": document, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()})
+    ).expect_json(
+        201, {"id": document, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    )
     saved = target.uploads / (document + ".bin")
-    assert saved.is_file() and not saved.is_symlink() and saved.read_bytes() == payload
+    assert saved.is_file()
+    assert not saved.is_symlink()
+    assert saved.read_bytes() == payload
     response = target.request("GET", "/files/doc-001.bin")
     response.expect(200)
     response.expect_content("application/octet-stream")
     assert response.body == (target.fixtures / "files/doc-001.bin").read_bytes()
     event = webhook_event(document, document, "created")
     expected = {"accepted": True, "eventId": document}
-    if startup:
-        with replaced_key(key_path):
-            signed_event(target, event, loaded_key).expect_json(200, expected)
-    else:
-        signed_event(target, event, loaded_key).expect_json(200, expected)
+    signed_event(target, event, loaded_key).expect_json(200, expected)
     with closing(WireSocket(target.port)) as peer:
         peer.subscribe("routes-" + token_hex(8))

@@ -39,7 +39,9 @@ class WireSocket:
             if receive_window is not None:
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_window)
                 if hasattr(socket, "TCP_WINDOW_CLAMP"):
-                    self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, receive_window)
+                    self.socket.setsockopt(
+                        socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, receive_window
+                    )
             self.socket.connect(("127.0.0.1", port))
             self.upgrade(port)
         except BaseException:
@@ -49,8 +51,10 @@ class WireSocket:
     def upgrade(self, port):
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         self.socket.sendall(
-            (f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n"
-             f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n").encode("ascii")
+            (
+                f"GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: Upgrade\r\n"
+                f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n"
+            ).encode("ascii")
         )
         # Disable read-ahead so the socket stays silent when a complete response has been consumed.
         with self.socket.makefile("rb", buffering=0) as headers_input:
@@ -64,9 +68,14 @@ class WireSocket:
         # RFC 6455 requires SHA-1 for this public protocol challenge.
         challenge = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
         checksum = hashlib.sha1(challenge, usedforsecurity=False).digest()
-        require(headers.get(b"sec-websocket-accept") == base64.b64encode(checksum), "Incorrect upgrade proof")
-        require(b"sec-websocket-extensions" not in headers and b"sec-websocket-protocol" not in headers,
-                "Unexpected extension or subprotocol")
+        require(
+            headers.get(b"sec-websocket-accept") == base64.b64encode(checksum),
+            "Incorrect upgrade proof",
+        )
+        require(
+            b"sec-websocket-extensions" not in headers and b"sec-websocket-protocol" not in headers,
+            "Unexpected extension or subprotocol",
+        )
 
     def send_frame(self, opcode, payload, final=True):
         mask = os.urandom(4)
@@ -95,9 +104,9 @@ class WireSocket:
             size = second & 127
             require(first & 112 == 0 and second & 128 == 0, "Unexpected frame flags from server")
             if size == 126:
-                size, = struct.unpack("!H", self.read_exact(2))
+                (size,) = struct.unpack("!H", self.read_exact(2))
             elif size == 127:
-                size, = struct.unpack("!Q", self.read_exact(8))
+                (size,) = struct.unpack("!Q", self.read_exact(8))
             require(size <= 32768, "Oversized response frame")
             payload = self.read_exact(size)
             if opcode == 8:
@@ -115,8 +124,10 @@ class WireSocket:
     def subscribe(self, room):
         self.send_json({"type": "subscribe", "room": room})
         acknowledgment = self.receive_json()
-        require(acknowledgment == {"type": "subscribed", "room": room},
-                f"Incorrect subscription acknowledgment: {str(acknowledgment)[:256]}")
+        require(
+            acknowledgment == {"type": "subscribed", "room": room},
+            f"Incorrect subscription acknowledgment: {str(acknowledgment)[:256]}",
+        )
 
     def close(self):
         self.socket.close()
@@ -143,10 +154,15 @@ def text_limits(port, mode):
             try:
                 response = peer.receive_json()
             except WebSocketClosed as closed:
-                require(size == 32769 and closed.code == 1009, f"Unexpected close {closed.code} at {size} bytes")
+                require(
+                    size == 32769 and closed.code == 1009,
+                    f"Unexpected close {closed.code} at {size} bytes",
+                )
             else:
-                require(size <= 32768 and response == {"type": "subscribed", "room": room},
-                        f"Incorrect response to {mode} {size}-byte message")
+                require(
+                    size <= 32768 and response == {"type": "subscribed", "room": room},
+                    f"Incorrect response to {mode} {size}-byte message",
+                )
                 print("subscribed unpadded" if size == len(body) else f"subscribed {size} bytes")
         print(f"Accepted {mode} text through 32768 bytes and closed at 32769 with 1009")
 
@@ -156,8 +172,10 @@ def multibyte_text_limit(port):
     at_limit = body.ljust(32768, b" ")
     with closing(WireSocket(port)) as peer:
         peer.send_frame(1, at_limit)
-        require(peer.receive_json() == {"type": "error", "code": "invalid_message"},
-                "An in-limit message with a non-ASCII room must reject the field and stay open")
+        require(
+            peer.receive_json() == {"type": "error", "code": "invalid_message"},
+            "An in-limit message with a non-ASCII room must reject the field and stay open",
+        )
         print("invalid_message at 32768 bytes")
         # One extra ASCII byte makes 32,769 UTF-8 bytes but only 32,768 characters.
         peer.send_frame(1, at_limit, final=False)
@@ -165,7 +183,10 @@ def multibyte_text_limit(port):
         try:
             response = peer.receive_json()
         except WebSocketClosed as closed:
-            require(closed.code == 1009, f"Expected 1009 for oversized multibyte text, got {closed.code}")
+            require(
+                closed.code == 1009,
+                f"Expected 1009 for oversized multibyte text, got {closed.code}",
+            )
         else:
             raise AssertionError(f"Oversized multibyte text returned {response} instead of closing")
 
@@ -186,17 +207,26 @@ def pressure(port):
 
         # Read each acknowledgment and healthy delivery, leaving the small receive-window peer unread.
         for index in range(600):
-            require(time.monotonic() < deadline, "Timed out inducing pressure on the stalled subscriber")
+            require(
+                time.monotonic() < deadline, "Timed out inducing pressure on the stalled subscriber"
+            )
             publisher = publishers[index % len(publishers)]
             event_id = f"{nonce}-{index}"
-            publisher.send_json({"type": "publish", "room": room, "id": event_id, "payload": payload})
+            publisher.send_json(
+                {"type": "publish", "room": room, "id": event_id, "payload": payload}
+            )
             ack = publisher.receive_json()
             count = ack.get("recipients")
-            require(type(count) is int and count in (1, 2) and ack == {
-                "type": "published", "id": event_id, "recipients": count
-            }, f"Incorrect pressure acknowledgment for {event_id}")
+            require(
+                type(count) is int
+                and count in (1, 2)
+                and ack == {"type": "published", "id": event_id, "recipients": count},
+                f"Incorrect pressure acknowledgment for {event_id}",
+            )
             expected = {"type": "message", "room": room, "id": event_id, "payload": payload}
-            require(healthy.receive_json() == expected, f"Incorrect healthy delivery for {event_id}")
+            require(
+                healthy.receive_json() == expected, f"Incorrect healthy delivery for {event_id}"
+            )
             deliveries.append(expected)
             if count == 1:
                 break
@@ -209,8 +239,13 @@ def pressure(port):
                 require(closed.code == 1013, f"Expected slow close 1013, got {closed.code}")
                 break
             except TimeoutError as timeout:
-                raise AssertionError("Stalled subscriber stayed open under multi-publisher pressure") from timeout
-            require(index < len(deliveries) and buffered == deliveries[index], "Incorrect stalled subscriber delivery")
+                raise AssertionError(
+                    "Stalled subscriber stayed open under multi-publisher pressure"
+                ) from timeout
+            require(
+                index < len(deliveries) and buffered == deliveries[index],
+                "Incorrect stalled subscriber delivery",
+            )
         else:
             raise AssertionError("Stalled subscriber stayed open under pressure")
         print(f"Slow subscriber received {index} buffered messages and then close 1013")
@@ -219,18 +254,27 @@ def pressure(port):
         for attempt in range(50):
             require(time.monotonic() < deadline, "Slow peer remained a member after its close")
             event_id = f"{nonce}-after-{attempt}"
-            publisher.send_json({"type": "publish", "room": room, "id": event_id, "payload": "still healthy"})
+            publisher.send_json(
+                {"type": "publish", "room": room, "id": event_id, "payload": "still healthy"}
+            )
             ack = publisher.receive_json()
-            require(healthy.receive_json() == {
-                "type": "message", "room": room, "id": event_id, "payload": "still healthy"
-            }, f"Incorrect post-close delivery for {event_id}")
+            require(
+                healthy.receive_json()
+                == {"type": "message", "room": room, "id": event_id, "payload": "still healthy"},
+                f"Incorrect post-close delivery for {event_id}",
+            )
             count = ack.get("recipients")
-            require(type(count) is int and count in (1, 2) and ack == {
-                "type": "published", "id": event_id, "recipients": count
-            }, f"Incorrect post-close acknowledgment for {event_id}")
+            require(
+                type(count) is int
+                and count in (1, 2)
+                and ack == {"type": "published", "id": event_id, "recipients": count},
+                f"Incorrect post-close acknowledgment for {event_id}",
+            )
             if count == 1:
                 quiet(1, healthy, *publishers)
-                print(f"Healthy peer received all {len(deliveries)} pressure deliveries and the post-close probe")
+                print(
+                    f"Healthy peer received all {len(deliveries)} pressure deliveries and the post-close probe"
+                )
                 return
             time.sleep(0.1)
         raise AssertionError("Slow peer remained a member after its close")

@@ -1,46 +1,77 @@
 """Run seeded workloads and preserve the local evidence bundle."""
 
 import base64
-from collections import Counter
-from contextlib import contextmanager, redirect_stdout, redirect_stderr
 import csv
-from datetime import datetime, timezone
 import hashlib
-from importlib.metadata import version
 import json
-from math import ceil
 import os
-from pathlib import Path
 import platform
 import shutil
 import signal
 import subprocess
 import tarfile
+from collections import Counter
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from importlib.metadata import version
+from math import ceil
+from pathlib import Path
+from secrets import randbelow
 from threading import Event, Thread
 
 from harness.conformance.conftest import prepare_download_paths
 from harness.corpus import (
-    catalog_corpus, catalog_fixture, event_corpus, event_payload, fixed_seed, file_corpus,
-    payload_sizes, plan, EVENTS, read_rows, webhook_corpus, websocket_corpus, write_rows,
+    CORPUS_FILE,
+    catalog_corpus,
+    catalog_fixture,
+    event_corpus,
+    file_corpus,
+    fixed_seed,
+    payload_sizes,
+    read_rows,
+    webhook_corpus,
+    websocket_corpus,
+    write_rows,
 )
 from harness.events import event, event_receipt, wire
 from harness.http import assert_json
 from harness.lifecycle import Target, prepare_fixtures, process_fields, process_status, uptime
 from harness.probes import complete_routes
-from harness.runtime import JAVA_VERSION, ROOT, logged_run, read_json, sha256_file, source_hashes, write_json
+from harness.runtime import (
+    JAVA_VERSION,
+    ROOT,
+    logged_run,
+    read_json,
+    sha256_file,
+    source_hashes,
+    write_json,
+)
 from harness.trace import download_trace
 from harness.verify import run_checks
 
 LOAD = {
-    "health": ("health", 100, 4), "json": ("events", 100, 1),
-    "upload": ("uploads", 20, 1), "download": ("files", 20, 1),
-    "catalog": ("catalog", 100, 1), "webhook": ("webhooks", 100, None),
+    "health": ("health", 100, 4),
+    "json": ("events", 100, 1),
+    "upload": ("uploads", 20, 1),
+    "download": ("files", 20, 1),
+    "catalog": ("catalog", 100, 1),
+    "webhook": ("webhooks", 100, None),
     "websocket": ("ws", 20, 5),
 }
+CATALOG_FILE = "catalog.json"
+RESPONSES_FILE = "responses.bin"
+ZRK_REPORT = "zrk.json"
+ZRK_LOG = "zrk.log"
+GATLING_REPORT = "gatling.json"
 
 
 def system_memory():
-    return dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    return {
+        key: value
+        for key, _, value in (
+            line.partition(":") for line in Path("/proc/meminfo").read_text().splitlines()
+        )
+    }
 
 
 def resource_sample(pid):
@@ -51,8 +82,13 @@ def resource_sample(pid):
         status = process_status(pid)
         if fields[0] == "Z":
             return ("", "", "", "")
-        return (pid, int(fields[11]) + int(fields[12]), status["VmRSS"].split()[0], status["VmHWM"].split()[0])
-    except (OSError, KeyError, IndexError):
+        return (
+            pid,
+            int(fields[11]) + int(fields[12]),
+            status["VmRSS"].split()[0],
+            status["VmHWM"].split()[0],
+        )
+    except OSError, KeyError, IndexError:
         return ("", "", "", "")
 
 
@@ -65,20 +101,43 @@ class Observation:
         self.finished = Event()
 
     def sample(self):
-        names = ["uptime_s", "phase", "target_pid", "target_cpu_ticks", "target_rss_kib", "target_peak_rss_kib",
-                 "runner_pid", "runner_cpu_ticks", "runner_rss_kib", "runner_peak_rss_kib", "host_available_kib",
-                 "host_cpu_user", "host_cpu_nice", "host_cpu_system", "host_cpu_idle", "host_cpu_iowait",
-                 "host_cpu_irq", "host_cpu_softirq", "host_cpu_steal"]
+        names = [
+            "uptime_s",
+            "phase",
+            "target_pid",
+            "target_cpu_ticks",
+            "target_rss_kib",
+            "target_peak_rss_kib",
+            "runner_pid",
+            "runner_cpu_ticks",
+            "runner_rss_kib",
+            "runner_peak_rss_kib",
+            "host_available_kib",
+            "host_cpu_user",
+            "host_cpu_nice",
+            "host_cpu_system",
+            "host_cpu_idle",
+            "host_cpu_iowait",
+            "host_cpu_irq",
+            "host_cpu_softirq",
+            "host_cpu_steal",
+        ]
         with (self.path / "telemetry.csv").open("w", newline="", encoding="utf-8") as file:
             csv_output = csv.writer(file, lineterminator="\n")
             csv_output.writerow(names)
             while not self.finished.is_set():
                 target = self.target.process
                 cpu = Path("/proc/stat").read_text().splitlines()[0].split()[1:9]
-                csv_output.writerow([
-                    uptime(), self.stage, *resource_sample(target.pid if target else None),
-                    *resource_sample(self.runner), system_memory()["MemAvailable"].split()[0], *cpu,
-                ])
+                csv_output.writerow(
+                    [
+                        uptime(),
+                        self.stage,
+                        *resource_sample(target.pid if target else None),
+                        *resource_sample(self.runner),
+                        system_memory()["MemAvailable"].split()[0],
+                        *cpu,
+                    ]
+                )
                 file.flush()
                 self.finished.wait(1)
 
@@ -100,19 +159,23 @@ class Observation:
             thread.join()
 
     def generate(self, command, log):
-        with log.open("wb") as file:
-            with subprocess.Popen(command, stdout=file, stderr=subprocess.STDOUT, start_new_session=True) as process:
-                self.runner = process.pid
-                (self.path / "generator").write_text(f"{process.pid}\n")
-                try:
-                    code = process.wait()
-                except BaseException:
-                    os.killpg(process.pid, signal.SIGTERM)
-                    process.wait()
-                    raise
-                finally:
-                    self.runner = None
-                    (self.path / "generator").write_text("")
+        with (
+            log.open("wb") as file,
+            subprocess.Popen(
+                command, stdout=file, stderr=subprocess.STDOUT, start_new_session=True
+            ) as process,
+        ):
+            self.runner = process.pid
+            (self.path / "generator").write_text(f"{process.pid}\n")
+            try:
+                code = process.wait()
+            except BaseException:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait()
+                raise
+            finally:
+                self.runner = None
+                (self.path / "generator").write_text("")
         if code:
             raise RuntimeError(f"Load generator exited with {code}. See {log}")
 
@@ -121,33 +184,45 @@ def observed_at():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def prepare_events(window, seed):
+    phases = ((window / "warmup-corpus.tsv", 256, 200, 0), (window / CORPUS_FILE, 1024, 800, 32))
+    for path, count, planned, offset in phases:
+        event_corpus(path, seed, count, planned, offset)
+    sizes = ((len(body.encode("utf-8")),) for body, _ in read_rows(phases[1][0]))
+    write_rows(window / "payload-sizes.tsv", sizes)
+    return (phases[0][0],), (phases[1][0],)
+
+
+def prepare_files(window, seed, served):
+    args = []
+    for phase, count, planned, offset in (("warmup", 64, 40, 0), ("measurement", 192, 160, 8)):
+        directory = window / phase
+        file_corpus(directory, seed, count, planned, offset, served=served)
+        corpus = directory / CORPUS_FILE
+        args.append((corpus,) if served else (corpus, directory / RESPONSES_FILE))
+    return tuple(args)
+
+
 def prepare_load(scenario, window, fixtures, seed, rate):
     if scenario == "health":
         return (), ()
     if scenario == "json":
-        phases = ((window / "warmup-corpus.tsv", 256, 200, 0), (window / "corpus.tsv", 1024, 800, 32))
-        for path, count, planned, offset in phases:
-            event_corpus(path, seed, count, planned, offset)
-        sizes = ((len(body.encode("utf-8")),) for body, _ in read_rows(phases[1][0]))
-        write_rows(window / "payload-sizes.tsv", sizes)
-        return (phases[0][0],), (phases[1][0],)
+        return prepare_events(window, seed)
     if scenario in {"upload", "download"}:
-        args = []
         served = fixtures / "files" if scenario == "download" else None
-        for phase, count, planned, offset in (("warmup", 64, 40, 0), ("measurement", 192, 160, 8)):
-            directory = window / phase
-            file_corpus(directory, seed, count, planned, offset, served=served)
-            corpus = directory / "corpus.tsv"
-            args.append((corpus,) if served else (corpus, directory / "responses.bin"))
-        return tuple(args)
+        return prepare_files(window, seed, served)
     if scenario == "catalog":
-        records = read_json(fixtures / "catalog.json")
-        shutil.copyfile(fixtures / "catalog.json", window / "catalog.json")
-        catalog_corpus(window, seed, records)
-        return tuple((window / phase / "requests.txt", window / phase / "responses.bin") for phase in ("warmup", "measurement"))
+        shutil.copyfile(fixtures / CATALOG_FILE, window / CATALOG_FILE)
+        catalog_corpus(window, seed, read_json(fixtures / CATALOG_FILE))
+        return tuple(
+            (window / phase / "requests.txt", window / phase / RESPONSES_FILE)
+            for phase in ("warmup", "measurement")
+        )
     if scenario == "webhook":
         for phase, count, offset in (("warmup", rate * 2, 0), ("measurement", rate * 8, rate // 4)):
-            webhook_corpus(window / phase, seed, count, offset, (fixtures / "signing-key").read_bytes())
+            webhook_corpus(
+                window / phase, seed, count, offset, (fixtures / "signing-key").read_bytes()
+            )
     else:
         websocket_corpus(window, seed, rate)
     return (), ()
@@ -157,8 +232,13 @@ def conformance(target, scenario, *, measurement=False):
     adapter = target.adapter.adapter
     log = target.context / "test.log"
     with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
-        result = run_checks((scenario,), language=adapter.language, adapter=adapter.name,
-                            target=target, measurement=measurement)
+        result = run_checks(
+            (scenario,),
+            language=adapter.language,
+            adapter=adapter.name,
+            target=target,
+            measurement=measurement,
+        )
     if result:
         raise AssertionError(f"{scenario} conformance failed:\n{log.read_text()[-8000:]}")
 
@@ -166,6 +246,12 @@ def conformance(target, scenario, *, measurement=False):
 def checked_count(log, marker):
     line = next(line for line in log.read_text().splitlines() if line.startswith(marker + " "))
     return tuple(map(int, line.split()[1:]))
+
+
+def warm_files(target, observation, source, phase):
+    observation.phase(phase)
+    for file, _, _ in read_rows(source):
+        (target.fixtures / "files" / file).read_bytes()
 
 
 def zrk_load(scenario, target, observation, url, rate, connections, inputs):
@@ -176,22 +262,43 @@ def zrk_load(scenario, target, observation, url, rate, connections, inputs):
     window = target.context
     script = ("--script", ROOT / "harness/workloads" / f"{scenario}.lua")
     args = (executable, "--plain", "-t1", f"-c{connections}", f"-R{rate}")
-    for seconds, name, extra in (
-        (2, "warmup", script if scenario != "health" else ()),
-        (8, "measure", ("-H", "Accept-Encoding: identity", *script, "--format", "json", "-o",
-                        window / "zrk.json", "--hdr", window / "latency.hgrm", "--timeseries", window / "load.ndjson")),
+    for seconds, name, cache_phase, log, source, extra in (
+        (
+            2,
+            "warmup",
+            "warmup-cache",
+            "warmup.log",
+            inputs[0],
+            script if scenario != "health" else (),
+        ),
+        (
+            8,
+            "measure",
+            "measurement-cache",
+            ZRK_LOG,
+            inputs[1],
+            (
+                "-H",
+                "Accept-Encoding: identity",
+                *script,
+                "--format",
+                "json",
+                "-o",
+                window / ZRK_REPORT,
+                "--hdr",
+                window / "latency.hgrm",
+                "--timeseries",
+                window / "load.ndjson",
+            ),
+        ),
     ):
-        source = inputs[0 if seconds == 2 else 1]
         if scenario == "download":
-            observation.phase("warmup-cache" if seconds == 2 else "measurement-cache")
-            for file, _, _ in read_rows(source[0]):
-                (target.fixtures / "files" / file).read_bytes()
+            warm_files(target, observation, source[0], cache_phase)
         observation.phase(name)
-        observation.generate([*args, f"-d{seconds}s", *extra, url, *source],
-                             window / ("warmup.log" if seconds == 2 else "zrk.log"))
+        observation.generate([*args, f"-d{seconds}s", *extra, url, *source], window / log)
     observation.phase("drained")
-    verified, wrong = checked_count(window / "zrk.log", "BENCH_VERIFY")
-    load = read_json(window / "zrk.json")
+    verified, wrong = checked_count(window / ZRK_LOG, "BENCH_VERIFY")
+    load = read_json(window / ZRK_REPORT)
     assert verified > 0 and wrong == 0 and load["requests"] == verified
     assert sum(load["errors"].values()) == 0 and load["latency_histogram"]
     return load, verified, generator
@@ -204,7 +311,7 @@ def split_responses(file, count):
 
 
 def verify_catalog(directory, count):
-    responses = split_responses(directory / "responses.bin", count)
+    responses = split_responses(directory / RESPONSES_FILE, count)
     expected = (directory / "expected.ndjson").read_bytes().splitlines()[:count]
     for response, body in zip(responses, expected, strict=True):
         assert_json(response, json.loads(body))
@@ -217,16 +324,21 @@ def assert_closed_upload_writers(target, saved):
         try:
             stat = descriptor.stat()
             if (stat.st_dev, stat.st_ino) in identities:
-                flags = next(line.split()[1] for line in (proc / "fdinfo" / descriptor.name).read_text().splitlines()
-                             if line.startswith("flags:"))
-                assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, f"Upload writer still open: fd {descriptor.name}"
+                flags = next(
+                    line.split()[1]
+                    for line in (proc / "fdinfo" / descriptor.name).read_text().splitlines()
+                    if line.startswith("flags:")
+                )
+                assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (
+                    f"Upload writer still open: fd {descriptor.name}"
+                )
         except FileNotFoundError:
             continue
 
 
 def verify_upload(target, directory, count):
-    records = read_rows(directory / "corpus.tsv")[:count]
-    responses = split_responses(directory / "responses.bin", count)
+    records = read_rows(directory / CORPUS_FILE)[:count]
+    responses = split_responses(directory / RESPONSES_FILE, count)
     receipts = directory / "receipts"
     receipts.mkdir()
     evidence = [("id", "bytes", "sha256")]
@@ -249,7 +361,11 @@ def check_window(scenario, target, rate, verified):
     window = target.context
     planned = rate * 8
     if scenario == "json":
-        return {"payload_sizes": payload_sizes(read_rows(window / "payload-sizes.tsv"), planned, verified, 5490)}
+        return {
+            "payload_sizes": payload_sizes(
+                read_rows(window / "payload-sizes.tsv"), planned, verified, 5490
+            )
+        }
     if scenario == "health":
         return {}
     if scenario in {"webhook", "websocket"}:
@@ -257,40 +373,61 @@ def check_window(scenario, target, rate, verified):
     warm, invalid = checked_count(window / "warmup.log", "BENCH_VERIFY")
     assert warm > 0 and invalid == 0
     if scenario == "upload":
-        sizes = payload_sizes(read_rows(window / "measurement/payload-sizes.tsv"), planned, verified, 87895, 87552)
-        paths = verify_upload(target, window / "warmup", warm) + verify_upload(target, window / "measurement", verified)
+        sizes = payload_sizes(
+            read_rows(window / "measurement/payload-sizes.tsv"), planned, verified, 87895, 87552
+        )
+        paths = verify_upload(target, window / "warmup", warm) + verify_upload(
+            target, window / "measurement", verified
+        )
         assert_closed_upload_writers(target, paths)
         return {"payload_sizes": sizes, "files_on_disk": "upload/measurement/files-on-disk.tsv"}
     if scenario == "download":
-        sizes = payload_sizes(read_rows(window / "measurement/payload-sizes.tsv"), planned, verified, 87552)
-        assert checked_count(window / "zrk.log", "BENCH_BYTES") == (sizes["wire_bytes"]["total"],)
+        sizes = payload_sizes(
+            read_rows(window / "measurement/payload-sizes.tsv"), planned, verified, 87552
+        )
+        assert checked_count(window / ZRK_LOG, "BENCH_BYTES") == (sizes["wire_bytes"]["total"],)
         for phase in ("warmup", "measurement"):
-            for name, _, digest in read_rows(window / phase / "corpus.tsv"):
+            for name, _, digest in read_rows(window / phase / CORPUS_FILE):
                 assert sha256_file(target.fixtures / "files" / name) == digest
-        return {"response_sizes": sizes, "filesystem_cache": "corpus read once before each load phase"}
+        return {
+            "response_sizes": sizes,
+            "filesystem_cache": "corpus read once before each load phase",
+        }
     assert verified in {planned, planned + 1}
     verify_catalog(window / "warmup", warm)
     verify_catalog(window / "measurement", verified)
-    assert (target.fixtures / "catalog.json").read_bytes() == (window / "catalog.json").read_bytes()
+    assert (target.fixtures / CATALOG_FILE).read_bytes() == (window / CATALOG_FILE).read_bytes()
     mix = Counter(row[2] for row in read_rows(window / "measurement/corpus.tsv")[:verified])
-    return {"catalog": {"rows": len(read_json(window / "catalog.json")), "query_mix": dict(mix),
-                        "fixture": "catalog/catalog.json", "lookup": "category-to-id-ordered-records"}}
+    return {
+        "catalog": {
+            "rows": len(read_json(window / CATALOG_FILE)),
+            "query_mix": dict(mix),
+            "fixture": "catalog/catalog.json",
+            "lookup": "category-to-id-ordered-records",
+        }
+    }
 
 
 def latency(values):
     ordered = sorted(values)
     count = len(ordered)
-    return {"min": ordered[0], "max": ordered[-1], "mean": sum(ordered) / count,
-            **{f"p{p}": ordered[ceil(count * p / 100) - 1] for p in (50, 90, 95, 99)}}
+    return {
+        "min": ordered[0],
+        "max": ordered[-1],
+        "mean": sum(ordered) / count,
+        **{f"p{p}": ordered[ceil(count * p / 100) - 1] for p in (50, 90, 95, 99)},
+    }
 
 
 def webhook_result(directory, count):
-    expected = sorted(read_rows(directory / "corpus.tsv"))
+    expected = sorted(read_rows(directory / CORPUS_FILE))
     actual = sorted(read_rows(directory / "received.tsv"))
     assert len(expected) == len(actual) == count
     classes = {200: [], 403: []}
     started, completed, responses = [], [], []
-    for (event_id, status, _, receipt), (name, code, body, start, end, duration) in zip(expected, actual, strict=True):
+    for (event_id, status, _, receipt), (name, code, body, start, end, duration) in zip(
+        expected, actual, strict=True
+    ):
         assert (name, code) == (event_id, status) and 0 <= int(duration) and int(start) <= int(end)
         decoded = base64.b64decode(body, validate=True)
         assert_json(decoded, json.loads(receipt))
@@ -300,18 +437,24 @@ def webhook_result(directory, count):
         completed.append(int(end))
     assert len(classes[200]) == count * 4 // 5 and len(classes[403]) == count // 5
     write_rows(directory / "expected.ndjson", ((row[3],) for row in expected))
-    (directory / "responses.bin").write_bytes(b"\0".join(responses) + b"\0")
+    (directory / RESPONSES_FILE).write_bytes(b"\0".join(responses) + b"\0")
     result = {
-        "requests": count, "errors": {"failed_requests": 0},
+        "requests": count,
+        "errors": {"failed_requests": 0},
         "duration_s": (max(completed) - min(started)) / 1000,
-        "latency_us": {key: value * 1000 for key, value in latency(classes[200] + classes[403]).items()},
+        "latency_us": {
+            key: value * 1000 for key, value in latency(classes[200] + classes[403]).items()
+        },
         "classes": {},
     }
     for label, code in (("valid", 200), ("invalid", 403)):
         values = classes[code]
-        result["classes"][label] = {"correct": len(values), "latency_ms": latency(values),
-                                    "histogram_ms": [{"ms": ms, "count": n} for ms, n in sorted(Counter(values).items())]}
-    write_json(directory / "gatling.json", result)
+        result["classes"][label] = {
+            "correct": len(values),
+            "latency_ms": latency(values),
+            "histogram_ms": [{"ms": ms, "count": n} for ms, n in sorted(Counter(values).items())],
+        }
+    write_json(directory / GATLING_REPORT, result)
     return result
 
 
@@ -329,21 +472,51 @@ def gatling_load(adapter, scenario, target, observation, rate, workspace):
     runner = build / "gatling"
     classpath = build / "gatling-classpath"
     maven_env = {**adapter.environment, "JAVA_HOME": java_home}
-    logged_run([
-        "mvn", "-B", "-ntp", "-f", ROOT / "harness/gatling/pom.xml", f"-Dbench.build.directory={runner}",
-        f"-Dmdep.outputFile={classpath}", "compile", "dependency:build-classpath",
-    ], window / "gatling-build.log", env=maven_env)
+    logged_run(
+        [
+            "mvn",
+            "-B",
+            "-ntp",
+            "-f",
+            ROOT / "harness/gatling/pom.xml",
+            f"-Dbench.build.directory={runner}",
+            f"-Dmdep.outputFile={classpath}",
+            "compile",
+            "dependency:build-classpath",
+        ],
+        window / "gatling-build.log",
+        env=maven_env,
+    )
     jars = classpath.read_text().strip().split(os.pathsep)
-    (window / "gatling-runtime-artifacts.txt").write_text("".join(f"{sha256_file(Path(jar))}  {jar}\n" for jar in jars))
+    (window / "gatling-runtime-artifacts.txt").write_text(
+        "".join(f"{sha256_file(Path(jar))}  {jar}\n" for jar in jars)
+    )
     is_webhook = scenario == "webhook"
-    name, simulation, protocol = ("webhooks", "WebhookSimulation", "http") if is_webhook else ("websocket", "RoomFanoutSimulation", "ws")
+    name, simulation, protocol = (
+        ("webhooks", "WebhookSimulation", "http")
+        if is_webhook
+        else ("websocket", "RoomFanoutSimulation", "ws")
+    )
     observation.phase("mixed-load" if is_webhook else "room-load")
-    observation.generate([
-        java, "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED",
-        "-cp", os.pathsep.join((str(runner / "classes"), *jars)), f"-Dbench.{name}.directory={window}",
-        f"-Dbench.{name}.target={protocol}://127.0.0.1:{target.port}", f"-Dbench.{name}.rate={rate}",
-        "io.gatling.app.Gatling", "-s", f"bench.runner.{simulation}", "-rf", window / "gatling", "-nr",
-    ], window / "gatling.log")
+    observation.generate(
+        [
+            java,
+            "--add-opens=java.base/java.lang=ALL-UNNAMED",
+            "--enable-native-access=ALL-UNNAMED",
+            "-cp",
+            os.pathsep.join((str(runner / "classes"), *jars)),
+            f"-Dbench.{name}.directory={window}",
+            f"-Dbench.{name}.target={protocol}://127.0.0.1:{target.port}",
+            f"-Dbench.{name}.rate={rate}",
+            "io.gatling.app.Gatling",
+            "-s",
+            f"bench.runner.{simulation}",
+            "-rf",
+            window / "gatling",
+            "-nr",
+        ],
+        window / "gatling.log",
+    )
     observation.phase("drained")
     if not any((window / "gatling").glob("*/simulation.log")):
         raise ValueError("Gatling did not write a simulation log")
@@ -351,64 +524,137 @@ def gatling_load(adapter, scenario, target, observation, rate, workspace):
     if is_webhook:
         webhook_result(window / "warmup", rate * 2)
         result = webhook_result(window / "measurement", count)
-        write_json(window / "gatling.json", result)
+        write_json(window / GATLING_REPORT, result)
     else:
         command = ["jq", "-ne", "--argjson", "rate", str(rate)]
-        for variable, file in (("corpus", "corpus.tsv"), ("subscriptions", "subscriptions.tsv"), ("room_names", "rooms.tsv"),
-                               ("sent", "published.tsv"), ("received", "received.tsv")):
+        for variable, file in (
+            ("corpus", CORPUS_FILE),
+            ("subscriptions", "subscriptions.tsv"),
+            ("room_names", "rooms.tsv"),
+            ("sent", "published.tsv"),
+            ("received", "received.tsv"),
+        ):
             command.extend(("--rawfile", variable, window / file))
         command.extend(("-f", ROOT / "harness/workloads/websocket-evidence.jq"))
         result = json.loads(subprocess.check_output(command))
-        write_json(window / "gatling.json", result)
+        write_json(window / GATLING_REPORT, result)
     return result, count, "Gatling 3.16.1"
 
 
-def manifest(scenario, adapter, evidence, load, verified, generator, details, rate, connections, download_audit):
+def manifest(
+    scenario,
+    adapter,
+    evidence,
+    load,
+    verified,
+    generator,
+    details,
+    rate,
+    connections,
+    download_audit,
+):
     machine = platform.uname()
-    name = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                 if line.startswith("model name")), machine.processor)
-    raw = "gatling.json" if scenario in {"webhook", "websocket"} else "zrk.json"
+    name = next(
+        (
+            line.split(":", 1)[1].strip()
+            for line in Path("/proc/cpuinfo").read_text().splitlines()
+            if line.startswith("model name")
+        ),
+        machine.processor,
+    )
+    raw = GATLING_REPORT if scenario in {"webhook", "websocket"} else ZRK_REPORT
     window = {
-        "scenario": scenario, "generator": generator, "connections": connections, "target_rate": rate,
-        "requested_seconds": 8, "planned_from_rate_and_duration": rate * 8, "dispatched_exact": None,
-        "completed": load["requests"], "correct": verified, "errors": load["errors"],
-        "observed_seconds": load["duration_s"], "goodput": verified / load["duration_s"],
-        "latency_us": load["latency_us"], "raw_evidence": f"{scenario}/{raw}", **details,
+        "scenario": scenario,
+        "generator": generator,
+        "connections": connections,
+        "target_rate": rate,
+        "requested_seconds": 8,
+        "planned_from_rate_and_duration": rate * 8,
+        "dispatched_exact": None,
+        "completed": load["requests"],
+        "correct": verified,
+        "errors": load["errors"],
+        "observed_seconds": load["duration_s"],
+        "goodput": verified / load["duration_s"],
+        "latency_us": load["latency_us"],
+        "raw_evidence": f"{scenario}/{raw}",
+        **details,
     }
     notes = ["Single local window", "Exact dispatch count unavailable in stock zrk"]
     if scenario == "download":
-        window["response_goodput_bytes_per_second"] = details["response_sizes"]["wire_bytes"]["total"] / load["duration_s"]
+        window["response_goodput_bytes_per_second"] = (
+            details["response_sizes"]["wire_bytes"]["total"] / load["duration_s"]
+        )
     if scenario == "webhook":
-        window["webhook"] = {"valid_percent": 80, "invalid_percent": 20, "classes": load["classes"],
-                             "latency_source": "Gatling responseTimeInMillis", "connection_pool": "shared HTTP/1.1"}
-        notes = ["Single local mixed-load window", "Gatling records response times with millisecond precision"]
+        window["webhook"] = {
+            "valid_percent": 80,
+            "invalid_percent": 20,
+            "classes": load["classes"],
+            "latency_source": "Gatling responseTimeInMillis",
+            "connection_pool": "shared HTTP/1.1",
+        }
+        notes = [
+            "Single local mixed-load window",
+            "Gatling records response times with millisecond precision",
+        ]
     if scenario == "websocket":
         window["dispatched_exact"] = load["requests"]
         window["websocket"] = {**load["websocket"], "membership_lookup": "room-to-members"}
-        notes = ["Single local paced publisher", "Observation timestamps are in milliseconds", "One-second final receive drain"]
+        notes = [
+            "Single local paced publisher",
+            "Observation timestamps are in milliseconds",
+            "One-second final receive drain",
+        ]
     conformance_info = {"pytest": "passed", "scope": scenario}
     if download_audit:
         conformance_info["file_access_trace"] = "conformance/file-access.strace"
-    write_json(evidence / "manifest.json", {
-        "schema": 1, "type": "wayfinder-pilot", "rank_eligible": False, "contract_version": 1,
-        "observed_at_utc": observed_at(), "adapter": {"language": adapter.adapter.language, "id": adapter.adapter.name,
-                                                       "version": adapter.version},
-        "host": {"profile": "local-wsl2" if "microsoft" in machine.release.lower() else "local-linux",
-                 "kernel": f"{machine.system} {machine.release}", "architecture": machine.machine, "cpu": name,
-                 "logical_cpus": len(os.sched_getaffinity(0)), "memory_kib": int(system_memory()["MemTotal"].split()[0])},
-        "topology": "loopback/shared-linux-host", "runtime": read_json(evidence / "runtime-profile.json"),
-        "dependencies": {"status": "passed", "inventory": "runtime-artifacts.txt"},
-        "conformance": conformance_info, "telemetry": {"cpu_ticks_per_second": os.sysconf("SC_CLK_TCK"),
-                                                        "memory_metric": "process RSS and VmHWM", "clock": "proc-uptime"},
-        "window": window, "tools": {"pytest": version("pytest"), "pytest-bdd": version("pytest-bdd")}, "notes": notes,
-    })
+    write_json(
+        evidence / "manifest.json",
+        {
+            "schema": 1,
+            "type": "wayfinder-pilot",
+            "rank_eligible": False,
+            "contract_version": 1,
+            "observed_at_utc": observed_at(),
+            "adapter": {
+                "language": adapter.adapter.language,
+                "id": adapter.adapter.name,
+                "version": adapter.version,
+            },
+            "host": {
+                "profile": "local-wsl2"
+                if "microsoft" in machine.release.lower()
+                else "local-linux",
+                "kernel": f"{machine.system} {machine.release}",
+                "architecture": machine.machine,
+                "cpu": name,
+                "logical_cpus": len(os.sched_getaffinity(0)),
+                "memory_kib": int(system_memory()["MemTotal"].split()[0]),
+            },
+            "topology": "loopback/shared-linux-host",
+            "runtime": read_json(evidence / "runtime-profile.json"),
+            "dependencies": {"status": "passed", "inventory": "runtime-artifacts.txt"},
+            "conformance": conformance_info,
+            "telemetry": {
+                "cpu_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+                "memory_metric": "process RSS and VmHWM",
+                "clock": "proc-uptime",
+            },
+            "window": window,
+            "tools": {"pytest": version("pytest"), "pytest-bdd": version("pytest-bdd")},
+            "notes": notes,
+        },
+    )
 
 
 def bundle(workspace, evidence):
-    (evidence / "SHA256SUMS").write_text("".join(
-        f"{sha256_file(path)}  ./{path.relative_to(evidence).as_posix()}\n"
-        for path in sorted(evidence.rglob("*")) if path.is_file() and path.name != "SHA256SUMS"
-    ))
+    (evidence / "SHA256SUMS").write_text(
+        "".join(
+            f"{sha256_file(path)}  ./{path.relative_to(evidence).as_posix()}\n"
+            for path in sorted(evidence.rglob("*"))
+            if path.is_file() and path.name != "SHA256SUMS"
+        )
+    )
     archive = workspace / "evidence.tar.gz"
     with tarfile.open(archive, "w:gz") as packed:
         packed.add(evidence, arcname="evidence")
@@ -423,11 +669,17 @@ def measure(adapter, scenario, workspace):
     window.mkdir(parents=True)
     fixtures = workspace / "fixtures"
     prepare_fixtures(fixtures)
-    seed = fixed_seed(scenario, os.environ.get(f"BENCH_{scenario.upper()}_SEED") or os.environ.get(f"PILOT_{scenario.upper()}_SEED"))
+    seed = fixed_seed(
+        scenario,
+        os.environ.get(f"BENCH_{scenario.upper()}_SEED")
+        or os.environ.get(f"PILOT_{scenario.upper()}_SEED"),
+    )
     if scenario == "catalog":
-        (fixtures / "catalog.json").write_bytes(wire(catalog_fixture(seed)) + b"\n")
+        (fixtures / CATALOG_FILE).write_bytes(wire(catalog_fixture(seed)) + b"\n")
     if scenario == "webhook":
-        (fixtures / "signing-key").write_bytes(hashlib.sha256(f"reliable-benchmarks:webhook:{seed}".encode()).digest())
+        (fixtures / "signing-key").write_bytes(
+            hashlib.sha256(f"reliable-benchmarks:webhook:{seed}".encode()).digest()
+        )
     prepared = adapter.prepare(workspace)
     for name in ("json", "upload", "download", "catalog", "webhook", "websocket"):
         for prefix in ("BENCH", "PILOT"):
@@ -449,22 +701,38 @@ def measure(adapter, scenario, workspace):
     inputs = prepare_load(scenario, window, fixtures, seed, rate)
     target = Target(prepared, window, fixtures, download_paths=prepare_download_paths(fixtures))
     observation = Observation(window, target)
-    events = [event(i, "view" if i % 2 else "click", i - 1, f"event-{i - 1}") for i in range(1, 9)]
+    base = randbelow(100000000) + 1
+    events = [event(base + i, "view" if i % 2 == 0 else "click", i, f"event-{i}") for i in range(8)]
     ready = (wire({"events": events}), event_receipt(events)) if scenario == "json" else None
     with observation.recording(), target.running(events=ready):
         observation.phase("preflight")
         conformance(target, scenario, measurement=True)
         url = f"http://127.0.0.1:{target.port}/{endpoint}"
         if scenario in {"webhook", "websocket"}:
-            load, verified, generator = gatling_load(prepared, scenario, target, observation, rate, workspace)
+            load, verified, generator = gatling_load(
+                prepared, scenario, target, observation, rate, workspace
+            )
         else:
-            load, verified, generator = zrk_load(scenario, target, observation, url, rate, connections, inputs)
+            load, verified, generator = zrk_load(
+                scenario, target, observation, url, rate, connections, inputs
+            )
         details = check_window(scenario, target, rate, verified)
         if scenario != "health":
             observation.phase("postflight")
             complete_routes(target)
     if scenario != "health":
         (window / "seed.txt").write_text(seed + "\n")
-    manifest(scenario, prepared, evidence, load, verified, generator, details, rate, connections, bool(trace))
+    manifest(
+        scenario,
+        prepared,
+        evidence,
+        load,
+        verified,
+        generator,
+        details,
+        rate,
+        connections,
+        bool(trace),
+    )
     archive = bundle(workspace, evidence)
     print(f"Verified {verified} responses. Evidence {archive}")

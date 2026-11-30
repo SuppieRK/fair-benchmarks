@@ -7,6 +7,7 @@ import time
 
 READ = re.compile(r" (read|readv|pread64|preadv|preadv2|sendfile|splice|copy_file_range)\(")
 RETURN = re.compile(r" = (\d+)(?:\s|$)")
+TRACE_FILE = "file-access.strace"
 
 
 def download_trace(context, paths):
@@ -16,16 +17,30 @@ def download_trace(context, paths):
         if "PILOT_DOWNLOAD_TRACE" in os.environ:
             raise ValueError(f"Could not find requested strace binary: {requested}")
         return ()
-    command = [tool, "--seccomp-bpf", "-D", "-f", "-yy", "-qq", "-ttt", "-s", "0", "-e", "signal=none",
-               "-e", "trace=open,openat,openat2,read,readv,pread64,preadv,preadv2,sendfile,splice,copy_file_range,mmap",
-               "-o", str(context / "file-access.strace")]
+    command = [
+        tool,
+        "--seccomp-bpf",
+        "-D",
+        "-f",
+        "-yy",
+        "-qq",
+        "-ttt",
+        "-s",
+        "0",
+        "-e",
+        "signal=none",
+        "-e",
+        "trace=open,openat,openat2,read,readv,pread64,preadv,preadv2,sendfile,splice,copy_file_range,mmap",
+        "-o",
+        str(context / TRACE_FILE),
+    ]
     for path in paths:
         command.extend(("-P", str(path)))
     return command
 
 
 def trace_position(context):
-    log = context / "file-access.strace"
+    log = context / TRACE_FILE
     return len(log.read_text().splitlines()) if log.exists() else None
 
 
@@ -48,14 +63,16 @@ def bytes_read(lines, path):
 
 
 def expect_file_reads(context, path, first_line, expected):
-    trace = context / "file-access.strace"
+    trace = context / TRACE_FILE
     deadline = time.monotonic() + 0.25
     while True:
         lines = trace.read_text().splitlines()[first_line:]
         actual = bytes_read(lines, path)
         if actual >= expected:
             break
-        assert time.monotonic() < deadline, f"Expected a {expected}-byte file read from {path}, observed {actual}"
+        assert time.monotonic() < deadline, (
+            f"Expected a {expected}-byte file read from {path}, observed {actual}"
+        )
         time.sleep(0.01)
     with (context / "file-reads.tsv").open("a", encoding="utf-8") as file:
         file.write(f"{path.name}\t{first_line}\t{actual}\n")

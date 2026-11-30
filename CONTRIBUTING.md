@@ -116,7 +116,7 @@ Open contribution PRs against `develop`. PR conformance runs the fresh-launch ch
 
 CI uses `python -m harness verify --ci` to validate the dependency policy and prove the adapter starts and passes the workload rules. It prints each result in the job log. Use the local full suite for the download syscall audit and the route probe after the upload restart. Timed runs collect their own benchmark evidence.
 
-Adapter verification starts after the Python harness checks and adapter selection finish.
+Adapter verification starts after the Python harness checks and adapter selection finish. The harness job runs Ruff lint and formatting checks. To run them locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 

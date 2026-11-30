@@ -12,7 +12,10 @@ from harness.lifecycle import expect_health
 scenarios("features/health.feature")
 
 
-@when("I send health requests without Accept, with wildcard Accept, and with a fresh query", target_fixture="connection_results")
+@when(
+    "I send health requests without Accept, with wildcard Accept, and with a fresh query",
+    target_fixture="connection_results",
+)
 def health_requests(target):
     nonce = token_hex(8)
     requests = (
@@ -50,7 +53,10 @@ def reused_post(connection_results):
     assert connection_results[5].status in {404, 405}
 
 
-@when(parsers.parse('I request the path "{path}" with fresh path components'), target_fixture="response")
+@when(
+    parsers.parse('I request the path "{path}" with fresh path components'),
+    target_fixture="response",
+)
 def unknown_path(target, path):
     return target.request("GET", path.replace("NONCE", token_hex(8)).replace("CHILD", token_hex(8)))
 

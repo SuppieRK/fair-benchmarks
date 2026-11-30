@@ -1,12 +1,12 @@
 """Build, verify and run an HTTP framework benchmark."""
 
 import argparse
-from datetime import datetime, timezone
-from pathlib import Path
 import sys
 import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
-from harness.runtime import Adapter, ROOT, require_python
+from harness.runtime import ROOT, Adapter, require_python
 from harness.verify import SCENARIOS, run_checks
 
 
@@ -53,8 +53,13 @@ def execute(config):
         checks = (config.scenario,)
     else:
         checks = ("startup", "health", "json")
-    result = run_checks(checks, language=adapter.language, adapter=adapter.name, workspace=workspace,
-                        review=not config.ci and not config.startup)
+    result = run_checks(
+        checks,
+        language=adapter.language,
+        adapter=adapter.name,
+        workspace=workspace,
+        review=not config.ci and not config.startup,
+    )
     if not config.ci:
         print(f"Verification diagnostics: {workspace / 'evidence'}")
     return result

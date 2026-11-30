@@ -20,8 +20,12 @@ def canonical_events():
 def generated_events(random: Random):
     ids = random.sample(range(1, 2**31), 8)
     return [
-        event(id_, random.choice(("click", "view")), random.randrange(60001),
-              random.choice(('plain-', 'quoted"-', 'slash\\-')) * random.randrange(100))
+        event(
+            id_,
+            random.choice(("click", "view")),
+            random.randrange(60001),
+            random.choice(("plain-", 'quoted"-', "slash\\-")) * random.randrange(100),
+        )
         for id_ in ids
     ]
 

@@ -1,11 +1,11 @@
 """Seeded load corpora with the existing byte-size and request-order profiles."""
 
-from dataclasses import dataclass
 import hashlib
 import re
-from secrets import token_hex
 import struct
 import subprocess
+from dataclasses import dataclass
+from secrets import token_hex
 
 from harness.catalog import group_catalog, page_of, records_from_words
 from harness.events import event, event_receipt, wire
@@ -16,6 +16,7 @@ FILES = (5120, 15360, 66560, 263168)
 EVENTS = (1100, 2350, 6000, 12510)
 WEBHOOK = (512, 1024, 2048, 3584)
 ROOMS = (128, 512, 2048, 4096)
+CORPUS_FILE = "corpus.tsv"
 
 
 def fixed_seed(name, value=None):
@@ -31,7 +32,9 @@ def fixed_seed(name, value=None):
 def aes_bytes(seed, stream, size):
     return subprocess.run(
         ["openssl", "enc", "-aes-128-ctr", "-K", seed, "-iv", f"{stream:016x}{0:016x}"],
-        input=bytes(size), stdout=subprocess.PIPE, check=True,
+        input=bytes(size),
+        stdout=subprocess.PIPE,
+        check=True,
     ).stdout
 
 
@@ -52,15 +55,23 @@ def plan(seed, count, planned, offset, centers, stride):
     random = words(seed, offset + 65536, count + 1, 32)
     for start in range(0, count + 1, 8):
         if start == planned:
-            yield Payload(sum(centers) // len(centers) + (offset == 0), 1000000 + offset, 0, random[count])
+            yield Payload(
+                sum(centers) // len(centers) + (offset == 0), 1000000 + offset, 0, random[count]
+            )
         block = offset + start // 8
         entries = []
         for i in range(start, min(start + 8, count)):
             pair = random[i - i % 2]
             direction = 1 if i % 2 == pair[1] % 2 else -1
             delta = stride * block + (1 + pair[0] % 2 if stride == 2 else 16 + pair[0] % 32)
-            entries.append(Payload(centers[(i % 8) // 2] + direction * delta, offset * 8 + i,
-                                   direction * (pair[2] % 16), random[i]))
+            entries.append(
+                Payload(
+                    centers[(i % 8) // 2] + direction * delta,
+                    offset * 8 + i,
+                    direction * (pair[2] % 16),
+                    random[i],
+                )
+            )
         yield from sorted(entries, key=lambda row: row.random[30])
 
 
@@ -71,8 +82,12 @@ def repeat(text, size):
 def event_payload(row):
     r = row.random
     events = [
-        event((r[3 * i] % 268435455) * 8 + i + 1, "click" if r[3 * i + 1] % 2 == 0 else "view",
-              r[3 * i + 2] % 60001, "")
+        event(
+            (r[3 * i] % 268435455) * 8 + i + 1,
+            "click" if r[3 * i + 1] % 2 == 0 else "view",
+            r[3 * i + 2] % 60001,
+            "",
+        )
         for i in range(8)
     ]
     body = {"events": events}
@@ -130,15 +145,24 @@ def file_corpus(directory, seed, count, planned, offset, *, served=None):
             boundary = f"bench-{name_hash[20:52]}"
             name = document + ".multipart"
             filename = "sample-" + "x" * (24 + row.envelope) + ".bin"
-            form = [part("documentId", document.encode()), part("file", payload, filename, "application/octet-stream")]
+            form = [
+                part("documentId", document.encode()),
+                part("file", payload, filename, "application/octet-stream"),
+            ]
             if int(name_hash[52:54], 16) % 2:
                 form.reverse()
             delimiter = f"--{boundary}".encode()
-            request = b"".join(delimiter + b"\r\n" + item + b"\r\n" for item in form) + delimiter + b"--\r\n"
+            request = (
+                b"".join(delimiter + b"\r\n" + item + b"\r\n" for item in form)
+                + delimiter
+                + b"--\r\n"
+            )
             (directory / name).write_bytes(request)
-            records.append((name, f"multipart/form-data; boundary={boundary}", document, row.size, digest))
+            records.append(
+                (name, f"multipart/form-data; boundary={boundary}", document, row.size, digest)
+            )
             sizes.append((len(request), row.size))
-    write_rows(directory / "corpus.tsv", records)
+    write_rows(directory / CORPUS_FILE, records)
     write_rows(directory / "payload-sizes.tsv", sizes)
 
 
@@ -147,7 +171,9 @@ def catalog_fixture(seed):
 
 
 def catalog_corpus(directory, seed, records):
-    groups = {name: items for name, items in group_catalog(records).items() if name.startswith("cat-")}
+    groups = {
+        name: items for name, items in group_catalog(records).items() if name.startswith("cat-")
+    }
     categories = sorted(groups)
     assert len(categories) == 16 and all(len(items) > 300 for items in groups.values())
     random = words(seed, 2, 2880, 8)
@@ -173,12 +199,19 @@ def catalog_corpus(directory, seed, records):
                 page = last + 1 + r[3] % 3
             parameters = (f"category={category}", f"page={page}", f"size={size}")
             query = "&".join(parameters[part] for part in orders[r[4] % len(orders)])
-            block.append((r[0], f"/catalog?{query}", wire(page_of(groups, category, page, size)).decode(), kind))
+            block.append(
+                (
+                    r[0],
+                    f"/catalog?{query}",
+                    wire(page_of(groups, category, page, size)).decode(),
+                    kind,
+                )
+            )
         rows.extend(item[1:] for item in sorted(block, key=lambda item: item[0]))
     for name, subset in (("warmup", rows[:256]), ("measurement", rows[256:])):
         path = directory / name
         path.mkdir()
-        write_rows(path / "corpus.tsv", subset)
+        write_rows(path / CORPUS_FILE, subset)
         write_rows(path / "requests.txt", ((path_,) for path_, _, _ in subset))
         write_rows(path / "expected.ndjson", ((expected,) for _, expected, _ in subset))
 
@@ -187,13 +220,17 @@ def webhook_corpus(directory, seed, count, offset, key):
     requests = directory / "requests"
     requests.mkdir(parents=True)
     rows = [row for row in plan(seed, count, count, offset, WEBHOOK, 2) if row.slot < 1000000]
-    rejected = {row.slot for row in sorted(rows, key=lambda row: row.random[29])[:count // 5]}
+    rejected = {row.slot for row in sorted(rows, key=lambda row: row.random[29])[: count // 5]}
     records = []
     for row in rows:
         r = row.random
         event_id = f"wh-{r[0]}-{r[1]}-{r[2]}"
-        event = {"eventId": event_id, "documentId": f"doc-{r[3]}",
-                 "kind": "document.uploaded" if r[4] % 2 == 0 else "document.deleted", "detail": ""}
+        event = {
+            "eventId": event_id,
+            "documentId": f"doc-{r[3]}",
+            "kind": "document.uploaded" if r[4] % 2 == 0 else "document.deleted",
+            "detail": "",
+        }
         detail = repeat(f"note-{r[6]}-{r[7]} ", row.size - len(wire(event)) - 3 - r[5] % 32)
         event["detail"] = '"' + detail[1:] if r[8] % 2 == 0 else detail
         if r[9] % 2 == 0:
@@ -205,28 +242,39 @@ def webhook_corpus(directory, seed, count, offset, key):
         if row.slot in rejected:
             index = 7 + r[10] % 64
             digit = (int(digest[index], 16) + r[11] % 15 + 1) % 16
-            digest = digest[:index] + f"{digit:x}" + digest[index + 1:]
+            digest = digest[:index] + f"{digit:x}" + digest[index + 1 :]
             status, expected = 403, {"error": "invalid_signature"}
         records.append((event_id, status, digest, wire(expected).decode()))
-    write_rows(directory / "corpus.tsv", records)
+    write_rows(directory / CORPUS_FILE, records)
 
 
 def websocket_corpus(directory, seed, rate):
     names_hash = hashlib.sha256(f"reliable-benchmarks:rooms:{seed}".encode()).hexdigest()
-    alpha, beta, empty = tuple(f"room-{names_hash[index:index + 20]}" for index in (0, 20, 40))
+    alpha, beta, empty = tuple(f"room-{names_hash[index : index + 20]}" for index in (0, 20, 40))
     write_rows(directory / "rooms.tsv", [(alpha, beta, empty)])
     records = []
     for phase, count, offset in (("warmup", rate * 2, 0), ("measured", rate * 8, rate // 4)):
         rows = [row for row in plan(seed, count, count, offset, ROOMS, 2) if row.slot < 1000000]
         for start in range(0, count, 8):
-            ranked = sorted(rows[start:start + 8], key=lambda row: row.random[24])
-            assigned = zip(ranked, (alpha, alpha, alpha, alpha, alpha, beta, beta, empty), strict=True)
+            ranked = sorted(rows[start : start + 8], key=lambda row: row.random[24])
+            assigned = zip(
+                ranked, (alpha, alpha, alpha, alpha, alpha, beta, beta, empty), strict=True
+            )
             for row, room in sorted(assigned, key=lambda item: item[0].random[30]):
                 r = row.random
                 id_ = f"msg-{r[0]}-{r[1]}-{r[2]}"
                 payload = repeat(f'content-{r[3]}-{r[4]} " ', row.size)
-                records.append((phase, id_, room, wire({"type": "publish", "id": id_, "room": room, "payload": payload}).decode()))
-    write_rows(directory / "corpus.tsv", records)
+                records.append(
+                    (
+                        phase,
+                        id_,
+                        room,
+                        wire(
+                            {"type": "publish", "id": id_, "room": room, "payload": payload}
+                        ).decode(),
+                    )
+                )
+    write_rows(directory / CORPUS_FILE, records)
 
 
 def payload_sizes(rows, planned, completed, wire_mean, file_mean=0):
@@ -234,10 +282,20 @@ def payload_sizes(rows, planned, completed, wire_mean, file_mean=0):
     selected = rows[:completed]
     sizes = [int(row[0]) for row in selected]
     assert len(set(sizes)) == completed and min(sizes) > 0 and sum(sizes) == completed * wire_mean
-    result = {"requests": completed, "distinct_sizes": completed,
-              "wire_bytes": {"min": min(sizes), "max": max(sizes), "mean": wire_mean, "total": sum(sizes)}}
+    result = {
+        "requests": completed,
+        "distinct_sizes": completed,
+        "wire_bytes": {
+            "min": min(sizes),
+            "max": max(sizes),
+            "mean": wire_mean,
+            "total": sum(sizes),
+        },
+    }
     if file_mean:
         files = [int(row[1]) for row in selected]
-        assert len(set(files)) == completed and min(files) > 0 and sum(files) == completed * file_mean
+        assert (
+            len(set(files)) == completed and min(files) > 0 and sum(files) == completed * file_mean
+        )
         result["file_bytes"] = {"mean": file_mean, "total": sum(files)}
     return result

@@ -1,18 +1,18 @@
 """Maintain the verifier toolchain and export test coverage in CI."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import platform
 import secrets
 import shutil
 import subprocess
 import sys
 import tarfile
-from urllib.request import urlopen
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import urlopen
 
 from harness.runtime import JAVA_VERSION, MANIFESTS, ROOT, logged_run, require_python, sha256_file
 
@@ -23,6 +23,7 @@ JDK = {
 }
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
+JAVA_EXECUTABLE = "bin/java"
 
 
 def release_asset(url, sha256, destination):
@@ -47,14 +48,16 @@ def install_java(home):
     arch, digest = JDK[platform.machine()]
     archive = home.with_suffix(".tar.gz")
     filename = f"OpenJDK27U-jdk_{arch}_linux_hotspot_27.0.1.1_4.tar.gz"
-    if not (home / "bin/java").exists():
+    if not (home / JAVA_EXECUTABLE).exists():
         home.parent.mkdir(parents=True, exist_ok=True)
         release_asset(TEMURIN + filename, digest, archive)
         with tarfile.open(archive, "r:gz") as artifact:
             artifact.extractall(home.parent, filter="data")
         (home.parent / "jdk-27.0.1.1+4").rename(home)
         archive.unlink()
-    found = subprocess.check_output([home / "bin/java", "-version"], stderr=subprocess.STDOUT, text=True)
+    found = subprocess.check_output(
+        [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
+    )
     if JAVA_VERSION not in found:
         raise ValueError(f"Expected JDK {JAVA_VERSION}. Got {found.strip()}")
     return home
@@ -83,14 +86,39 @@ def action_jacoco(tools):
 
 
 def test_tools():
-    subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
-                    "--only-binary=:all:", "-q", "-r", ROOT / "requirements-test.txt"], check=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--only-binary=:all:",
+            "-q",
+            "-r",
+            ROOT / "requirements-test.txt",
+        ],
+        check=True,
+    )
 
 
-def action_python_coverage(tools):
-    subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--only-binary=:all:",
-                    "--no-deps", "-q", "--target", tools, "coverage==7.17.5"], check=True)
-    action_file("GITHUB_ENV", [f"PILOT_PYTHON_COVERAGE={tools}"])
+def install_coverage(tools):
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--only-binary=:all:",
+            "--no-deps",
+            "-q",
+            "--target",
+            tools,
+            "coverage==7.17.5",
+        ],
+        check=True,
+    )
 
 
 def action_setup():
@@ -98,79 +126,176 @@ def action_setup():
     java = os.environ["LANGUAGE"] == "java"
     tools = Path(os.environ["RUNNER_TEMP"]) / "coverage-tools"
     with ThreadPoolExecutor(3) as pool:
-        tasks = [pool.submit(test_tools)]
+        tasks = [pool.submit(test_tools), pool.submit(install_coverage, tools)]
         if java:
             tasks.append(pool.submit(action_java))
             tasks.append(pool.submit(action_jacoco, tools))
-        else:
-            tasks.append(pool.submit(action_python_coverage, tools))
         for task in tasks:
             task.result()
+    if not java:
+        action_file("GITHUB_ENV", [f"PILOT_PYTHON_COVERAGE={tools}"])
+
+
+def coverage_command(runner, *args):
+    profile = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(map(str, (runner / "coverage-tools", ROOT))),
+        "COVERAGE_FILE": str(runner / "harness.coverage"),
+    }
+    subprocess.run([sys.executable, "-m", "coverage", *args], env=profile, check=True)
+
+
+def cover_harness(runner, module, *args):
+    coverage_command(
+        runner, "run", "--include=harness/*", "--omit=harness/conformance/*", "-m", module, *args
+    )
+
+
+def action_verify():
+    runner = Path(os.environ["RUNNER_TEMP"])
+    language, adapter = os.environ["LANGUAGE"], os.environ["ADAPTER"]
+    cover_harness(
+        runner,
+        "harness",
+        "verify",
+        "--ci",
+        "--language",
+        language,
+        "--adapter",
+        adapter,
+        "--out",
+        runner / "conformance" / adapter,
+    )
+
+
+def action_harness_checks():
+    require_python()
+    runner = Path(os.environ["RUNNER_TEMP"])
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--only-binary=:all:",
+            "-q",
+            "-r",
+            ROOT / "requirements-lint.txt",
+        ],
+        check=True,
+    )
+    for args in (("check",), ("format", "--check")):
+        subprocess.run(
+            [sys.executable, "-m", "ruff", *args, "--no-cache", "harness", ".github", "python"],
+            check=True,
+        )
+    test_tools()
+    install_coverage(runner / "coverage-tools")
+    cover_harness(runner, "pytest", "-q", "-p", "no:cacheprovider", ".github/tests")
+    output = runner / "coverage-reports/python/harness-tools"
+    output.mkdir(parents=True)
+    coverage_command(runner, "xml", "-o", output / "harness.xml")
 
 
 def action_coverage():
     language, adapter = os.environ["LANGUAGE"], os.environ["ADAPTER"]
     runner = Path(os.environ["RUNNER_TEMP"])
     results = list((runner / "conformance" / adapter).glob("verify-*"))
-    workspace, = results
+    (workspace,) = results
     context = workspace / "evidence/conformance"
     output = runner / "coverage-reports" / language / adapter
     output.mkdir(parents=True)
     if language == "java":
-        subprocess.run(["java", "-jar", runner / "coverage-tools/jacococli.jar", "report",
-                        context / "jacoco.exec", "--classfiles", workspace / "build/classes",
-                        "--xml", output / "jacoco.xml"], check=True)
+        subprocess.run(
+            [
+                "java",
+                "-jar",
+                runner / "coverage-tools/jacococli.jar",
+                "report",
+                context / "jacoco.exec",
+                "--classfiles",
+                workspace / "build/classes",
+                "--xml",
+                output / "jacoco.xml",
+            ],
+            check=True,
+        )
     else:
         prefix = [sys.executable, "-m", "coverage"]
         data = output / ".coverage"
         env = {**os.environ, "PYTHONPATH": os.environ["PILOT_PYTHON_COVERAGE"]}
         subprocess.run([*prefix, "combine", "--data-file", data, context], env=env, check=True)
-        subprocess.run([*prefix, "xml", "--data-file", data, "-o", output / "python.xml"], env=env, check=True)
+        subprocess.run(
+            [*prefix, "xml", "--data-file", data, "-o", output / "python.xml"], env=env, check=True
+        )
+    coverage_command(runner, "xml", "-o", output / "harness.xml")
 
 
 def sonar_compile():
     runner = Path(os.environ["RUNNER_TEMP"])
     poms = sorted((ROOT / "java").glob("*/pom.xml")) + [ROOT / "harness/gatling/pom.xml"]
     for pom in poms:
-        logged_run(["mvn", "-B", "-ntp", "-f", pom, "compile", "dependency:copy-dependencies",
-                    "-DincludeScope=runtime", f"-DoutputDirectory={runner / 'sonar-libs'}"],
-                   runner / "sonar-build.log", append=True)
+        logged_run(
+            [
+                "mvn",
+                "-B",
+                "-ntp",
+                "-f",
+                pom,
+                "compile",
+                "dependency:copy-dependencies",
+                "-DincludeScope=runtime",
+                f"-DoutputDirectory={runner / 'sonar-libs'}",
+            ],
+            runner / "sonar-build.log",
+            append=True,
+        )
 
 
 def adapter_matrix(root, changed=None):
     adapters = {
-        (language, path.parent.name) for language, manifest in MANIFESTS.items()
-        for path in (root / language).glob(f"*/{manifest}") if path.is_file()
+        (language, path.parent.name)
+        for language, manifest in MANIFESTS.items()
+        for path in (root / language).glob(f"*/{manifest}")
+        if path.is_file()
     }
     selected = set()
     for path in changed or ():
         parts = path.split("/")
-        if (path in {"bench", ".gitattributes", ".python-version", "requirements-test.txt", ".github/workflows/ci.yml"}
-                or path.startswith(("harness/", ".github/scripts/"))):
+        if path in {
+            "bench",
+            ".gitattributes",
+            ".python-version",
+            "requirements-test.txt",
+            ".github/workflows/ci.yml",
+        } or path.startswith(("harness/", ".github/scripts/")):
             return matrix(adapters)
         if len(parts) < 2 or parts[0] not in MANIFESTS:
             continue
         key = tuple(parts[:2])
-        selected.update({key} if key in adapters else {item for item in adapters if item[0] == parts[0]})
+        selected.update(
+            {key} if key in adapters else {item for item in adapters if item[0] == parts[0]}
+        )
     return matrix(adapters if changed is None else selected)
 
 
 def matrix(adapters):
-    return {"include": [{"language": language, "adapter": name} for language, name in sorted(adapters)]}
+    return {
+        "include": [{"language": language, "adapter": name} for language, name in sorted(adapters)]
+    }
 
 
-def changed_paths(root, base, head):
-    git = ["git", "-C", root]
-    merge_base = subprocess.check_output([*git, "merge-base", base, head], text=True).strip()
-    changes = subprocess.check_output([*git, "diff", "--name-only", "--no-renames", "-z", merge_base, head, "--"])
+def changed_paths(root):
+    # Actions checks out the PR merge commit. Its first parent is the target branch.
+    changes = subprocess.check_output(
+        ["git", "-C", root, "diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"]
+    )
     return [os.fsdecode(path) for path in changes.split(b"\0") if path]
 
 
 def action_selection():
-    paths = None
-    if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
-        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
-        paths = changed_paths(ROOT, event["base"]["sha"], event["head"]["sha"])
+    paths = changed_paths(ROOT) if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
     selected = json.dumps(adapter_matrix(ROOT, paths), separators=(",", ":"))
     action_file("GITHUB_OUTPUT", [f"matrix={selected}"])
     print(selected)
@@ -179,7 +304,9 @@ def action_selection():
 def docker_setup():
     require_python()
     subprocess.run(["apt-get", "update"], check=True)
-    subprocess.run(["apt-get", "install", "--yes", "--no-install-recommends", "strace=6.1-0.1"], check=True)
+    subprocess.run(
+        ["apt-get", "install", "--yes", "--no-install-recommends", "strace=6.1-0.1"], check=True
+    )
     shutil.rmtree("/var/lib/apt/lists")
     subprocess.run(["useradd", "--uid", "10001", "--create-home", "benchmark"], check=True)
     output = ROOT / "benchmark-results"
@@ -190,18 +317,29 @@ def docker_setup():
 
 def docker_java():
     home = Path("/opt/container-jdk")
-    found = subprocess.check_output([home / "bin/java", "-version"], stderr=subprocess.STDOUT, text=True)
+    found = subprocess.check_output(
+        [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
+    )
     if JAVA_VERSION in found:
         Path("/opt/bench-jdk").symlink_to(home)
     else:
         install_java(Path("/opt/bench-jdk"))
+    docker_setup()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    choices = {"setup-ci": action_setup, "coverage": action_coverage, "select": action_selection,
-               "setup-docker": docker_setup, "docker-java": docker_java, "setup-java": action_java,
-               "sonar-compile": sonar_compile}
+    choices = {
+        "setup-ci": action_setup,
+        "verify-ci": action_verify,
+        "coverage": action_coverage,
+        "harness-checks": action_harness_checks,
+        "select": action_selection,
+        "setup-docker": docker_setup,
+        "docker-java": docker_java,
+        "setup-java": action_java,
+        "sonar-compile": sonar_compile,
+    }
     parser.add_argument("command", choices=choices)
     choices[parser.parse_args().command]()
 

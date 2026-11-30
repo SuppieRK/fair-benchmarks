@@ -31,9 +31,13 @@ jobs:
           import subprocess
           import sys
 
-          subprocess.run([sys.executable, "-m", "compileall", "-q", "harness", ".github", "python"], check=True)
-          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements-test.txt"], check=True)
-          subprocess.run([sys.executable, "-m", "pytest", "-q", ".github/tests"], check=True)
+          subprocess.run([sys.executable, "-m", "harness.automation", "harness-checks"], check=True)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-harness-tools
+          path: ${{ runner.temp }}/coverage-reports
+          if-no-files-found: error
+          retention-days: 7
 
   changes:
     name: Select changed adapters
@@ -70,6 +74,7 @@ jobs:
     env:
       LANGUAGE: ${{ matrix.language }}
       ADAPTER: ${{ matrix.adapter }}
+      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,18 +88,18 @@ jobs:
           import sys
 
           subprocess.run([sys.executable, "-m", "harness.automation", "setup-ci"], check=True)
+      - name: Cache pinned Maven artifacts
+        if: matrix.language == 'java'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ matrix.adapter }}-${{ hashFiles('java/pom.xml', format('java/{0}/pom.xml', matrix.adapter), 'java/runtime-policy.json') }}
       - name: Verify adapter
         run: |
-          import os
-          from pathlib import Path
           import subprocess
           import sys
 
-          workspace = Path(os.environ["RUNNER_TEMP"]) / "conformance" / os.environ["ADAPTER"]
-          subprocess.run([
-              sys.executable, "-m", "harness", "verify", "--ci",
-              "--language", os.environ["LANGUAGE"], "--adapter", os.environ["ADAPTER"], "--out", workspace,
-          ], check=True)
+          subprocess.run([sys.executable, "-m", "harness.automation", "verify-ci"], check=True)
       - name: Export coverage
         run: |
           import subprocess

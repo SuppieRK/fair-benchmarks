@@ -1,6 +1,9 @@
 Feature: Catalog pagination
   The adapter indexes the catalog at startup and returns the full total for the selected category.
 
+  Scenario: Replacing the fixture cannot change the startup index
+    Then the page of a fresh category reflects the price loaded at startup
+
   Scenario Outline: Filtering comes before pagination and items are ordered by ID
     Then the <page> page returns its expected records and total
 
@@ -19,9 +22,6 @@ Feature: Catalog pagination
       | fresh-after     |
       | fresh-boundary  |
       | absent-later    |
-
-  Scenario: Replacing the fixture cannot change the startup index
-    Then the page of a fresh category reflects the price loaded at startup
 
   Scenario: Parallel pages keep separate responses
     Then concurrent requests for two categories return their own complete pages

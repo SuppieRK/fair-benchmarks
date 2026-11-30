@@ -1,10 +1,10 @@
 """HTTP/1.1 clients and shared response assertions."""
 
+import json
+import re
 from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection
-import json
-import re
 
 
 @dataclass(frozen=True)
@@ -17,7 +17,9 @@ class Response:
         return [value for field, value in self.headers if field.lower() == name.lower()]
 
     def expect(self, status):
-        assert self.status == status, f"Expected HTTP {status}, got {self.status}: {self.body[:256]!r}"
+        assert self.status == status, (
+            f"Expected HTTP {status}, got {self.status}: {self.body[:256]!r}"
+        )
 
     def expect_content(self, media):
         values = self.values("Content-Type")
@@ -58,7 +60,7 @@ def exchange(connection, method, path, body=None, headers=(), *, chunked=False):
         connection.putheader(name, value)
     try:
         connection.endheaders(body, encode_chunked=chunked)
-    except (BrokenPipeError, ConnectionResetError):
+    except BrokenPipeError, ConnectionResetError:
         # A server can send a rejection and close the input before a large body finishes.
         if body is None:
             raise

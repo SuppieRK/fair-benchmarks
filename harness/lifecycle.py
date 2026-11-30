@@ -1,17 +1,16 @@
 """Run a foreground adapter with controlled fixtures and deterministic cleanup."""
 
-from contextlib import contextmanager, closing
-from dataclasses import asdict, dataclass
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import subprocess
 import time
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 from harness.http import request
-
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -43,7 +42,13 @@ def process_fields(pid):
 
 
 def process_status(pid):
-    return dict(line.split(":\t", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":\t" in line)
+    return {
+        name: value
+        for name, _, value in (
+            line.partition(":\t") for line in Path(f"/proc/{pid}/status").read_text().splitlines()
+        )
+        if value
+    }
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,8 @@ class Startup:
 
     def record(self, path):
         data = {
-            **asdict(self), "clock": "proc-uptime",
+            **asdict(self),
+            "clock": "proc-uptime",
             "health_elapsed_s": round(self.health_s - self.launch_s, 2),
             "readiness_elapsed_s": round(self.ready_s - self.launch_s, 2),
         }
@@ -101,34 +107,47 @@ class Target:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
         environment = dict(self.adapter.environment)
-        environment.update({
-            "PORT": str(self.port),
-            "BENCH_FIXTURE_DIR": str(self.fixtures),
-            "BENCH_SIGNING_KEY_FILE": str(self.fixtures / "signing-key"),
-            "BENCH_UPLOAD_DIR": str(self.uploads),
-            "BENCH_SPOOL_DIR": str(self.spool),
-        })
+        environment.update(
+            {
+                "PORT": str(self.port),
+                "BENCH_FIXTURE_DIR": str(self.fixtures),
+                "BENCH_SIGNING_KEY_FILE": str(self.fixtures / "signing-key"),
+                "BENCH_UPLOAD_DIR": str(self.uploads),
+                "BENCH_SPOOL_DIR": str(self.spool),
+            }
+        )
         command = list(self.adapter.launch_command(self.context, coverage=self.coverage))
         if self.adapter.adapter.language == "java":
             command.insert(1, f"-Djava.io.tmpdir={self.spool}")
         launched = uptime()
         with (self.context / "adapter.log").open("ab") as log:
             self.process = subprocess.Popen(
-                [*self.trace, *command], env=environment, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                [*self.trace, *command],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
         try:
             self.wait_for_health()
             health = uptime()
             if events is not None:
                 payload, receipt = events
-                self.request("POST", "/events", payload, (("Content-Type", "application/json"),)).expect_json(200, receipt)
+                self.request(
+                    "POST", "/events", payload, (("Content-Type", "application/json"),)
+                ).expect_json(200, receipt)
             ready = uptime()
             fields = process_fields(self.pid)
             rss = process_status(self.pid).get("VmHWM", "0").split()[0]
             startup = Startup(
-                self.pid, launched, health, ready, "events" if events else "health",
-                (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"), int(rss),
+                self.pid,
+                launched,
+                health,
+                ready,
+                "events" if events else "health",
+                (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
+                int(rss),
             )
             startup.record(self.context / "startup.ndjson")
             return startup
@@ -151,7 +170,9 @@ class Target:
                 last_error = f"HTTP {response.status}, {response.body[:256]!r}"
             time.sleep(0.05)
         log = (self.context / "adapter.log").read_text(encoding="utf-8", errors="replace")
-        raise AssertionError(f"GET /health never became ready: {last_error}\n" + "\n".join(log.splitlines()[-30:]))
+        raise AssertionError(
+            f"GET /health never became ready: {last_error}\n" + "\n".join(log.splitlines()[-30:])
+        )
 
     def stop(self):
         if self.process is None:

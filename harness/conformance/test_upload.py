@@ -1,14 +1,13 @@
 """Multipart probes for HTTP replies, persisted bytes, and native spool cleanup."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 import hashlib
 import os
-from pathlib import Path
 import re
-from secrets import token_hex
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from secrets import token_hex
 
 import pytest
 from pytest_bdd import parsers, scenarios, then, when
@@ -35,23 +34,27 @@ def document():
     return "doc-" + token_hex(8)
 
 
-
 def send(target, body, media=MEDIA, *, chunked=False):
     if chunked and isinstance(body, bytes):
         payload = body
-        body = (payload[begin:begin + 65536] for begin in range(0, len(payload), 65536))
-    return target.request("POST", "/uploads", body, (("Content-Type", media),), chunked=chunked, timeout=15)
+        body = (payload[begin : begin + 65536] for begin in range(0, len(payload), 65536))
+    return target.request(
+        "POST", "/uploads", body, (("Content-Type", media),), chunked=chunked, timeout=15
+    )
 
 
 def uploaded(target, name, data):
     path = target.uploads / f"{name}.bin"
-    assert path.is_file() and not path.is_symlink(), f"Upload is not a regular file: {path.name}"
+    assert path.is_file(), f"Missing upload: {path.name}"
+    assert not path.is_symlink(), f"Upload is a symbolic link: {path.name}"
     assert path.read_bytes() == data, f"Upload {name} has different bytes"
     return path
 
 
 def receipt(target, response, name, data, records):
-    response.expect_json(201, {"id": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    response.expect_json(
+        201, {"id": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    )
     uploaded(target, name, data)
     records[name] = data
 
@@ -103,7 +106,10 @@ def records():
     return {}
 
 
-@when(parsers.parse('I upload the "{fixture}" file with the "{variant}" multipart form'), target_fixture="upload")
+@when(
+    parsers.parse('I upload the "{fixture}" file with the "{variant}" multipart form'),
+    target_fixture="upload",
+)
 def upload_file(target, fixture, variant):
     data = {"text": b"abc", "binary": BINARY, "empty": b""}.get(fixture)
     if fixture == "fresh":
@@ -112,7 +118,15 @@ def upload_file(target, fixture, variant):
         data = pattern(int(fixture))
     name = document()
     boundary = {"text": "bench-a", "binary": "bench-b"}.get(fixture, BOUNDARY)
-    return send(target, multipart(name, data, variant, boundary=boundary), f"multipart/form-data; boundary={boundary}"), name, data
+    return (
+        send(
+            target,
+            multipart(name, data, variant, boundary=boundary),
+            f"multipart/form-data; boundary={boundary}",
+        ),
+        name,
+        data,
+    )
 
 
 @then("the service returns the length and SHA-256 digest and the file exists with its exact bytes")
@@ -165,7 +179,8 @@ def invalid_multipart(target, variant):
     name = {"invalid-id": "Bad ID", "id-suffix": "doc_ID"}.get(variant, document())
     media = {
         "wrong-boundary": "multipart/form-data; boundary=wrong-boundary",
-        "missing-boundary": "multipart/form-data", "unsupported-media": "application/octet-stream",
+        "missing-boundary": "multipart/form-data",
+        "unsupported-media": "application/octet-stream",
     }.get(variant, MEDIA)
     before = names(target.uploads)
     data = pattern(MAX_FILE + 1) if variant == "overlong-file" else BINARY
@@ -189,7 +204,10 @@ def late_duplicate(target):
     spool_clean(target, marker)
 
 
-@when(parsers.parse("I send a {size:d}-byte multipart request using {framing}"), target_fixture="boundary_request")
+@when(
+    parsers.parse("I send a {size:d}-byte multipart request using {framing}"),
+    target_fixture="boundary_request",
+)
 def at_body_boundary(target, size, framing):
     name, data = document(), pattern(MAX_FILE)
     body = multipart(name, data)
@@ -199,7 +217,11 @@ def at_body_boundary(target, size, framing):
     return send(target, body, chunked=(framing == "chunked")), name, data, before
 
 
-@then(parsers.parse("the upload body boundary returns {status:d} and publishes a file only on success"))
+@then(
+    parsers.parse(
+        "the upload body boundary returns {status:d} and publishes a file only on success"
+    )
+)
 def body_boundary_receipt(target, boundary_request, records, status):
     response, name, data, before = boundary_request
     if status == 201:
@@ -239,8 +261,10 @@ def interrupt(target, marker, *, after_boundary):
         body += b"first epilogue line\r\nsecond epilogue line\r\n"
     length = len(body) + 64 if after_boundary else len(body)
     chunk = body if after_boundary else body[:-64]
-    head = (f"POST /uploads HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {MEDIA}\r\n"
-            f"Content-Length: {length}\r\nConnection: close\r\n\r\n")
+    head = (
+        f"POST /uploads HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {MEDIA}\r\n"
+        f"Content-Length: {length}\r\nConnection: close\r\n\r\n"
+    )
     with socket.create_connection(("127.0.0.1", target.port), timeout=3) as connection:
         connection.sendall(head.encode("ascii") + chunk)
         connection.settimeout(0.25)
@@ -251,7 +275,10 @@ def interrupt(target, marker, *, after_boundary):
                 return b""
 
 
-@when("two clients disconnect during the file and after its closing boundary respectively", target_fixture="interruptions")
+@when(
+    "two clients disconnect during the file and after its closing boundary respectively",
+    target_fixture="interruptions",
+)
 def disconnects(target):
     before = names(target.uploads)
     markers = tuple(token_hex(32).encode("ascii") for _ in range(2))
@@ -302,4 +329,7 @@ def reject_after_restart(target, restart_id):
 
 def test_receipt_must_be_one_document():
     with pytest.raises(ValueError):
-        assert_json(b'{"id":"doc-001","bytes":3}\n{"sha256":"abc"}', {"id": "doc-001", "bytes": 3, "sha256": "abc"})
+        assert_json(
+            b'{"id":"doc-001","bytes":3}\n{"sha256":"abc"}',
+            {"id": "doc-001", "bytes": 3, "sha256": "abc"},
+        )
