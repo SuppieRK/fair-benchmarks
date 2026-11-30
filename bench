@@ -32,7 +32,7 @@ case "$mode" in
         printf 'Usage: bash bench run [--language LANGUAGE] --adapter NAME --scenario health|json|upload|download|catalog|webhook|websocket [--out DIRECTORY]\n' >&2
         printf '       bash bench verify [--language LANGUAGE] --adapter NAME [--scenario health|json|upload|download|catalog|webhook|websocket] [--out DIRECTORY]\n' >&2
         printf '       bash bench verify --startup [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
-        printf '       bash bench verify --all [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
+        printf '       bash bench verify --all|--ci [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         printf '       bash bench dependencies [--language LANGUAGE] --adapter NAME [--out DIRECTORY]\n' >&2
         exit 2
         ;;
@@ -42,6 +42,7 @@ adapter=''
 scenario=''
 startup_only=0
 all_checks=0
+ci_checks=0
 language=java
 out="$root/benchmark-results"
 suite_started=$SECONDS
@@ -49,6 +50,7 @@ while (( $# )); do
     case "$1" in
         --startup) startup_only=1; shift; continue ;;
         --all) all_checks=1; shift; continue ;;
+        --ci) all_checks=1; ci_checks=1; shift; continue ;;
         *) ;;
     esac
     if (( $# < 2 )); then printf 'Missing value for %s\n' "$1" >&2; exit 2; fi
@@ -71,7 +73,7 @@ if (( startup_only )) && [[ $mode != verify || -n $scenario ]]; then
     exit 2
 fi
 if (( all_checks )) && { [[ $mode != verify || -n $scenario ]] || (( startup_only )); }; then
-    printf 'Use --all with verify and omit --startup and --scenario.\n' >&2
+    printf 'Use --all or --ci with verify and omit --startup and --scenario.\n' >&2
     exit 2
 fi
 if [[ $mode == run && -z $scenario ]]; then
@@ -125,7 +127,12 @@ export BENCH_LANGUAGE_PROFILE="$root/$language/adapter.sh"
 source "$BENCH_LANGUAGE_PROFILE"
 adapter_dir="$root/$language/$adapter"
 
-printf 'Run directory %s\n' "$run"
+if (( ! ci_checks )); then printf 'Run directory %s\n' "$run"; fi
+if (( ci_checks )); then
+    trap 'for log in "$evidence/dependency-resolution.log" "$evidence/build.log"; do
+        if [[ -s $log ]]; then tail -n 40 "$log" >&2; fi
+    done' ERR
+fi
 check_adapter_dependencies "$adapter_dir" "$build" "$evidence"
 if [[ $mode == dependencies ]]; then
     printf 'Dependency policy passed for %s/%s\n' "$language" "$adapter"
@@ -181,15 +188,17 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 build_adapter "$adapter_dir" "$build" "$evidence"
-(
-    cd "$root"
-    sources=(bench harness "$language/$adapter")
-    if [[ -d $language/common ]]; then sources+=("$language/common"); fi
-    {
-        find "$language" -maxdepth 1 -type f -print0
-        find "${sources[@]}" -type d \( -name target -o -name __pycache__ \) -prune -o -type f -print0
-    } | sort -z | xargs -0 sha256sum
-) > "$evidence/source.sha256"
+if (( ! ci_checks )); then
+    (
+        cd "$root"
+        sources=(bench harness "$language/$adapter")
+        if [[ -d $language/common ]]; then sources+=("$language/common"); fi
+        {
+            find "$language" -maxdepth 1 -type f -print0
+            find "${sources[@]}" -type d \( -name target -o -name __pycache__ \) -prune -o -type f -print0
+        } | sort -z | xargs -0 sha256sum
+    ) > "$evidence/source.sha256"
+fi
 
 export BENCH_CONTEXT="$evidence/shellspec"
 scenario_spec="${scenario:-health}_spec.sh"
@@ -326,9 +335,12 @@ run_gatling() {
 }
 
 if (( all_checks )); then
-    printf '%s\n' "$catalog_seed" > "$evidence/catalog-seed.txt"
-    printf '%s\n' "$webhook_seed" > "$evidence/webhook-seed.txt"
-    verify_conformance_suite "$language/$adapter" "$evidence" "$download_tracer" "$suite_started"
+    trap - ERR
+    if (( ! ci_checks )); then
+        printf '%s\n' "$catalog_seed" > "$evidence/catalog-seed.txt"
+        printf '%s\n' "$webhook_seed" > "$evidence/webhook-seed.txt"
+    fi
+    verify_conformance_suite "$language/$adapter" "$evidence" "$download_tracer" "$suite_started" "$ci_checks"
     exit
 fi
 if [[ $mode == verify && -z $scenario ]]; then

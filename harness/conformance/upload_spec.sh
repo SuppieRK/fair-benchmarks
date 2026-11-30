@@ -284,8 +284,7 @@ send_concurrent_duplicates() {
 
 interrupt_upload() {
     local name=$1 sent_offset=$2 declared_offset=$3 port socket length status marker
-    interrupted_path="$upload_cases/$1"
-    local path=$interrupted_path
+    local path="$upload_cases/$name" spool_status=0
     upload_output_names > "$path.before" && : > "$path.status" || return
     marker=$(openssl rand -hex 32) || return
     { printf '%s' "$marker" && cat -- "$upload_cases/interrupted.file"; } > "$path.file" &&
@@ -306,8 +305,19 @@ interrupt_upload() {
         fi
     ) || return
     sleep 5 && upload_output_names > "$path.after" || return
-    interrupted_spool_status=0
-    expect_spool_cleanup "$marker" 0 > "$path.spool.log" 2>&1 || interrupted_spool_status=$?
+    expect_spool_cleanup "$marker" 0 > "$path.spool.log" 2>&1 || spool_status=$?
+    printf '%s\n' "$spool_status" > "$path.spool.status"
+}
+
+interrupt_uploads() {
+    local file_pid epilogue_pid result=0
+    interrupt_upload interrupted-file -64 0 &
+    file_pid=$!
+    interrupt_upload interrupted-epilogue 0 64 &
+    epilogue_pid=$!
+    wait "$file_pid" || result=$?
+    wait "$epilogue_pid" || result=$?
+    return "$result"
 }
 
 restart_upload_service() {
@@ -534,43 +544,28 @@ Describe 'Given a multipart document upload service and its receipt verifier'
         End
     End
 
-    Context 'When a client disconnects partway through the file'
-        BeforeAll 'interrupt_upload interrupted-file -64 0'
+    Context 'When clients disconnect before their multipart requests finish'
+        BeforeAll 'interrupt_uploads'
 
-        Example 'Then the incomplete request receives no early success acknowledgement'
-            When call cat "$interrupted_path.status"
+        Parameters
+            'partway through the file' interrupted-file
+            'after the closing boundary but before the declared body ends' interrupted-epilogue
+        End
+
+        Example "Then a disconnect $1 receives no early success acknowledgement"
+            When call cat "$upload_cases/$2.status"
             The output should not match pattern 'HTTP/* 2[0-9][0-9] *'
         End
 
-        Example 'Then no file has been published five seconds after the disconnect'
-            When call cmp -- "$interrupted_path.before" "$interrupted_path.after"
+        Example "Then no file has been published five seconds after a disconnect $1"
+            When call cmp -- "$upload_cases/$2.before" "$upload_cases/$2.after"
             The status should be success
         End
 
-        Example 'Then the staged bytes have been discarded within five seconds'
-            When call cat "$interrupted_path.spool.log"
+        Example "Then bytes staged before a disconnect $1 have been discarded within five seconds"
+            When call cat "$upload_cases/$2.spool.log"
             The output should be blank
-            Assert test "$interrupted_spool_status" -eq 0
-        End
-    End
-
-    Context 'When a client sends the closing multipart boundary but disconnects before the declared body ends'
-        BeforeAll 'interrupt_upload interrupted-epilogue 0 64'
-
-        Example 'Then the incomplete request receives no early success acknowledgement'
-            When call cat "$interrupted_path.status"
-            The output should not match pattern 'HTTP/* 2[0-9][0-9] *'
-        End
-
-        Example 'Then no file has been published five seconds after the disconnect'
-            When call cmp -- "$interrupted_path.before" "$interrupted_path.after"
-            The status should be success
-        End
-
-        Example 'Then the staged bytes have been discarded within five seconds'
-            When call cat "$interrupted_path.spool.log"
-            The output should be blank
-            Assert test "$interrupted_spool_status" -eq 0
+            Assert test "$(<"$upload_cases/$2.spool.status")" -eq 0
         End
     End
 

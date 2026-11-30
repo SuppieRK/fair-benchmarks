@@ -8,7 +8,10 @@ case "$1" in
 esac
 binary=$(mktemp)
 trap 'rm -f -- "$binary"' EXIT
-curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output "$binary" \
-    "https://github.com/vi/websocat/releases/download/v1.14.1/websocat.$arch-unknown-linux-musl"
+url="https://github.com/vi/websocat/releases/download/v1.14.1/websocat.$arch-unknown-linux-musl"
+if ! curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --output "$binary" "$url"; then
+    # Get a fresh release redirect if GitHub serves an expired asset URL.
+    curl --proto '=https' --proto-redir '=https' --fail --location --output "$binary" "$url?retry=$RANDOM"
+fi
 printf '%s  %s\n' "$hash" "$binary" | sha256sum --check --strict
 install -m 0755 "$binary" /usr/local/bin/websocat

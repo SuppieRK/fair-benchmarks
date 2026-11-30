@@ -83,17 +83,25 @@ trace_download_adapter() {
 }
 
 verify_download_trace() {
-    local context=$1 path label start end bytes
+    local context=$1 path label start end bytes lines
+    lines=$(wc -l < "$context/file-access.strace") || return
     for label in current-original current-repeated current-replaced startup-original startup-replaced; do
         path=$(awk -F '\t' -v group="${label%-*}" '$1 == group {print $2}' "$context/open-challenge.paths.tsv") || return
         [[ -n $path ]] || return 1
-        # Use the trace positions sampled around the request. The wall clock can jump.
-        read -r start end < <(awk -v request="$label" '$1 == request {print $2, $3}' \
-            "$context/open-challenge.requests.tsv") || return
+        # Bound each probe by successive requests. A sendfile return can be logged after curl has the bytes.
+        read -r start end < <(awk -v request="$label" -v limit="$lines" '
+            $1 == request { from = $2; if (getline) limit = $2; print from, limit; exit }
+        ' "$context/open-challenge.requests.tsv") || return
         bytes=$(stat -c '%s' -- "$context/download-cases/$label.body") || return
         if ! LC_ALL=C awk -v path="$path" -v start="$start" -v end="$end" -v expected="$bytes" '
-            NR > start && NR <= end && index($0, "<" path ">") &&
-                / (read|readv|pread64|preadv|preadv2|sendfile|splice|copy_file_range)\(/ {
+            NR > start && NR <= end {
+                if (index($0, "<" path ">") && / (read|readv|pread64|preadv|preadv2|sendfile|splice|copy_file_range)\(/) {
+                    if (/<unfinished \.\.\.>$/) { pending[$1] = 1; next }
+                } else if ($1 in pending && /<\.\.\. .* resumed>/) {
+                    delete pending[$1]
+                } else {
+                    next
+                }
                 if (sub(/^.* = /, "") && /^[1-9][0-9]*( |$)/) bytes += $1
             }
             END { print bytes + 0; exit !(expected > 0 && bytes >= expected) }

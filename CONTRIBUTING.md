@@ -114,7 +114,9 @@ On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) i
 
 Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. Each selected adapter runs in its own job, with up to eight jobs running concurrently. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
-CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation. Adapter selection and verification start only after ShellCheck passes.
+CI uses `bench verify --ci` to validate the dependency policy and prove the adapter starts and passes the workload rules. It prints each result in the job log. Use the local full suite for the download syscall audit and the route probe after the upload restart. Timed runs collect their own benchmark evidence.
+
+CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation. Adapter verification starts after ShellCheck passes and adapter selection finishes.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 

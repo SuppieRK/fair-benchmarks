@@ -89,16 +89,12 @@ jobs:
         run: |
           sudo bash harness/install-shellspec.sh
           sudo bash harness/install-websocat.sh amd64
-          if ! command -v strace >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends strace
-          fi
       - name: Install coverage tools
         run: bash .github/scripts/coverage.sh setup "$LANGUAGE"
       - name: Verify adapter
         shell: bash
         run: |
-          bash bench verify --all --language "$LANGUAGE" --adapter "$ADAPTER" \
+          bash bench verify --ci --language "$LANGUAGE" --adapter "$ADAPTER" \
             --out "$RUNNER_TEMP/conformance/$ADAPTER"
       - name: Export coverage
         run: bash .github/scripts/coverage.sh report "$LANGUAGE" "$ADAPTER"
@@ -107,13 +103,6 @@ jobs:
           name: coverage-${{ matrix.language }}-${{ matrix.adapter }}
           path: ${{ runner.temp }}/coverage-reports
           if-no-files-found: error
-          retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: conformance-${{ matrix.language }}-${{ matrix.adapter }}
-          path: ${{ runner.temp }}/conformance/**/*.log
-          if-no-files-found: ignore
           retention-days: 7
 
   sonar:

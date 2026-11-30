@@ -53,7 +53,7 @@ remove_download_cases() {
 }
 
 download_request() {
-    local label=$1 path=$2 status trace_start='' trace_end evidence="$download_cases/$1"
+    local label=$1 path=$2 status trace_start='' evidence="$download_cases/$1"
     printf '%s\n' "$path" > "$evidence.path" || return
     if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
         case "$label" in
@@ -64,8 +64,7 @@ download_request() {
     status=$(http --path-as-is -H 'Accept-Encoding: identity' -H 'Accept:' -H 'User-Agent:' -D "$evidence.headers" \
         -o "$evidence.body" -w '%{http_code}' "$(base_url)$path") || return
     if [[ -n $trace_start ]]; then
-        trace_end=$(wc -l < "$BENCH_CONTEXT/file-access.strace") || return
-        printf '%s\t%s\t%s\n' "$label" "$trace_start" "$trace_end" >> "$BENCH_CONTEXT/open-challenge.requests.tsv" || return
+        printf '%s\t%s\n' "$label" "$trace_start" >> "$BENCH_CONTEXT/open-challenge.requests.tsv" || return
     fi
     printf '%s\n' "$status" > "$evidence.status"
 }
