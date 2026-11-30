@@ -53,17 +53,19 @@ remove_download_cases() {
 }
 
 download_request() {
-    local label=$1 path=$2 status started='' ended evidence="$download_cases/$1"
+    local label=$1 path=$2 status trace_start='' trace_end evidence="$download_cases/$1"
     printf '%s\n' "$path" > "$evidence.path" || return
-    case "$label" in
-        current-original|current-repeated|current-replaced|startup-original|startup-replaced)
-            started=$(date +%s.%N) || return ;;
-    esac
+    if [[ -n ${BENCH_DOWNLOAD_TRACER:-} ]]; then
+        case "$label" in
+            current-original|current-repeated|current-replaced|startup-original|startup-replaced)
+                trace_start=$(wc -l < "$BENCH_CONTEXT/file-access.strace") || return ;;
+        esac
+    fi
     status=$(http --path-as-is -H 'Accept-Encoding: identity' -H 'Accept:' -H 'User-Agent:' -D "$evidence.headers" \
         -o "$evidence.body" -w '%{http_code}' "$(base_url)$path") || return
-    if [[ -n $started ]]; then
-        ended=$(date +%s.%N) || return
-        printf '%s\t%s\t%s\n' "$label" "$started" "$ended" >> "$BENCH_CONTEXT/open-challenge.windows.tsv" || return
+    if [[ -n $trace_start ]]; then
+        trace_end=$(wc -l < "$BENCH_CONTEXT/file-access.strace") || return
+        printf '%s\t%s\t%s\n' "$label" "$trace_start" "$trace_end" >> "$BENCH_CONTEXT/open-challenge.requests.tsv" || return
     fi
     printf '%s\n' "$status" > "$evidence.status"
 }
