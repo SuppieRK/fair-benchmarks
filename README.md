@@ -24,20 +24,20 @@ Use Docker Compose in Linux container mode to check startup and all seven scenar
 docker compose run --build --rm java --adapter javalin --all
 ```
 
-Run the Bash harness on Linux or WSL2 with Bash, Python 3, curl, jq, GNU coreutils, and the tools below. For Java, install Maven 3.9 or newer and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. For Python, put CPython 3.15.2 with `venv` on `PATH`. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
+Run the harness on Linux or WSL2 with CPython 3.15.2 and install the pinned test dependencies with `python -m pip install -r requirements-test.txt`. For Java adapters and Gatling, install Maven 3.9 or newer and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 
-Set `language` to the submission's parent directory, `adapter` to the submission directory name, and `scenario` to one of the workload IDs above.
+Use the submission's language and adapter directory names and one of the workload IDs above. For example
 
-```bash
-bash bench dependencies --language "$language" --adapter "$adapter"
-bash bench run --language "$language" --adapter "$adapter" --scenario "$scenario"
+```text
+python -m harness dependencies --language java --adapter javalin
+python -m harness run --language java --adapter javalin --scenario health
 ```
 
 The dependency check resolves the runtime graph without building or launching the adapter. A measurement writes to `benchmark-results/` unless you pass `--out DIRECTORY`.
 
-- Put ShellSpec 0.28.1 on `PATH` for conformance and zrk 3.0.5 for measurements other than webhooks and WebSockets. [ShellSpec release](https://github.com/shellspec/shellspec/releases/tag/0.28.1) · [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
-- Webhook and WebSocket measurements use Gatling 3.16.1. Install Maven and set `JAVA_HOME` to the pinned JDK for these measurements in every language. Put websocat 1.14.1 on `PATH` for WebSocket conformance. [websocat release](https://github.com/vi/websocat/releases/tag/v1.14.1)
-- Install OpenSSL for fixture generation and signing, `iconv` for encoding checks and catalog verification, and `gzip` for webhook checks. Install `strace` for download conformance. The verifier images include it.
+- Put zrk 3.0.5 on `PATH` for measurements other than webhooks and WebSockets. [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+- Webhook and WebSocket measurements use Gatling 3.16.1. Install Maven and set `JAVA_HOME` to the pinned JDK for these measurements in every language.
+- Install OpenSSL for seeded fixture generation and jq for timed WebSocket evidence. The Docker verifier images include `strace` for local download auditing.
 
 For a matched comparison, use the same seed across adapters for each workload. Set `BENCH_JSON_SEED`, `BENCH_UPLOAD_SEED`, `BENCH_DOWNLOAD_SEED`, `BENCH_CATALOG_SEED`, `BENCH_WEBHOOK_SEED`, or `BENCH_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
 
@@ -47,24 +47,24 @@ Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses t
 
 ## Run evidence
 
-A successful measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records the CPU, memory, kernel, and architecture of the Linux host, the resolved runtime and artifact hashes, the source hashes, and the ShellSpec results. It also records startup readiness time and process resource use, sampled CPU and RAM during the run, and the generator results and latency histogram.
+A successful measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records the CPU, memory, kernel, and architecture of the Linux host, the resolved runtime and artifact hashes, the source hashes, and the pytest results. It also records startup readiness time and process resource use, sampled CPU and RAM during the run, and the generator results and latency histogram.
 
-The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, ShellSpec checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks keep signed inputs, responses, and per-class latencies. WebSocket runs reconcile the acknowledgments and exact messages on each socket, including a final drain for late duplicates and cross-room delivery.
+The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, pytest checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks keep signed inputs, responses, and per-class latencies. WebSocket runs reconcile the acknowledgments and exact messages on each socket, including a final drain for late duplicates and cross-room delivery.
 
-Verify a saved bundle from its run directory.
+Verify the archive from its run directory.
 
-```bash
+```text
 sha256sum -c evidence.tar.gz.sha256
 tar -xzf evidence.tar.gz
-(cd evidence && sha256sum -c SHA256SUMS)
-jq '.window' evidence/manifest.json
 ```
+
+In the extracted `evidence` directory, run `sha256sum -c SHA256SUMS` to verify its contents. Read `manifest.json` for the measurement and tool versions.
 
 ## Repository layout
 
-- [`bench`](bench) selects the adapter and runs the shared checks and measurements.
-- [`harness/`](harness/) holds lifecycle and fixture helpers, ShellSpec checks, and load scripts.
+- [`python -m harness`](harness/__main__.py) selects the adapter and runs the shared checks and measurements.
+- [`harness/`](harness/) holds lifecycle and fixture helpers, pytest checks, and load scripts.
 - [`java/`](java/) holds the Java runtime profile, Maven dependency policy, shared workload code, and submissions.
 - [`python/`](python/) holds the Python runtime profile and submissions.
 
-See the [contribution guide](CONTRIBUTING.md) for the workload contract, submission rules, and CI checks. The [review guide](REVIEW.md) explains how maintainers check submissions. The [ShellSpec suites](harness/conformance/) exercise the exact request and response cases.
+See the [contribution guide](CONTRIBUTING.md) for the workload contract, submission rules, and CI checks. The [review guide](REVIEW.md) explains how maintainers check submissions. The [pytest suites](harness/conformance/) exercise the exact request and response cases.

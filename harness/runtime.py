@@ -1,0 +1,222 @@
+"""Build adapters and check the artifacts that will actually be launched."""
+
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON_VERSION = (ROOT / ".python-version").read_text().strip()
+JAVA_VERSION = "27.0.1.1+4"
+MANIFESTS = {"java": "pom.xml", "python": "requirements.txt"}
+
+
+def require_python():
+    if platform.python_implementation() != "CPython" or platform.python_version() != PYTHON_VERSION:
+        raise ValueError(f"Use CPython {PYTHON_VERSION} for the benchmark harness.")
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_hashes(adapter, output):
+    language = ROOT / adapter.language
+    roots = (ROOT / "harness", ROOT / adapter.language / "common", adapter.directory)
+    sources = [ROOT / ".python-version", ROOT / "requirements-test.txt"]
+    sources += [entry for entry in language.iterdir() if entry.is_file()]
+    for path in roots:
+        sources.extend(file for file in path.rglob("*")
+                       if file.is_file() and not {"target", "__pycache__", "build"}.intersection(file.parts[len(ROOT.parts):]))
+    output.write_text("".join(f"{sha256_file(file)}  {file.relative_to(ROOT).as_posix()}\n" for file in sorted(set(sources))))
+
+
+def logged_run(command, log, *, env=None, append=False):
+    with log.open("ab" if append else "wb") as stream:
+        result = subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT, check=False)
+    if result.returncode:
+        last_lines = log.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+        raise RuntimeError(f"{command[0]} exited with {result.returncode}.\n" + "\n".join(last_lines))
+
+
+@dataclass(frozen=True)
+class Adapter:
+    language: str
+    name: str
+
+    def __post_init__(self):
+        if self.language not in MANIFESTS or not re.fullmatch(r"[a-z][a-z0-9-]*", self.name):
+            raise ValueError(f"Unknown adapter {self.language}/{self.name}")
+    @property
+    def directory(self):
+        return ROOT / self.language / self.name
+
+    def prepare(self, workspace, *, dependencies_only=False):
+        if not (self.directory / MANIFESTS[self.language]).is_file():
+            raise ValueError(f"Unknown adapter {self.language}/{self.name}")
+        if self.language == "java":
+            return prepare_java(self, workspace, dependencies_only)
+        return prepare_python(self, workspace, dependencies_only)
+
+
+@dataclass(frozen=True)
+class PreparedAdapter:
+    adapter: Adapter
+    version: str
+    command: list
+    environment: dict
+
+    def launch_command(self, context, *, coverage=False):
+        if not coverage:
+            return self.command
+        if self.adapter.language == "java":
+            if agent := self.environment.get("PILOT_JACOCO_AGENT"):
+                option = f"-javaagent:{agent}=destfile={context / 'jacoco.exec'},append=true,includes=bench.*"
+                return [self.command[0], option, *self.command[1:]]
+        elif tools := self.environment.get("PILOT_PYTHON_COVERAGE"):
+            return [
+                self.command[0], "-I", ROOT / "harness/coverage-python.py",
+                tools, context / ".coverage", self.adapter.directory / "app.py",
+            ]
+        return self.command
+
+
+def prepare_java(adapter, workspace, dependencies_only):
+    build = workspace / "build"
+    evidence = workspace / "evidence"
+    build.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    environment = os.environ.copy()
+    for name in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
+        environment.pop(name, None)
+    java_home = environment.get("PILOT_JAVA_HOME") or environment.get("JAVA_HOME")
+    if not java_home:
+        raise ValueError(f"Set JAVA_HOME to Linux Temurin {JAVA_VERSION}")
+    java = Path(java_home) / "bin/java"
+    environment["JAVA_HOME"] = java_home
+    environment["PATH"] = f"{java.parent}{os.pathsep}{environment['PATH']}"
+    version = subprocess.check_output([java, "-version"], env=environment, stderr=subprocess.STDOUT, text=True)
+    if JAVA_VERSION not in version:
+        raise ValueError(f"Expected Temurin {JAVA_VERSION}. Got {version.strip()}")
+    maven = ["mvn", "-B", "-ntp", "-f", adapter.directory / "pom.xml", f"-Dbench.build.directory={build}"]
+    classpath_file = build / "runtime.classpath"
+    graph_file = evidence / "runtime-dependencies.json"
+    logged_run([
+        *maven, "dependency:build-classpath", "dependency:tree", "-DincludeScope=runtime",
+        "-DoutputType=json", f"-Dmdep.outputFile={classpath_file}", f"-DoutputFile={graph_file}",
+    ], evidence / "dependency-resolution.log", env=environment)
+    policy = read_json(ROOT / "java/runtime-policy.json").get(adapter.name)
+    if policy is None:
+        raise ValueError(f"No Java runtime dependency policy for {adapter.name}")
+    inventory = java_inventory(classpath_file, graph_file, policy)
+    (evidence / "runtime-artifacts.txt").write_text(inventory, encoding="utf-8")
+    if not dependencies_only:
+        logged_run([*maven, "compile"], evidence / "build.log", env=environment)
+        if java_inventory(classpath_file, graph_file, policy) != inventory:
+            raise ValueError("Runtime classpath inventory changed during the build")
+    flag = "-XX:+UseG1GC"
+    classpath = os.pathsep.join((str(build / "classes"), classpath_file.read_text().strip()))
+    write_json(evidence / "runtime-profile.json", {
+        "language": "java", "version": version.rstrip(), "flags": [flag], "spool_directory": "per launch",
+    })
+    return PreparedAdapter(adapter, read_json(graph_file)["version"], [java, flag, "-cp", classpath, "bench.adapter.Main"], environment)
+
+
+def java_inventory(classpath_file, graph_file, policy):
+    jars = classpath_file.read_text().strip().split(os.pathsep)
+    nodes = list(read_json(graph_file).get("children", []))
+    present, matched, entries = set(), set(), []
+    while nodes:
+        artifact = nodes.pop()
+        nodes.extend(artifact.get("children", []))
+        group, name = artifact["groupId"], artifact["artifactId"]
+        coordinate = f"{group}:{name}"
+        kind, classifier = artifact["type"], artifact.get("classifier") or ""
+        version, scope = artifact["version"], artifact["scope"]
+        key = f"{coordinate}:{kind}:{classifier}:{version}:{scope}"
+        if forbidden_java_dependency(group, name):
+            raise ValueError(f"Forbidden runtime dependency: {key}")
+        if kind != "jar" or classifier or scope not in {"compile", "runtime"}:
+            raise ValueError(f"Unapproved runtime artifact type, classifier or scope: {key}")
+        if coordinate not in policy:
+            raise ValueError(f"Unexpected runtime dependency: {key}")
+        if version != policy[coordinate]:
+            raise ValueError(f"Unapproved runtime dependency version: {key} (expected {policy[coordinate]})")
+        suffix = f"/{group.replace('.', '/')}/{name}/{version}/{name}-{version}.jar"
+        paths = [jar for jar in jars if Path(jar).as_posix().endswith(suffix)]
+        if len(paths) != 1 or paths[0] in matched:
+            raise ValueError(f"Dependency tree does not match the runtime classpath: {key}")
+        path = paths[0]
+        matched.add(path)
+        present.add(coordinate)
+        entries.append(f"{key}  {sha256_file(Path(path))}\n")
+    if len(matched) != len(jars):
+        raise ValueError("Unexpected paths in the runtime classpath")
+    if missing := policy.keys() - present:
+        raise ValueError(f"Missing required runtime dependencies: {', '.join(sorted(missing))}")
+    return "".join(sorted(entries))
+
+
+def forbidden_java_dependency(group, name):
+    return group in {
+        "com.google.code.gson", "com.squareup.moshi", "io.cucumber", "com.fasterxml.jackson",
+        "com.fasterxml.jackson.module", "com.fasterxml.jackson.datatype", "com.fasterxml.jackson.dataformat",
+    } or (group == "com.fasterxml.jackson.core" and name in {"jackson-core", "jackson-databind"})
+
+
+def prepare_python(adapter, workspace, dependencies_only):
+    require_python()
+    build = workspace / "build"
+    evidence = workspace / "evidence"
+    build.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    environment = os.environ.copy()
+    environment.pop("AIOHTTP_NOSENDFILE", None)
+    requirements = adapter.directory / "requirements.txt"
+    pins = requirements.read_text().splitlines()
+    if not pins or any(not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+", pin) for pin in pins):
+        raise ValueError(f"Expected one exact package version per line in {requirements}")
+    venv = build / "venv"
+    log = evidence / "dependency-resolution.log"
+    logged_run([sys.executable, "-I", "-m", "venv", venv], log, env=environment)
+    interpreter = venv / "bin/python"
+    pip = [interpreter, "-Im", "pip", "--isolated", "--disable-pip-version-check"]
+    report = evidence / "runtime-dependencies.json"
+    logged_run([
+        *pip, "install", "--only-binary=:all:", "--no-deps", "--report", report, "--requirement", requirements,
+    ], log, env=environment, append=True)
+    logged_run([*pip, "check"], log, env=environment, append=True)
+    installed = json.loads(subprocess.check_output([*pip, "list", "--exclude", "pip", "--format=json"], env=environment))
+    installed_pins = [f"{re.sub(r'[-_.]+', '-', item['name'].lower())}=={item['version']}" for item in installed]
+    if sorted(pins) != sorted(installed_pins):
+        raise ValueError(f"Installed Python packages differ from the approved requirements: {installed_pins}")
+    entries = []
+    for account in read_json(report)["install"]:
+        digest = account["download_info"]["archive_info"]["hashes"].get("sha256", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("Missing wheel SHA-256")
+        metadata = account["metadata"]
+        entries.append(f"{metadata['name']}=={metadata['version']}  {digest}\n")
+    (evidence / "runtime-artifacts.txt").write_text("".join(sorted(entries)), encoding="utf-8")
+    entry = build / "app.py"
+    if not dependencies_only:
+        shutil.copyfile(adapter.directory / "app.py", entry)
+        logged_run([interpreter, "-Im", "py_compile", entry], evidence / "build.log", env=environment)
+    write_json(evidence / "runtime-profile.json", {"language": "python", "version": f"Python {PYTHON_VERSION}", "flags": ["-I"]})
+    adapter_version = next(item["version"] for item in installed if item["name"].lower() == adapter.name)
+    return PreparedAdapter(adapter, adapter_version, [interpreter, "-I", entry], environment)
