@@ -209,9 +209,12 @@ class Target:
     @contextmanager
     def running(self, *, events=None):
         self.launch(events=events)
+        completed = False
         try:
             yield self
             check_process(self)
+            completed = True
         finally:
             self.stop()
-        self.validate_stopped_files()
+            if completed:
+                self.validate_stopped_files()

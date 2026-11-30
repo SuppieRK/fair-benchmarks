@@ -27,6 +27,7 @@ JDK = {
 }
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
+JACOCO_REPORT = "jacoco.xml"
 STRACE = "https://snapshot.debian.org/archive/debian/20240211T000000Z/pool/main/s/strace/"
 STRACE_PACKAGES = {
     "x86_64": ("amd64", "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"),
@@ -230,7 +231,7 @@ def verification_workspace(runner, adapter):
 
 def verify_java_methods(runner, workspace):
     context = workspace / "evidence/conformance"
-    report = context / "jacoco.xml"
+    report = context / JACOCO_REPORT
     subprocess.run(
         [
             "java",
@@ -257,7 +258,7 @@ def action_coverage():
     output = runner / "coverage-reports" / language / adapter
     output.mkdir(parents=True)
     if language == "java":
-        shutil.copyfile(context / "jacoco.xml", output / "jacoco.xml")
+        shutil.copyfile(context / JACOCO_REPORT, output / JACOCO_REPORT)
     else:
         prefix = [sys.executable, "-m", "coverage"]
         data = output / ".coverage"

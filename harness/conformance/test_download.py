@@ -24,7 +24,8 @@ def scratch_path(target):
 
     def reserve(path=None):
         path = path or file_path(target)
-        assert not path.exists() and not path.is_symlink(), f"Unexpected download fixture {path}"
+        if path.exists() or path.is_symlink():
+            raise AssertionError(f"Unexpected download fixture {path}")
         paths.append(path)
         return path
 
