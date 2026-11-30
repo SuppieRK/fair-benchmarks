@@ -36,6 +36,39 @@ verify_download_corpus() {
         (cd "$served" && sha256sum --quiet -c -)
 }
 
+prepare_download_challenge() {
+    local context=$1 served=$2 cases="$1/download-cases"
+    local seed current startup
+    local -a sizes
+    mkdir -p -- "$cases" || return
+    seed=$(openssl rand -hex 16) || return
+    download_payload_plan "$seed" 8 8 8 | jq -rs '.[0:8] | sort_by(.size) | .[].size' > "$cases/sizes" || return
+    mapfile -t sizes < "$cases/sizes"
+    [[ ${#sizes[@]} == 8 ]] || return
+    current=$(openssl rand -hex 10) || return
+    startup=$(openssl rand -hex 10) || return
+    printf 'current\t%s/dl-%s.bin\nstartup\t%s/dl-%s.bin\n' \
+        "$served" "$current" "$served" "$startup" > "$context/open-challenge.paths.tsv" || return
+    head -c "${sizes[2]}" /dev/urandom > "$cases/startup-original.expected" &&
+        install -m 0444 -- "$cases/startup-original.expected" "$served/dl-$startup.bin"
+}
+
+configure_download_trace() {
+    local requested=$1
+    if [[ -n $requested ]]; then
+        BENCH_DOWNLOAD_TRACER=$(command -v -- "$requested") || {
+            printf 'Could not find the requested strace executable: %s\n' "$requested" >&2
+            return 2
+        }
+    else
+        BENCH_DOWNLOAD_TRACER=$(command -v strace || :)
+    fi
+    export BENCH_DOWNLOAD_TRACER
+    if [[ -n $BENCH_DOWNLOAD_TRACER ]]; then
+        "$BENCH_DOWNLOAD_TRACER" --version > "$BENCH_CONTEXT/strace-version.txt"
+    fi
+}
+
 trace_download_adapter() {
     local tracer=$BENCH_DOWNLOAD_TRACER path
     local -a filters=()
@@ -43,7 +76,8 @@ trace_download_adapter() {
         filters+=(-P "$path")
     done < "$BENCH_CONTEXT/open-challenge.paths.tsv" || return
     unset BENCH_DOWNLOAD_TRACER
-    exec "$tracer" -D -f -yy -qq -ttt -s 0 "${filters[@]}" \
+    # Keep unrelated syscalls out of the tracer while other checks use the same process.
+    exec "$tracer" --seccomp-bpf -D -f -yy -qq -ttt -s 0 "${filters[@]}" \
         -e signal=none -e trace=open,openat,openat2,read,readv,pread64,preadv,preadv2,sendfile,splice,copy_file_range,mmap \
         -o "$BENCH_CONTEXT/file-access.strace" -- "$@"
 }

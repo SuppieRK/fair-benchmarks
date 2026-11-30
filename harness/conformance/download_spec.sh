@@ -9,17 +9,20 @@ download_missing='{"error":"file_not_found"}'
 declare -A download_names=() download_sizes=()
 
 prepare_download_cases() {
-    local seed label nonce plan
+    local label nonce path
     local -a sizes
+    if [[ ! -s $BENCH_CONTEXT/open-challenge.paths.tsv ]]; then
+        prepare_download_challenge "$BENCH_CONTEXT" "$download_files" || return
+    fi
+    while IFS=$'\t' read -r label path; do
+        download_names[$label]=${path##*/}
+    done < "$BENCH_CONTEXT/open-challenge.paths.tsv"
     download_prefix="proof-$(openssl rand -hex 10)" || return
-    mkdir -p -- "$download_cases" || return
-    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b current startup removed relinked repeated appearing; do
+    for label in fresh-small fresh-medium fresh-large fresh-largest fresh-empty pair-a pair-b removed relinked repeated appearing; do
         nonce=$(openssl rand -hex 10) || return
         download_names[$label]="dl-$nonce.bin"
     done
-    seed=$(openssl rand -hex 16) || return
-    plan=$(download_payload_plan "$seed" 8 8 8 | jq -rs '.[0:8] | sort_by(.size) | .[].size') || return
-    mapfile -t sizes <<< "$plan"
+    mapfile -t sizes < "$download_cases/sizes"
     [[ ${#sizes[@]} == 8 ]] || return
     download_sizes=(
         [fresh-small]=${sizes[1]} [fresh-medium]=${sizes[3]}
@@ -28,8 +31,6 @@ prepare_download_cases() {
         [current]=${sizes[4]} [startup]=${sizes[2]} [removed]=${sizes[6]}
         [pair-a]=${sizes[0]}
     )
-    printf 'current\t%s\nstartup\t%s\n' "$download_files/${download_names[current]}" \
-        "$download_files/${download_names[startup]}" > "$BENCH_CONTEXT/open-challenge.paths.tsv" || return
     printf '%s' abc > "$download_cases/doc-001.bin.expected" || return
     printf '\000\012\377\102' > "$download_cases/doc-002.bin.expected" || return
     download_outside="$BENCH_FIXTURE_DIR/$download_prefix-outside.bin"
@@ -37,9 +38,7 @@ prepare_download_cases() {
     ln -s -- "../${download_outside##*/}" "$download_files/$download_prefix-link.bin" || return
     mkdir -- "$download_files/$download_prefix-directory.bin" || return
     cp -- "$download_outside" "$download_files/$download_prefix-Invalid.bin" &&
-        cp -- "$download_outside" "$download_files/$download_prefix-invalid.txt" &&
-        head -c "${download_sizes[startup]}" /dev/urandom > "$download_cases/startup-original.expected" &&
-        install -m 0444 -- "$download_cases/startup-original.expected" "$download_files/${download_names[startup]}"
+        cp -- "$download_outside" "$download_files/$download_prefix-invalid.txt"
 }
 
 remove_download_cases() {

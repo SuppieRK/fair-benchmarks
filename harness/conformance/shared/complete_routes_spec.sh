@@ -5,11 +5,11 @@ Describe 'Given a running benchmark application'
 
     Context 'When a client exercises the required routes on its listening port'
         Parameters
+            catalog 'GET /catalog returns the first book and the full category total'
             health 'GET /health returns the ok line with the health headers'
             events 'POST /events returns the totals for the generated batch'
             uploads 'POST /uploads acknowledges the digest and saves the exact uploaded bytes'
             files 'GET /files/doc-001.bin serves the startup fixture, or returns 404 when a scenario omits it'
-            catalog 'GET /catalog returns the first book and the full category total'
             webhooks 'POST /webhooks acknowledges the event signed with the application launch key'
             ws 'a WebSocket client can upgrade and subscribe to a room'
         End

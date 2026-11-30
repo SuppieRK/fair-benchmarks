@@ -6,7 +6,7 @@ source "$here/../lifecycle.sh"
 source "$here/../fixtures.sh"
 source "$here/../catalog.sh"
 
-evidence="$BENCH_CONTEXT/complete-routes"
+evidence="${BENCH_COMPLETE_ROUTES_EVIDENCE:-$BENCH_CONTEXT/complete-routes}"
 mkdir -p -- "$evidence"
 url=$(base_url)
 nonce=${2:-$(openssl rand -hex 16)}
@@ -88,11 +88,17 @@ check_files() {
 }
 
 check_catalog() {
-    local catalog_page
+    local fixture="$BENCH_FIXTURE_DIR/catalog.json" catalog_page id path='/catalog?category=books&page=1&size=1'
     sent='GET /catalog?category=books&page=1&size=1'
-    catalog_page=$(expected_catalog_page "$BENCH_FIXTURE_DIR/catalog.json" books 1 1)
+    catalog_page=$(expected_catalog_page "$fixture" books 1 1)
     expected="HTTP 200 and JSON page $catalog_page"
-    request '/catalog?category=books&page=1&size=1' 200
+    if [[ -n ${BENCH_STARTUP_SIGNING_KEY_HEX:-} ]]; then
+        id=$(jq -er '.items[0].id' <<< "$catalog_page")
+        # A first lookup must use the index built before health readiness.
+        with_changed_catalog_price "$fixture" "$id" request "$path" 200
+    else
+        request "$path" 200
+    fi
     check_catalog_response "$evidence/catalog" "$catalog_page"
 }
 

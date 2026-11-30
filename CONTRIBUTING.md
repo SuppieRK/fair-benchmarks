@@ -102,11 +102,11 @@ From the repository root, run the verifier with Docker Compose in Linux containe
 docker compose run --build --rm java --adapter javalin --all
 ```
 
-Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds the adapter before running each check. A setup failure stops the suite. A conformance failure still lets the remaining checks run. The command exits nonzero if any check fails.
+Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds once. It probes all seven routes on a fresh instance, then runs the independent scenario checks in parallel on that instance. Upload runs last and restarts the server to check that files survive. A setup failure stops the suite. The command exits nonzero if any check fails.
 
-The command prints a host path under `benchmark-results/` containing the logs and probe evidence. Each check has its own directory. For successful upload checks, Docker exports the responses and receipts and omits the generated request payloads and stored files. Failed upload checks retain those files for inspection. Start with the terminal output or the failed check's `check.log`. Keep generated evidence and lock files out of Git.
+The command prints a host path under `benchmark-results/` containing the logs and probe evidence. Each scenario has a log under `evidence/checks/`. For successful upload checks, Docker exports the responses and receipts and omits the generated request payloads and stored files. Failed upload checks retain those files for inspection. Keep generated evidence and lock files out of Git.
 
-Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. Startup starts a fresh process, waits for health readiness, exercises all seven routes, and stops the process. Each named non-health scenario checks the seven routes again at the end of its own conformance run.
+Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. The full suite checks all seven routes again after the upload restart. Each individually selected non-health scenario checks all seven routes before stopping its process.
 
 On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) installed, run the same suite with `bash bench verify --all --language java --adapter javalin`.
 

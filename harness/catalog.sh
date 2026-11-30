@@ -9,6 +9,20 @@ expected_catalog_page() {
     ' "$fixture"
 }
 
+with_changed_catalog_price() (
+    local fixture=$1 id=$2 replacement
+    shift 2
+    replacement=$(mktemp -- "${fixture%/*}/catalog-probe.XXXXXXXX") || return
+    trap 'rm -f -- "$replacement"' EXIT
+    jq --argjson id "$id" 'map(if .id == $id then .priceCents += 1 else . end)' \
+        "$fixture" > "$replacement" || return
+    chmod --reference="$fixture" -- "$replacement" || return
+    ln -- "$fixture" "$replacement.original" || return
+    trap 'mv -Tf -- "$replacement.original" "$fixture" && rm -f -- "$replacement" || exit 1' EXIT
+    mv -Tf -- "$replacement" "$fixture" || return
+    "$@"
+)
+
 check_catalog_response() {
     local evidence=$1 expected=$2
     if ! response_headers_valid "$evidence.headers" 'application/json([[:space:]]*;[[:space:]]*charset=utf-8)?'; then

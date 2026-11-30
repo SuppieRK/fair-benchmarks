@@ -44,6 +44,7 @@ startup_only=0
 all_checks=0
 language=java
 out="$root/benchmark-results"
+suite_started=$SECONDS
 while (( $# )); do
     case "$1" in
         --startup) startup_only=1; shift; continue ;;
@@ -82,33 +83,6 @@ if [[ -n $scenario && $scenario != health && $scenario != json && $scenario != u
     exit 2
 fi
 
-if (( all_checks )); then
-    mkdir -p -- "$out"
-    suite=$(mktemp -d "$out/verify-$adapter.XXXXXX")
-    suite=$(cd -- "$suite" && pwd -P)
-    failed=0
-    for check in startup health json upload download catalog webhook websocket; do
-        options=(--scenario "$check")
-        if [[ $check == startup ]]; then options=(--startup); fi
-        destination="$suite/$check"
-        mkdir -- "$destination"
-        log="$destination/check.log"
-        if bash "$root/bench" verify --language "$language" --adapter "$adapter" \
-            "${options[@]}" --out "$destination" > "$log" 2>&1; then
-            printf 'PASS %s/%s %s (%s)\n' "$language" "$adapter" "$check" "${suite##*/}/$check"
-        else
-            printf 'FAIL %s/%s %s (%s)\n' "$language" "$adapter" "$check" "${suite##*/}/$check/check.log" >&2
-            cat -- "$log" >&2
-            failed=1
-            if ! grep -Fxq conformance "$destination"/*/evidence/verification-status 2>/dev/null; then
-                printf 'Setup failed. Skipping remaining checks.\n' >&2
-                break
-            fi
-        fi
-    done
-    printf 'Verification evidence: %s\n' "$suite"
-    exit "$failed"
-fi
 zrk="${PILOT_ZRK:-zrk}"
 shellspec="${PILOT_SHELLSPEC:-shellspec}"
 json_seed=${BENCH_JSON_SEED:-${PILOT_JSON_SEED:-}}
@@ -122,6 +96,7 @@ unset PILOT_JSON_SEED PILOT_UPLOAD_SEED PILOT_DOWNLOAD_SEED PILOT_CATALOG_SEED P
 unset BENCH_JSON_SEED BENCH_UPLOAD_SEED BENCH_DOWNLOAD_SEED BENCH_CATALOG_SEED BENCH_WEBHOOK_SEED BENCH_WEBSOCKET_SEED
 unset PILOT_DOWNLOAD_TRACE BENCH_DOWNLOAD_TRACER
 unset BENCH_JACOCO_AGENT BENCH_PYTHON_COVERAGE BENCH_STARTUP_SIGNING_KEY_HEX
+unset BENCH_SHARED_SERVICE BENCH_COMPLETE_ROUTES_EVIDENCE
 if [[ $mode == verify ]]; then
     export BENCH_JACOCO_AGENT=${PILOT_JACOCO_AGENT:-}
     export BENCH_PYTHON_COVERAGE=${PILOT_PYTHON_COVERAGE:-}
@@ -129,7 +104,11 @@ fi
 
 mkdir -p -- "$out"
 out=$(cd -- "$out" && pwd -P)
-run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
+if (( all_checks )); then
+    run=$(mktemp -d "$out/verify-$adapter.XXXXXX")
+else
+    run=$(mktemp -d "$out/$(date -u +%Y%m%dT%H%M%SZ)-$adapter.XXXXXX")
+fi
 evidence="$run/evidence"
 verification_status="$evidence/verification-status"
 build="$run/build"
@@ -154,7 +133,7 @@ if [[ $mode == dependencies ]]; then
 fi
 shellspec_version=$("$shellspec" --version)
 grep -Fq '0.28.1' <<< "$shellspec_version"
-if [[ $scenario == websocket ]]; then
+if [[ $scenario == websocket ]] || (( all_checks )); then
     export PILOT_WEBSOCAT="${PILOT_WEBSOCAT:-websocat}"
     "$PILOT_WEBSOCAT" --version > "$evidence/websocat-version.txt"
     grep -Fxq 'websocat 1.14.1' "$evidence/websocat-version.txt"
@@ -167,7 +146,7 @@ if [[ $mode == verify || $scenario == download || $scenario == catalog || $scena
     export BENCH_FIXTURE_DIR="$run/fixtures"
     prepare_fixtures "$BENCH_FIXTURE_DIR"
 fi
-if [[ $scenario == webhook ]]; then
+if [[ $scenario == webhook ]] || (( all_checks )); then
     webhook_seed=${webhook_seed:-$(openssl rand -hex 16)}
     if [[ ! $webhook_seed =~ ^[0-9a-f]{32}$ ]]; then
         printf 'BENCH_WEBHOOK_SEED must contain 32 lowercase hexadecimal digits\n' >&2
@@ -176,15 +155,17 @@ if [[ $scenario == webhook ]]; then
     prepare_webhook_key "$BENCH_FIXTURE_DIR/signing-key" "$webhook_seed"
 fi
 catalog_rows=0
-if [[ $scenario == catalog ]]; then
+if [[ $scenario == catalog ]] || (( all_checks )); then
     catalog_seed=${catalog_seed:-$(openssl rand -hex 16)}
     if [[ ! $catalog_seed =~ ^[0-9a-f]{32}$ ]]; then
         printf 'BENCH_CATALOG_SEED must contain 32 lowercase hexadecimal digits\n' >&2
         exit 2
     fi
     prepare_catalog_fixture "$BENCH_FIXTURE_DIR/catalog.json" "$catalog_seed"
-    cp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
-    catalog_rows=$(jq -er length "$window/catalog.json")
+    if (( ! all_checks )); then
+        cp -- "$BENCH_FIXTURE_DIR/catalog.json" "$window/catalog.json"
+        catalog_rows=$(jq -er length "$window/catalog.json")
+    fi
 fi
 sampler=''
 generator_pid=''
@@ -277,12 +258,18 @@ case "$scenario" in
         exit 2
         ;;
 esac
-run_specs() {
-    local result=0
+run_spec_log() {
+    local log=$1
+    shift
     (
         cd "$root/harness/conformance" || exit
         timeout --kill-after=5s 90s "$shellspec" --format documentation "$@"
-    ) > "$BENCH_CONTEXT/test.log" 2>&1 || result=$?
+    ) > "$log" 2>&1
+}
+
+run_specs() {
+    local result=0
+    run_spec_log "$BENCH_CONTEXT/test.log" "$@" || result=$?
     if [[ -f $BENCH_CONTEXT/complete-routes.log ]]; then
         cat "$BENCH_CONTEXT/complete-routes.log" >> "$BENCH_CONTEXT/test.log" || return
     fi
@@ -302,29 +289,28 @@ collect_generator() {
 }
 
 verify_startup() {
-    local fixtures="$startup_context/fixtures" signing_key
+    local fixtures="$startup_context/fixtures"
     mkdir -p -- "$startup_context"
     cp -R -- "$BENCH_FIXTURE_DIR" "$fixtures"
     openssl rand 16 > "$fixtures/signing-key"
-    signing_key=$(od -An -v -tx1 "$fixtures/signing-key" | tr -d '[:space:]')
-    openssl rand 16 > "$startup_context/replacement-key"
     BENCH_CONTEXT="$startup_context" BENCH_FIXTURE_DIR="$fixtures" BENCH_JACOCO_AGENT='' BENCH_PYTHON_COVERAGE='' \
-        check_fresh_launch "$signing_key"
+        check_fresh_launch
 }
 
 check_fresh_launch() {
-    local signing_key=$1
     printf 'Running ShellSpec startup conformance\n'
     printf 'conformance\n' > "$verification_status"
     start_adapter health
-    # Require the process to use the signing key it read during startup.
-    mv -fT -- "$BENCH_CONTEXT/replacement-key" "$BENCH_FIXTURE_DIR/signing-key"
-    phase startup-conformance
-    BENCH_STARTUP_SIGNING_KEY_HEX="$signing_key" run_specs shared/complete_routes_spec.sh
+    if ! probe_fresh_routes "$BENCH_CONTEXT"; then
+        cat "$BENCH_CONTEXT/test.log" >&2
+        return 1
+    fi
     stop_adapter
     cat "$BENCH_CONTEXT/test.log"
     printf 'Startup conformance passed for %s/%s. Evidence %s\n' "$language" "$adapter" "$BENCH_CONTEXT"
 }
+
+source "$root/harness/conformance/suite.sh"
 
 run_gatling() {
     local workload_key=$1 simulation=$2 target=$3
@@ -339,6 +325,12 @@ run_gatling() {
     compgen -G "$window/gatling/*/simulation.log" > /dev/null
 }
 
+if (( all_checks )); then
+    printf '%s\n' "$catalog_seed" > "$evidence/catalog-seed.txt"
+    printf '%s\n' "$webhook_seed" > "$evidence/webhook-seed.txt"
+    verify_conformance_suite "$language/$adapter" "$evidence" "$download_tracer" "$suite_started"
+    exit
+fi
 if [[ $mode == verify && -z $scenario ]]; then
     verify_startup
     if (( startup_only )); then
@@ -349,18 +341,7 @@ fi
 printf 'Running ShellSpec %s\n' "$conformance_scope"
 download_trace=''
 if [[ $scenario == download ]]; then
-    if [[ -n $download_tracer ]]; then
-        BENCH_DOWNLOAD_TRACER=$(command -v -- "$download_tracer") || {
-            printf 'Could not find the requested strace executable: %s\n' "$download_tracer" >&2
-            exit 2
-        }
-    else
-        BENCH_DOWNLOAD_TRACER=$(command -v strace || :)
-    fi
-    export BENCH_DOWNLOAD_TRACER
-    if [[ -n $BENCH_DOWNLOAD_TRACER ]]; then
-        "$BENCH_DOWNLOAD_TRACER" --version > "$BENCH_CONTEXT/strace-version.txt"
-    fi
+    configure_download_trace "$download_tracer"
 fi
 complete_routes=0
 if [[ -n $scenario && $scenario != health ]]; then complete_routes=1; fi

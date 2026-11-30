@@ -47,20 +47,13 @@ catalog_page() {
     catalog_response "$label" "size=$size&category=$category&page=$page" 200 "$expected"
 }
 
-check_startup_catalog() (
-    local expected id replacement
+check_startup_catalog() {
+    local expected id
     expected=$(expected_catalog_page "$catalog_file" "$catalog_primary" 101 1) || return
     id=$(jq -er '.items[0].id' <<< "$expected") || return
-    replacement=$(mktemp -- "$BENCH_FIXTURE_DIR/catalog-probe.XXXXXXXX") || return
-    trap 'rm -f -- "$replacement"' EXIT
-    jq --argjson id "$id" 'map(if .id == $id then .priceCents += 1 else . end)' \
-        "$catalog_file" > "$replacement" || return
-    chmod --reference="$catalog_file" -- "$replacement" || return
-    ln -- "$catalog_file" "$replacement.original" || return
-    trap 'mv -Tf -- "$replacement.original" "$catalog_file" && rm -f -- "$replacement" || exit 1' EXIT
-    mv -Tf -- "$replacement" "$catalog_file" || return
-    catalog_response startup-catalog "category=$catalog_primary&page=101&size=1" 200 "$expected"
-)
+    with_changed_catalog_price "$catalog_file" "$id" \
+        catalog_response startup-catalog "category=$catalog_primary&page=101&size=1" 200 "$expected"
+}
 
 request_concurrent_catalog_pages() {
     local url category evidence statuses
@@ -87,8 +80,8 @@ Describe 'Given an HTTP/1.1 service with a catalog loaded at startup'
     BeforeAll 'start_conformance_service start-health'
     AfterAll 'stop_conformance_service'
 
-    Context 'When the catalog file is replaced before the first request'
-        Example 'Then the first request still returns the startup price for the item on page 101'
+    Context 'When the catalog file is replaced while the application is running'
+        Example 'Then the response still returns the startup price for the item on page 101'
             When call check_startup_catalog
             The status should be success
         End

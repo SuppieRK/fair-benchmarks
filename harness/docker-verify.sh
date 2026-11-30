@@ -24,7 +24,9 @@ runuser --user benchmark -- bash bench verify --language "$language" "$@" --out 
     find . -type d \( -name build -o -name fixtures \) -prune -o \
         \( -type d -name evidence -prune -o -type f -name check.log \) -print0 |
         while IFS= read -r -d '' path; do
-            if [[ -d $path/shellspec/upload-cases ]] && grep -Fxq passed "$path/verification-status"; then
+            status="$path/verification-status"
+            if [[ -f $path/upload-status ]]; then status="$path/upload-status"; fi
+            if [[ -d $path/shellspec/upload-cases ]] && grep -Fxq passed "$status"; then
                 tar -cf - --exclude="$path/shellspec/uploads" --exclude="$path/shellspec/upload-cases/pattern" \
                     --exclude="$path/shellspec/upload-cases/*.file" --exclude="$path/shellspec/upload-cases/*.request" \
                     -- "$path" | tar -xf - -C "$export_dir"
