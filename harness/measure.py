@@ -19,7 +19,6 @@ from pathlib import Path
 from secrets import randbelow
 from threading import Event, Thread
 
-from harness.conformance.conftest import prepare_download_paths
 from harness.corpus import (
     CORPUS_FILE,
     catalog_corpus,
@@ -47,7 +46,7 @@ from harness.runtime import (
     write_json,
 )
 from harness.trace import download_trace
-from harness.verify import run_checks
+from harness.verify import prepare_download_paths, run_checks
 
 LOAD = {
     "health": ("health", 100, 4),

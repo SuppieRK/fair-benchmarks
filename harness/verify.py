@@ -1,9 +1,9 @@
 """Run the shared pytest contract in a deliberate server lifecycle order."""
 
 import os
+import struct
 from pathlib import Path
-from random import Random
-from secrets import randbits, token_hex
+from secrets import token_hex
 from time import monotonic
 
 from harness.catalog import records_from_words
@@ -18,19 +18,20 @@ SPEC = {"json": "events"}
 SUITE = Path(__file__).parent / "conformance"
 
 
-def verification_target(prepared, fixtures, context, *, coverage=False, audit=False, ci=False):
-    prepare_fixtures(fixtures)
-    if not audit:
-        random = Random(randbits(128))
-        records = records_from_words(
-            [tuple(random.getrandbits(32) for _ in range(8)) for _ in range(16400)]
-        )
-        (fixtures / "catalog.json").write_bytes(wire(records))
-        (fixtures / "signing-key").write_bytes(os.urandom(32))
+def prepare_download_paths(fixtures):
     original, later = (fixtures / "files" / f"dl-{token_hex(10)}.bin" for _ in range(2))
     original.write_bytes(os.urandom(15013))
     original.chmod(0o444)
-    paths = (original, later)
+    return original, later
+
+
+def verification_target(prepared, fixtures, context, *, coverage=False, audit=False, ci=False):
+    prepare_fixtures(fixtures)
+    if not audit:
+        records = records_from_words(list(struct.iter_unpack(">8I", os.urandom(16400 * 32))))
+        (fixtures / "catalog.json").write_bytes(wire(records))
+        (fixtures / "signing-key").write_bytes(os.urandom(32))
+    paths = prepare_download_paths(fixtures)
     trace = download_trace(context, paths, required=ci) if audit else ()
     return Target(prepared, context, fixtures, coverage=coverage, trace=trace, download_paths=paths)
 
