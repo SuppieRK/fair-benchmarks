@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntConsumer;
 
 /**
@@ -20,9 +21,14 @@ import java.util.function.IntConsumer;
  * serializes outbound writes for each connection.
  */
 public final class Rooms {
-    /** Maximum assembled incoming text message size, in UTF-8 bytes. */
+    /**
+     * Maximum assembled incoming text message size, in UTF-8 bytes.
+     */
     public static final int MAX_TEXT_BYTES = 32 * 1024;
+    private static final int MAX_PENDING_WRITES = 64;
 
+    // Guards both indexes and each peer's room. Queue state has its own lock.
+    private final ReentrantLock membershipLock = new ReentrantLock();
     private final Map<Object, Peer> peers = new HashMap<>();
     private final Map<String, Set<Peer>> membersByRoom = new HashMap<>();
 
@@ -36,8 +42,8 @@ public final class Rooms {
          * for it to return before sending the next message on the same connection.
          *
          * @param value serialized JSON message
-         * @throws IOException if the transport cannot write the message
-         * @throws ExecutionException if an asynchronous write fails
+         * @throws IOException          if the transport cannot write the message
+         * @throws ExecutionException   if an asynchronous write fails
          * @throws InterruptedException if waiting for a write is interrupted
          */
         void text(String value) throws IOException, ExecutionException, InterruptedException;
@@ -50,8 +56,13 @@ public final class Rooms {
      * @param send  callback for outbound text messages
      * @param close callback that requests a framework close with the supplied WebSocket status code
      */
-    public synchronized void open(Object key, Send send, IntConsumer close) {
-        peers.put(key, new Peer(send, close));
+    public void open(Object key, Send send, IntConsumer close) {
+        membershipLock.lock();
+        try {
+            peers.put(key, new Peer(send, close));
+        } finally {
+            membershipLock.unlock();
+        }
     }
 
     /**
@@ -59,11 +70,8 @@ public final class Rooms {
      *
      * @param key connection key passed to {@link #open}
      */
-    public synchronized void closed(Object key) {
-        var peer = removePeer(key);
-        if (peer != null) {
-            peer.discard();
-        }
+    public void closed(Object key) {
+        detach(key);
     }
 
     /**
@@ -90,49 +98,102 @@ public final class Rooms {
             close(key, 1009);
             return;
         }
+        var input = readMessage(text);
+        if (input == null) {
+            rejectMessage(key);
+            return;
+        }
+        switch (field(input, "type")) {
+            case "subscribe" -> subscribe(key, input);
+            case "publish" -> publish(key, input);
+            case null, default -> rejectMessage(key);
+        }
+    }
+
+    private static JsonNode readMessage(String text) {
+        try {
+            return JsonCodecs.readRoomMessage(text);
+        } catch (JacksonException _) {
+            return null;
+        }
+    }
+
+    private void subscribe(Object key, JsonNode input) {
+        var room = field(input, "room");
+        if (input.size() != 2 || !token(room)) {
+            rejectMessage(key);
+            return;
+        }
         Peer sender;
         Map<String, Object> response;
-        List<Peer> recipients = List.of();
-        String message = null;
-        JsonNode input;
+        membershipLock.lock();
         try {
-            input = Workloads.JSON.readTree(text);
-        } catch (JacksonException _) {
-            input = null;
-        }
-        synchronized (this) {
             sender = peers.get(key);
             if (sender == null) {
                 return;
             }
-            var type = field(input, "type");
-            var room = field(input, "room");
-            var id = field(input, "id");
-            var payload = field(input, "payload");
-            if ("subscribe".equals(type) && input.size() == 2 && token(room)) {
-                response = subscribe(sender, room);
-            } else if ("publish".equals(type) && input.size() == 4 && token(room)
-                    && token(id) && payload != null && payload.matches("[ -~]{0,16384}")) {
-                if (sender.room != null) {
-                    response = error("publisher_must_be_unsubscribed");
-                } else {
-                    recipients = membersByRoom.getOrDefault(room, Set.of()).stream().filter(Peer::isOpen).toList();
-                    message = Workloads.JSON.writeValueAsString(
-                            Map.of("type", "message", "room", room, "id", id, "payload", payload));
-                    response = Map.of("type", "published", "id", id, "recipients", recipients.size());
-                }
-            } else {
-                response = error("invalid_message");
-            }
+            response = subscribeToRoom(sender, room);
+        } finally {
+            membershipLock.unlock();
         }
+        reply(sender, response);
+    }
+
+    private void publish(Object key, JsonNode input) {
+        var room = field(input, "room");
+        var id = field(input, "id");
+        var payload = field(input, "payload");
+        if (input.size() != 4 || !token(room) || !token(id) || payload == null || !payload.matches("[ -~]{0,16384}")) {
+            rejectMessage(key);
+            return;
+        }
+        Peer sender;
+        List<Peer> recipients;
+        membershipLock.lock();
+        try {
+            sender = peers.get(key);
+            if (sender == null) {
+                return;
+            }
+            recipients = sender.room == null ? snapshotRecipients(room) : null;
+        } finally {
+            membershipLock.unlock();
+        }
+        if (recipients == null) {
+            reply(sender, error("publisher_must_be_unsubscribed"));
+            return;
+        }
+        var message = JsonCodecs.writeRoomMessage(
+                Map.of("type", "message", "room", room, "id", id, "payload", payload));
         for (var recipient : recipients) {
             recipient.offer(message);
         }
-        sender.offer(Workloads.JSON.writeValueAsString(response));
+        reply(sender, Map.of("type", "published", "id", id, "recipients", recipients.size()));
+    }
+
+    private List<Peer> snapshotRecipients(String room) {
+        return membersByRoom.getOrDefault(room, Set.of()).stream().filter(Peer::isOpen).toList();
+    }
+
+    private void rejectMessage(Object key) {
+        Peer sender;
+        membershipLock.lock();
+        try {
+            sender = peers.get(key);
+        } finally {
+            membershipLock.unlock();
+        }
+        if (sender != null) {
+            reply(sender, error("invalid_message"));
+        }
+    }
+
+    private static void reply(Peer peer, Map<String, Object> response) {
+        peer.offer(JsonCodecs.writeRoomMessage(response));
     }
 
     // Called under the room lock so membership takes effect before the acknowledgement.
-    private Map<String, Object> subscribe(Peer sender, String room) {
+    private Map<String, Object> subscribeToRoom(Peer sender, String room) {
         if (sender.room != null && !sender.room.equals(room)) {
             return error("already_subscribed");
         }
@@ -144,13 +205,22 @@ public final class Rooms {
     }
 
     private void close(Object key, int code) {
-        Peer peer;
-        synchronized (this) {
-            peer = removePeer(key);
-        }
+        var peer = detach(key);
         if (peer != null) {
-            peer.discard();
             peer.close.accept(code);
+        }
+    }
+
+    private Peer detach(Object key) {
+        membershipLock.lock();
+        try {
+            var peer = removePeer(key);
+            if (peer != null) {
+                peer.discard();
+            }
+            return peer;
+        } finally {
+            membershipLock.unlock();
         }
     }
 
@@ -167,7 +237,7 @@ public final class Rooms {
     }
 
     private static String field(JsonNode node, String key) {
-        var value = node == null ? null : node.get(key);
+        var value = node.get(key);
         return value != null && value.isString() ? value.asString() : null;
     }
 
@@ -182,10 +252,12 @@ public final class Rooms {
     private static final class Peer {
         private final Send send;
         private final IntConsumer close;
+        private final ReentrantLock queueLock = new ReentrantLock();
         private final ArrayDeque<String> queue = new ArrayDeque<>();
         private int pending;
         private boolean writing;
-        private boolean closed;
+        // Recipient snapshots read this flag without acquiring each peer's queue lock.
+        private volatile boolean closed;
         private String room;
 
         Peer(Send send, IntConsumer close) {
@@ -194,61 +266,94 @@ public final class Rooms {
         }
 
         void offer(String message) {
-            synchronized (this) {
+            queueLock.lock();
+            try {
                 if (closed) {
                     return;
                 }
-                if (pending < 64) {
-                    pending++;
-                    queue.addLast(message);
-                    if (!writing) {
-                        writing = true;
-                        Thread.startVirtualThread(this::drain);
-                    }
+                if (pending < MAX_PENDING_WRITES) {
+                    enqueue(message);
                     return;
                 }
-                discard();
+                discardQueuedMessages();
+            } finally {
+                queueLock.unlock();
             }
             Thread.startVirtualThread(() -> close.accept(1013));
         }
 
+        private void enqueue(String message) {
+            pending++;
+            queue.addLast(message);
+            if (!writing) {
+                writing = true;
+                Thread.startVirtualThread(this::drain);
+            }
+        }
+
         private void drain() {
-            while (true) {
-                String next;
-                synchronized (this) {
-                    next = queue.pollFirst();
-                    if (closed || next == null) {
-                        writing = false;
-                        return;
-                    }
-                }
+            for (var next = nextMessage(); next != null; next = nextMessage()) {
                 try {
                     send.text(next);
-                    synchronized (this) {
-                        pending--;
-                    }
+                    writeCompleted();
                 } catch (Exception failure) {
-                    if (failure instanceof InterruptedException) {
-                        Thread.currentThread().interrupt();
-                    }
-                    if (discard()) {
-                        close.accept(1011);
-                    }
+                    closeAfterWriteFailure(failure);
                     return;
                 }
             }
         }
 
-        synchronized boolean discard() {
-            if (closed) {
-                return false;
+        private String nextMessage() {
+            queueLock.lock();
+            try {
+                var next = queue.pollFirst();
+                if (closed || next == null) {
+                    writing = false;
+                    return null;
+                }
+                return next;
+            } finally {
+                queueLock.unlock();
             }
-            closed = true;
-            queue.clear();
-            return true;
         }
 
-        synchronized boolean isOpen() {
+        private void writeCompleted() {
+            queueLock.lock();
+            try {
+                pending--;
+            } finally {
+                queueLock.unlock();
+            }
+        }
+
+        private void closeAfterWriteFailure(Exception failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            if (discard()) {
+                close.accept(1011);
+            }
+        }
+
+        boolean discard() {
+            queueLock.lock();
+            try {
+                if (closed) {
+                    return false;
+                }
+                discardQueuedMessages();
+                return true;
+            } finally {
+                queueLock.unlock();
+            }
+        }
+
+        private void discardQueuedMessages() {
+            closed = true;
+            queue.clear();
+        }
+
+        boolean isOpen() {
             return !closed;
         }
     }

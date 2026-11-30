@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 
 import static io.gatling.javaapi.core.CoreDsl.*;
@@ -50,17 +51,7 @@ public final class WebhookSimulation extends Simulation {
     }
 
     private ScenarioBuilder requests(Path window, String phase, int count, PrintWriter responses) throws IOException {
-        var fixtures = new ArrayList<Map<String, Object>>();
-        for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
-            var fields = line.split("\t", 4);
-            var status = Integer.parseInt(fields[1]);
-            fixtures.add(Map.of("requestId", fields[0], "expectedStatus", status, "signature", fields[2],
-                    "rawBody", Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
-                    "requestName", phase + (status == 200 ? "_valid" : "_invalid")));
-        }
-        if (fixtures.size() != count) {
-            throw new IllegalArgumentException("Fixture count differs from the injection schedule: " + window);
-        }
+        var fixtures = readFixtures(window, phase, count);
         return scenario(phase).feed(fixtures.iterator())
                 .exec(session -> session.set("dispatchMillis", monotonicMillis()))
                 .exec(http("#{requestName}").post("/webhooks")
@@ -73,6 +64,21 @@ public final class WebhookSimulation extends Simulation {
                                 headerRegex("Content-Type", "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$").exists(),
                                 bodyBytes().saveAs(ACTUAL_BODY), responseTimeInMillis().saveAs(LATENCY_MILLIS)))
                 .exec(session -> recordResponse(session, responses));
+    }
+
+    private static List<Map<String, Object>> readFixtures(Path window, String phase, int count) throws IOException {
+        var fixtures = new ArrayList<Map<String, Object>>();
+        for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
+            var fields = line.split("\t", 4);
+            var status = Integer.parseInt(fields[1]);
+            fixtures.add(Map.of("requestId", fields[0], "expectedStatus", status, "signature", fields[2],
+                    "rawBody", Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
+                    "requestName", phase + (status == 200 ? "_valid" : "_invalid")));
+        }
+        if (fixtures.size() != count) {
+            throw new IllegalArgumentException("Fixture count differs from the injection schedule: " + window);
+        }
+        return fixtures;
     }
 
     private static Session recordResponse(Session session, PrintWriter responses) {

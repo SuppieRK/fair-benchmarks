@@ -2,15 +2,7 @@ package bench.workload;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import tools.jackson.core.JacksonException;
-import tools.jackson.core.StreamReadFeature;
-import tools.jackson.core.TokenStreamFactory;
-import tools.jackson.core.json.JsonFactory;
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.MapperFeature;
-import tools.jackson.databind.cfg.CoercionAction;
-import tools.jackson.databind.cfg.CoercionInputShape;
 import tools.jackson.databind.json.JsonMapper;
-import tools.jackson.databind.type.LogicalType;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -24,11 +16,13 @@ import java.security.DigestOutputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -50,51 +44,29 @@ public final class Workloads {
      * Maximum multipart request size, including the file, fields, and multipart framing.
      */
     public static final int MAX_MULTIPART_BYTES = MAX_FILE_BYTES + 16 * 1024;
-    /** Maximum raw size of a JSON ingestion request. */
+    /**
+     * Maximum raw size of a JSON ingestion request.
+     */
     public static final int MAX_BATCH_BYTES = 128 * 1024;
-    /** Maximum raw size of a signed webhook request. */
+    /**
+     * Maximum raw size of a signed webhook request.
+     */
     public static final int MAX_WEBHOOK_BYTES = 32 * 1024;
-    /** HTTP header carrying the webhook HMAC. */
+    /**
+     * HTTP header carrying the webhook HMAC.
+     */
     public static final String WEBHOOK_SIGNATURE = "X-Benchmark-Signature";
     private static final Pattern DOCUMENT_ID = Pattern.compile("[a-z0-9-]{1,64}");
     private static final Pattern FILENAME = Pattern.compile("[A-Za-z0-9._-]{1,128}");
     private static final Pattern PRINTABLE_ASCII = Pattern.compile("[ -~]{0,2048}");
-    /**
-     * Shared JSON mapper that rejects duplicate keys, scalar coercion, and trailing tokens.
-     */
-    public static final JsonMapper JSON = buildJsonMapper(JsonFactory.builder().build());
-    private static final JsonMapper WEBHOOK_JSON = eventMapper();
-
-    private static JsonMapper buildJsonMapper(JsonFactory factory) {
-        return JsonMapper.builder(factory)
-                .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
-                .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES,
-                        DeserializationFeature.FAIL_ON_MISSING_CREATOR_PROPERTIES,
-                        DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES,
-                        DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES,
-                        DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
-                .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)
-                .withCoercionConfig(LogicalType.Enum,
-                        config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail))
-                .withCoercionConfig(LogicalType.Textual,
-                        config -> config.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail)
-                                .setCoercion(CoercionInputShape.Float, CoercionAction.Fail)
-                                .setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail))
-                .build();
-    }
-
-    /** Creates the strict Jackson 3 mapper for installation in a framework's JSON codec. */
-    public static JsonMapper eventMapper() {
-        return buildJsonMapper(JsonFactory.builder()
-                .disable(TokenStreamFactory.Feature.CHARSET_DETECTION)
-                .build());
-    }
+    private static final JsonMapper WEBHOOK_JSON = JsonCodecs.httpMapper();
 
     private Workloads() {
     }
 
-    /** Returns the nonzero loopback port supplied by the benchmark harness. */
+    /**
+     * Returns the nonzero loopback port supplied by the benchmark harness.
+     */
     public static int port() {
         int port = Integer.parseInt(System.getenv("PORT"));
         if (port < 1 || port > 65535) {
@@ -113,14 +85,16 @@ public final class Workloads {
      */
     public static Catalog loadCatalog(Path fixtures) throws IOException {
         try (var input = Files.newInputStream(fixtures.resolve("catalog.json"))) {
-            var categories = java.util.Arrays.stream(JSON.readValue(input, CatalogItem[].class))
+            var categories = Arrays.stream(JsonCodecs.readCatalog(input))
                     .sorted(Comparator.comparingLong(CatalogItem::id))
                     .collect(Collectors.groupingBy(CatalogItem::category, Collectors.toUnmodifiableList()));
             return new Catalog(Map.copyOf(categories));
         }
     }
 
-    /** The immutable catalog fixture, loaded once and passed to {@link Workloads#page}. */
+    /**
+     * The immutable catalog fixture, loaded once and passed to {@link Workloads#page}.
+     */
     public static final class Catalog {
         private final Map<String, List<CatalogItem>> categories;
 
@@ -141,22 +115,33 @@ public final class Workloads {
      */
     public static CatalogPage page(Catalog catalog, Map<String, List<String>> query) {
         var category = parameter(query, "category");
-        var page = parameter(query, "page");
-        var size = parameter(query, "size");
-        if (query.size() != 3 || !category.matches("[a-z][a-z0-9-]{0,31}")
-                || !page.matches("[1-9]\\d{0,6}") || !size.matches("[1-9]\\d{0,2}")) {
+        if (query.size() != 3 || !category.matches("[a-z][a-z0-9-]{0,31}")) {
             throw new Rejection(400, "invalid_query");
         }
-        int number = Integer.parseInt(page);
-        int limit = Integer.parseInt(size);
-        if (number > 1_000_000 || limit > 100) {
-            throw new Rejection(400, "invalid_query");
-        }
-        long offset = (long) (number - 1) * limit;
+        int number = paginationParameter(query, "page", "[1-9]\\d{0,6}", 1_000_000);
+        int limit = paginationParameter(query, "size", "[1-9]\\d{0,2}", 100);
+
         var matches = catalog.categories.getOrDefault(category, List.of());
+        return selectPage(matches, number, limit);
+    }
+
+    private static CatalogPage selectPage(List<CatalogItem> matches, int number, int limit) {
+        long offset = (long) (number - 1) * limit;
         int first = (int) Math.min(offset, matches.size());
         int last = (int) Math.min(offset + limit, matches.size());
         return new CatalogPage(number, limit, matches.size(), matches.subList(first, last));
+    }
+
+    private static int paginationParameter(Map<String, List<String>> query, String key, String pattern, int maximum) {
+        var value = parameter(query, key);
+        if (!value.matches(pattern)) {
+            throw new Rejection(400, "invalid_query");
+        }
+        int number = Integer.parseInt(value);
+        if (number > maximum) {
+            throw new Rejection(400, "invalid_query");
+        }
+        return number;
     }
 
     private static String parameter(Map<String, List<String>> query, String key) {
@@ -194,8 +179,8 @@ public final class Workloads {
      * @param key        shared HMAC key bytes
      * @param signatures all supplied signature header values, each in {@code sha256=<hex>} form
      * @return acknowledgment containing the validated event ID
-     * @throws Rejection with status 413 for a body over 32 KiB, 403 for a missing, malformed,
-     *                   duplicate, or incorrect signature, or 400 for an invalid authenticated event
+     * @throws Rejection   with status 413 for a body over 32 KiB, 403 for a missing, malformed,
+     *                     duplicate, or incorrect signature, or 400 for an invalid authenticated event
      * @throws IOException if the body cannot be read
      */
     public static HookAnswer webhook(InputStream input, byte[] key, List<String> signatures) throws IOException {
@@ -205,8 +190,8 @@ public final class Workloads {
     /**
      * Authenticates the exact bounded body bytes, then decodes and validates the UTF-8 event.
      *
-     * @param bytes raw request body
-     * @param key shared HMAC key bytes
+     * @param bytes      raw request body
+     * @param key        shared HMAC key bytes
      * @param signatures all received signature header values
      * @return acknowledgment containing the validated event ID
      * @throws Rejection if the size, signature, or event fails validation
@@ -215,6 +200,12 @@ public final class Workloads {
         if (bytes.length > MAX_WEBHOOK_BYTES) {
             throw new Rejection(413, "body_too_large");
         }
+        verifySignature(bytes, key, signatures);
+        var event = readAuthenticatedEvent(bytes);
+        return new HookAnswer(true, event.eventId());
+    }
+
+    private static void verifySignature(byte[] bytes, byte[] key, List<String> signatures) {
         if (signatures.size() != 1 || !signatures.getFirst().matches("sha256=[0-9a-f]{64}")) {
             throw new Rejection(403, "invalid_signature");
         }
@@ -228,6 +219,9 @@ public final class Workloads {
         } catch (GeneralSecurityException unavailable) {
             throw new IllegalStateException("Unable to initialize webhook HMAC", unavailable);
         }
+    }
+
+    private static Hook readAuthenticatedEvent(byte[] bytes) {
         Hook event;
         try {
             event = WEBHOOK_JSON.readValue(bytes, Hook.class);
@@ -240,7 +234,7 @@ public final class Workloads {
                 || !event.detail().matches("[ -~]{0,4096}")) {
             throw new Rejection(400, "invalid_event");
         }
-        return new HookAnswer(true, event.eventId());
+        return event;
     }
 
     /**
@@ -273,11 +267,7 @@ public final class Workloads {
         int duration = 0;
         int noteBytes = 0;
         for (var event : batch.events()) {
-            if (event == null || event.id() < 1 || !seen.add(event.id())
-                    || event.durationMs() < 0 || event.durationMs() > 60_000
-                    || !PRINTABLE_ASCII.matcher(event.note()).matches()) {
-                throw new Rejection(400, "invalid_batch");
-            }
+            validateEvent(event, seen);
             idSum += event.id();
             clicks += event.kind() == Kind.CLICK ? 1 : 0;
             duration += event.durationMs();
@@ -286,14 +276,26 @@ public final class Workloads {
         return new BatchAnswer(8, clicks, duration, idSum, noteBytes);
     }
 
-    /** Rejects raw JSON request bodies larger than the shared 128 KiB limit. */
+    private static void validateEvent(Event event, Set<Integer> seenIds) {
+        if (event == null || event.id() < 1 || !seenIds.add(event.id())
+                || event.durationMs() < 0 || event.durationMs() > 60_000
+                || !PRINTABLE_ASCII.matcher(event.note()).matches()) {
+            throw new Rejection(400, "invalid_batch");
+        }
+    }
+
+    /**
+     * Rejects raw JSON request bodies larger than the shared 128 KiB limit.
+     */
     public static void requireBatchSize(long bytes) {
         if (bytes > MAX_BATCH_BYTES) {
             throw new Rejection(413, "body_too_large");
         }
     }
 
-    /** Collects a bounded JSON batch before decoding. The framework owns the input stream. */
+    /**
+     * Collects a bounded JSON batch before decoding. The framework owns the input stream.
+     */
     public static byte[] readBatchBody(InputStream input) throws IOException {
         var bytes = input.readNBytes(MAX_BATCH_BYTES + 1);
         requireBatchSize(bytes.length);
@@ -348,33 +350,43 @@ public final class Workloads {
             throws IOException, NoSuchAlgorithmException {
         var stored = uploads.resolve(id + ".bin");
         var digest = MessageDigest.getInstance("SHA-256");
-        long count = 0;
+        long count;
         boolean created = false;
         try (input; var output = new DigestOutputStream(
                 Files.newOutputStream(stored, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), digest)) {
             created = true;
-            var buffer = new byte[COPY_BUFFER_BYTES];
-            int read;
-            while ((read = input.read(buffer)) != -1) {
-                count += read;
-                if (count > MAX_FILE_BYTES) {
-                    throw new Rejection(413, "body_too_large");
-                }
-                output.write(buffer, 0, read);
-            }
+            count = copyUpload(input, output);
         } catch (FileAlreadyExistsException _) {
             throw new Rejection(409, "document_exists");
         } catch (IOException | Rejection failure) {
             if (created) {
-                try {
-                    Files.deleteIfExists(stored);
-                } catch (IOException cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
+                deletePartialUpload(stored, failure);
             }
             throw failure;
         }
         return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static long copyUpload(InputStream input, DigestOutputStream output) throws IOException {
+        var buffer = new byte[COPY_BUFFER_BYTES];
+        long count = 0;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            count += read;
+            if (count > MAX_FILE_BYTES) {
+                throw new Rejection(413, "body_too_large");
+            }
+            output.write(buffer, 0, read);
+        }
+        return count;
+    }
+
+    private static void deletePartialUpload(Path stored, Exception failure) {
+        try {
+            Files.deleteIfExists(stored);
+        } catch (IOException cleanup) {
+            failure.addSuppressed(cleanup);
+        }
     }
 
     /**
@@ -416,11 +428,15 @@ public final class Workloads {
         }
     }
 
-    /** JSON request containing all events in one batch. */
+    /**
+     * JSON request containing all events in one batch.
+     */
     public record Batch(List<Event> events) {
     }
 
-    /** Event categories accepted by the ingestion workload. */
+    /**
+     * Event categories accepted by the ingestion workload.
+     */
     public enum Kind {
         VIEW, CLICK;
 
@@ -434,7 +450,9 @@ public final class Workloads {
         }
     }
 
-    /** One typed event supplied in a batch. */
+    /**
+     * One typed event supplied in a batch.
+     */
     public record Event(int id, Kind kind, int durationMs, String note) {
     }
 

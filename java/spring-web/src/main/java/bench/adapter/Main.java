@@ -1,7 +1,8 @@
 package bench.adapter;
 
-import bench.workload.Workloads;
+import bench.workload.JsonCodecs;
 import bench.workload.Rooms;
+import bench.workload.Workloads;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.Part;
@@ -48,6 +49,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -62,47 +64,6 @@ public class Main implements WebSocketConfigurer {
     private final byte[] webhookKey;
     private final Rooms rooms = new Rooms();
 
-    public Main() throws IOException {
-        catalog = Workloads.loadCatalog(fixtures);
-        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
-    }
-
-    @Override
-    public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        registry.addHandler(new AbstractWebSocketHandler() {
-            @Override
-            public void afterConnectionEstablished(WebSocketSession session) {
-                rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)), code -> {
-                    try {
-                        session.close(new CloseStatus(code));
-                    } catch (IOException _) {
-                        // The transport may already have closed.
-                    }
-                });
-            }
-
-            @Override
-            protected void handleTextMessage(WebSocketSession session, TextMessage message) {
-                rooms.text(session.getId(), message.getPayload());
-            }
-
-            @Override
-            protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
-                rooms.binary(session.getId());
-            }
-
-            @Override
-            public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-                rooms.closed(session.getId());
-            }
-
-            @Override
-            public void handleTransportError(WebSocketSession session, Throwable error) {
-                rooms.closed(session.getId());
-            }
-        }, "/ws");
-    }
-
     public static void main() {
         var application = new SpringApplication(Main.class);
         application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
@@ -112,6 +73,52 @@ public class Main implements WebSocketConfigurer {
         application.run();
     }
 
+    public Main() throws IOException {
+        catalog = Workloads.loadCatalog(fixtures);
+        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+    }
+
+    @Override
+    public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
+        registry.addHandler(new RoomHandler(), "/ws");
+    }
+
+    private final class RoomHandler extends AbstractWebSocketHandler {
+        @Override
+        public void afterConnectionEstablished(WebSocketSession session) {
+            rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)),
+                    code -> closeSession(session, code));
+        }
+
+        @Override
+        protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+            rooms.text(session.getId(), message.getPayload());
+        }
+
+        @Override
+        protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
+            rooms.binary(session.getId());
+        }
+
+        @Override
+        public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+            rooms.closed(session.getId());
+        }
+
+        @Override
+        public void handleTransportError(WebSocketSession session, Throwable error) {
+            rooms.closed(session.getId());
+        }
+
+        private static void closeSession(WebSocketSession session, int code) {
+            try {
+                session.close(new CloseStatus(code));
+            } catch (IOException _) {
+                // The transport may already have closed.
+            }
+        }
+    }
+
     @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")
     public ResponseEntity<String> health() {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body("ok\n");
@@ -119,7 +126,7 @@ public class Main implements WebSocketConfigurer {
 
     @Bean
     JsonMapper jsonMapper() {
-        return Workloads.eventMapper();
+        return JsonCodecs.httpMapper();
     }
 
     @PostMapping(value = "/events", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -133,7 +140,12 @@ public class Main implements WebSocketConfigurer {
             throws IOException, ServletException, NoSuchAlgorithmException {
         Workloads.requireMediaType(request.getContentType(), MediaType.MULTIPART_FORM_DATA_VALUE);
         Workloads.requireUploadSize(request.getContentLengthLong());
-        var parts = request.getParts();
+        var answer = storeUpload(request.getParts());
+        return ResponseEntity.status(201).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
+                .body(answer);
+    }
+
+    private Workloads.UploadAnswer storeUpload(Collection<Part> parts) throws IOException, NoSuchAlgorithmException {
         var ids = parts.stream().filter(part -> part.getName().equals("documentId")
                 && part.getSubmittedFileName() == null).toList();
         var files = parts.stream().filter(part -> part.getName().equals("file")
@@ -143,13 +155,15 @@ public class Main implements WebSocketConfigurer {
             throw new Workloads.Rejection(400, "invalid_upload");
         }
         Part file = files.getFirst();
-        String id;
-        try (var field = ids.getFirst().getInputStream()) {
-            id = new String(field.readNBytes(65), StandardCharsets.UTF_8);
+        var id = Workloads.documentId(Map.of("documentId", List.of(readDocumentId(ids.getFirst()))),
+                file.getSubmittedFileName());
+        return Workloads.store(uploads, id, file.getInputStream());
+    }
+
+    private static String readDocumentId(Part part) throws IOException {
+        try (var field = part.getInputStream()) {
+            return new String(field.readNBytes(65), StandardCharsets.UTF_8);
         }
-        id = Workloads.documentId(Map.of("documentId", List.of(id)), file.getSubmittedFileName());
-        return ResponseEntity.status(201).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
-                .body(Workloads.store(uploads, id, file.getInputStream()));
     }
 
     @GetMapping("/files/{name}")

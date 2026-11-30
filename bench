@@ -12,14 +12,15 @@ source "$root/harness/gatling.sh"
 source "$root/harness/websocket.sh"
 
 run_step() {
+    local step=$1
     # ShellCheck uses the Java profile to resolve the shared launcher functions.
     # shellcheck source=java/adapter.sh
     source "$BENCH_LANGUAGE_PROFILE"
-    case "$1" in
+    case "$step" in
         start) start_adapter ;;
         start-health) start_adapter health ;;
         stop) stop_adapter ;;
-        *) printf 'Unknown pilot step: %s\n' "$1" >&2; return 2 ;;
+        *) printf 'Unknown pilot step: %s\n' "$step" >&2; return 2 ;;
     esac
 }
 
@@ -271,6 +272,10 @@ case "$scenario" in
         specs+=(json_spec.sh)
         conformance_scope='health routing and typed JSON ingestion'
         ;;
+    *)
+        printf 'Unknown scenario %s\n' "$scenario" >&2
+        exit 2
+        ;;
 esac
 run_specs() {
     local result=0
@@ -297,15 +302,18 @@ collect_generator() {
 }
 
 verify_startup() {
-    local original_fixtures=$BENCH_FIXTURE_DIR signing_key
-    local -x BENCH_CONTEXT="$startup_context"
-    local -x BENCH_FIXTURE_DIR="$BENCH_CONTEXT/fixtures"
-    local -x BENCH_JACOCO_AGENT='' BENCH_PYTHON_COVERAGE=''
-    mkdir -p -- "$BENCH_CONTEXT"
-    cp -R -- "$original_fixtures" "$BENCH_FIXTURE_DIR"
-    openssl rand 16 > "$BENCH_FIXTURE_DIR/signing-key"
-    signing_key=$(od -An -v -tx1 "$BENCH_FIXTURE_DIR/signing-key" | tr -d '[:space:]')
-    openssl rand 16 > "$BENCH_CONTEXT/replacement-key"
+    local fixtures="$startup_context/fixtures" signing_key
+    mkdir -p -- "$startup_context"
+    cp -R -- "$BENCH_FIXTURE_DIR" "$fixtures"
+    openssl rand 16 > "$fixtures/signing-key"
+    signing_key=$(od -An -v -tx1 "$fixtures/signing-key" | tr -d '[:space:]')
+    openssl rand 16 > "$startup_context/replacement-key"
+    BENCH_CONTEXT="$startup_context" BENCH_FIXTURE_DIR="$fixtures" BENCH_JACOCO_AGENT='' BENCH_PYTHON_COVERAGE='' \
+        check_fresh_launch "$signing_key"
+}
+
+check_fresh_launch() {
+    local signing_key=$1
     printf 'Running ShellSpec startup conformance\n'
     printf 'conformance\n' > "$verification_status"
     start_adapter health

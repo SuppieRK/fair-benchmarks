@@ -39,6 +39,8 @@ Leave framework and server performance settings at the defaults of the submitted
 - Preserve repeated query parameters, form fields, and signature headers so validation can reject duplicates.
 - Use the framework APIs a typical application would use. Do the specified work on every request. You may load immutable fixtures at startup. Precomputed responses, skipped processing, and alternate paths for benchmark traffic are grounds for rejection.
 
+In Java, install the shared Jackson policy in the framework's HTTP codec and send response objects through that codec. Keep workload rules in the shared Java code and use `ReentrantLock` for explicit locking. Release the lock in a `finally` block.
+
 ### Healthcheck (`GET /health`)
 
 - Through normal routing, return `200`, one `Content-Type: text/plain; charset=utf-8` field, and the three bytes `ok\n`.
@@ -110,7 +112,7 @@ On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) i
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI distributes the selected adapters across up to four jobs per language and checks adapters sequentially within each job. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
+Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI groups selected adapters by language and fills each job with up to 20 adapters before opening another job. Each job checks its adapters sequentially. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation.
 

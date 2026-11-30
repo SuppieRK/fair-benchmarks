@@ -1,7 +1,8 @@
 package bench.adapter;
 
-import bench.workload.Workloads;
+import bench.workload.JsonCodecs;
 import bench.workload.Rooms;
+import bench.workload.Workloads;
 import bench.workload.Workloads.Rejection;
 import io.javalin.Javalin;
 import io.javalin.config.SizeUnit;
@@ -10,6 +11,7 @@ import io.javalin.http.UploadedFile;
 import io.javalin.json.JsonMapper;
 import jakarta.servlet.ServletException;
 import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
 import tools.jackson.core.JacksonException;
 
 import java.io.IOException;
@@ -23,12 +25,14 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+
+import static bench.workload.HttpFields.CACHE_CONTROL;
+import static bench.workload.HttpFields.CONTENT_TYPE;
+import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
+import static bench.workload.HttpFields.NO_STORE;
 
 public final class Main {
-    private static final String CACHE_CONTROL = "Cache-Control";
-    private static final String NO_STORE = "no-store";
-    private static final String CONTENT_TYPE = "Content-Type";
-
     private Main() {
     }
 
@@ -47,30 +51,11 @@ public final class Main {
             config.routes.post("/events", Main::ingest);
             config.routes.post("/uploads", ctx -> upload(ctx, uploads));
             config.routes.get("/files/{name}", ctx -> download(ctx, fixtures));
-            config.routes.get("/catalog", ctx -> {
-                ctx.header(CACHE_CONTROL, NO_STORE);
-                try {
-                    ctx.json(Workloads.page(catalog, ctx.queryParamMap()));
-                } catch (Rejection rejection) {
-                    ctx.status(rejection.status()).json(rejection.body());
-                }
-            });
-            config.routes.post("/webhooks", ctx -> {
-                ctx.header(CACHE_CONTROL, NO_STORE);
-                try {
-                    Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "application/json");
-                    ctx.json(Workloads.webhook(ctx.req().getInputStream(), key,
-                            Collections.list(ctx.req().getHeaders(Workloads.WEBHOOK_SIGNATURE))));
-                } catch (Rejection rejection) {
-                    ctx.status(rejection.status()).json(rejection.body());
-                }
-            });
+            config.routes.get("/catalog", ctx -> catalog(ctx, catalog));
+            config.routes.post("/webhooks", ctx -> webhook(ctx, key));
             config.routes.ws("/ws", ws -> {
-                ws.onConnect(ctx -> rooms.open(ctx.sessionId(), value -> {
-                    var completion = new CompletableFuture<Void>();
-                    ctx.session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
-                    completion.get();
-                }, code -> ctx.closeSession(code, "")));
+                ws.onConnect(ctx -> rooms.open(ctx.sessionId(), value -> sendText(ctx.session, value),
+                        code -> ctx.closeSession(code, "")));
                 ws.onMessage(ctx -> rooms.text(ctx.sessionId(), ctx.message()));
                 ws.onBinaryMessage(ctx -> rooms.binary(ctx.sessionId()));
                 ws.onClose(ctx -> rooms.closed(ctx.sessionId()));
@@ -82,7 +67,7 @@ public final class Main {
     private static void ingest(Context ctx) {
         ctx.header(CACHE_CONTROL, NO_STORE);
         try {
-            Workloads.requireMediaType(ctx.header(CONTENT_TYPE), "application/json");
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE), JSON_MEDIA_TYPE);
             ctx.json(Workloads.ingest(ctx.bodyStreamAsClass(Workloads.Batch.class)));
         } catch (Rejection rejection) {
             ctx.status(rejection.status()).json(rejection.body());
@@ -138,8 +123,34 @@ public final class Main {
         }
     }
 
+    private static void catalog(Context ctx, Workloads.Catalog catalog) {
+        ctx.header(CACHE_CONTROL, NO_STORE);
+        try {
+            ctx.json(Workloads.page(catalog, ctx.queryParamMap()));
+        } catch (Rejection rejection) {
+            ctx.status(rejection.status()).json(rejection.body());
+        }
+    }
+
+    private static void webhook(Context ctx, byte[] key) throws IOException {
+        ctx.header(CACHE_CONTROL, NO_STORE);
+        try {
+            Workloads.requireMediaType(ctx.header(CONTENT_TYPE), JSON_MEDIA_TYPE);
+            ctx.json(Workloads.webhook(ctx.req().getInputStream(), key,
+                    Collections.list(ctx.req().getHeaders(Workloads.WEBHOOK_SIGNATURE))));
+        } catch (Rejection rejection) {
+            ctx.status(rejection.status()).json(rejection.body());
+        }
+    }
+
+    private static void sendText(Session session, String value) throws ExecutionException, InterruptedException {
+        var completion = new CompletableFuture<Void>();
+        session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
+        completion.get();
+    }
+
     private static final class Jackson3JsonMapper implements JsonMapper {
-        private final tools.jackson.databind.json.JsonMapper mapper = Workloads.eventMapper();
+        private final tools.jackson.databind.json.JsonMapper mapper = JsonCodecs.httpMapper();
 
         @Override
         public <T> T fromJsonStream(InputStream input, Type type) {
