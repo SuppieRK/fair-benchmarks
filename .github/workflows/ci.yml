@@ -104,7 +104,10 @@ jobs:
         with:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
-          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+          # Verification can borrow an older cache during rollover because it never saves it.
+          restore-keys: |
+            maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+            maven-${{ runner.os }}-${{ runner.arch }}-
       - name: Verify adapter
         env:
           MAVEN_OPTS: -XX:TieredStopAtLevel=1 -XX:+UseSerialGC
