@@ -116,7 +116,7 @@ Open contribution PRs against `develop`. PR conformance runs the fresh-launch ch
 
 CI uses `python -m harness verify --ci` to validate dependencies and workload behavior. Each adapter job has a two-minute timeout. The main suite runs without tracing and checks all seven routes again after the upload restart. A separate instance runs only the download feature under the pinned strace binary. The job fails if strace is unavailable. Failed jobs upload adapter and build logs. Timed runs collect their own benchmark evidence.
 
-Adapter verification starts after adapter selection. The harness job runs in parallel and checks Ruff lint and formatting. To run those checks locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
+Adapter verification starts after adapter selection. The required `Harness checks` job runs in parallel and checks Ruff lint and formatting. To run those checks locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
@@ -127,5 +127,9 @@ SonarQube Cloud runs after the harness and adapter checks on same-repository PRs
 - Include the submission source and its `metadata.yaml` with a website or repository URL. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Justify dependency policy changes against the resolved build.
 - Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
 - For Python submissions, pass Ruff lint and formatting checks.
+- Keep submission files to `metadata.yaml`, the language manifest, and source. Java source goes under `src/main/java/bench/adapter/` with `Main.java` as the entry point. Python source goes in `app.py`. Use a simple `website: URL` or `repository: URL` line in the metadata.
+- In an adapter POM, inherit the shared parent and declare exact release dependencies and exclusions. Put changes to plugins, repositories, and other build settings in the shared build for separate review.
+- Read the harness settings directly by name. The adapter may read `PORT`, `BENCH_FIXTURE_DIR`, `BENCH_SIGNING_KEY_FILE`, `BENCH_UPLOAD_DIR`, and `BENCH_SPOOL_DIR`. It runs with a fixed locale, time zone and search path, and a harness-owned home directory and temp directory.
+- For Java dependency updates, pin each approved JAR's SHA-256 in `java/runtime-policy.json`. For Python, include the approved Linux wheel SHA-256 hashes after each version in `requirements.txt`.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

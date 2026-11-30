@@ -4,7 +4,7 @@ FROM python:3.15.2-bookworm@sha256:2bf848386eab766326ae3fc2f061788ae858d7945aefc
 ENV HOME=/home/benchmark
 WORKDIR /workspace
 COPY .python-version requirements-test.txt ./
-COPY harness/__init__.py harness/automation.py harness/runtime.py harness/
+COPY harness/__init__.py harness/automation.py harness/runtime.py harness/submission.py harness/
 RUN ["python", "-m", "harness.automation", "setup-docker"]
 COPY harness/ harness/
 COPY python/ python/

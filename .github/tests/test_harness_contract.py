@@ -126,10 +126,16 @@ def test_java_policy_rejects_artifact_changes(tmp_path, changes, message):
     graph = tmp_path / "graph.json"
     write_json(graph, {"children": [node]})
     policy = {"approved.group:library": "1"}
-    assert hashlib.sha256(jar.read_bytes()).hexdigest() in java_inventory(classpath, graph, policy)
+    digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+    pins = {"approved.group:library:1": digest}
+    assert digest in java_inventory(classpath, graph, policy, pins)
+    jar.write_bytes(b"modified artifact")
+    with pytest.raises(ValueError, match="SHA-256 differs"):
+        java_inventory(classpath, graph, policy, pins)
+    jar.write_bytes(b"known artifact")
     write_json(graph, {"children": [{**node, **changes}]})
     with pytest.raises(ValueError, match=message):
-        java_inventory(classpath, graph, policy)
+        java_inventory(classpath, graph, policy, pins)
 
 
 def test_trace_can_follow_split_reads_across_a_clock_jump(tmp_path):

@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from harness.http import request
+from harness.process_policy import check_process
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -86,6 +87,8 @@ class Target:
         self.coverage = coverage
         self.trace = trace
         self.download_paths = download_paths
+        self.guard_process = False
+        self.home = context / "home"
         self.uploads = context / "uploads"
         self.spool = context / "spool"
         self.port = None
@@ -103,21 +106,25 @@ class Target:
             raise RuntimeError("Adapter is already running")
         self.uploads.mkdir(parents=True, exist_ok=True)
         self.spool.mkdir(exist_ok=True)
+        self.home.mkdir(exist_ok=True)
         with closing(socket.socket()) as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
-        environment = dict(self.adapter.environment)
-        environment.update(
-            {
-                "PORT": str(self.port),
-                "BENCH_FIXTURE_DIR": str(self.fixtures),
-                "BENCH_SIGNING_KEY_FILE": str(self.fixtures / "signing-key"),
-                "BENCH_UPLOAD_DIR": str(self.uploads),
-                "BENCH_SPOOL_DIR": str(self.spool),
-            }
-        )
+        environment = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "TMPDIR": str(self.spool),
+            "LC_ALL": "C.UTF-8",
+            "TZ": "UTC",
+            "PORT": str(self.port),
+            "BENCH_FIXTURE_DIR": str(self.fixtures),
+            "BENCH_SIGNING_KEY_FILE": str(self.fixtures / "signing-key"),
+            "BENCH_UPLOAD_DIR": str(self.uploads),
+            "BENCH_SPOOL_DIR": str(self.spool),
+        }
         command = list(self.adapter.launch_command(self.context, coverage=self.coverage))
         if self.adapter.adapter.language == "java":
+            command.insert(1, f"-Duser.home={self.home}")
             command.insert(1, f"-Djava.io.tmpdir={self.spool}")
         launched = uptime()
         with (self.context / "adapter.log").open("ab") as log:
@@ -189,9 +196,14 @@ class Target:
             raise RuntimeError("Adapter did not stop after SIGTERM") from error
 
     def restart(self):
+        self.validate_process()
         self.stop()
         self.trace = ()
         self.launch()
+
+    def validate_process(self):
+        if self.guard_process:
+            check_process(self)
 
     @contextmanager
     def running(self, *, events=None):

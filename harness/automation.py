@@ -14,6 +14,7 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import urlopen
+from xml.etree import ElementTree
 
 from harness.runtime import JAVA_VERSION, MANIFESTS, ROOT, logged_run, require_python, sha256_file
 
@@ -27,6 +28,20 @@ JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00b
 STRACE = "https://deb.debian.org/debian/pool/main/s/strace/strace_6.1-0.1_amd64.deb"
 STRACE_SHA256 = "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"
 JAVA_EXECUTABLE = "bin/java"
+REQUIRED_JAVA_METHODS = {
+    "bench/workload/Workloads": {
+        "port",
+        "loadCatalog",
+        "ingest",
+        "page",
+        "download",
+        "verifySignature",
+        "documentId",
+        "store",
+    },
+    "bench/workload/Rooms": {"open", "text", "binary", "closed"},
+    "bench/workload/JsonCodecs": {"httpMapper"},
+}
 
 
 def release_asset(url, sha256, destination):
@@ -211,6 +226,7 @@ def action_coverage():
     output = runner / "coverage-reports" / language / adapter
     output.mkdir(parents=True)
     if language == "java":
+        report = output / "jacoco.xml"
         subprocess.run(
             [
                 "java",
@@ -221,10 +237,11 @@ def action_coverage():
                 "--classfiles",
                 workspace / "build/classes",
                 "--xml",
-                output / "jacoco.xml",
+                report,
             ],
             check=True,
         )
+        check_required_methods(report)
     else:
         prefix = [sys.executable, "-m", "coverage"]
         data = output / ".coverage"
@@ -234,6 +251,25 @@ def action_coverage():
             [*prefix, "xml", "--data-file", data, "-o", output / "python.xml"], env=env, check=True
         )
     coverage_command(runner, "xml", "-o", output / "harness.xml")
+
+
+def check_required_methods(path):
+    executed = {
+        (klass.attrib["name"], method.attrib["name"])
+        for klass in ElementTree.parse(path).findall("./package/class")
+        for method in klass.findall("method")
+        if int(method.find("counter[@type='INSTRUCTION']").attrib["covered"]) > 0
+    }
+    missing = [
+        f"{klass}.{method}"
+        for klass, required in REQUIRED_JAVA_METHODS.items()
+        for method in sorted(required)
+        if (klass, method) not in executed
+    ]
+    if missing:
+        raise ValueError(
+            f"Conformance did not exercise these shared Java methods: {', '.join(missing)}"
+        )
 
 
 def sonar_compile():

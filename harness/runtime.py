@@ -11,6 +11,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from harness.submission import check_compiled_classes, check_submission
+
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_VERSION = (ROOT / ".python-version").read_text().strip()
 JAVA_VERSION = "27.0.1.1+4"
@@ -86,6 +88,7 @@ class Adapter:
     def prepare(self, workspace, *, dependencies_only=False):
         if not (self.directory / MANIFESTS[self.language]).is_file():
             raise ValueError(f"Unknown adapter {self.language}/{self.name}")
+        check_submission(self.directory, self.language)
         if self.language == "java":
             return prepare_java(self, workspace, dependencies_only)
         return prepare_python(self, workspace, dependencies_only)
@@ -159,14 +162,17 @@ def prepare_java(adapter, workspace, dependencies_only):
         evidence / "dependency-resolution.log",
         env=environment,
     )
-    policy = read_json(ROOT / "java/runtime-policy.json").get(adapter.name)
+    runtime_policy = read_json(ROOT / "java/runtime-policy.json")
+    policy = runtime_policy["adapters"].get(adapter.name)
     if policy is None:
         raise ValueError(f"No Java runtime dependency policy for {adapter.name}")
-    inventory = java_inventory(classpath_file, graph_file, policy)
+    pins = runtime_policy["artifacts"]
+    inventory = java_inventory(classpath_file, graph_file, policy, pins)
     (evidence / "runtime-artifacts.txt").write_text(inventory, encoding="utf-8")
     if not dependencies_only:
         logged_run([*maven, "compile"], evidence / "build.log", env=environment)
-        if java_inventory(classpath_file, graph_file, policy) != inventory:
+        check_compiled_classes(build / "classes")
+        if java_inventory(classpath_file, graph_file, policy, pins) != inventory:
             raise ValueError("Runtime classpath inventory changed during the build")
     flag = "-XX:+UseG1GC"
     classpath = os.pathsep.join((str(build / "classes"), classpath_file.read_text().strip()))
@@ -187,7 +193,7 @@ def prepare_java(adapter, workspace, dependencies_only):
     )
 
 
-def java_inventory(classpath_file, graph_file, policy):
+def java_inventory(classpath_file, graph_file, policy, pins):
     jars = classpath_file.read_text().strip().split(os.pathsep)
     nodes = list(read_json(graph_file).get("children", []))
     present, matched, entries = set(), set(), []
@@ -201,7 +207,11 @@ def java_inventory(classpath_file, graph_file, policy):
         path = paths[0]
         matched.add(path)
         present.add(coordinate)
-        entries.append(f"{key}  {sha256_file(Path(path))}\n")
+        artifact_version = f"{coordinate}:{artifact['version']}"
+        digest = sha256_file(Path(path))
+        if pins.get(artifact_version) != digest:
+            raise ValueError(f"SHA-256 differs from the pinned JAR: {artifact_version}")
+        entries.append(f"{key}  {digest}\n")
     if len(matched) != len(jars):
         raise ValueError("Unexpected paths in the runtime classpath")
     if missing := policy.keys() - present:
@@ -250,11 +260,15 @@ def prepare_python(adapter, workspace, dependencies_only):
     environment = os.environ.copy()
     environment.pop("AIOHTTP_NOSENDFILE", None)
     requirements = adapter.directory / "requirements.txt"
-    pins = requirements.read_text().splitlines()
-    if not pins or any(
-        not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+", pin) for pin in pins
-    ):
-        raise ValueError(f"Expected one exact package version per line in {requirements}")
+    rows = requirements.read_text(encoding="utf-8").splitlines()
+    pattern = r"([a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+)(?: --hash=sha256:[0-9a-f]{64})+"
+    pins = []
+    for row in rows:
+        if (pin := re.fullmatch(pattern, row)) is None:
+            raise ValueError(f"Expected package==version and wheel SHA-256 pins in {requirements}")
+        pins.append(pin[1])
+    if not pins:
+        raise ValueError(f"Expected wheel pins in {requirements}")
     venv = build / "venv"
     log = evidence / "dependency-resolution.log"
     logged_run([sys.executable, "-I", "-m", "venv", venv], log, env=environment)
@@ -267,6 +281,7 @@ def prepare_python(adapter, workspace, dependencies_only):
             "install",
             "--only-binary=:all:",
             "--no-deps",
+            "--require-hashes",
             "--report",
             report,
             "--requirement",
