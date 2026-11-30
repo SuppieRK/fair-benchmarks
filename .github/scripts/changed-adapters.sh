@@ -36,12 +36,5 @@ for manifest in java/*/pom.xml python/*/requirements.txt; do
         printf '%s\t%s\n' "$language" "${path#*/}"
     fi
 done | jq -Rnc '
-    20 as $batch_size |
-    [inputs | split("\t")] | group_by(.[0]) |
-    {include: [
-        .[] | .[0][0] as $language | map(.[1]) as $adapters |
-        range(0; ($adapters | length); $batch_size) as $start |
-        {language: $language, shard: ($start / $batch_size + 1),
-         adapters: $adapters[$start:($start + $batch_size)]}
-    ]}
+    {include: [inputs | split("\t") | {language: .[0], adapter: .[1]}]}
 '
