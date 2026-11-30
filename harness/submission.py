@@ -143,7 +143,9 @@ def check_pom_versions(pom, file):
         for dependency in pom.findall(f"./{POM_NS}dependencies/{POM_NS}dependency")
     ]
     for version in [direct, *(item for item in versions if item != "${project.version}")]:
-        if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version) or version.endswith("-SNAPSHOT"):
+        if not re.fullmatch(r"\d[\w.+-]*", version, flags=re.ASCII) or version.endswith(
+            "-SNAPSHOT"
+        ):
             raise ValueError(f"Expected exact release versions in {file}: {version}")
 
 
