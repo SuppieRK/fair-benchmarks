@@ -11,11 +11,11 @@ services:
     build:
       context: .
       dockerfile: java/verify.Dockerfile
-    entrypoint: ["bash", "harness/docker-verify.sh", "java"]
+    entrypoint: ["python", "-m", "harness.docker_verify", "java"]
 
   python:
     <<: *verifier
     build:
       context: .
       dockerfile: python/verify.Dockerfile
-    entrypoint: ["bash", "harness/docker-verify.sh", "python"]
+    entrypoint: ["python", "-m", "harness.docker_verify", "python"]

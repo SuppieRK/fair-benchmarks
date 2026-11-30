@@ -1,5 +1,6 @@
 **
-!bench
+!.python-version
+!requirements-test.txt
 !harness/
 !harness/**
 !java/

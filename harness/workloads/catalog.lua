@@ -37,7 +37,7 @@ function response(status, headers, body)
         incorrect = incorrect + 1
         return
     end
-    -- The one HTTP/1.1 connection preserves request order. Bash compares all page bodies after the window.
+    -- One HTTP/1.1 connection preserves request order for the after-window comparison.
     assert(responses:write(body, "\0"))
     correct = correct + 1
 end

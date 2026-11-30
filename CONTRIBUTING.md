@@ -1,12 +1,12 @@
 # Contributing
 
-Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared ShellSpec checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
+Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared pytest-bdd checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
 
 ## Add a submission
 
 1. Create `<language>/<adapter>/` under a supported language profile. Use a lowercase adapter ID matching `[a-z][a-z0-9-]*`. That directory name is the value of `--adapter`.
 2. Add `metadata.yaml` in the submission directory. Include the public project URL as `website`, the source repository URL as `repository`, or both.
-3. Follow the language profile's build and entry point conventions. Pin every direct and transitive dependency to an exact version and reuse shared pins. Justify changes to the resolved graph. Use the approved JSON codec and shared workload code. If the profile specifies a single JSON engine, the dependency graph must exclude other engines even when unused. [Java profile](java/adapter.sh) · [Python profile](python/adapter.sh)
+3. Follow the language profile's build and entry point conventions. Pin every direct and transitive dependency to an exact version and reuse shared pins. Justify changes to the resolved graph. Use the approved JSON codec and shared workload code. If the profile specifies a single JSON engine, the dependency graph must exclude other engines even when unused. [Java profile](harness/runtime.py) · [Python profile](harness/runtime.py)
 4. Implement all seven scenarios with the framework's native APIs. Document setup in the root README and record integration exceptions and their ranking impact in this guide.
 
 ```yaml
@@ -16,7 +16,7 @@ repository: https://github.com/example/framework
 
 ## Server lifecycle
 
-Read `PORT` from the environment and bind to that port on `127.0.0.1`. Stay in the foreground and shut down on `SIGTERM`. The harness chooses the port before launch, records it in the evidence, and checks readiness over HTTP. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.sh)
+Read `PORT` from the environment and bind to that port on `127.0.0.1`. Stay in the foreground and shut down on `SIGTERM`. The harness chooses the port before launch, records it in the evidence, and checks readiness over HTTP. The language profile controls the runtime version, dependencies, and launch settings. [Lifecycle and readiness](harness/lifecycle.py)
 
 Before `GET /health` can return success, register all seven routes and finish the setup the adapter owns. Build the typed catalog index, read the signing key, and configure multipart handling, file serving, and WebSocket callbacks. Let the framework perform its default first-request initialization on the ordinary route. Request-specific work, such as opening a requested file or creating a WebSocket connection, belongs to the request.
 
@@ -27,7 +27,7 @@ Leave framework and server performance settings at the defaults of the submitted
 | `PORT` | Listen on this TCP port on `127.0.0.1`. |
 | `BENCH_UPLOAD_DIR` | Store accepted files here and preserve them across application restarts. |
 | `BENCH_SPOOL_DIR` | Use this directory for the framework's multipart temporary files. |
-| `BENCH_FIXTURE_DIR` | Read `catalog.json` and serve the fixture files from `files/`. |
+| `BENCH_FIXTURE_DIR` | Read `catalog.json` and serve the read-only fixture files from `files/`. |
 | `BENCH_SIGNING_KEY_FILE` | Read the raw HMAC key bytes from this file. |
 
 ## Benchmark API
@@ -85,7 +85,7 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 - Acknowledge one room membership per subscriber. For an unsubscribed publisher, take a snapshot of the selected room, send one message with the publish ID and payload to each member, and acknowledge the recipient count.
 - Use actual write completion to count outstanding messages. Include the in-progress write in the 64-message limit per subscriber. Close a subscriber with `1013` when its queue cannot accept another message and continue serving the other members.
 
-The harness controls input generation, launch settings, and load profiles. Put shared fixtures and checks in `harness/`. Use Bash for orchestration and ShellSpec for conformance. Maintainers review changes to the runner, fixtures, scoring, and dependency policy separately from submission code. If a native API would change the work being measured, propose a profile change for the whole cohort and include evidence.
+The harness controls input generation, launch settings, and load profiles. Put shared fixtures and checks in `harness/`. Use Python for orchestration and pytest-bdd for conformance. Maintainers review changes to the runner, fixtures, scoring, and dependency policy separately from submission code. If a native API would change the work being measured, propose a profile change for the whole cohort and include evidence.
 
 See [REVIEW.md](REVIEW.md) for how maintainers check the workload rules, inspect evidence, and replay a submission.
 
@@ -96,33 +96,40 @@ See [REVIEW.md](REVIEW.md) for how maintainers check the workload rules, inspect
 
 ## Verifying locally
 
-From the repository root, run the verifier with Docker Compose in Linux container mode. The same command works in PowerShell and Bash.
+From the repository root, run the verifier with Docker Compose in Linux container mode. The same command works in Windows, macOS, and Linux terminals.
 
 ```sh
 docker compose run --build --rm java --adapter javalin --all
 ```
 
-Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds the adapter before running each check. A setup failure stops the suite. A conformance failure still lets the remaining checks run. The command exits nonzero if any check fails.
+Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds once. It probes all seven routes on a fresh instance and runs the scenario checks one at a time on that instance. Upload runs last and restarts the server to check that files survive. A setup failure stops the suite. The command exits nonzero if any check fails.
 
-The command prints a host path under `benchmark-results/` containing the logs and probe evidence. Each check has its own directory. For successful upload checks, Docker exports the responses and receipts and omits the generated request payloads and stored files. Failed upload checks retain those files for inspection. Start with the terminal output or the failed check's `check.log`. Keep generated evidence and lock files out of Git.
+The command prints a host path under `benchmark-results/` containing the logs and probe evidence. The full suite writes `evidence/conformance/results.xml`. Docker includes the test report and retains stored upload files on failures. Keep generated evidence and lock files out of Git.
 
-Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. Startup starts a fresh process, waits for health readiness, exercises all seven routes, and stops the process. Each named non-health scenario checks the seven routes again at the end of its own conformance run.
+Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. The full suite checks all seven routes again after the upload restart. Full and download-only verification run the download syscall audit on a separate instance. If a local installation lacks strace, the verifier prints `download audit skipped`.
 
-On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) installed, run the same suite with `bash bench verify --all --language java --adapter javalin`.
+On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) installed, run the same suite with `python -m harness verify --all --language java --adapter javalin`.
 
 ## Branches and CI
 
-Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. CI groups selected adapters by language and fills each job with up to 20 adapters before opening another job. Each job checks its adapters sequentially. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
+Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. Each selected adapter runs in its own job, with up to eight jobs running concurrently. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
-CI downloads the pinned ShellCheck release and verifies its checksum. ShellCheck checks `bench` and all tracked `.sh` and `.bash` files on every CI invocation.
+CI uses `python -m harness verify --ci` to validate dependencies and workload behavior. Each adapter job has a two-minute timeout. The main suite runs without tracing and checks all seven routes again after the upload restart. A separate instance runs only the download feature under the pinned strace binary. The job fails if strace is unavailable. Failed jobs upload adapter and build logs. Timed runs collect their own benchmark evidence.
+
+Adapter verification starts after adapter selection. The required `Harness checks` job runs in parallel and checks Ruff lint and formatting. To run those checks locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-Each CI conformance job uploads line coverage from the adapter processes exercised by ShellSpec. SonarQube Cloud combines the JaCoCo and coverage.py reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. Timed measurements use the regular launcher.
+All Java CI jobs use JaCoCo to check that conformance exercises the shared workload methods. SonarQube Cloud runs after the harness and adapter checks on same-repository PRs, pushes to `develop`, and manual runs. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run enforcement checks and skip the Sonar coverage export and scan.
 
 ## Submission checklist
 
 - Include the submission source and its `metadata.yaml` with a website or repository URL. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Justify dependency policy changes against the resolved build.
 - Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
+- For Python submissions, pass Ruff lint and formatting checks.
+- Keep submission files to `metadata.yaml`, the language manifest, and source. Java source goes under `src/main/java/bench/adapter/` with `Main.java` as the entry point. Use the `bench.adapter` package or a subpackage in every adapter source file. Python source goes in `app.py`. Use a simple `website: URL` or `repository: URL` line in the metadata.
+- In an adapter POM, inherit the shared parent and declare exact release dependencies and exclusions. Put changes to plugins, repositories, and other build settings in the shared build for separate review.
+- Read the harness settings directly by name. The adapter may read `PORT`, `BENCH_FIXTURE_DIR`, `BENCH_SIGNING_KEY_FILE`, `BENCH_UPLOAD_DIR`, and `BENCH_SPOOL_DIR`. It runs with a fixed locale, time zone and search path, and a harness-owned home directory and temp directory. Keep the home directory empty at shutdown and leave the signing key and fixtures untouched.
+- For Java dependency updates, pin each approved JAR's SHA-256 in `java/runtime-policy.json`. For Python, include the approved Linux wheel SHA-256 hashes after each version in `requirements.txt`.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

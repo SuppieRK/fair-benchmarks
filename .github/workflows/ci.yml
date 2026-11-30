@@ -10,141 +10,191 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: python
+
+env:
+  REPORT_COVERAGE: >-
+    ${{ github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         github.event.pull_request.user.login != 'dependabot[bot]') }}
+
 jobs:
-  shellcheck:
-    name: ShellCheck
+  harness:
+    name: Harness checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Lint Bash scripts
-        shell: bash
-        run: |
-          bash .github/scripts/install-shellcheck.sh "$RUNNER_TEMP/shellcheck"
-          git ls-files -z -- bench '*.sh' '*.bash' |
-            xargs -0 "$RUNNER_TEMP/shellcheck" --shell=bash --external-sources --source-path=SCRIPTDIR --format=gcc
-
-  changes:
-    name: Select changed adapters
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.selection.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Test matrix selection and batching
-        run: bash .github/tests/changed-adapters.sh
-      - name: Select adapters
-        id: selection
-        run: |
-          set -euo pipefail
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              base=$(jq -er '.pull_request.base.sha' "$GITHUB_EVENT_PATH")
-              head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH")
-              base=$(git merge-base "$base" "$head")
-              ;;
-            *) base='' ;;
-          esac
-          if [[ -n $base ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
-            matrix=$(bash .github/scripts/changed-adapters.sh "$base" "$head")
-          else
-            matrix=$(bash .github/scripts/changed-adapters.sh)
-          fi
-          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$matrix"
-
-  verify:
-    name: Verify ${{ matrix.language }} batch ${{ matrix.shard }}
-    needs: changes
-    if: fromJSON(needs.changes.outputs.matrix).include[0] != null
-    # GitHub publishes the pinned CPython build for Ubuntu 24.04.
-    runs-on: ${{ matrix.language == 'python' && 'ubuntu-24.04' || 'ubuntu-latest' }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
-    env:
-      PILOT_SHELLSPEC: /opt/shellspec/shellspec
-      LANGUAGE: ${{ matrix.language }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install pinned Temurin
-        if: matrix.language == 'java'
-        run: bash .github/scripts/setup-java.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.language == 'python'
         with:
-          python-version: '3.15.2'
-      - name: Install conformance tools
+          python-version-file: .python-version
+      - name: Check Python source and adapter selection
         run: |
-          sudo bash harness/install-shellspec.sh
-          sudo bash harness/install-websocat.sh amd64
-          if ! command -v strace >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends strace
-          fi
-      - name: Install coverage tools
-        run: bash .github/scripts/coverage.sh setup "$LANGUAGE"
-      - name: Verify selected adapters and export coverage
-        env:
-          ADAPTERS: ${{ toJSON(matrix.adapters) }}
-        run: bash .github/scripts/verify-shard.sh "$LANGUAGE" "$ADAPTERS"
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "harness-checks"], check=True)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
         with:
-          name: coverage-${{ matrix.language }}-${{ matrix.shard }}
+          name: coverage-harness-tools
           path: ${{ runner.temp }}/coverage-reports
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
+
+  changes:
+    name: Select changed adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      matrix: ${{ steps.selection.outputs.matrix }}
+      maven_month: ${{ steps.selection.outputs.maven_month }}
+      sonar: ${{ steps.selection.outputs.sonar }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: conformance-${{ matrix.language }}-${{ matrix.shard }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Select adapters and cache keys
+        id: selection
+        run: |
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "select"], check=True)
+
+  verify:
+    name: Verify ${{ matrix.language }}/${{ matrix.adapter }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.matrix).include[0] != null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    env:
+      LANGUAGE: ${{ matrix.language }}
+      ADAPTER: ${{ matrix.adapter }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install pinned verifier tools
+        run: |
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "setup-ci"], check=True)
+      - name: Restore pinned Maven artifacts
+        if: matrix.language == 'java'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          # Verification can borrow an older cache during rollover because it never saves it.
+          restore-keys: |
+            maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+            maven-${{ runner.os }}-${{ runner.arch }}-
+      - name: Verify adapter
+        env:
+          MAVEN_OPTS: -XX:TieredStopAtLevel=1 -XX:+UseSerialGC
+        run: |
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "verify-ci"], check=True)
+      - name: Export coverage
+        if: env.REPORT_COVERAGE == 'true'
+        run: |
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "coverage"], check=True)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
+        with:
+          name: coverage-${{ matrix.language }}-${{ matrix.adapter }}
+          path: ${{ runner.temp }}/coverage-reports
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload verification logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-${{ matrix.language }}-${{ matrix.adapter }}
           path: ${{ runner.temp }}/conformance/**/*.log
           if-no-files-found: ignore
           retention-days: 7
 
   sonar:
     name: SonarQube Cloud
-    needs: verify
+    needs: [changes, harness, verify]
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.user.login != 'dependabot[bot]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Cache the Maven artifacts used for analysis and verification
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
       - name: Install pinned Temurin
-        run: bash .github/scripts/setup-java.sh
-      - name: Compile Java sources for analysis
         run: |
-          for pom in java/*/pom.xml harness/gatling/pom.xml; do
-            mvn -B -ntp -f "$pom" compile dependency:copy-dependencies \
-              -DincludeScope=runtime "-DoutputDirectory=$RUNNER_TEMP/sonar-libs"
-          done
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "setup-java"], check=True)
+      - name: Compile Java sources for analysis
+        env:
+          MAVEN_OPTS: -XX:TieredStopAtLevel=1 -XX:+UseSerialGC
+        run: |
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-m", "harness.automation", "sonar-compile"], check=True)
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/coverage
       - name: Combine adapter line coverage
-        run: python3 -I .github/scripts/sonar-coverage.py "$RUNNER_TEMP/coverage"
+        run: |
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          subprocess.run([sys.executable, "-I", ".github/scripts/sonar-coverage.py",
+                          Path(os.environ["RUNNER_TEMP"]) / "coverage"], check=True)
       - name: Cache SonarQube packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.sonar/cache
-          key: ${{ runner.os }}-sonar
+          key: ${{ runner.os }}-sonar-${{ needs.changes.outputs.sonar }}
       - name: Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:
@@ -153,5 +203,5 @@ jobs:
           args: >-
             ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && '-Dsonar.branch.name=develop' || '' }}
             -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
-            -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/*.jar
+            -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/**/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml

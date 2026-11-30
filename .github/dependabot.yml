@@ -21,7 +21,7 @@ updates:
         group-by: dependency-name
 
   - package-ecosystem: pip
-    directories: ["/python/**"]
+    directories: ["/", "/python/**"]
     target-branch: develop
     schedule:
       interval: weekly
