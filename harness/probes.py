@@ -77,13 +77,15 @@ def check_routes(target, loaded_key, *, startup):
         201, {"id": document, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
     )
     saved = target.uploads / (document + ".bin")
-    assert saved.is_file()
-    assert not saved.is_symlink()
-    assert saved.read_bytes() == payload
+    assert saved.is_file(), f"POST /uploads did not publish {saved}"
+    assert not saved.is_symlink(), f"POST /uploads published a symlink at {saved}"
+    assert saved.read_bytes() == payload, f"POST /uploads published incorrect bytes at {saved}"
     response = target.request("GET", "/files/doc-001.bin")
     response.expect(200)
     response.expect_content("application/octet-stream")
-    assert response.body == (target.fixtures / "files/doc-001.bin").read_bytes()
+    assert response.body == (target.fixtures / "files/doc-001.bin").read_bytes(), (
+        "GET /files/doc-001.bin returned incorrect bytes"
+    )
     event = webhook_event(document, document, "created")
     expected = {"accepted": True, "eventId": document}
     signed_event(target, event, loaded_key).expect_json(200, expected)

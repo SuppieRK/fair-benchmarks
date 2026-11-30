@@ -27,7 +27,7 @@ Leave framework and server performance settings at the defaults of the submitted
 | `PORT` | Listen on this TCP port on `127.0.0.1`. |
 | `BENCH_UPLOAD_DIR` | Store accepted files here and preserve them across application restarts. |
 | `BENCH_SPOOL_DIR` | Use this directory for the framework's multipart temporary files. |
-| `BENCH_FIXTURE_DIR` | Read `catalog.json` and serve the fixture files from `files/`. |
+| `BENCH_FIXTURE_DIR` | Read `catalog.json` and serve the read-only fixture files from `files/`. |
 | `BENCH_SIGNING_KEY_FILE` | Read the raw HMAC key bytes from this file. |
 
 ## Benchmark API
@@ -120,16 +120,16 @@ Adapter verification starts after adapter selection. The required `Harness check
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-SonarQube Cloud runs after the harness and adapter checks on same-repository PRs, pushes to `develop`, and manual runs. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs skip Sonar and coverage collection.
+All Java CI jobs use JaCoCo to check that conformance exercises the shared workload methods. SonarQube Cloud runs after the harness and adapter checks on same-repository PRs, pushes to `develop`, and manual runs. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run enforcement checks and skip the Sonar coverage export and scan.
 
 ## Submission checklist
 
 - Include the submission source and its `metadata.yaml` with a website or repository URL. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Justify dependency policy changes against the resolved build.
 - Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
 - For Python submissions, pass Ruff lint and formatting checks.
-- Keep submission files to `metadata.yaml`, the language manifest, and source. Java source goes under `src/main/java/bench/adapter/` with `Main.java` as the entry point. Python source goes in `app.py`. Use a simple `website: URL` or `repository: URL` line in the metadata.
+- Keep submission files to `metadata.yaml`, the language manifest, and source. Java source goes under `src/main/java/bench/adapter/` with `Main.java` as the entry point. Use the `bench.adapter` package or a subpackage in every adapter source file. Python source goes in `app.py`. Use a simple `website: URL` or `repository: URL` line in the metadata.
 - In an adapter POM, inherit the shared parent and declare exact release dependencies and exclusions. Put changes to plugins, repositories, and other build settings in the shared build for separate review.
-- Read the harness settings directly by name. The adapter may read `PORT`, `BENCH_FIXTURE_DIR`, `BENCH_SIGNING_KEY_FILE`, `BENCH_UPLOAD_DIR`, and `BENCH_SPOOL_DIR`. It runs with a fixed locale, time zone and search path, and a harness-owned home directory and temp directory.
+- Read the harness settings directly by name. The adapter may read `PORT`, `BENCH_FIXTURE_DIR`, `BENCH_SIGNING_KEY_FILE`, `BENCH_UPLOAD_DIR`, and `BENCH_SPOOL_DIR`. It runs with a fixed locale, time zone and search path, and a harness-owned home directory and temp directory. Keep the home directory empty at shutdown and leave the signing key and fixtures untouched.
 - For Java dependency updates, pin each approved JAR's SHA-256 in `java/runtime-policy.json`. For Python, include the approved Linux wheel SHA-256 hashes after each version in `requirements.txt`.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

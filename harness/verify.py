@@ -33,11 +33,7 @@ def verification_target(prepared, fixtures, context, *, coverage=False, audit=Fa
         (fixtures / "signing-key").write_bytes(os.urandom(32))
     paths = prepare_download_paths(fixtures)
     trace = download_trace(context, paths, required=ci) if audit else ()
-    target = Target(
-        prepared, context, fixtures, coverage=coverage, trace=trace, download_paths=paths
-    )
-    target.guard_process = not audit
-    return target
+    return Target(prepared, context, fixtures, coverage=coverage, trace=trace, download_paths=paths)
 
 
 def verify_adapter(adapter, names, workspace, *, ci=False, review=False):
@@ -56,8 +52,6 @@ def verify_adapter(adapter, names, workspace, *, ci=False, review=False):
         status = run_checks(names, target=target, report=review)
         if (ci or review) and not status:
             complete_routes(target)
-        if not status:
-            target.validate_process()
     if status or "download" not in names:
         return status
     audit = verification_target(

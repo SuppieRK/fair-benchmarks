@@ -713,8 +713,8 @@ def measure(adapter, scenario, workspace):
                 scenario, target, observation, url, rate, connections, inputs
             )
         details = check_window(scenario, target, rate, verified)
+        observation.phase("postflight")
         if scenario != "health":
-            observation.phase("postflight")
             complete_routes(target)
     if scenario != "health":
         (window / "seed.txt").write_text(seed + "\n")

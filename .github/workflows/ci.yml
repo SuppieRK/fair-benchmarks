@@ -53,6 +53,8 @@ jobs:
     timeout-minutes: 2
     outputs:
       matrix: ${{ steps.selection.outputs.matrix }}
+      maven_month: ${{ steps.selection.outputs.maven_month }}
+      sonar: ${{ steps.selection.outputs.sonar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,7 +63,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
-      - name: Select adapters
+      - name: Select adapters and cache keys
         id: selection
         run: |
           import subprocess
@@ -101,8 +103,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
-          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
       - name: Verify adapter
         env:
           MAVEN_OPTS: -XX:TieredStopAtLevel=1 -XX:+UseSerialGC
@@ -136,7 +138,7 @@ jobs:
 
   sonar:
     name: SonarQube Cloud
-    needs: [harness, verify]
+    needs: [changes, harness, verify]
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
@@ -156,8 +158,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
-          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
       - name: Install pinned Temurin
         run: |
           import subprocess
@@ -189,8 +191,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.sonar/cache
-          key: ${{ runner.os }}-sonar
-          restore-keys: ${{ runner.os }}-sonar
+          key: ${{ runner.os }}-sonar-${{ needs.changes.outputs.sonar }}
       - name: Scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         env:

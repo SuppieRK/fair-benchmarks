@@ -3,6 +3,7 @@
 import argparse
 import sys
 import tempfile
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -65,7 +66,10 @@ def main(argv=None):
     try:
         return execute(arguments(argv))
     except (AssertionError, OSError, RuntimeError, ValueError) as error:
-        print(str(error), file=sys.stderr)
+        if str(error):
+            print(str(error), file=sys.stderr)
+        else:
+            traceback.print_exc()
         return 1
 
 

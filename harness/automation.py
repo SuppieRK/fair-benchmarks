@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import tarfile
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen
 from xml.etree import ElementTree
@@ -25,8 +27,11 @@ JDK = {
 }
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
-STRACE = "https://deb.debian.org/debian/pool/main/s/strace/strace_6.1-0.1_amd64.deb"
-STRACE_SHA256 = "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"
+STRACE = "https://snapshot.debian.org/archive/debian/20240211T000000Z/pool/main/s/strace/"
+STRACE_PACKAGES = {
+    "x86_64": ("amd64", "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"),
+    "aarch64": ("arm64", "751817724af91cb95df566a21a154f9a7dcdd938e700e5cb9a5a47eb19752ea2"),
+}
 JAVA_EXECUTABLE = "bin/java"
 REQUIRED_JAVA_METHODS = {
     "bench/workload/Workloads": {
@@ -120,9 +125,10 @@ def pip_install(*requirements):
 
 
 def action_strace(runner):
+    arch, digest = STRACE_PACKAGES[platform.machine()]
     deb = runner / "strace.deb"
     home = runner / "strace"
-    release_asset(STRACE, STRACE_SHA256, deb)
+    release_asset(f"{STRACE}strace_6.1-0.1_{arch}.deb", digest, deb)
     subprocess.run(["dpkg-deb", "--extract", deb, home], check=True)
     binary = home / "usr/bin/strace"
     subprocess.run([binary, "--version"], check=True)
@@ -153,9 +159,7 @@ def action_setup():
         if coverage:
             tasks.append(pool.submit(install_coverage, tools))
         if java:
-            tasks.append(pool.submit(action_java))
-            if coverage:
-                tasks.append(pool.submit(action_jacoco, tools))
+            tasks.extend((pool.submit(action_java), pool.submit(action_jacoco, tools)))
         for task in tasks:
             task.result()
     if coverage and not java:
@@ -195,6 +199,8 @@ def action_verify():
         "--out",
         runner / "conformance" / adapter,
     )
+    if language == "java":
+        verify_java_methods(runner, verification_workspace(runner, adapter))
 
 
 def action_harness_checks():
@@ -217,31 +223,41 @@ def action_harness_checks():
     coverage_command(runner, "xml", "-o", output / "harness.xml")
 
 
+def verification_workspace(runner, adapter):
+    (workspace,) = (runner / "conformance" / adapter).glob("verify-*")
+    return workspace
+
+
+def verify_java_methods(runner, workspace):
+    context = workspace / "evidence/conformance"
+    report = context / "jacoco.xml"
+    subprocess.run(
+        [
+            "java",
+            "-jar",
+            runner / "coverage-tools/jacococli.jar",
+            "report",
+            context / "jacoco.exec",
+            "--classfiles",
+            workspace / "build/classes",
+            "--xml",
+            report,
+        ],
+        check=True,
+    )
+    check_required_methods(report)
+    print("Required shared Java methods passed")
+
+
 def action_coverage():
     language, adapter = os.environ["LANGUAGE"], os.environ["ADAPTER"]
     runner = Path(os.environ["RUNNER_TEMP"])
-    results = list((runner / "conformance" / adapter).glob("verify-*"))
-    (workspace,) = results
+    workspace = verification_workspace(runner, adapter)
     context = workspace / "evidence/conformance"
     output = runner / "coverage-reports" / language / adapter
     output.mkdir(parents=True)
     if language == "java":
-        report = output / "jacoco.xml"
-        subprocess.run(
-            [
-                "java",
-                "-jar",
-                runner / "coverage-tools/jacococli.jar",
-                "report",
-                context / "jacoco.exec",
-                "--classfiles",
-                workspace / "build/classes",
-                "--xml",
-                report,
-            ],
-            check=True,
-        )
-        check_required_methods(report)
+        shutil.copyfile(context / "jacoco.xml", output / "jacoco.xml")
     else:
         prefix = [sys.executable, "-m", "coverage"]
         data = output / ".coverage"
@@ -284,6 +300,8 @@ def sonar_compile():
                 "mvn",
                 "-B",
                 "-ntp",
+                "-Daether.syncContext.named.factory=file-lock",
+                "-Daether.syncContext.named.nameMapper=file-gav",
                 "-f",
                 pom,
                 "compile",
@@ -342,7 +360,14 @@ def changed_paths(root):
 def action_selection():
     paths = changed_paths(ROOT) if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
     selected = json.dumps(adapter_matrix(ROOT, paths), separators=(",", ":"))
-    action_file("GITHUB_OUTPUT", [f"matrix={selected}"])
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    sonar = re.search(r"uses: SonarSource/sonarqube-scan-action@([a-f0-9]{40})\b", workflow)
+    if sonar is None:
+        raise ValueError("Expected a pinned SonarQube scan action in ci.yml")
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    action_file(
+        "GITHUB_OUTPUT", [f"matrix={selected}", f"maven_month={month}", f"sonar={sonar[1]}"]
+    )
     print(selected)
 
 

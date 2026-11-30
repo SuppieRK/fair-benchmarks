@@ -1,5 +1,6 @@
 """Inspect live Linux adapter state against the shared run profile."""
 
+import hashlib
 import os
 import re
 import stat
@@ -21,16 +22,27 @@ def scheduling(thread):
     )
 
 
-def check_threads(pid, process):
+def check_session(pid):
+    others = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal() or int(entry.name) == pid:
+            continue
+        try:
+            if os.getsid(int(entry.name)) == pid:
+                others.append(entry.name)
+        except ProcessLookupError:
+            continue
+    if others:
+        raise ValueError(f"Adapter session {pid} contains other processes: {', '.join(others)}")
+
+
+def check_threads(process):
     expected = scheduling(0)
     for task in (process / "task").iterdir():
         try:
-            children = (task / "children").read_text().split()
             settings = scheduling(int(task.name))
         except FileNotFoundError, ProcessLookupError:
             continue
-        if children:
-            raise ValueError(f"Adapter {pid} started child processes: {', '.join(children)}")
         if settings != expected:
             raise ValueError(f"Adapter thread {task.name} changed its CPU scheduling or affinity")
 
@@ -91,6 +103,36 @@ def check_writers(process, writable):
 
 def check_process(target):
     process = Path(f"/proc/{target.pid}")
-    check_threads(target.pid, process)
+    if target.process.poll() is not None:
+        raise ValueError(f"Adapter stopped early with exit code {target.process.returncode}")
+    check_session(target.pid)
+    check_threads(process)
     check_native_mappings(process, target)
-    check_writers(process, (target.home, target.spool, target.uploads, target.fixtures))
+    check_writers(process, (target.home, target.spool, target.uploads))
+
+
+def fixture_entry(path):
+    mode = path.lstat().st_mode
+    if stat.S_ISREG(mode):
+        with path.open("rb") as file:
+            return mode, hashlib.file_digest(file, "sha256").hexdigest()
+    if stat.S_ISLNK(mode):
+        return mode, os.readlink(path)
+    return mode, None
+
+
+def snapshot_fixtures(root):
+    return {path.relative_to(root): fixture_entry(path) for path in (root, *root.rglob("*"))}
+
+
+def check_stopped_files(home, fixtures, initial):
+    if not home.is_dir() or home.is_symlink() or next(home.iterdir(), None) is not None:
+        raise ValueError(f"Adapter HOME must remain an empty directory: {home}")
+    actual = snapshot_fixtures(fixtures) if fixtures.exists() else {}
+    if actual != initial:
+        changed = sorted(
+            str(path)
+            for path in initial.keys() | actual.keys()
+            if actual.get(path) != initial.get(path)
+        )
+        raise ValueError(f"Adapter modified read-only fixtures: {', '.join(changed[:10])}")

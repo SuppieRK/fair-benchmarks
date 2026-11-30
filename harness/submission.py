@@ -1,6 +1,7 @@
 """Check the layout and declared inputs of an adapter before building it."""
 
 import ast
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -16,9 +17,13 @@ BENCH_ENV = {
 }
 POM_NS = "{http://maven.apache.org/POM/4.0.0}"
 JAVA_SOURCE = Path("src/main/java/bench/adapter")
+JAVA_LEADING_TRIVIA = re.compile(r"(?:\s+|//[^\r\n]*|/\*[\s\S]*?\*/)*+")
+JAVA_PACKAGE = re.compile(r"package\s+([\w$]+(?:\s*\.\s*[\w$]+)*)\s*;")
+JAVA_UNICODE_ESCAPE = re.compile(r"\\u+[\da-fA-F]{4}", re.ASCII)
 JAVA_ENV = re.compile(r'\bSystem\s*(?:\.\s*getenv\s*\(\s*(?:"([^"]+)"\s*\))?|::\s*getenv)')
 JAVA_REVIEW = re.compile(
     r"\b(?:ProcessBuilder|ProcessHandle|URLClassLoader|ClassLoader|Unsafe|"
+    r"setAccessible|privateLookupIn|synchronized|javax\.crypto|MessageDigest|"
     r"System\s*\.\s*(?:load(?:Library)?|setProperty|setProperties|setSecurityManager)|"
     r"Thread\s*\.\s*(?:ofVirtual|setDefaultUncaughtExceptionHandler)|"
     r"Executors\s*\.\s*newVirtualThreadPerTaskExecutor)\b|\.\s*exec\s*\("
@@ -157,12 +162,40 @@ def check_env(file, keys):
 
 def check_java_source(file):
     source = file.read_text(encoding="utf-8")
+    check_java_package(file, source)
     if re.search(r"\bimport\s+static\s+java\.lang\.System\s*\.\s*(?:getenv|\*)", source):
         raise ValueError(f"Read environment variables directly via System.getenv in {file}")
     check_env(file, (match[1] for match in JAVA_ENV.finditer(source)))
     for number, line in enumerate(source.splitlines(), 1):
         if match := JAVA_REVIEW.search(line):
-            print(f"Review Java call at {file}:{number}: {match[0]}")
+            java_warning(file, number, match[0])
+
+
+def check_java_package(file, source):
+    start = JAVA_LEADING_TRIVIA.match(source).end()
+    package = JAVA_PACKAGE.match(source, start)
+    if package and not JAVA_UNICODE_ESCAPE.search(source[: package.end()]):
+        name = re.sub(r"\s+", "", package[1])
+        if name == "bench.adapter" or name.startswith("bench.adapter."):
+            return
+    raise ValueError(f"{file} must declare package bench.adapter or a subpackage")
+
+
+def java_warning(file, number, call):
+    message = f"Review Java call: {call}"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        path = file.relative_to(os.environ["GITHUB_WORKSPACE"]).as_posix()
+        for character, escape in (
+            ("%", "%25"),
+            ("\r", "%0D"),
+            ("\n", "%0A"),
+            (",", "%2C"),
+            (":", "%3A"),
+        ):
+            path = path.replace(character, escape)
+        print(f"::warning file={path},line={number}::{message}")
+    else:
+        print(f"{file}:{number}: {message}")
 
 
 def check_python_source(file):
@@ -180,10 +213,10 @@ def check_python_source(file):
         ):
             raise ValueError(f"Read environment variables directly via os.environ in {file}")
         if isinstance(node, ast.Attribute) and node.attr in accessors:
-            check_env(file, [python_env_key(node, parent)])
+            check_env(file, [python_env_key(node, parent, parents.get(parent))])
 
 
-def python_env_key(access, parent):
+def python_env_key(access, parent, caller):
     key = None
     if (
         isinstance(parent, ast.Subscript)
@@ -193,6 +226,15 @@ def python_env_key(access, parent):
         key = parent.slice
     elif isinstance(parent, ast.Call) and parent.func is access and parent.args:
         key = parent.args[0]
+    elif (
+        access.attr == "environ"
+        and isinstance(parent, ast.Attribute)
+        and parent.attr == "get"
+        and isinstance(caller, ast.Call)
+        and caller.func is parent
+        and caller.args
+    ):
+        key = caller.args[0]
     return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
 
 

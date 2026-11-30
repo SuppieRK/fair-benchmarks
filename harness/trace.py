@@ -20,7 +20,7 @@ def download_trace(context, paths, *, required=False):
     command = [
         tool,
         "--seccomp-bpf",
-        "-D",
+        "-DDD",
         "-f",
         "-yy",
         "-qq",

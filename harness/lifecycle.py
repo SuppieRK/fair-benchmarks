@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from harness.http import request
-from harness.process_policy import check_process
+from harness.process_policy import check_process, check_stopped_files, snapshot_fixtures
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -76,7 +76,7 @@ class Startup:
 def expect_health(response):
     response.expect(200)
     response.expect_content(r"text/plain\s*;\s*charset=utf-8")
-    assert response.body == b"ok\n"
+    assert response.body == b"ok\n", f"GET /health returned {response.body[:256]!r}"
 
 
 class Target:
@@ -87,12 +87,12 @@ class Target:
         self.coverage = coverage
         self.trace = trace
         self.download_paths = download_paths
-        self.guard_process = False
         self.home = context / "home"
         self.uploads = context / "uploads"
         self.spool = context / "spool"
         self.port = None
         self.process = None
+        self.fixture_snapshot = None
 
     @property
     def pid(self):
@@ -107,6 +107,7 @@ class Target:
         self.uploads.mkdir(parents=True, exist_ok=True)
         self.spool.mkdir(exist_ok=True)
         self.home.mkdir(exist_ok=True)
+        self.fixture_snapshot = snapshot_fixtures(self.fixtures)
         with closing(socket.socket()) as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
@@ -196,19 +197,21 @@ class Target:
             raise RuntimeError("Adapter did not stop after SIGTERM") from error
 
     def restart(self):
-        self.validate_process()
+        check_process(self)
         self.stop()
+        self.validate_stopped_files()
         self.trace = ()
         self.launch()
 
-    def validate_process(self):
-        if self.guard_process:
-            check_process(self)
+    def validate_stopped_files(self):
+        check_stopped_files(self.home, self.fixtures, self.fixture_snapshot)
 
     @contextmanager
     def running(self, *, events=None):
         self.launch(events=events)
         try:
             yield self
+            check_process(self)
         finally:
             self.stop()
+        self.validate_stopped_files()
