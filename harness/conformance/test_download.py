@@ -35,7 +35,9 @@ def expect_download(response, data):
 
 
 def checked_get(target, path, data, *, record=False):
-    first_line = trace_position(target.context) if record else None
+    first_line = trace_position(target.context) if record and target.trace else None
+    if record and target.trace:
+        assert first_line is not None, "Missing download syscall trace"
     expect_download(get(target, path), data)
     if first_line is not None:
         expect_file_reads(target.context, path, first_line, len(data))

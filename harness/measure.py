@@ -229,13 +229,10 @@ def prepare_load(scenario, window, fixtures, seed, rate):
 
 
 def conformance(target, scenario, *, measurement=False):
-    adapter = target.adapter.adapter
     log = target.context / "test.log"
     with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
         result = run_checks(
             (scenario,),
-            language=adapter.language,
-            adapter=adapter.name,
             target=target,
             measurement=measurement,
         )

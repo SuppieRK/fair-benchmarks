@@ -11,8 +11,9 @@ ENV JAVA_HOME=/opt/bench-jdk \
 
 WORKDIR /workspace
 COPY .python-version requirements-test.txt ./
-COPY harness/ harness/
+COPY harness/__init__.py harness/automation.py harness/runtime.py harness/
 RUN ["python", "-m", "harness.automation", "docker-java"]
+COPY harness/ harness/
 COPY java/ java/
 
 USER benchmark

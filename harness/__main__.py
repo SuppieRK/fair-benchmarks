@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from harness.runtime import ROOT, Adapter, require_python
-from harness.verify import SCENARIOS, run_checks
+from harness.verify import SCENARIOS, verify_adapter
 
 
 def arguments(argv):
@@ -53,12 +53,8 @@ def execute(config):
         checks = (config.scenario,)
     else:
         checks = ("startup", "health", "json")
-    result = run_checks(
-        checks,
-        language=adapter.language,
-        adapter=adapter.name,
-        workspace=workspace,
-        review=not config.ci and not config.startup,
+    result = verify_adapter(
+        adapter, checks, workspace, ci=config.ci, review=not config.ci and not config.startup
     )
     if not config.ci:
         print(f"Verification diagnostics: {workspace / 'evidence'}")

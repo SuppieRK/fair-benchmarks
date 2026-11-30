@@ -14,6 +14,13 @@ defaults:
   run:
     shell: python
 
+env:
+  REPORT_COVERAGE: >-
+    ${{ github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         github.event.pull_request.user.login != 'dependabot[bot]') }}
+
 jobs:
   harness:
     name: Harness checks
@@ -33,6 +40,7 @@ jobs:
 
           subprocess.run([sys.executable, "-m", "harness.automation", "harness-checks"], check=True)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
         with:
           name: coverage-harness-tools
           path: ${{ runner.temp }}/coverage-reports
@@ -48,7 +56,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -63,10 +71,10 @@ jobs:
 
   verify:
     name: Verify ${{ matrix.language }}/${{ matrix.adapter }}
-    needs: [harness, changes]
+    needs: changes
     if: fromJSON(needs.changes.outputs.matrix).include[0] != null
     runs-on: ubuntu-24.04
-    timeout-minutes: 1
+    timeout-minutes: 2
     strategy:
       fail-fast: false
       max-parallel: 8
@@ -101,21 +109,31 @@ jobs:
 
           subprocess.run([sys.executable, "-m", "harness.automation", "verify-ci"], check=True)
       - name: Export coverage
+        if: env.REPORT_COVERAGE == 'true'
         run: |
           import subprocess
           import sys
 
           subprocess.run([sys.executable, "-m", "harness.automation", "coverage"], check=True)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
         with:
           name: coverage-${{ matrix.language }}-${{ matrix.adapter }}
           path: ${{ runner.temp }}/coverage-reports
           if-no-files-found: error
           retention-days: 7
+      - name: Upload verification logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-${{ matrix.language }}-${{ matrix.adapter }}
+          path: ${{ runner.temp }}/conformance/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   sonar:
     name: SonarQube Cloud
-    needs: verify
+    needs: [harness, verify]
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
@@ -175,5 +193,5 @@ jobs:
           args: >-
             ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/develop' && '-Dsonar.branch.name=develop' || '' }}
             -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
-            -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/*.jar
+            -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/**/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml

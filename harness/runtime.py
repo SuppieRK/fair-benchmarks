@@ -282,9 +282,10 @@ def prepare_python(adapter, workspace, dependencies_only):
             [*pip, "list", "--exclude", "pip", "--format=json"], env=environment
         )
     )
-    installed_pins = [
-        f"{re.sub(r'[-_.]+', '-', item['name'].lower())}=={item['version']}" for item in installed
-    ]
+    versions = {re.sub(r"[-_.]+", "-", item["name"].lower()): item["version"] for item in installed}
+    if adapter.name not in versions:
+        raise ValueError(f"{requirements} must install the framework package {adapter.name!r}")
+    installed_pins = [f"{name}=={version}" for name, version in versions.items()]
     if sorted(pins) != sorted(installed_pins):
         raise ValueError(
             f"Installed Python packages differ from the approved requirements: {installed_pins}"
@@ -307,7 +308,4 @@ def prepare_python(adapter, workspace, dependencies_only):
         evidence / "runtime-profile.json",
         {"language": "python", "version": f"Python {PYTHON_VERSION}", "flags": ["-I"]},
     )
-    adapter_version = next(
-        item["version"] for item in installed if item["name"].lower() == adapter.name
-    )
-    return PreparedAdapter(adapter, adapter_version, [interpreter, "-I", entry], environment)
+    return PreparedAdapter(adapter, versions[adapter.name], [interpreter, "-I", entry], environment)

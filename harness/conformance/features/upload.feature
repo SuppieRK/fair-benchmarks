@@ -1,6 +1,10 @@
 Feature: Multipart upload
   Accepted uploads are complete regular files with receipts derived from their bytes.
 
+  Scenario: Interrupted clients never receive an early acknowledgement
+    When two clients disconnect during the file and after its closing boundary respectively
+    Then neither receives an early success response
+
   Scenario Outline: A valid upload writes its exact bytes and returns a receipt
     When I upload the "<fixture>" file with the "<variant>" multipart form
     Then the service returns the length and SHA-256 digest and the file exists with its exact bytes
@@ -77,10 +81,8 @@ Feature: Multipart upload
   Scenario: Concurrent uploads for one ID publish exactly one file
     Then the winning request's receipt and bytes agree and the other request gets 409
 
-  Scenario: Disconnecting before the body ends does not publish an upload
-    When two clients disconnect during the file and after its closing boundary respectively
-    Then neither receives an early success response
-    And neither incomplete request publishes a file or leaves staged bytes
+  Scenario: Interrupted requests leave no stored file or staging bytes
+    Then neither incomplete request publishes a file or leaves staged bytes
 
   Scenario: An acknowledged upload survives application restart
     When the application restarts after accepting a file

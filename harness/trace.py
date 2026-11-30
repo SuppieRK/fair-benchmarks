@@ -10,11 +10,11 @@ RETURN = re.compile(r" = (\d+)(?:\s|$)")
 TRACE_FILE = "file-access.strace"
 
 
-def download_trace(context, paths):
+def download_trace(context, paths, *, required=False):
     requested = os.environ.get("PILOT_DOWNLOAD_TRACE", "strace")
     tool = shutil.which(requested)
     if tool is None:
-        if "PILOT_DOWNLOAD_TRACE" in os.environ:
+        if required or "PILOT_DOWNLOAD_TRACE" in os.environ:
             raise ValueError(f"Could not find requested strace binary: {requested}")
         return ()
     command = [

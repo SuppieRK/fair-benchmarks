@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +24,8 @@ JDK = {
 }
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
+STRACE = "https://deb.debian.org/debian/pool/main/s/strace/strace_6.1-0.1_amd64.deb"
+STRACE_SHA256 = "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"
 JAVA_EXECUTABLE = "bin/java"
 
 
@@ -101,6 +104,17 @@ def pip_install(*requirements):
     )
 
 
+def action_strace(runner):
+    deb = runner / "strace.deb"
+    home = runner / "strace"
+    release_asset(STRACE, STRACE_SHA256, deb)
+    subprocess.run(["dpkg-deb", "--extract", deb, home], check=True)
+    binary = home / "usr/bin/strace"
+    subprocess.run([binary, "--version"], check=True)
+    deb.unlink()
+    action_file("GITHUB_ENV", [f"PILOT_DOWNLOAD_TRACE={binary}"])
+
+
 def test_tools():
     pip_install("-r", ROOT / "requirements-test.txt")
 
@@ -109,18 +123,27 @@ def install_coverage(tools):
     pip_install("--no-deps", "--target", tools, "coverage==7.17.5")
 
 
+def reports_coverage():
+    return os.environ.get("REPORT_COVERAGE") == "true"
+
+
 def action_setup():
     require_python()
     java = os.environ["LANGUAGE"] == "java"
-    tools = Path(os.environ["RUNNER_TEMP"]) / "coverage-tools"
-    with ThreadPoolExecutor(4) as pool:
-        tasks = [pool.submit(test_tools), pool.submit(install_coverage, tools)]
+    runner = Path(os.environ["RUNNER_TEMP"])
+    tools = runner / "coverage-tools"
+    coverage = reports_coverage()
+    with ThreadPoolExecutor() as pool:
+        tasks = [pool.submit(test_tools), pool.submit(action_strace, runner)]
+        if coverage:
+            tasks.append(pool.submit(install_coverage, tools))
         if java:
             tasks.append(pool.submit(action_java))
-            tasks.append(pool.submit(action_jacoco, tools))
+            if coverage:
+                tasks.append(pool.submit(action_jacoco, tools))
         for task in tasks:
             task.result()
-    if not java:
+    if coverage and not java:
         action_file("GITHUB_ENV", [f"PILOT_PYTHON_COVERAGE={tools}"])
 
 
@@ -134,6 +157,9 @@ def coverage_command(runner, *args):
 
 
 def cover_harness(runner, module, *args):
+    if not reports_coverage():
+        subprocess.run([sys.executable, "-m", module, *args], check=True)
+        return
     coverage_command(
         runner, "run", "--include=harness/*", "--omit=harness/conformance/*", "-m", module, *args
     )
@@ -166,8 +192,11 @@ def action_harness_checks():
             check=True,
         )
     test_tools()
-    install_coverage(runner / "coverage-tools")
+    if reports_coverage():
+        install_coverage(runner / "coverage-tools")
     cover_harness(runner, "pytest", "-q", "-p", "no:cacheprovider", ".github/tests")
+    if not reports_coverage():
+        return
     output = runner / "coverage-reports/python/harness-tools"
     output.mkdir(parents=True)
     coverage_command(runner, "xml", "-o", output / "harness.xml")
@@ -210,7 +239,10 @@ def action_coverage():
 def sonar_compile():
     runner = Path(os.environ["RUNNER_TEMP"])
     poms = sorted((ROOT / "java").glob("*/pom.xml")) + [ROOT / "harness/gatling/pom.xml"]
-    for pom in poms:
+
+    def compile_project(pom):
+        project = pom.parent.name
+        start = time.monotonic()
         logged_run(
             [
                 "mvn",
@@ -221,11 +253,14 @@ def sonar_compile():
                 "compile",
                 "dependency:copy-dependencies",
                 "-DincludeScope=runtime",
-                f"-DoutputDirectory={runner / 'sonar-libs'}",
+                f"-DoutputDirectory={runner / 'sonar-libs' / project}",
             ],
-            runner / "sonar-build.log",
-            append=True,
+            runner / f"sonar-{project}.log",
         )
+        print(f"Compiled {project} in {time.monotonic() - start:.2f}s", flush=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(compile_project, poms))
 
 
 def adapter_matrix(root, changed=None):
@@ -239,7 +274,6 @@ def adapter_matrix(root, changed=None):
     for path in changed or ():
         parts = path.split("/")
         if path in {
-            "bench",
             ".gitattributes",
             ".python-version",
             "requirements-test.txt",

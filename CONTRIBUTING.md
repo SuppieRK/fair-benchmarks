@@ -102,11 +102,11 @@ From the repository root, run the verifier with Docker Compose in Linux containe
 docker compose run --build --rm java --adapter javalin --all
 ```
 
-Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds once. It probes all seven routes on a fresh instance, then runs the independent scenario checks in parallel on that instance. Upload runs last and restarts the server to check that files survive. A setup failure stops the suite. The command exits nonzero if any check fails.
+Replace `java` and `javalin` with the submission's language and adapter directory names. The verifier checks the pinned dependencies and builds once. It probes all seven routes on a fresh instance and runs the scenario checks one at a time on that instance. Upload runs last and restarts the server to check that files survive. A setup failure stops the suite. The command exits nonzero if any check fails.
 
 The command prints a host path under `benchmark-results/` containing the logs and probe evidence. The full suite writes `evidence/conformance/results.xml`. Docker includes the test report and retains stored upload files on failures. Keep generated evidence and lock files out of Git.
 
-Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. The full suite checks all seven routes again after the upload restart. Each individually selected non-health scenario checks all seven routes before stopping its process.
+Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. The full suite checks all seven routes again after the upload restart. Full and download-only verification run the download syscall audit on a separate instance. If a local installation lacks strace, the verifier prints `download audit skipped`.
 
 On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) installed, run the same suite with `python -m harness verify --all --language java --adapter javalin`.
 
@@ -114,17 +114,18 @@ On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) i
 
 Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. Each selected adapter runs in its own job, with up to eight jobs running concurrently. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
-CI uses `python -m harness verify --ci` to validate the dependency policy and prove the adapter starts and passes the workload rules. It prints each result in the job log. Use the local full suite for the download syscall audit and the route probe after the upload restart. Timed runs collect their own benchmark evidence.
+CI uses `python -m harness verify --ci` to validate dependencies and workload behavior. Each adapter job has a two-minute timeout. The main suite runs without tracing and checks all seven routes again after the upload restart. A separate instance runs only the download feature under the pinned strace binary. The job fails if strace is unavailable. Failed jobs upload adapter and build logs. Timed runs collect their own benchmark evidence.
 
-Adapter verification starts after the Python harness checks and adapter selection finish. The harness job runs Ruff lint and formatting checks. To run them locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
+Adapter verification starts after adapter selection. The harness job runs in parallel and checks Ruff lint and formatting. To run those checks locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
 
 Promote verified changes from `develop` to `main` before running benchmarks. Dependabot groups version updates and opens its PRs against `develop`. When a Maven update changes the approved runtime graph, update the Java dependency policy in the same PR.
 
-CI collects line coverage from the adapter processes and Python verification code. SonarQube Cloud combines the reports for same-repository PRs, pushes to `develop`, and manual runs using the repository's `SONAR_TOKEN` secret. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs run conformance without the secret. The timed runner and environment setup are exercised separately in integration checks.
+SonarQube Cloud runs after the harness and adapter checks on same-repository PRs, pushes to `develop`, and manual runs. PRs report coverage for the adapters selected by the diff. Develop and manual runs report coverage for the full cohort. Fork and Dependabot PRs skip Sonar and coverage collection.
 
 ## Submission checklist
 
 - Include the submission source and its `metadata.yaml` with a website or repository URL. Describe the framework and version, language, runtime and version, server integration, and JSON codec. Justify dependency policy changes against the resolved build.
 - Report the dependency check, fresh-launch check, and conformance commands and results for all seven scenarios. Include any blockers. Use the same artifact and launch profile for conformance and measurement.
+- For Python submissions, pass Ruff lint and formatting checks.
 - Explain any framework-specific dependency or setting. Reviewers inspect the source and dependency graph alongside test results and document the rule and evidence for any rejection.
 - For ranked results, require valid measurements for all seven scenarios under the same contract and profile. Compare scores within the same benchmark revision, machine profile, and workload settings.

@@ -106,6 +106,11 @@ def records():
     return {}
 
 
+@pytest.fixture(scope="module")
+def interruptions():
+    return {}
+
+
 @when(
     parsers.parse('I upload the "{fixture}" file with the "{variant}" multipart form'),
     target_fixture="upload",
@@ -255,8 +260,8 @@ def concurrent_duplicates(target, records):
             response.expect_json(409, EXISTS)
 
 
-def interrupt(target, marker, *, after_boundary):
-    body = multipart(document(), marker + pattern(65537))
+def interrupt(target, name, marker, *, after_boundary):
+    body = multipart(name, marker + pattern(65537))
     if after_boundary:
         body += b"first epilogue line\r\nsecond epilogue line\r\n"
     length = len(body) + 64 if after_boundary else len(body)
@@ -275,31 +280,37 @@ def interrupt(target, marker, *, after_boundary):
                 return b""
 
 
-@when(
-    "two clients disconnect during the file and after its closing boundary respectively",
-    target_fixture="interruptions",
-)
-def disconnects(target):
-    before = names(target.uploads)
-    markers = tuple(token_hex(32).encode("ascii") for _ in range(2))
+@when("two clients disconnect during the file and after its closing boundary respectively")
+def disconnects(target, interruptions):
+    interrupted = [(document(), token_hex(32).encode("ascii")) for _ in range(2)]
+    interruptions.update(before=names(target.uploads), uploads=interrupted)
     with ThreadPoolExecutor(2) as pool:
-        file = pool.submit(interrupt, target, markers[0], after_boundary=False)
-        epilogue = pool.submit(interrupt, target, markers[1], after_boundary=True)
-        return before, markers, (file.result(), epilogue.result()), time.monotonic() + 5
+        file = pool.submit(interrupt, target, *interrupted[0], after_boundary=False)
+        epilogue = pool.submit(interrupt, target, *interrupted[1], after_boundary=True)
+        interruptions.update(
+            replies=(file.result(), epilogue.result()), deadline=time.monotonic() + 5
+        )
 
 
 @then("neither receives an early success response")
 def no_premature_success(interruptions):
-    for line in interruptions[2]:
+    for line in interruptions["replies"]:
         assert not re.match(rb"HTTP/\S+ 2\d\d(?: |$)", line), line
 
 
 @then("neither incomplete request publishes a file or leaves staged bytes")
-def no_interrupted_file(target, interruptions):
-    before, markers, _, deadline = interruptions
+def no_interrupted_file(target, interruptions, records):
+    if not interruptions:
+        disconnects(target, interruptions)
+        no_premature_success(interruptions)
+    deadline = interruptions["deadline"]
+    allowed = interruptions["before"] | {f"{name}.bin" for name in records}
+    for name, marker in interruptions["uploads"]:
+        spool_clean(target, marker, seconds=max(0, deadline - time.monotonic()))
+        assert not (target.uploads / f"{name}.bin").exists()
     time.sleep(max(0, deadline - time.monotonic()))
-    assert names(target.uploads) == before
-    for marker in markers:
+    assert names(target.uploads) == allowed
+    for _, marker in interruptions["uploads"]:
         spool_clean(target, marker, seconds=0)
 
 
