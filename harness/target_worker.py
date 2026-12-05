@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from harness.host_inventory import external_deployment
@@ -80,6 +81,27 @@ def serve_target(session, reader, output):
     raise ValueError("Target control connection disconnected before shutdown")
 
 
+@contextmanager
+def target_lock():
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
+        info = os.fstat(lock.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(
+                "The benchmark target lock must be a private regular file owned by the target account"
+            )
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another run is using the target machine") from error
+        yield
+
+
 def target_archive(request, reader, output):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
@@ -102,17 +124,7 @@ def target_archive(request, reader, output):
     base.mkdir(parents=True, exist_ok=True)
     record = base / run_id
     error_message = None
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-    with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
-        info = os.fstat(lock.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
-            raise ValueError(
-                "The benchmark target lock must be a regular file owned by the target account"
-            )
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError("Another run is using the target machine") from error
+    with target_lock():
         record.mkdir()
         with tempfile.TemporaryDirectory(dir=base, prefix="benchmark-target.") as temporary:
             workspace = Path(temporary)

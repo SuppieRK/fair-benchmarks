@@ -486,8 +486,7 @@ def paced_room_frames(path, sent, rooms, expected):
         received_at = int(time)
         if socket == "publisher":
             wanted = {"type": "published", "id": id_, "recipients": len(rooms[room])}
-            valid = id_ not in acknowledged and type(body.get("recipients")) is int
-            if valid and body == wanted:
+            if id_ not in acknowledged and type(body.get("recipients")) is int and body == wanted:
                 acknowledged[id_] = received_at
                 continue
         elif socket in rooms[room]:
