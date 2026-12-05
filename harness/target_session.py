@@ -63,7 +63,7 @@ class LocalTargetSession:
         with ResourceTimeline(path).recording() as timeline:
             self.target.resource_timeline = timeline
             try:
-                with self.target.running():
+                with self.target.running(startup_seed=seed):
                     conformance(self.target, scenario, measurement=scenario != "upload")
                     yield f"http://127.0.0.1:{self.target.port}"
                     complete_routes(self.target)

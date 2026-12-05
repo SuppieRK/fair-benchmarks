@@ -8,8 +8,11 @@ import subprocess
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from http.client import HTTPException
 from pathlib import Path
+from random import Random
 
+from harness.events import event_receipt, generated_events, wire
 from harness.http import request
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.process_policy import check_process, check_stopped_files, snapshot_fixtures
@@ -22,6 +25,7 @@ CATALOG = [
     {"id": 103, "category": "books", "name": "Atlas", "priceCents": 1800},
 ]
 SIGNING_KEY = b"bench-v1-test-key"
+STARTUP_TIMEOUT_NS = 15_000_000_000
 
 
 def prepare_fixtures(root):
@@ -71,23 +75,43 @@ def process_resources(pid):
         raise ProcessLookupError(f"Workload process {pid} has no live resource readings") from error
 
 
-@dataclass(frozen=True)
+@dataclass
 class Startup:
-    pid: int
-    launch_s: float
-    health_s: float
-    ready_s: float
     readiness_probe: str
-    cpu_seconds: float
-    peak_process_rss_kib: int
+    resource_scope: str
+    attempt: int
+    pid: int | None = None
+    launch_ns: int | None = None
+    deadline_ns: int | None = None
+    health_ns: int | None = None
+    representative_ns: int | None = None
+    ready_ns: int | None = None
+    resources: dict | None = None
+    representative_response: dict | None = None
+    failure: dict | None = None
 
-    def record(self, path):
+    def record(self, path, events):
         data = {
+            "schema": 2,
+            "clock": "CLOCK_MONOTONIC",
             **asdict(self),
-            "clock": "proc-uptime",
-            "health_elapsed_s": round(self.health_s - self.launch_s, 2),
-            "readiness_elapsed_s": round(self.ready_s - self.launch_s, 2),
+            "status": "ready" if self.failure is None else "failed",
         }
+        for name in ("health", "representative", "readiness"):
+            moment = self.ready_ns if name == "readiness" else getattr(self, f"{name}_ns")
+            data[f"{name}_elapsed_ns"] = (
+                None if moment is None or self.launch_ns is None else moment - self.launch_ns
+            )
+        if events is not None:
+            payload, expected = events
+            data["representative_request"] = {
+                "method": "POST",
+                "path": "/events",
+                "content_type": "application/json",
+                "body_hex": payload.hex(),
+                "expected_status": 200,
+                "expected_json": expected,
+            }
         with path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(data) + "\n")
 
@@ -96,6 +120,13 @@ def expect_health(response):
     response.expect(200)
     response.expect_content(r"text/plain\s*;\s*charset=utf-8")
     assert response.body == b"ok\n", f"GET /health returned {response.body[:256]!r}"
+
+
+def verified_at(deadline_ns):
+    completed = time.monotonic_ns()
+    if completed > deadline_ns:
+        raise TimeoutError("Startup response verification exceeded the deadline")
+    return completed
 
 
 class Target:
@@ -126,6 +157,8 @@ class Target:
         self.process = None
         self.fixture_snapshot = None
         self.resource_timeline = None
+        self.startup_seed = None
+        self.startup_attempt = 0
 
     @property
     def pid(self):
@@ -166,70 +199,107 @@ class Target:
             command[:0] = ["taskset", "-c", ",".join(map(str, sorted(self.cpus)))]
         if self.resource_timeline:
             self.resource_timeline.mark("startup", sample=False)
-        launched = uptime()
+        self.startup_attempt += 1
+        if self.startup_seed is not None:
+            seed = f"benchmark-startup:{self.startup_seed}:{self.startup_attempt}"
+            batch = generated_events(Random(seed))
+            events = (wire({"events": batch}), event_receipt(batch))
+        scope = "tracer PID" if self.trace else "adapter PID and its threads"
+        startup = Startup("events" if events is not None else "health", scope, self.startup_attempt)
+        stage = "launch"
         try:
-            with process_transition(CHILD_SIGNALS):
-                with (self.context / "adapter.log").open("ab") as log:
-                    process = subprocess.Popen(
-                        [*self.trace, *command],
-                        env=environment,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
-                    )
-                    self.process = (
-                        ObservedChild(
-                            process,
-                            lambda details: self.resource_timeline.mark(
-                                "target-exit", details=details
-                            ),
+            try:
+                with process_transition(CHILD_SIGNALS):
+                    with (self.context / "adapter.log").open("ab") as log:
+                        startup.launch_ns = time.monotonic_ns()
+                        startup.deadline_ns = startup.launch_ns + STARTUP_TIMEOUT_NS
+                        process = subprocess.Popen(
+                            [*self.trace, *command],
+                            env=environment,
+                            stdin=subprocess.DEVNULL,
+                            stdout=log,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
                         )
-                        if self.resource_timeline
-                        else process
+                        self.process = (
+                            ObservedChild(
+                                process,
+                                lambda details: self.resource_timeline.mark(
+                                    "target-exit", details=details
+                                ),
+                            )
+                            if self.resource_timeline
+                            else process
+                        )
+                        startup.pid = self.pid
+                        if self.resource_timeline:
+                            self.resource_timeline.mark("target-launch", pid=self.pid, sample=False)
+                stage = "health"
+                startup.health_ns = self.wait_for_health(startup.deadline_ns)
+                if events is not None:
+                    stage = "representative"
+                    payload, receipt = events
+                    response = self.request(
+                        "POST",
+                        "/events",
+                        payload,
+                        (("Content-Type", "application/json"),),
+                        deadline_ns=startup.deadline_ns,
                     )
-                    if self.resource_timeline:
-                        self.resource_timeline.mark("target-launch", pid=self.pid, sample=False)
-            self.wait_for_health()
-            health = uptime()
-            if events is not None:
-                payload, receipt = events
-                self.request(
-                    "POST", "/events", payload, (("Content-Type", "application/json"),)
-                ).expect_json(200, receipt)
-            ready = uptime()
-            resources = process_resources(self.pid)
-            startup = Startup(
-                self.pid,
-                launched,
-                health,
-                ready,
-                "events" if events else "health",
-                resources["cpu_seconds"],
-                resources["peak_rss_kib"],
-            )
-            startup.record(self.context / "startup.ndjson")
-            if self.resource_timeline:
-                self.resource_timeline.mark("readiness", pid=self.pid)
-            return startup
+                    startup.representative_response = {
+                        "status": response.status,
+                        "body_bytes": len(response.body),
+                        "body_prefix_hex": response.body[:1024].hex(),
+                    }
+                    response.expect_json(200, receipt)
+                    startup.representative_ns = verified_at(startup.deadline_ns)
+                startup.ready_ns = (
+                    startup.health_ns if events is None else startup.representative_ns
+                )
+                stage = "resources"
+                sample_started_ns = time.monotonic_ns()
+                startup.resources = {
+                    **process_resources(self.pid),
+                    "sample_started_ns": sample_started_ns,
+                    "sample_finished_ns": time.monotonic_ns(),
+                }
+                if self.resource_timeline:
+                    self.resource_timeline.mark("readiness", pid=self.pid)
+            except BaseException as error:
+                startup.failure = {
+                    "stage": stage,
+                    "type": type(error).__name__,
+                    "message": str(error)[-4096:],
+                    "observed_ns": time.monotonic_ns(),
+                }
+                if isinstance(error, HTTPException):
+                    raise ValueError(
+                        f"Invalid startup HTTP response during {stage}: {error}"
+                    ) from error
+                raise
+            finally:
+                with process_transition(CHILD_SIGNALS):
+                    startup.record(self.context / "startup.ndjson", events)
         except BaseException:
             self.stop()
             raise
+        return startup
 
-    def wait_for_health(self):
-        deadline = time.monotonic() + 15
+    def wait_for_health(self, deadline_ns):
         last_error = "no reply"
-        while time.monotonic() < deadline and self.process.poll() is None:
+        while time.monotonic_ns() < deadline_ns and self.process.poll() is None:
             try:
-                response = self.request("GET", "/health", timeout=1)
+                response = self.request("GET", "/health", timeout=1, deadline_ns=deadline_ns)
             except AssertionError as error:
                 last_error = str(error)
             else:
                 if response.status == 200 and response.body == b"ok\n":
                     expect_health(response)
-                    return
+                    return verified_at(deadline_ns)
                 last_error = f"HTTP {response.status}, {response.body[:256]!r}"
-            time.sleep(0.05)
+            remaining = deadline_ns - time.monotonic_ns()
+            if remaining > 0:
+                time.sleep(min(0.05, remaining / 1e9))
         log = (self.context / "adapter.log").read_text(encoding="utf-8", errors="replace")
         raise AssertionError(
             f"GET /health never became ready: {last_error}\n" + "\n".join(log.splitlines()[-30:])
@@ -264,14 +334,16 @@ class Target:
         check_stopped_files(self.home, self.fixtures, self.fixture_snapshot)
 
     @contextmanager
-    def running(self, *, events=None):
+    def running(self, *, events=None, startup_seed=None):
         completed = False
+        self.startup_seed = startup_seed
         try:
             self.launch(events=events)
             yield self
             check_process(self)
             completed = True
         finally:
+            self.startup_seed = None
             self.stop()
             if completed:
                 self.validate_stopped_files()

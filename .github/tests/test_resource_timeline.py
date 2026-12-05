@@ -118,7 +118,7 @@ def test_target_launch_readiness_and_exit_are_recorded(tmp_path, monkeypatch, in
         ],
     )
     target = Target(runtime, context, fixtures)
-    monkeypatch.setattr(target, "wait_for_health", lambda: None)
+    monkeypatch.setattr(target, "wait_for_health", lambda _: time.monotonic_ns())
     monkeypatch.setattr("harness.lifecycle.check_process", lambda _: None)
     path = context / "target-resources.ndjson"
     expected = pytest.raises(KeyboardInterrupt) if interrupt else nullcontext()
