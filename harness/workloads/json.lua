@@ -38,11 +38,16 @@ end
 
 function setup(thread)
     table.insert(workers, thread)
+    thread:set("workerId", #workers)
 end
 
 function init(args)
     corpus = {}
     local path = assert(args[1], "pass the JSON corpus path after the URL")
+    sharded = args[2] == "sharded"
+    if sharded then
+        path = path .. "/" .. workerId .. ".tsv"
+    end
     for line in io.lines(path) do
         local body, expected = line:match("^([^\t]+)\t([^\t]+)$")
         table.insert(corpus, {
@@ -52,22 +57,22 @@ function init(args)
     end
     assert(#corpus > 1, "JSON corpus needs varied requests")
     pending, nextRequest, nextResponse = {}, 1, 1
+    lastMatched = 0
     correct, incorrect = 0, 0
 end
 
--- The JSON profile uses one HTTP/1.1 connection per worker. Response order
--- identifies the request, and the driver rejects windows with transport errors.
+-- Each peak worker owns one HTTP/1.1 connection. Unique receipt IDs tie replies
+-- to sent requests, and sequence checks catch duplicates and reordered replies.
 function request()
     local fixture = assert(corpus[nextRequest], "JSON corpus exhausted before the window ended")
-    pending[nextRequest] = fixture.answer
+    local key = sharded and fixture.answer.idSum or nextRequest
+    assert(not pending[key], "request correlation key reused")
+    pending[key] = sharded and {answer = fixture.answer, sequence = nextRequest} or fixture.answer
     nextRequest = nextRequest + 1
     return fixture.request
 end
 
 function response(status, headers, body)
-    local expected = pending[nextResponse]
-    pending[nextResponse] = nil
-    nextResponse = nextResponse + 1
     local contentType, cacheControl, encoding
     for name, value in pairs(headers) do
         if name:lower() == "content-type" then
@@ -79,6 +84,18 @@ function response(status, headers, body)
         end
     end
     local actual = parseAnswer(body)
+    local key = sharded and (actual and actual.idSum) or nextResponse
+    local expected = pending[key]
+    pending[key] = nil
+    nextResponse = nextResponse + 1
+    if sharded and expected then
+        if expected.sequence <= lastMatched then
+            expected = nil
+        else
+            lastMatched = expected.sequence
+            expected = expected.answer
+        end
+    end
     if status ~= 200 or not expected or not actual or cacheControl ~= "no-store" or encoding
             or (contentType ~= "application/json" and contentType ~= "application/json;charset=utf-8") then
         incorrect = incorrect + 1

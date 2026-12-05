@@ -36,8 +36,9 @@ def check_session(pid):
         raise ValueError(f"Adapter session {pid} contains other processes: {', '.join(others)}")
 
 
-def check_threads(process):
-    expected = scheduling(0)
+def check_threads(process, cpus):
+    scheduler, affinity, nice = scheduling(0)
+    expected = scheduler, cpus or affinity, nice
     for task in (process / "task").iterdir():
         try:
             settings = scheduling(int(task.name))
@@ -106,7 +107,7 @@ def check_process(target):
     if target.process.poll() is not None:
         raise ValueError(f"Adapter stopped early with exit code {target.process.returncode}")
     check_session(target.pid)
-    check_threads(process)
+    check_threads(process, target.cpus)
     check_native_mappings(process, target)
     check_writers(process, (target.home, target.spool, target.uploads))
 

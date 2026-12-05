@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tarfile
 from collections import Counter
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.metadata import version
 from math import ceil
@@ -46,7 +46,7 @@ from harness.runtime import (
     write_json,
 )
 from harness.trace import download_trace
-from harness.verify import prepare_download_paths, run_checks
+from harness.verify import conformance, prepare_download_paths
 
 LOAD = {
     "health": ("health", 100, 4),
@@ -225,18 +225,6 @@ def prepare_load(scenario, window, fixtures, seed, rate):
     else:
         websocket_corpus(window, seed, rate)
     return (), ()
-
-
-def conformance(target, scenario, *, measurement=False):
-    log = target.context / "test.log"
-    with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
-        result = run_checks(
-            (scenario,),
-            target=target,
-            measurement=measurement,
-        )
-    if result:
-        raise AssertionError(f"{scenario} conformance failed:\n{log.read_text()[-8000:]}")
 
 
 def checked_count(log, marker):
@@ -643,7 +631,7 @@ def manifest(
     )
 
 
-def bundle(workspace, evidence):
+def bundle(workspace, evidence, *, compresslevel=9):
     (evidence / "SHA256SUMS").write_text(
         "".join(
             f"{sha256_file(path)}  ./{path.relative_to(evidence).as_posix()}\n"
@@ -652,7 +640,7 @@ def bundle(workspace, evidence):
         )
     )
     archive = workspace / "evidence.tar.gz"
-    with tarfile.open(archive, "w:gz") as packed:
+    with tarfile.open(archive, "w:gz", compresslevel=compresslevel) as packed:
         packed.add(evidence, arcname="evidence")
     (workspace / "evidence.tar.gz.sha256").write_text(f"{sha256_file(archive)}  {archive.name}\n")
     return archive

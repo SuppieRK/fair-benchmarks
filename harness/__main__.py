@@ -14,7 +14,7 @@ from harness.verify import SCENARIOS, verify_adapter
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("verify", "dependencies", "run"):
+    for mode in ("verify", "dependencies", "run", "peak"):
         command = commands.add_parser(mode)
         command.add_argument("--language", choices=("java", "python"), default="java")
         command.add_argument("--adapter", required=True)
@@ -27,6 +27,10 @@ def arguments(argv):
             checks.add_argument("--scenario", choices=SCENARIOS)
         elif mode == "run":
             command.add_argument("--scenario", choices=SCENARIOS, required=True)
+        elif mode == "peak":
+            from harness.peak import add_arguments
+
+            add_arguments(command)
     return parser.parse_args(argv)
 
 
@@ -46,6 +50,10 @@ def execute(config):
 
         measure(adapter, config.scenario, workspace)
         return 0
+    if config.mode == "peak":
+        from harness.peak import measure_peak
+
+        return measure_peak(adapter, config, workspace)
     if config.all or config.ci:
         checks = ("startup", *SCENARIOS)
     elif config.startup:

@@ -80,13 +80,16 @@ def expect_health(response):
 
 
 class Target:
-    def __init__(self, adapter, context, fixtures, *, coverage=False, trace=(), download_paths=()):
+    def __init__(
+        self, adapter, context, fixtures, *, coverage=False, trace=(), download_paths=(), cpus=()
+    ):
         self.adapter = adapter
         self.context = context
         self.fixtures = fixtures
         self.coverage = coverage
         self.trace = trace
         self.download_paths = download_paths
+        self.cpus = frozenset(cpus)
         self.home = context / "home"
         self.uploads = context / "uploads"
         self.spool = context / "spool"
@@ -127,6 +130,8 @@ class Target:
         if self.adapter.adapter.language == "java":
             command.insert(1, f"-Duser.home={self.home}")
             command.insert(1, f"-Djava.io.tmpdir={self.spool}")
+        if self.cpus:
+            command[:0] = ["taskset", "-c", ",".join(map(str, sorted(self.cpus)))]
         launched = uptime()
         with (self.context / "adapter.log").open("ab") as log:
             self.process = subprocess.Popen(

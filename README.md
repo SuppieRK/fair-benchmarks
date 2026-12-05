@@ -41,6 +41,20 @@ The dependency check resolves the runtime graph without building or launching th
 
 For a matched comparison, use the same seed across adapters for each workload. Set `BENCH_JSON_SEED`, `BENCH_UPLOAD_SEED`, `BENCH_DOWNLOAD_SEED`, `BENCH_CATALOG_SEED`, `BENCH_WEBHOOK_SEED`, or `BENCH_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
 
+### Find the local peak load
+
+The `peak` command runs a series of short, fixed offered-rate windows on Linux or WSL2. It currently supports health and typed JSON. Pick CPU IDs on distinct cores from `lscpu -p=CPU,CORE,SOCKET` and keep the target and generator sets separate. Use an output directory on the Linux filesystem.
+
+```sh
+python -m harness peak --language python --adapter aiohttp --scenario health \
+  --target-cpus 6 --load-cpus 8,10,12,14 --connections 16 \
+  --rates 10000,12000,12800,13600 --out "$HOME/fair-benchmarks-peak"
+```
+
+The default window is four seconds, with a 10 ms p95 limit and a 99.9% correct-completion floor. Work still outstanding at the window cutoff counts toward the shortfall. The runner tries each rate three times. It confirms a passing rate with two passes and confirms an overloaded rate with two misses attributable to the target. An ambiguous step yields an inconclusive result, and reaching the top of the grid records the tested ceiling. The file `evidence/boundary.json` reports the result. The bundle preserves every window, including misses, for local analysis.
+
+For health, divide connections evenly across generator CPUs. For typed JSON, use `--seconds 12` for the local rehearsal. zrk uses one worker per connection, with fresh bodies drawn from the same size distribution and replies verified in connection order. Typed JSON warms up for 12 seconds. Set `BENCH_JSON_SEED` to reuse the same inputs with a matched profile.
+
 ### Shoostr dependency
 
 Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses the published `shoostr-core:2026.11.29.0` release from Maven Central. Its upload handler reads the file part's `Content-Type` through Shoostr's public upload API. [Shoostr release](https://github.com/SuppieRK/Shoostr/releases/tag/2026.11.29.0-core) · [Dependency pin](java/shoostr/pom.xml)

@@ -2,6 +2,7 @@
 
 import os
 import struct
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from secrets import token_hex
 from time import monotonic
@@ -16,6 +17,14 @@ from harness.trace import download_trace
 SCENARIOS = ("health", "json", "download", "catalog", "webhook", "websocket", "upload")
 SPEC = {"json": "events"}
 SUITE = Path(__file__).parent / "conformance"
+
+
+def conformance(target, scenario, *, measurement=False):
+    log = target.context / "test.log"
+    with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
+        result = run_checks((scenario,), target=target, measurement=measurement)
+    if result:
+        raise AssertionError(f"{scenario} conformance failed:\n{log.read_text()[-8000:]}")
 
 
 def prepare_download_paths(fixtures):
