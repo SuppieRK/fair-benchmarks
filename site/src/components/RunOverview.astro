@@ -4,8 +4,16 @@ import {
 } from "../lib/results.mjs";
 const { run } = Astro.props;
 const rows = rankings(run);
+const labels = new Map(rows.map(({ id }) => {
+  const runtime = Object.values(run.scenarios).find((scenario) => scenario?.adapters[id]?.runtime?.version)?.adapters[id].runtime;
+  return [id, {
+    runtime: runtime?.version?.split("\n")[0] ?? "Unavailable",
+    version: runtime?.framework_version,
+  }];
+}));
 const qualified = rows.some((row) => row.score);
-const languages = [...new Set(rows.map(({ id }) => id.split("/")[0]))].sort();
+const languages = [...new Set(rows.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
+const runtimes = [...new Set([...labels.values()].map(({ runtime }) => runtime))].sort((a, b) => a.localeCompare(b, "en"));
 const targets = Object.values(run.scenarios).flatMap(
   (scenario) => Object.values(scenario?.adapters ?? {}).filter((result) => result.target?.architecture),
 );
@@ -38,8 +46,11 @@ const machine = targets[0]?.deployment?.declared_machine;
     <label>Language
       <select data-language><option value="">All languages</option>{languages.map((language) => <option>{language}</option>)}</select>
     </label>
+    <label>Runtime
+      <select data-runtime><option value="">All runtimes</option>{runtimes.map((runtime) => <option>{runtime}</option>)}</select>
+    </label>
     <label>Group by
-      <select data-group><option value="rank">Overall rank</option><option value="language">Language</option></select>
+      <select data-group><option value="rank">Overall rank</option><option value="language">Language</option><option value="runtime">Runtime</option></select>
     </label>
   </div>
   <div class="scroll-table" tabindex="0" role="region" aria-label="Framework results">
@@ -52,9 +63,9 @@ const machine = targets[0]?.deployment?.declared_machine;
             (scenario) => scenario?.adapters[id]?.status === "measured",
           ).length;
           return (
-            <tr data-language-row={language} data-row-order={index}>
+            <tr data-language-row={language} data-runtime-row={labels.get(id).runtime} data-row-order={index}>
               <td class="number">{rank ?? "—"}</td>
-              <th scope="row"><a href={route(`${runPath(run)}${id}/`)}>{name}</a></th>
+              <th scope="row"><a href={route(`${runPath(run)}${id}/`)}>{name}</a>{labels.get(id).version && <small> · {labels.get(id).version}</small>}</th>
               <td>{language}</td>
               <td class="number">{score ? score.displayed.toFixed(score.precision) : "—"}</td>
               <td class="number">{measured} / 7</td>
@@ -71,17 +82,24 @@ const machine = targets[0]?.deployment?.declared_machine;
   const table = document.querySelector<HTMLTableSectionElement>("[data-ranked-table]");
   if (toolbar && table) {
     const language = toolbar.querySelector<HTMLSelectElement>("[data-language]");
+    const runtime = toolbar.querySelector<HTMLSelectElement>("[data-runtime]");
     const group = toolbar.querySelector<HTMLSelectElement>("[data-group]");
     const rows = [...table.rows];
     toolbar.hidden = false;
     toolbar.addEventListener("change", () => {
       rows.sort((a, b) => {
         const byLanguage = a.dataset.languageRow?.localeCompare(b.dataset.languageRow ?? "") ?? 0;
+        const byRuntime = a.dataset.runtimeRow?.localeCompare(b.dataset.runtimeRow ?? "") ?? 0;
         const byRank = Number(a.dataset.rowOrder) - Number(b.dataset.rowOrder);
-        return group?.value === "language" ? byLanguage || byRank : byRank;
+        if (group?.value === "language") return byLanguage || byRank;
+        if (group?.value === "runtime") return byRuntime || byRank;
+        return byRank;
       });
       for (const row of rows) {
-        row.hidden = Boolean(language?.value && row.dataset.languageRow !== language.value);
+        row.hidden = Boolean(
+          (language?.value && row.dataset.languageRow !== language.value) ||
+          (runtime?.value && row.dataset.runtimeRow !== runtime.value),
+        );
         table.append(row);
       }
     });

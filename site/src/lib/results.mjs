@@ -18,6 +18,7 @@ export const runPath = (run) => `runs/${keyFor(run)}/`;
 export const runURL = (run) => `${repository}/actions/runs/${run.run_id}/attempts/${run.attempt}`;
 export const releaseURL = (run) => `${repository}/releases/tag/benchmark-${keyFor(run)}`;
 export const assetURL = (run, asset) => `${repository}/releases/download/benchmark-${keyFor(run)}/${asset}`;
+export const websocketMetrics = "A completed publish includes its acknowledgement and every expected subscriber delivery. Goodput and p95 measure subscriber deliveries.";
 
 const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const number = new Intl.NumberFormat("en", { maximumFractionDigits: 2 });
@@ -62,7 +63,7 @@ export function validateSnapshot(run) {
 export function adaptersFor(run) {
   return [...new Set(Object.values(run.scenarios).flatMap(
     (scenario) => Object.keys(scenario?.adapters ?? {}),
-  ))].sort();
+  ))].sort((a, b) => a.localeCompare(b, "en"));
 }
 
 export function complete(run) {
@@ -85,7 +86,7 @@ function median(values) {
 
 export function scoreFor(run, adapter) {
   const policy = run.scoring;
-  if (!policy?.version || policy.revision !== run.revision) return null;
+  if (policy?.version !== "v1" || policy.revision !== run.revision) return null;
   const entries = Object.entries(scenarios).map(([id, scenario]) => ({
     id, scenario, result: run.scenarios[id]?.adapters[adapter], reference: policy.goodput?.[id],
   }));

@@ -2,8 +2,8 @@
 import Site from "../../../../layouts/Site.astro";
 import Hardware from "../../../../components/Hardware.astro";
 import {
-  adaptersFor, assetURL, format, keyFor, percentage, readSnapshots, repository, route,
-  runPath, scaled, scenarios, scoreFor,
+  adaptersFor, assetURL, format, keyFor, mib, percentage, readSnapshots, repository, route,
+  runPath, scaled, scenarios, scoreFor, websocketMetrics,
 } from "../../../../lib/results.mjs";
 
 export function getStaticPaths() {
@@ -56,6 +56,7 @@ const score = scoreFor(run, id);
                 <div><dt>Warm-up</dt><dd>{cohort.load_profile.warmup_seconds} s</dd></div>
                 <div><dt>Measurement window</dt><dd>{cohort.load_profile.seconds} s</dd></div>
                 <div><dt>Runtime</dt><dd>{result.runtime?.version ?? "Unavailable"}</dd></div>
+                <div><dt>Framework version</dt><dd>{result.runtime?.framework_version ?? "Unavailable"}</dd></div>
                 <div><dt>Load generator</dt><dd>{result.generator ?? "Unavailable"}</dd></div>
               </dl>
               <p class="actions"><a href={assetURL(run, result.asset)}>Download scenario evidence ↗</a></p>
@@ -86,13 +87,13 @@ const score = scoreFor(run, id);
                 </div>
               </>
             ) : <p class="status">No measurement windows were recorded.</p>}
-            {scenario === "websocket" && <p class="status">Issued and correct count publishes and acknowledgements. Goodput and p95 measure subscriber deliveries.</p>}
+            {scenario === "websocket" && <p class="status">{websocketMetrics}</p>}
             <details class="panel section">
               <summary>Startup and machine details</summary>
               {result.startup?.length ? (
                 <ul>
                   {result.startup.map((entry) => (
-                    <li>Attempt {entry.attempt} · {entry.status} · {scaled(entry.readiness_elapsed_ns, 1e6)} ms to readiness · {format(entry.cpu_seconds)} CPU seconds · {scaled(entry.peak_rss_kib, 1024)} MiB peak process RSS</li>
+                    <li>Attempt {entry.attempt} · {entry.status} · {scaled(entry.readiness_elapsed_ns, 1e6)} ms to readiness · {format(entry.cpu_seconds)} CPU seconds · {scaled(entry.peak_rss_kib, 1024)} MiB peak process RSS · {mib(entry.peak_memory_bytes)} MiB peak accounted RAM</li>
                   ))}
                 </ul>
               ) : <p class="status">No startup attempts were recorded.</p>}
@@ -124,7 +125,8 @@ const score = scoreFor(run, id);
               </details>
             )}
           </>
-        ) : <p class="panel notice">This snapshot has no published evidence for this scenario.</p>}
+        ) : <p class="panel notice">This snapshot has no published evidence for this scenario.{Number.isInteger(result?.exit_code) && ` Adapter exit code ${result.exit_code}.`}</p>}
+        {result?.failure?.type && <p class="status">Failure type <code>{result.failure.type}</code>{result.failure.stage && ` · ${result.failure.stage}`}</p>}
       </section>
     );
   })}

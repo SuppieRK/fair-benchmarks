@@ -30,6 +30,8 @@ jobs:
     if: inputs.evidence_reviewed && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      release_tag: benchmark-${{ inputs.run_id }}-${{ inputs.attempt }}
     permissions:
       actions: read
       contents: write
@@ -54,3 +56,5 @@ jobs:
       pages: write
       id-token: write
     uses: ./.github/workflows/pages.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.release_tag }}

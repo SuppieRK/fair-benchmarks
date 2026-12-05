@@ -6,6 +6,11 @@ on:
     paths: ['site/**', '.github/workflows/pages.yml']
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release_tag:
+        description: The benchmark release just published by the caller.
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -31,11 +36,12 @@ jobs:
           node-version-file: site/.node-version
           cache: npm
           cache-dependency-path: site/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Load published snapshots
         env:
           GH_TOKEN: ${{ github.token }}
           BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/benchmark-snapshots.json
+          BENCHMARK_RELEASE_TAG: ${{ inputs.release_tag }}
         run: node scripts/fetch-results.mjs
       - name: Build static site
         env:

@@ -1,6 +1,6 @@
 ---
 import Site from "../layouts/Site.astro";
-import { repository, scenarios } from "../lib/results.mjs";
+import { repository, scenarios, websocketMetrics } from "../lib/results.mjs";
 ---
 <Site title="Methodology">
   <div class="hero">
@@ -15,7 +15,8 @@ import { repository, scenarios } from "../lib/results.mjs";
     <p>A maintainer reviews the Java revision and starts the benchmark from <code>main</code>. GitHub Actions generates the traffic. Frameworks take turns on the dedicated target, each with its entire CPU and memory allocation. The evidence records the two machines separately so load generation and network limits can be investigated.</p>
     <h2>What happens before the clock starts</h2>
     <p>The harness starts a fresh process, checks that it serves the expected health and representative JSON responses, then sends warm-up traffic for the scenario. It records startup time, CPU time, and peak resident memory. Once warm-up passes, it opens a short measurement window under the same closed-loop load profile for each framework.</p>
-    <p>In closed-loop load, each client issues its next operation when the previous operation makes room for it. The report shows how much work the generator issued and how much the service completed correctly before cutoff. A short drain accounts for late and missing work. Goodput is the number of verified completions divided by the full measurement window. For WebSockets, goodput counts verified subscriber deliveries and the report also shows publish acknowledgements.</p>
+    <p>In closed-loop load, each client issues its next operation when the previous operation makes room for it. The report shows how much work the generator issued and how much the service completed correctly before cutoff. A short drain accounts for late and missing work. Goodput is the number of verified completions divided by the full measurement window.</p>
+    <p>For WebSockets, the unit of comparison differs from the issued work. {websocketMetrics}</p>
     <h2>How scores work</h2>
     <p>The leaderboard requires valid results for all seven scenarios and qualified startup evidence. When a profile is repeated, the score uses the median goodput of valid windows. The fixed references come from qualification and are published with the scoring version.</p>
     <p>Throughput makes up 90% of the score. The table shows each scenario’s share of that portion. Startup makes up the other 10%, split between readiness time (half), CPU time (a quarter), and peak accounted RAM (a quarter).</p>
@@ -32,7 +33,7 @@ import { repository, scenarios } from "../lib/results.mjs";
     <p>The evidence archives contain the machine inventories, timing and resource samples, response verification, and file hashes. Each archive has a SHA-256 digest on its results page.</p>
     <div class="actions">
       <a href={`${repository}/blob/develop/CONTRIBUTING.md#benchmark-api`}>Workload contract</a>
-      <a href={`${repository}/blob/develop/README.md#evidence`}>Run evidence</a>
+      <a href={`${repository}/blob/develop/README.md#run-evidence`}>Run evidence</a>
     </div>
   </article>
 </Site>

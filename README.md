@@ -123,7 +123,7 @@ Set these repository-level values under **Settings → Secrets and variables →
 | `BENCHMARK_TARGET_PROFILE` variable | The JSON target profile above with `ssh_destination` and `benchmark_endpoint` omitted. Set `revision` to the full commit ID being dispatched. |
 | `BENCHMARK_LOAD_PROFILES` variable | A JSON object keyed by `health`, `json`, `download`, `catalog`, `webhook`, `websocket`, and `upload`. Each entry specifies `load_cpus` as a list and `concurrency`, `seconds`, `warmup_seconds`, and `repeat` as integers. Use the optional `fixture_rate` to size the prepared corpus. |
 | `BENCHMARK_SSH_DESTINATION` secret | The dedicated target's OpenSSH destination in `user@host` form. |
-| `BENCHMARK_ENDPOINT` secret | The credential-free HTTP origin for benchmark traffic. The origin may appear in run evidence. |
+| `BENCHMARK_ENDPOINT` secret | The credential-free HTTP origin for benchmark traffic. Replay commands record an origin placeholder. Review tool logs and archives before public release. |
 | `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
 | `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
 

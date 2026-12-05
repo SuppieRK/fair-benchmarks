@@ -179,7 +179,7 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - name: Install pinned site dependencies
         shell: bash
-        run: npm ci --prefix site
+        run: npm ci --ignore-scripts --prefix site
       - name: Check scoring, snapshot loading, and rendered routes
         shell: bash
         run: node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs

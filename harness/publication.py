@@ -10,10 +10,12 @@ from harness.runtime import read_json, sha256_file, write_json
 from harness.verify import SCENARIOS
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-WINDOW = re.compile(r"windows/measurement-[1-9][0-9]*/window\.json")
+WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
 TARGET_DOCUMENTS = {"target/host.json", "runtime-profile.json", "target/startup.ndjson"}
-CONTROLLER_DOCUMENTS = {"profile.json", "remote-target.json", "result.json", "generator-host.json"}
+GENERATOR_HOST = "generator-host.json"
+CONTROLLER_DOCUMENTS = {"profile.json", "remote-target.json", "result.json", GENERATOR_HOST}
 TARGET_ARCHIVE = "remote-target.tar.gz"
+LOAD_FIELDS = ("concurrency", "seconds", "warmup_seconds", "load_cpus")
 WINDOW_FIELDS = (
     "verdict",
     "goodput",
@@ -121,7 +123,9 @@ def target_details(spool):
         documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
     return {
         "target": public_host(document(documents, "target/host.json")),
-        "runtime": take(document(documents, "runtime-profile.json"), ("version", "flags")),
+        "runtime": take(
+            document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
+        ),
         "startup": startup_attempts(documents),
     }
 
@@ -162,7 +166,7 @@ def sample_window(documents, sample):
     return summary
 
 
-def read_evidence(path, scenario, revision):
+def read_evidence(path, cohort):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
@@ -173,6 +177,7 @@ def read_evidence(path, scenario, revision):
         profile = document(documents, "profile.json")
         deployment = document(documents, "remote-target.json")
         result = document(documents, "result.json")
+        scenario, revision = cohort["scenario"], cohort["revision"]
         if (
             profile.get("scenario") != scenario
             or profile.get("target_mode") != "external"
@@ -180,15 +185,26 @@ def read_evidence(path, scenario, revision):
             or not result
         ):
             raise ValueError(f"Evidence does not match the cohort for {scenario}")
+        load_profile = cohort["load_profile"]
+        expected = {
+            **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
+            "repetitions": load_profile["repeat"],
+        }
+        if any(profile.get(key) != value for key, value in expected.items()) or (
+            result["status"] == "measured"
+            and (profile.get("seed") != cohort["seed"] or deployment.get("revision") != revision)
+        ):
+            raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
         return profile["adapter"], {
             "status": result["status"],
+            "failure": take(result.get("failure") or {}, ("type", "stage")),
             "median_goodput": result.get("median_goodput"),
             "rank_eligible": profile.get("rank_eligible") is True,
             "windows": [sample_window(documents, sample) for sample in result["windows"]],
             "warmups": [sample["verdict"] for sample in result["warmups"]],
             "generator": profile.get("generator"),
             "deployment": take(deployment, ("declared_machine", "traffic_protocol")),
-            "generator_host": public_host(document(documents, "generator-host.json")),
+            "generator_host": public_host(document(documents, GENERATOR_HOST)),
             "sha256": checksum[0],
             **target_details(spool),
         }
@@ -207,13 +223,17 @@ def collect_scenario(directory, scenario, identity, release):
         raise ValueError(f"Cohort identity does not match the run for {scenario}")
     adapters = [adapter_id(adapter) for adapter in cohort["adapters"]]
     exit_codes = {adapter_id(outcome): outcome["exit_code"] for outcome in cohort["outcomes"]}
-    if len(set(adapters)) != len(adapters) or not exit_codes.keys() <= set(adapters):
+    if (
+        len(set(adapters)) != len(adapters)
+        or len(exit_codes) != len(cohort["outcomes"])
+        or not exit_codes.keys() <= set(adapters)
+    ):
         raise ValueError(f"Invalid adapter roster for {scenario}")
     results = {
         adapter: {"status": "missing", "exit_code": exit_codes.get(adapter)} for adapter in adapters
     }
     for archive in sorted(directory.glob("*/evidence.tar.gz")):
-        adapter, result = read_evidence(archive, scenario, identity["revision"])
+        adapter, result = read_evidence(archive, cohort)
         if adapter not in results or "sha256" in results[adapter]:
             raise ValueError(f"Unexpected or duplicate evidence for {adapter} in {scenario}")
         asset = f"{scenario}--{adapter.replace('/', '--')}.tar.gz"
@@ -222,14 +242,14 @@ def collect_scenario(directory, scenario, identity, release):
     return {
         "load_profile": cohort["load_profile"],
         "seed": cohort["seed"],
-        "generator_host": public_host(read_json(directory / "generator-host.json"))
-        if (directory / "generator-host.json").is_file()
+        "generator_host": public_host(read_json(directory / GENERATOR_HOST))
+        if (directory / GENERATOR_HOST).is_file()
         else {},
         "adapters": results,
     }
 
 
-def build_snapshot(artifacts, release, run, scoring=None):
+def build_snapshot(artifacts, release, run, scoring=None, *, publication_revision=None):
     identity = {
         "revision": run["head_sha"],
         "github_run_id": str(run["id"]),
@@ -244,11 +264,15 @@ def build_snapshot(artifacts, release, run, scoring=None):
         )
     if not any(scenario and scenario["adapters"] for scenario in scenarios.values()):
         raise ValueError("This attempt has no cohort evidence to publish")
+    rosters = {frozenset(scenario["adapters"]) for scenario in scenarios.values() if scenario}
+    if len(rosters) != 1:
+        raise ValueError("Scenario cohorts do not have the same adapter roster")
     snapshot = {
         "schema": 1,
         "run_id": run["id"],
         "attempt": run["run_attempt"],
         "revision": run["head_sha"],
+        "publication_revision": publication_revision,
         "started_at": run["run_started_at"],
         "conclusion": run["conclusion"],
         "scoring": scoring,

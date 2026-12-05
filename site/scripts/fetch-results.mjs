@@ -1,16 +1,19 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
-const releaseTag = /^benchmark-[1-9][0-9]*-[1-9][0-9]*$/;
+const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
 
-export function collectReleases(releases, download) {
-  return releases.filter((release) => !release.draft && releaseTag.test(release.tag_name)).map((release) => {
+export async function collectReleases(releases, download, requiredTag) {
+  const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
+  if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
+    throw new Error(`The published release ${requiredTag} is missing from the catalog`);
+  }
+  return Promise.all(published.map(async (release) => {
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
-    const contents = download(manifest.id);
+    const contents = await download(manifest.id);
     const hash = createHash("sha256").update(contents).digest("hex");
     if (manifest.digest !== `sha256:${hash}`) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
     const run = validateSnapshot(JSON.parse(contents));
@@ -24,17 +27,33 @@ export function collectReleases(releases, download) {
       }
     }
     return run;
-  });
+  }));
+}
+
+export async function fetchCatalog(repository, token, requiredTag, request = fetch) {
+  const endpoint = `https://api.github.com/repos/${repository}/releases`;
+  async function get(url, accept) {
+    const headers = { Accept: accept };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const response = await request(url, { headers });
+    if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`);
+    return response;
+  }
+  const releases = [];
+  for (let page = 1; ; page++) {
+    const response = await get(`${endpoint}?per_page=100&page=${page}`, "application/vnd.github+json");
+    const items = await response.json();
+    releases.push(...items);
+    if (items.length < 100) break;
+  }
+  return collectReleases(releases, async (id) => {
+    const response = await get(`${endpoint}/assets/${id}`, "application/octet-stream");
+    return response.text();
+  }, requiredTag);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const { GITHUB_REPOSITORY, BENCHMARK_SNAPSHOTS } = process.env;
-  const path = `repos/${GITHUB_REPOSITORY}/releases`;
-  const gh = (...args) => execFileSync("gh", ["api", ...args], { encoding: "utf8", maxBuffer: 12 * 1024 ** 2 });
-  const releases = gh(
-    "--paginate", path, "--jq",
-    '.[] | select(.tag_name | startswith("benchmark-")) | {tag_name, draft, assets} | @json',
-  ).split("\n").filter(Boolean).map((line) => JSON.parse(line));
-  const results = collectReleases(releases, (id) => gh(`${path}/assets/${id}`, "-H", "Accept: application/octet-stream"));
+  const { GITHUB_REPOSITORY, BENCHMARK_SNAPSHOTS, BENCHMARK_RELEASE_TAG, GH_TOKEN } = process.env;
+  const results = await fetchCatalog(GITHUB_REPOSITORY, GH_TOKEN, BENCHMARK_RELEASE_TAG);
   writeFileSync(BENCHMARK_SNAPSHOTS, JSON.stringify(results));
 }

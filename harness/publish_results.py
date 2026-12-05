@@ -1,5 +1,6 @@
 """Publish reviewed Actions evidence as one GitHub Release."""
 
+import hashlib
 import json
 import os
 import re
@@ -8,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from harness.publication import build_snapshot
-from harness.runtime import read_json
+from harness.runtime import read_json, sha256_file
 
 
 def github(*arguments):
@@ -16,7 +17,7 @@ def github(*arguments):
 
 
 def run_attempt(repository, run_id, attempt):
-    if any(not re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)):
+    if any(not re.fullmatch(r"[1-9]\d*", value, re.ASCII) for value in (run_id, attempt)):
         raise ValueError("Provide numeric run ID and attempt")
     run = json.loads(github("api", f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}"))
     if (
@@ -39,17 +40,58 @@ def find_release(repository, tag):
         "--paginate",
         f"repos/{repository}/releases",
         "--jq",
-        ".[] | {tag_name, draft} | @json",
+        ".[] | {tag_name, draft, assets: [.assets[] | {name, id, digest, state}]} | @json",
     )
     releases = map(json.loads, lines.splitlines())
     return next((release for release in releases if release["tag_name"] == tag), None)
 
 
-def publish(repository, run_id, attempt, policy_file):
+def published_assets(release):
+    return {
+        asset["name"]: asset["digest"]
+        for asset in release["assets"]
+        if asset["state"] == "uploaded"
+    }
+
+
+def verify_published(repository, release, run):
+    manifest = next(
+        (asset for asset in release["assets"] if asset["name"] == "snapshot.json"), None
+    )
+    if manifest is None:
+        raise ValueError("The published release has no snapshot")
+    contents = github(
+        "api",
+        f"repos/{repository}/releases/assets/{manifest['id']}",
+        "-H",
+        "Accept: application/octet-stream",
+    )
+    snapshot = json.loads(contents)
+    if (
+        snapshot["schema"],
+        snapshot["run_id"],
+        snapshot["attempt"],
+        snapshot["revision"],
+    ) != (1, run["id"], run["run_attempt"], run["head_sha"]):
+        raise ValueError("The published snapshot does not match the benchmark run")
+    expected = {
+        result["asset"]: f"sha256:{result['sha256']}"
+        for scenario in snapshot["scenarios"].values()
+        if scenario
+        for result in scenario["adapters"].values()
+        if "asset" in result
+    }
+    expected["snapshot.json"] = "sha256:" + hashlib.sha256(contents.encode()).hexdigest()
+    if published_assets(release) != expected:
+        raise ValueError("The published release does not match its evidence digests")
+
+
+def publish(repository, run_id, attempt, policy_file, revision):
     run = run_attempt(repository, run_id, attempt)
     tag = f"benchmark-{run_id}-{attempt}"
     existing = find_release(repository, tag)
     if existing is not None and not existing["draft"]:
+        verify_published(repository, existing, run)
         print(f"Already published {tag}")
         return
     scoring = read_json(policy_file) if policy_file.is_file() else None
@@ -67,7 +109,7 @@ def publish(repository, run_id, attempt, policy_file):
             "--pattern",
             f"benchmark-*-{attempt}",
         )
-        build_snapshot(artifacts, release, run, scoring)
+        build_snapshot(artifacts, release, run, scoring, publication_revision=revision)
         if existing is None:
             github(
                 "release",
@@ -85,6 +127,10 @@ def publish(repository, run_id, attempt, policy_file):
             )
         for asset in sorted(release.iterdir()):
             github("release", "upload", tag, str(asset), "--repo", repository, "--clobber")
+        draft = find_release(repository, tag)
+        expected = {asset.name: f"sha256:{sha256_file(asset)}" for asset in release.iterdir()}
+        if draft is None or not draft["draft"] or published_assets(draft) != expected:
+            raise ValueError("Uploaded evidence digests do not match the local snapshot")
         print(
             github("release", "edit", tag, "--repo", repository, "--draft=false", "--latest=false")
         )
@@ -101,6 +147,7 @@ def main(environment):
         environment["BENCHMARK_RUN_ID"],
         environment["BENCHMARK_RUN_ATTEMPT"],
         Path("site/scoring.json"),
+        environment["GITHUB_SHA"],
     )
 
 

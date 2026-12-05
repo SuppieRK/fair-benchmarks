@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { collectReleases } from "../scripts/fetch-results.mjs";
+import { collectReleases, fetchCatalog } from "../scripts/fetch-results.mjs";
 import {
   adaptersFor, complete, format, keyFor, mib, percentage, rankings, readSnapshots, scenarios,
   scoreFor, startupFor, validateSnapshot,
@@ -20,7 +20,7 @@ function snapshot() {
     schema: 1, run_id: 128, attempt: 2, revision, started_at: "2026-12-05T10:00:00Z",
     conclusion: "success",
     scoring: {
-      version: "fixture-1", revision, precision: 1, startup_minimum: 5,
+      version: "v1", revision, precision: 1, startup_minimum: 5,
       goodput: Object.fromEntries(ids.map((id) => [id, 100])),
       startup: { readiness_elapsed_ns: 150_000_000, cpu_seconds: 0.1, peak_memory_bytes: 4096 },
     },
@@ -79,6 +79,8 @@ test("keeps unavailable workloads and unqualified inputs out of the leaderboard"
   run.scoring.startup.peak_memory_bytes = 40;
   run.scoring.precision = 9;
   assert.equal(scoreFor(run, adapter), null);
+  run.scoring.version = "v2";
+  assert.equal(scoreFor(run, adapter), null);
   run.scoring = null;
   assert.equal(scoreFor(run, adapter), null);
 });
@@ -95,7 +97,7 @@ test("validates source identities and evidence paths", () => {
   assert.throws(() => validateSnapshot(run), /Invalid evidence reference/);
 });
 
-test("reads only published benchmark releases and verifies every referenced digest", () => {
+test("reads only published benchmark releases and verifies every referenced digest", async () => {
   const run = snapshot();
   const content = JSON.stringify(run);
   const checksum = createHash("sha256").update(content).digest("hex");
@@ -105,14 +107,32 @@ test("reads only published benchmark releases and verifies every referenced dige
     tag_name: "benchmark-128-2", draft: false,
     assets: [{ id: 1, name: "snapshot.json", digest: `sha256:${checksum}` }, ...assets],
   };
-  assert.deepEqual(collectReleases(
+  assert.deepEqual(await collectReleases(
     [{ ...release, draft: true }, { ...release, tag_name: "v1" }, release],
-    (id) => { assert.equal(id, 1); return content; },
+    (id) => { assert.equal(id, 1); return content; }, release.tag_name,
   ), [run]);
-  assert.throws(() => collectReleases([{ ...release, assets: [] }], () => content), /Invalid snapshot/);
-  assert.throws(() => collectReleases([release], () => "bad"), /Snapshot checksum mismatch/);
-  assert.throws(() => collectReleases([{ ...release, tag_name: "benchmark-128-3" }], () => content), /identity/);
-  assert.throws(() => collectReleases([{ ...release, assets: release.assets.slice(0, -1) }], () => content), /Missing or changed/);
+  await assert.rejects(collectReleases([release], () => content, "benchmark-128-7"), /missing from the catalog/);
+  await assert.rejects(collectReleases([{ ...release, assets: [] }], () => content), /Invalid snapshot/);
+  await assert.rejects(collectReleases([release], () => "bad"), /Snapshot checksum mismatch/);
+  await assert.rejects(collectReleases([{ ...release, tag_name: "benchmark-128-3" }], () => content), /identity/);
+  await assert.rejects(collectReleases([{ ...release, assets: release.assets.slice(0, -1) }], () => content), /Missing or changed/);
+
+  const visited = [];
+  const request = async (url, { headers }) => {
+    const path = new URL(url);
+    visited.push(path.searchParams.get("page") ?? path.pathname);
+    assert.equal(headers.Authorization, "Bearer fixture");
+    if (path.pathname.endsWith("/assets/1")) {
+      assert.equal(headers.Accept, "application/octet-stream");
+      return new Response(content);
+    }
+    return Response.json(path.searchParams.get("page") === "1"
+      ? Array.from({ length: 100 }, () => ({ tag_name: "unrelated" }))
+      : [release]);
+  };
+  assert.deepEqual(await fetchCatalog("org/repo", "fixture", release.tag_name, request), [run]);
+  assert.deepEqual(visited, ["1", "2", "/repos/org/repo/releases/assets/1"]);
+  await assert.rejects(fetchCatalog("org/repo", "", "", () => new Response(null, { status: 403 })), /HTTP 403/);
 });
 
 test("builds empty Pages and populated, revision-linked comparison and detail routes", () => {

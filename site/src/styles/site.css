@@ -47,6 +47,8 @@ nav a[aria-current], nav a:hover, .footer a:hover { color: var(--accent); text-d
 .skip:focus { top: 1rem; }
 main { min-height: 72vh; padding-block: 2.8rem 4rem; }
 .hero { border-bottom: 1px solid var(--line); padding: 2rem 0 2.75rem; margin-bottom: 2.5rem; }
+.hero-results { padding-block: .8rem 1.5rem; margin-bottom: 2rem; }
+.hero-results h1 { max-width: none; font-size: clamp(2.6rem, 5vw, 4.2rem); }
 h1, h2, h3 { margin: 0 0 .55em; font-family: var(--serif); font-weight: 600; line-height: 1.04; letter-spacing: -.035em; }
 h1 { max-width: 20ch; font-size: clamp(2.6rem, 6vw, 5.2rem); margin-bottom: .28em; }
 h2 { font-size: clamp(1.7rem, 3.6vw, 2.7rem); }
@@ -56,6 +58,7 @@ p { margin: .4rem 0 1rem; }
 .section { margin-block: 2.7rem; }
 .section-heading { display: flex; flex-wrap: wrap; gap: .6rem 1.75rem; align-items: baseline; justify-content: space-between; }
 .section-heading h2 { margin-bottom: .6rem; }
+.section-heading > .button { margin-bottom: .55rem; }
 .actions { display: flex; flex-wrap: wrap; gap: .65rem 1.25rem; align-items: center; margin: 1.2rem 0; }
 .button, select { font: inherit; background: var(--cream); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: .52rem .85rem; }
 .button { display: inline-block; font-weight: 700; text-decoration: none; }

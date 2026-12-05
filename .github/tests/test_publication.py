@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from harness import publish_results
+from harness.peak import record_window_input
 from harness.publication import build_snapshot
 from harness.runtime import read_json, sha256_file, write_json
 
@@ -48,7 +49,7 @@ def evidence(tmp_path):
         "revision": REVISION,
         "github_run_id": "128",
         "github_run_attempt": "2",
-        "load_profile": {"seconds": 2, "warmup_seconds": 3, "concurrency": 4},
+        "load_profile": {"seconds": 2, "warmup_seconds": 3, "concurrency": 4, "repeat": 1},
         "seed": "seed",
         "adapters": [ADAPTER, {"language": "python", "adapter": "aiohttp"}],
         "outcomes": [{**ADAPTER, "exit_code": 0}],
@@ -72,6 +73,11 @@ def evidence(tmp_path):
                     "adapter": "java/javalin",
                     "rank_eligible": False,
                     "generator": "zrk",
+                    "seconds": 2,
+                    "warmup_seconds": 3,
+                    "concurrency": 4,
+                    "repetitions": 1,
+                    "seed": "seed",
                 },
                 "result.json": {
                     "status": "measured",
@@ -139,6 +145,9 @@ def test_rejects_another_attempt_or_unverified_archive(tmp_path, evidence):
     write_json(cohort, {**data, "github_run_attempt": "1"})
     with pytest.raises(ValueError, match="identity"):
         build_snapshot(tmp_path, tmp_path / "wrong-attempt", RUN)
+    write_json(cohort, {**data, "seed": "different-seed"})
+    with pytest.raises(ValueError, match="load or seed"):
+        build_snapshot(tmp_path, tmp_path / "wrong-seed", RUN)
     write_json(cohort, data)
     checksum.write_text("0" * 64 + "  evidence.tar.gz")
     with pytest.raises(ValueError, match="checksum"):
@@ -169,24 +178,52 @@ def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
         )
 
 
-@pytest.mark.parametrize("existing", [None, {"draft": True}, {"draft": False}])
-def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, evidence, existing):
+@pytest.mark.parametrize("draft", [None, True, False])
+def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, evidence, draft):
     seen = []
     _, archive, _ = evidence
     policy = tmp_path / "scoring.json"
-    write_json(policy, {"version": "fixture"})
+    write_json(policy, {"version": "v1"})
+    tag = "benchmark-128-2"
+    release = None
+    snapshot = None
+    if draft is not None:
+        release = {"draft": draft, "tag_name": tag, "assets": []}
+    if draft is False:
+        output = tmp_path / "existing"
+        build_snapshot(tmp_path, output, RUN)
+        snapshot = (output / "snapshot.json").read_text()
+        release["assets"] = [
+            {
+                "name": file.name,
+                "id": 1,
+                "digest": f"sha256:{sha256_file(file)}",
+                "state": "uploaded",
+            }
+            for file in output.iterdir()
+        ]
 
     def gh(*args):
+        nonlocal release
         seen.append(args[:2])
         if args[:2] == ("api", "repos/org/project/actions/runs/128/attempts/2"):
             return json.dumps(RUN)
         if args[:2] == ("api", "--paginate"):
-            return json.dumps({**existing, "tag_name": "benchmark-128-2"}) if existing else ""
+            return json.dumps(release) if release else ""
+        if args[:2] == ("api", "repos/org/project/releases/assets/1"):
+            return snapshot
         if args[:2] == ("run", "download"):
             from shutil import copytree
 
             copytree(
                 archive.parent.parent, Path(args[args.index("--dir") + 1]) / "benchmark-health-2"
+            )
+        if args[:2] == ("release", "create"):
+            release = {"draft": True, "tag_name": tag, "assets": []}
+        if args[:2] == ("release", "upload"):
+            file = Path(args[3])
+            release["assets"].append(
+                {"name": file.name, "digest": f"sha256:{sha256_file(file)}", "state": "uploaded"}
             )
         return "ok"
 
@@ -201,11 +238,28 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
             "GITHUB_REPOSITORY": REPO,
             "BENCHMARK_RUN_ID": "128",
             "BENCHMARK_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": "b" * 40,
         }
     )
-    assert (("release", "create") in seen) == (existing is None)
-    if existing is None or existing["draft"]:
+    assert (("release", "create") in seen) == (draft is None)
+    if draft is not False:
         assert seen[-1] == ("release", "edit")
         assert seen.count(("release", "upload")) == 2
     else:
         assert ("run", "download") not in seen
+
+
+def test_replay_preserves_arguments_and_omits_the_network_origin(tmp_path):
+    endpoint = "http://private.example:8080"
+    command = ["tool", f"-Dtarget={endpoint}", "ws://private.example:8080/ws", f"{endpoint}/health"]
+    record_window_input(tmp_path, command, "seed", endpoint)
+    assert command[1].endswith(endpoint)
+    assert read_json(tmp_path / "input.json") == {
+        "seed": "seed",
+        "command": [
+            "tool",
+            "-Dtarget=${BENCHMARK_HTTP_ORIGIN}",
+            "${BENCHMARK_WS_ORIGIN}/ws",
+            "${BENCHMARK_HTTP_ORIGIN}/health",
+        ],
+    }
