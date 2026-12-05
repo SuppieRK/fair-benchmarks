@@ -1,0 +1,71 @@
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      java_reviewed:
+        description: I have reviewed the Java code at this revision and authorize timed benchmarks.
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dedicated-benchmark-target
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Benchmark ${{ matrix.scenario }}
+    if: inputs.java_reviewed && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+        scenario: [health, json, download, catalog, webhook, websocket, upload]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Run the scenario cohort
+        env:
+          BENCHMARK_RUNNER_LABEL: ${{ matrix.runner }}
+          BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          BENCHMARK_SCENARIO: ${{ matrix.scenario }}
+          BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
+          BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
+          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
+          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
+          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
+          BENCHMARK_SSH_HOST_KEYS: ${{ secrets.BENCHMARK_SSH_HOST_KEYS }}
+        run: python -B -m harness.benchmark_actions
+      - name: Audit evidence for private connection details
+        id: audit
+        if: ${{ !cancelled() }}
+        env:
+          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
+          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
+          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
+        run: python -B -m harness.evidence_audit
+      - name: Upload audited benchmark evidence
+        if: ${{ always() && steps.audit.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-${{ matrix.scenario }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/benchmark-evidence/cohort.json
+            ${{ runner.temp }}/benchmark-evidence/generator-host.json
+            ${{ runner.temp }}/benchmark-evidence/**/evidence/generator-host.json
+            ${{ runner.temp }}/benchmark-evidence/**/*.log
+            ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz
+            ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz.sha256
+          if-no-files-found: warn
+          retention-days: 30

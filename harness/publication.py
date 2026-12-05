@@ -1,0 +1,566 @@
+"""Build a public snapshot from the evidence of one Actions run attempt."""
+
+import io
+import json
+import math
+import re
+import shutil
+import tarfile
+from statistics import median
+from tempfile import TemporaryFile
+
+from harness.runtime import read_json, sha256_file, write_json
+from harness.scoring import median_interval, snapshot_scores
+from harness.verify import SCENARIOS
+
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
+TARGET_HOST = "target/host.json"
+TARGET_DOCUMENTS = {TARGET_HOST, "runtime-profile.json", "target/startup.ndjson"}
+GENERATOR_HOST = "generator-host.json"
+PROFILE_DOCUMENT = "profile.json"
+CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, "remote-target.json", "result.json", GENERATOR_HOST}
+TARGET_ARCHIVE = "remote-target.tar.gz"
+SNAPSHOT = "snapshot.json"
+LOAD_FIELDS = ("concurrency", "seconds", "warmup_seconds", "load_cpus")
+PUBLISH_MINIMUM = {"warmup_seconds": 15, "seconds": 10}
+WINDOW_FIELDS = (
+    "verdict",
+    "goodput",
+    "goodput_count",
+    "goodput_unit",
+    "measured_seconds",
+    "issued",
+    "correct",
+    "correct_completion_share",
+    "p95_ms",
+    "latency_scope",
+    "wrong",
+    "outstanding_at_cutoff",
+    "unresolved_after_drain",
+    "missing_after_drain",
+    "late_correct",
+    "errors",
+    "generator_busy",
+    "generator_cpu_seconds",
+    "generator_peak_rss_kib",
+    "target_busy",
+    "generator_limit_reasons",
+)
+
+
+def take(record, fields):
+    return {key: record[key] for key in fields if key in record}
+
+
+def evidence_documents(archive, selected, target_spool=None):
+    documents = {}
+    seen = set()
+    for member in archive:
+        if not member.name.startswith("evidence/"):
+            continue
+        name = member.name.removeprefix("evidence/")
+        nested_target = target_spool is not None and name == TARGET_ARCHIVE
+        if not nested_target and not selected(name):
+            continue
+        if name in seen or not member.isfile():
+            raise ValueError(f"Duplicate or invalid evidence file {name}")
+        seen.add(name)
+        with archive.extractfile(member) as file:
+            if nested_target:
+                shutil.copyfileobj(file, target_spool)
+            elif member.size <= 10 * 1024**2:
+                documents[name] = file.read()
+            else:
+                raise ValueError(f"Oversized evidence document {name}")
+    return documents
+
+
+def document(documents, name):
+    return json.loads(documents[name]) if name in documents else {}
+
+
+def public_host(host):
+    details = take(host, ("architecture", "kernel", "os", "cpu_ids", "cpu_models"))
+    details.update(
+        take(
+            host.get("resource_limits", {}),
+            (
+                "cpu_capacity",
+                "memory_limit_bytes",
+                "machine_memory_bytes",
+            ),
+        )
+    )
+    details["filesystem"] = (host.get("workspace_filesystem") or {}).get("type")
+    runner = host.get("github_actions") or {}
+    details["runner"] = take(runner, ("label", "environment", "image_os", "image_version"))
+    return details
+
+
+def startup_attempts(documents):
+    records = [
+        json.loads(line) for line in documents.get("target/startup.ndjson", b"").splitlines()
+    ]
+    return [
+        {
+            **take(
+                record,
+                (
+                    "attempt",
+                    "status",
+                    "readiness_probe",
+                    "health_elapsed_ns",
+                    "readiness_elapsed_ns",
+                    "representative_elapsed_ns",
+                    "resource_scope",
+                ),
+            ),
+            **take(
+                record.get("resources") or {}, ("cpu_seconds", "peak_rss_kib", "peak_memory_bytes")
+            ),
+        }
+        for record in records
+    ]
+
+
+def target_details(spool):
+    if spool.tell() == 0:
+        return {}
+    spool.seek(0)
+    with tarfile.open(fileobj=spool, mode="r|gz") as target:
+        documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
+    host = document(documents, TARGET_HOST)
+    return {
+        "target": public_host(host),
+        "target_boot_sha256": host.get("boot_id_sha256"),
+        "runtime": take(
+            document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
+        ),
+        "startup": startup_attempts(documents),
+    }
+
+
+def histogram_percentiles(bins, scale):
+    if not bins:
+        return {}
+    count = sum(frequency for _, frequency in bins)
+    remaining = {
+        "p50": math.ceil(count / 2),
+        "p95": math.ceil(count * 0.95),
+        "p99": math.ceil(count * 0.99),
+        "p99.9": math.ceil(count * 0.999),
+    }
+    values = {}
+    seen = 0
+    for upper_limit, frequency in bins:
+        seen += frequency
+        reached = [name for name, position in remaining.items() if position <= seen]
+        for name in reached:
+            values[name] = upper_limit / scale
+            del remaining[name]
+    return {**values, "max": bins[-1][0] / scale}
+
+
+def latency_groups(groups):
+    measured = groups.get("measured")
+    if measured:
+        return {
+            "verified HTTP responses": histogram_percentiles(
+                measured.get("latency_histogram_us"), 1000
+            )
+        }
+    delivered = groups.get("deliveries")
+    if delivered:
+        return {
+            "verified subscriber deliveries": histogram_percentiles(
+                delivered.get("histogram_ms"), 1
+            )
+        }
+    return {
+        name: histogram_percentiles(group["histogram_ms"], 1)
+        for name, group in groups.items()
+        if "histogram_ms" in group
+    }
+
+
+def sample_window(documents, sample):
+    name = sample["evidence"]
+    if not WINDOW.fullmatch(name):
+        raise ValueError("Invalid measurement evidence path")
+    window = document(documents, name)
+    if (
+        not window
+        or window.get("verdict") != sample["verdict"]
+        or window.get("goodput") != sample.get("goodput")
+    ):
+        raise ValueError(f"Measurement evidence does not match the result for {name}")
+    summary = take(window, WINDOW_FIELDS)
+    summary["latency_ms"] = latency_groups(window.get("groups", {}))
+    summary["delivery"] = take(
+        window.get("groups", {}).get("deliveries", {}),
+        (
+            "expected",
+            "correct",
+            "correct_completion_share",
+            "outstanding_at_cutoff",
+            "missing_after_drain",
+        ),
+    )
+    for boundary in ("target_before", "target_after"):
+        summary[boundary] = take(
+            window.get(boundary, {}),
+            (
+                "cpu_seconds",
+                "rss_kib",
+                "peak_rss_kib",
+                "memory_bytes",
+                "peak_memory_bytes",
+            ),
+        )
+    return summary
+
+
+def measured_windows(documents, result, repeat):
+    samples = result["windows"]
+    warmups = result["warmups"]
+    sequence = [f"windows/measurement-{index}/window.json" for index in range(1, len(samples) + 1)]
+    if (
+        [sample["evidence"] for sample in samples] != sequence
+        or not len(samples) <= len(warmups) <= repeat
+        or result["status"] == "measured"
+        and (len(samples) != repeat or any(sample["verdict"] != "pass" for sample in warmups))
+    ):
+        raise ValueError("Measured window sequence does not match the recorded load profile")
+    return [sample_window(documents, sample) for sample in samples]
+
+
+def checked_median(windows, reported):
+    rates = [window.get("goodput") for window in windows if window["verdict"] == "pass"]
+    if any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in rates):
+        raise ValueError("Passing windows require finite nonnegative goodput")
+    measured = median(rates) if rates else None
+    if reported != measured:
+        raise ValueError("Reported goodput median does not match the passing windows")
+    return measured
+
+
+def public_bundle(path, result, cohort):
+    documents = {
+        "measurement.json": take(
+            result,
+            (
+                "status",
+                "failure",
+                "median_goodput",
+                "warmups",
+                "generator",
+                "source_sha256",
+            ),
+        ),
+        PROFILE_DOCUMENT: take(cohort, ("scenario", "revision", "load_profile", "seed")),
+        "windows.json": result["windows"],
+        "target.json": result.get("target", {}),
+        "generator.json": result["generator_host"],
+        "startup.json": result.get("startup", []),
+        "runtime.json": result.get("runtime", {}),
+        "deployment.json": result["deployment"],
+        "launches.json": [
+            {key: value for key, value in launch.items() if key != "target_boot_sha256"}
+            for launch in result["launches"]
+        ],
+    }
+    with tarfile.open(path, "w:gz") as archive:
+        for name, document_data in documents.items():
+            contents = (json.dumps(document_data, indent=2, allow_nan=False) + "\n").encode()
+            member = tarfile.TarInfo(name)
+            member.size = len(contents)
+            archive.addfile(member, io.BytesIO(contents))
+    return sha256_file(path)
+
+
+def read_evidence(path, cohort):
+    checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
+    if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
+        raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
+    with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
+        documents = evidence_documents(
+            archive, lambda name: name in CONTROLLER_DOCUMENTS or WINDOW.fullmatch(name), spool
+        )
+        profile = document(documents, PROFILE_DOCUMENT)
+        deployment = document(documents, "remote-target.json")
+        result = document(documents, "result.json")
+        scenario, revision = cohort["scenario"], cohort["revision"]
+        if (
+            profile.get("scenario") != scenario
+            or profile.get("target_mode") != "external"
+            or deployment.get("revision") != revision
+            or not result
+        ):
+            raise ValueError(f"Evidence does not match the cohort for {scenario}")
+        load_profile = cohort["load_profile"]
+        expected = {
+            **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
+            "repetitions": load_profile["repeat"],
+        }
+        if any(profile.get(key) != value for key, value in expected.items()) or (
+            result["status"] == "measured" and profile.get("seed") != cohort["seed"]
+        ):
+            raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
+        windows = measured_windows(documents, result, load_profile["repeat"])
+        passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
+        return profile["adapter"], {
+            "status": result["status"],
+            "failure": take(result.get("failure") or {}, ("type", "stage")),
+            "median_goodput": checked_median(windows, result.get("median_goodput")),
+            "goodput_range": [min(passing), max(passing)] if passing else None,
+            "windows": windows,
+            "warmups": [sample["verdict"] for sample in result["warmups"]],
+            "generator": profile.get("generator"),
+            "deployment": take(deployment, ("declared_machine", "traffic_protocol")),
+            "generator_host": public_host(document(documents, GENERATOR_HOST)),
+            "source_sha256": checksum[0],
+            **target_details(spool),
+        }
+
+
+def adapter_id(adapter):
+    language, name = adapter["language"], adapter["adapter"]
+    if not SLUG.fullmatch(language) or not SLUG.fullmatch(name):
+        raise ValueError("Invalid adapter name in cohort")
+    return f"{language}/{name}"
+
+
+def combine_launches(launches, codes, expected_launches):
+    first = {key: value for key, value in launches[0].items() if key != "target_boot_sha256"}
+    windows = [
+        {**window, "launch": launch["launch"], "repetition": index}
+        for launch in launches
+        for index, window in enumerate(launch["windows"], start=1)
+    ]
+    passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
+    per_launch = [
+        launch["median_goodput"] for launch in launches if launch["median_goodput"] is not None
+    ]
+    success = len(launches) == expected_launches and all(
+        launch["status"] == "measured" and codes.get(launch["launch"]) == 0 for launch in launches
+    )
+    return {
+        **first,
+        "status": "measured" if success else "incomplete_launches",
+        "exit_code": 0 if success else next((code for code in codes.values() if code), None),
+        "median_goodput": median(passing) if passing else None,
+        "goodput_range": [min(passing), max(passing)] if passing else None,
+        "launch_interval": median_interval(per_launch),
+        "windows": windows,
+        "eligible_windows": success and len(windows) == len(passing),
+        "startup": [
+            {**sample, "launch": launch["launch"]}
+            for launch in launches
+            for sample in launch.get("startup", [])
+        ],
+        "launches": [
+            take(
+                launch,
+                (
+                    "launch",
+                    "status",
+                    "failure",
+                    "median_goodput",
+                    "goodput_range",
+                    "source_sha256",
+                    "target",
+                    "target_boot_sha256",
+                    "deployment",
+                ),
+            )
+            for launch in launches
+        ],
+    }
+
+
+def check_cohort(cohort, scenario, identity):
+    if any(cohort.get(key) != value for key, value in {"scenario": scenario, **identity}.items()):
+        raise ValueError(f"Cohort identity does not match the run for {scenario}")
+    load_profile = cohort["load_profile"]
+    if (
+        type(cohort.get("methodology_version")) is not int
+        or cohort["methodology_version"] < 1
+        or not re.fullmatch(r"[a-f\d]{64}", cohort.get("methodology_sha256", ""), re.ASCII)
+    ):
+        raise ValueError(f"{scenario} does not identify a versioned methodology")
+    if any(
+        type(load_profile.get(key)) is not int or load_profile[key] < threshold
+        for key, threshold in PUBLISH_MINIMUM.items()
+    ):
+        raise ValueError(
+            f"{scenario} requires at least 15 seconds of warm-up and 10 seconds per measurement"
+        )
+    adapters = [adapter_id(adapter) for adapter in cohort["adapters"]]
+    rounds = [[adapter_id(adapter) for adapter in order] for order in cohort["rounds"]]
+    exit_codes = {
+        (adapter_id(outcome), outcome["launch"]): outcome["exit_code"]
+        for outcome in cohort["outcomes"]
+    }
+    expected_launches = len(rounds)
+    roster = set(adapters)
+    if (
+        len(roster) != len(adapters)
+        or len(exit_codes) != len(cohort["outcomes"])
+        or expected_launches != load_profile["launches"]
+        or expected_launches < 2
+        or any(set(order) != roster or len(order) != len(roster) for order in rounds)
+        or any(
+            adapter not in roster or not 1 <= launch <= expected_launches or type(code) is not int
+            for (adapter, launch), code in exit_codes.items()
+        )
+    ):
+        raise ValueError(f"Invalid adapter roster for {scenario}")
+    return adapters, rounds, exit_codes
+
+
+def collect_launches(directory, cohort, adapters, expected_launches):
+    results = {adapter: [] for adapter in adapters}
+    for launch in range(1, expected_launches + 1):
+        seen = set()
+        for archive in sorted((directory / f"launch-{launch}").glob("*/evidence.tar.gz")):
+            adapter, result = read_evidence(archive, cohort)
+            if adapter not in results or adapter in seen:
+                raise ValueError(
+                    f"Unexpected or duplicate evidence for {adapter} in {cohort['scenario']}"
+                )
+            seen.add(adapter)
+            results[adapter].append({**result, "launch": launch})
+    return results
+
+
+def collect_scenario(directory, scenario, identity, release):
+    cohort = read_json(directory / "cohort.json")
+    adapters, rounds, exit_codes = check_cohort(cohort, scenario, identity)
+    expected_launches = len(rounds)
+    results = collect_launches(directory, cohort, adapters, expected_launches)
+    published = {}
+    for adapter, launches in results.items():
+        codes = {
+            launch: code
+            for (identifier, launch), code in exit_codes.items()
+            if identifier == adapter
+        }
+        if launches:
+            result = combine_launches(launches, codes, expected_launches)
+            asset = f"{scenario}--{adapter.replace('/', '--')}.tar.gz"
+            checksum = public_bundle(release / asset, result, cohort)
+            published[adapter] = {**result, "asset": asset, "sha256": checksum}
+        else:
+            published[adapter] = {
+                "status": "missing",
+                "exit_code": next((code for code in codes.values() if code), None),
+            }
+    return {
+        "load_profile": cohort["load_profile"],
+        "seed": cohort["seed"],
+        "generator_host": public_host(read_json(directory / GENERATOR_HOST))
+        if (directory / GENERATOR_HOST).is_file()
+        else {},
+        "order_seed": cohort["order_seed"],
+        "rounds": rounds,
+        "methodology_version": cohort["methodology_version"],
+        "methodology_sha256": cohort["methodology_sha256"],
+        "adapters": published,
+    }
+
+
+def check_target_consistency(scenarios):
+    fingerprints = set()
+    boots = set()
+    launches = (
+        (result, launch)
+        for scenario in scenarios.values()
+        if scenario
+        for result in scenario["adapters"].values()
+        for launch in result.get("launches", [])
+    )
+    for result, launch in launches:
+        fingerprint = target_fingerprint(launch)
+        boot = launch.pop("target_boot_sha256", None)
+        if fingerprint is not None:
+            fingerprints.add(fingerprint)
+        if boot:
+            boots.add(boot)
+        if launch["status"] == "measured" and (fingerprint is None or not boot):
+            result["eligible_windows"] = False
+            result["target_identity_missing"] = True
+    if len(fingerprints) > 1 or len(boots) > 1:
+        raise ValueError("Benchmark results report different target machines or resource limits")
+    return next(iter(fingerprints), None)
+
+
+def target_fingerprint(result):
+    target = result.get("target")
+    if not target:
+        return None
+    models = {
+        json.dumps(model, sort_keys=True) for model in (target.get("cpu_models") or {}).values()
+    }
+    if not models or any(
+        target.get(key) is None for key in ("cpu_capacity", "memory_limit_bytes", "kernel")
+    ):
+        return None
+    return json.dumps(
+        (
+            sorted(models),
+            target.get("cpu_capacity"),
+            target.get("memory_limit_bytes"),
+            target.get("kernel"),
+            target.get("architecture"),
+            target.get("filesystem"),
+            result["deployment"].get("declared_machine"),
+        ),
+        sort_keys=True,
+    )
+
+
+def build_snapshot(artifacts, release, run, scoring=None, *, publication_revision=None):
+    identity = {
+        "revision": run["head_sha"],
+        "github_run_id": str(run["id"]),
+        "github_run_attempt": str(run["run_attempt"]),
+    }
+    release.mkdir()
+    scenarios = {}
+    for scenario in SCENARIOS:
+        directory = artifacts / f"benchmark-{scenario}-{run['run_attempt']}"
+        scenarios[scenario] = (
+            collect_scenario(directory, scenario, identity, release) if directory.is_dir() else None
+        )
+    if not any(scenario and scenario["adapters"] for scenario in scenarios.values()):
+        raise ValueError("This attempt has no cohort evidence to publish")
+    rosters = {frozenset(scenario["adapters"]) for scenario in scenarios.values() if scenario}
+    if len(rosters) != 1:
+        raise ValueError("Scenario cohorts do not have the same adapter roster")
+    target = check_target_consistency(scenarios)
+    methods = {
+        (scenario["methodology_version"], scenario["methodology_sha256"])
+        for scenario in scenarios.values()
+        if scenario
+    }
+    if len(methods) != 1:
+        raise ValueError("Cohorts used different methodology versions")
+    methodology_version, methodology_sha256 = methods.pop()
+    snapshot = {
+        "schema": 1,
+        "run_id": run["id"],
+        "attempt": run["run_attempt"],
+        "revision": run["head_sha"],
+        "publication_revision": publication_revision,
+        "started_at": run["run_started_at"],
+        "finished_at": run.get("updated_at"),
+        "conclusion": run["conclusion"],
+        "scoring": scoring,
+        "target_fingerprint": target,
+        "methodology_version": methodology_version,
+        "methodology_sha256": methodology_sha256,
+        "scenarios": scenarios,
+    }
+    snapshot["scores"] = snapshot_scores(snapshot)
+    write_json(release / SNAPSHOT, snapshot)

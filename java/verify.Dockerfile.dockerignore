@@ -1,0 +1,9 @@
+**
+!.python-version
+!requirements-test.txt
+!harness/
+!harness/**
+!java/
+!java/**
+java/**/target/
+java/**/*.lock

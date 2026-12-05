@@ -1,0 +1,21 @@
+x-verifier: &verifier
+  init: true
+  user: "0:0"
+  volumes:
+    - ./benchmark-results:/output
+    - ./compose.yaml:/checkout-owner:ro
+
+services:
+  java:
+    <<: *verifier
+    build:
+      context: .
+      dockerfile: java/verify.Dockerfile
+    entrypoint: ["python", "-m", "harness.docker_verify", "java"]
+
+  python:
+    <<: *verifier
+    build:
+      context: .
+      dockerfile: python/verify.Dockerfile
+    entrypoint: ["python", "-m", "harness.docker_verify", "python"]

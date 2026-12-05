@@ -1,0 +1,186 @@
+"""Verify the Actions cohort plumbing without launching a benchmark."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from harness import benchmark_actions
+from harness.remote_target import TargetProfile
+from harness.runtime import read_json
+from harness.verify import SCENARIOS
+
+PROFILE = {
+    "load_cpus": [0, 2],
+    "seconds": 8,
+    "warmup_seconds": 4,
+    "concurrency": 32,
+    "repeat": 2,
+    "fixture_rate": 2500,
+    "launches": 2,
+}
+
+
+@pytest.fixture
+def runner(tmp_path, monkeypatch):
+    values = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "BENCHMARK_RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "10",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "BENCHMARK_SCENARIO": "health",
+        "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
+        "BENCHMARK_TARGET_PROFILE": json.dumps(
+            {
+                "ssh_destination": "user@old-target",
+                "checkout": "/checkout",
+                "python": "/bench/bin/python",
+                "workspace_dir": "/runs",
+                "revision": "a" * 40,
+                "backend_port": 8080,
+                "benchmark_endpoint": "http://old-target:8080",
+                "traffic_path": "test TCP forwarding",
+                "lease_seconds": 900,
+            }
+        ),
+        "BENCHMARK_SSH_DESTINATION": "user@target",
+        "BENCHMARK_ENDPOINT": "http://target:8080",
+        "BENCHMARK_SSH_PRIVATE_KEY": "test-private-key",
+        "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
+    }
+    monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
+    monkeypatch.setattr(
+        benchmark_actions, "host_inventory", lambda _path, cpus, **kwargs: {"cpu_ids": cpus}
+    )
+    return values
+
+
+def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_environment(
+    runner, tmp_path, monkeypatch
+):
+    calls = []
+
+    def benchmark(command, *, env, stdout, stderr, check):
+        calls.append((command, env))
+        assert not check
+        assert stderr == benchmark_actions.subprocess.STDOUT
+        stdout.write(b"synthetic benchmark log\n")
+        assert {
+            "BENCHMARK_TARGET_PROFILE",
+            "BENCHMARK_SSH_DESTINATION",
+            "BENCHMARK_ENDPOINT",
+            "BENCHMARK_SSH_PRIVATE_KEY",
+            "BENCHMARK_SSH_HOST_KEYS",
+        }.isdisjoint(env)
+        config = Path(env["BENCHMARK_SSH_CONFIG"])
+        assert (config.parent / "target.key").stat().st_mode & 0o777 == 0o600
+        assert (config.parent / "known_hosts").read_text() == "known-host-key\n"
+        assert not config.is_relative_to(tmp_path / "benchmark-evidence")
+        target_file = Path(command[command.index("--target-profile") + 1])
+        assert target_file.stat().st_mode & 0o777 == 0o600
+        assert not target_file.is_relative_to(tmp_path / "benchmark-evidence")
+        target = TargetProfile.read(target_file)
+        assert target.ssh_destination == "user@target"
+        assert target.benchmark_endpoint == "http://target:8080"
+        monkeypatch.setenv("BENCHMARK_SSH_CONFIG", str(config))
+        assert target.command()[2:4] == ["-F", str(config)]
+        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)
+
+    monkeypatch.setattr(benchmark_actions.subprocess, "run", benchmark)
+    monkeypatch.setattr(benchmark_actions, "install_generator", lambda *_: {"PILOT_ZRK": "/zrk"})
+    assert benchmark_actions.run_cohort(runner) == 1
+    cohort = read_json(tmp_path / "benchmark-evidence/cohort.json")
+    assert cohort["revision"] == "a" * 40
+    assert read_json(tmp_path / "benchmark-evidence/generator-host.json")["cpu_ids"] == [0, 2]
+    assert cohort["load_profile"] == PROFILE
+    assert len(calls) == 2 * len(cohort["adapters"]) == 12
+    assert cohort["rounds"][0] != cohort["rounds"][1]
+    assert all(first != second for first, second in zip(*cohort["rounds"], strict=True))
+    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1] + [0] * 11
+    for (command, env), outcome in zip(calls, cohort["outcomes"], strict=True):
+        assert command[2:5] == ["-m", "harness", "run"]
+        assert command[command.index("--adapter") + 1] == outcome["adapter"]
+        assert command[command.index("--load-cpus") + 1] == "0,2"
+        assert env["BENCH_HEALTH_SEED"] == cohort["seed"]
+        assert not Path(env["BENCHMARK_SSH_CONFIG"]).exists()
+        log = (
+            tmp_path
+            / "benchmark-evidence"
+            / f"launch-{outcome['launch']}"
+            / f"{outcome['language']}-{outcome['adapter']}.log"
+        )
+        assert log.read_text() == "synthetic benchmark log\n"
+
+
+def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("A mismatched revision started setup")
+
+    runner["GITHUB_SHA"] = "b" * 40
+    monkeypatch.setattr(benchmark_actions, "install_generator", unexpected)
+    with pytest.raises(ValueError, match="target revision must match"):
+        benchmark_actions.run_cohort(runner)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("GITHUB_REF", "refs/heads/develop"),
+        ("GITHUB_REF", "refs/heads/Main"),
+        ("GITHUB_REF", "refs/tags/main"),
+        ("GITHUB_EVENT_NAME", "push"),
+    ],
+)
+def test_cohort_requires_manual_dispatch_on_exact_main(runner, tmp_path, name, value):
+    runner[name] = value
+    with pytest.raises(ValueError, match="Dispatch the benchmark manually from refs/heads/main"):
+        benchmark_actions.run_cohort(runner)
+    assert not (tmp_path / "benchmark-evidence").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "BENCHMARK_SSH_DESTINATION",
+        "BENCHMARK_ENDPOINT",
+        "BENCHMARK_SSH_PRIVATE_KEY",
+        "BENCHMARK_SSH_HOST_KEYS",
+    ],
+)
+def test_cohort_requires_each_repository_secret(runner, tmp_path, name):
+    runner[name] = ""
+    with pytest.raises(ValueError, match=f"Configure the {name} repository secret"):
+        benchmark_actions.run_cohort(runner)
+    assert not (tmp_path / "benchmark-evidence").exists()
+
+
+def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
+    runner["BENCHMARK_ENDPOINT"] = "http://secret-host：8080"
+    with pytest.raises(ValueError, match="benchmark_endpoint") as error:
+        benchmark_actions.run_cohort(runner)
+    assert "secret-host" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"), [("load_cpus", [0, 0]), ("concurrency", True), ("seconds", 1)]
+)
+def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
+    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
+    profiles["health"][setting] = value
+    with pytest.raises(ValueError):
+        benchmark_actions.profile_arguments("health", json.dumps(profiles))
+
+
+def test_runner_inventory_survives_generator_setup_failure(runner, tmp_path, monkeypatch):
+    def failed(*args):
+        raise ValueError("fixture build failure")
+
+    monkeypatch.setattr(benchmark_actions, "install_generator", failed)
+    with pytest.raises(ValueError, match="fixture build failure"):
+        benchmark_actions.run_cohort(runner)
+    assert (tmp_path / "benchmark-evidence/generator-host.json").is_file()

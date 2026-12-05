@@ -1,0 +1,149 @@
+---
+import ResultBar from "./ResultBar.astro";
+import ScoreBreakdown from "./ScoreBreakdown.astro";
+import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
+import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
+
+const { run, showRunId = true, hasNewerRuns = false } = Astro.props;
+const { overall, workloads, defaultMetric } = leaderboard(run);
+const qualified = overall.some((entry) => entry.score);
+const runStatus = complete(run) ? "Complete" : "Incomplete";
+const languages = [...new Set(overall.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
+const work = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
+const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMetric];
+---
+<section class="rankings" aria-label="Framework rankings" data-rankings>
+  <div class="ranking-context">
+    {showRunId && <h2><a href={route(runPath(run))}>Run {keyFor(run)}</a></h2>}
+    <a class="ranking-compare" href={route(`${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
+    <p class="status">
+      {formatDate(run.started_at)} UTC · {hasNewerRuns ? "Latest complete run" : runStatus}
+      {!qualified && " · Overall ranking pending"}
+    </p>
+  </div>
+
+  <div class="ranking-controls" data-ranking-controls hidden>
+    <label>Rank by
+      <select name="scenario">
+        <option value="overall" selected={defaultMetric === "overall"}>Overall score</option>
+        {work.map(([id, info]) => <option value={id} selected={defaultMetric === id}>{info.name}</option>)}
+      </select>
+    </label>
+    <label>Language <select name="language"><option value="">All languages</option>{languages.map((language) => <option>{language}</option>)}</select></label>
+    <button class="text-button" type="button" aria-controls="framework-rankings" data-expand-scores>Show all score details</button>
+  </div>
+  <p class="sr-only" aria-live="polite" data-rank-count></p>
+
+  <div class="ranking-head ranking-grid" aria-hidden="true">
+    <span>Rank</span><span>Framework</span><span class="rank-heading" data-ranking-heading>{defaultMetric === "overall" ? "Overall score" : "Median throughput"}</span>
+  </div>
+  <ol id="framework-rankings" class="ranking-list" role="list" data-ranking-list>
+    {visibleOrder.map(({ id }) => {
+      const { name, language, frameworkVersion } = frameworkProfile(run, id);
+      const frameworkURL = route(`${runPath(run)}${id}/`);
+      const scoreOrder = overall.findIndex((entry) => entry.id === id);
+      const { score, rank } = overall[scoreOrder];
+      return (
+        <li class="ranking-entry" data-framework-row data-language={language}>
+          <div class="ranking-row ranking-grid">
+            <div class="framework-name">
+              <a href={frameworkURL}>{name}</a>
+              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}</small>
+            </div>
+            <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
+              <span class="rank-number"><span class="sr-only">Rank </span>{rank ?? "—"}</span>
+              <span class="rank-meter"><ResultBar value={score?.displayed} scale={100} /></span>
+              <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small><small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
+            </div>
+            {work.map(([key, info]) => {
+              const order = workloads[key].findIndex((entry) => entry.id === id);
+              const entry = workloads[key][order];
+              return (
+                <div class="ranking-metric" data-metric={key} data-order={order} hidden={defaultMetric !== key}>
+                  <span class="rank-number"><span class="sr-only">Rank </span>{entry.rank ?? "—"}</span>
+                  <span class="rank-meter"><ResultBar value={entry.share} caption /></span>
+                  <span class="rank-value">{entry.value !== null ? <><strong>{format(entry.value)}</strong> <small>{info.unit}</small>
+                    {entry.status !== "Measured" && <small class="metric-note">{entry.status}</small>}
+                  </> : <small>{entry.status}</small>}</span>
+                </div>
+              );
+            })}
+          </div>
+          <details open data-collapsed data-score-details class="ranking-details">
+            <summary>Score details<span class="sr-only"> for {name}</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
+            <div class="ranking-detail-body">
+              <ScoreBreakdown run={run} id={id} />
+              <a href={frameworkURL}>Measurements and evidence for {name}</a>
+            </div>
+          </details>
+        </li>
+      );
+    })}
+  </ol>
+</section>
+<script>
+  for (const root of document.querySelectorAll<HTMLElement>("[data-rankings]")) {
+    const controls = root.querySelector<HTMLElement>("[data-ranking-controls]");
+    const list = root.querySelector<HTMLOListElement>("[data-ranking-list]");
+    if (!controls || !list) continue;
+
+    const language = controls.querySelector<HTMLSelectElement>('[name="language"]');
+    const metric = controls.querySelector<HTMLSelectElement>('[name="scenario"]');
+    const expand = controls.querySelector<HTMLButtonElement>("[data-expand-scores]");
+    const count = root.querySelector<HTMLElement>("[data-rank-count]");
+    const heading = root.querySelector<HTMLElement>("[data-ranking-heading]");
+    if (!language || !metric || !expand) continue;
+    const entries = Array.from(list.querySelectorAll<HTMLLIElement>("[data-framework-row]"));
+    const details = Array.from(list.querySelectorAll<HTMLDetailsElement>("[data-score-details]"));
+
+    const visibleDetails = () => details.filter((detail) => !detail.closest("[hidden]"));
+    const updateExpand = () => {
+      const visible = visibleDetails();
+      expand.disabled = visible.length === 0;
+      expand.textContent = visible.length && visible.every((detail) => detail.open)
+        ? "Hide all score details" : "Show all score details";
+    };
+    const updateRows = () => {
+      const positions = new Map<HTMLLIElement, number>();
+      for (const entry of entries) {
+        entry.hidden = Boolean(language.value && entry.dataset.language !== language.value);
+        for (const view of entry.querySelectorAll<HTMLElement>("[data-metric]")) {
+          view.hidden = view.dataset.metric !== metric.value;
+          if (!view.hidden) positions.set(entry, Number(view.dataset.order));
+        }
+      }
+      const ordered = [...entries].sort((a, b) => (positions.get(a) ?? 0) - (positions.get(b) ?? 0));
+      for (const entry of ordered) list.append(entry);
+      if (count) count.textContent = `${entries.filter((entry) => !entry.hidden).length} of ${entries.length} frameworks`;
+      if (heading) heading.textContent = metric.value === "overall" ? "Overall score" : "Median throughput";
+      updateExpand();
+    };
+
+    const restore = () => {
+      const url = new URL(location.href);
+      for (const select of [language, metric]) {
+        const value = url.searchParams.get(select.name) ?? "";
+        const fallback = Array.from(select.options).find((option) => option.defaultSelected)?.value ?? "";
+        select.value = Array.from(select.options).some((option) => option.value === value) ? value : fallback;
+      }
+      updateRows();
+    };
+    controls.addEventListener("change", () => {
+      const url = new URL(location.href);
+      if (language.value) url.searchParams.set(language.name, language.value);
+      else url.searchParams.delete(language.name);
+      url.searchParams.set(metric.name, metric.value);
+      history.replaceState(null, "", url);
+      updateRows();
+    });
+    expand.addEventListener("click", () => {
+      const visible = visibleDetails();
+      const open = visible.some((detail) => !detail.open);
+      for (const detail of visible) detail.open = open;
+      updateExpand();
+    });
+    for (const detail of details) detail.addEventListener("toggle", updateExpand);
+    controls.hidden = false;
+    restore();
+  }
+</script>

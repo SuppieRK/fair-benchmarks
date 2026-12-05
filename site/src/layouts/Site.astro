@@ -1,0 +1,47 @@
+---
+import "../styles/site.css";
+import { repository, route } from "../lib/results.mjs";
+const { title, description = "Comparable HTTP framework benchmarks with downloadable evidence." } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#f3eee5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171414" media="(prefers-color-scheme: dark)" />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href={route("favicon.png")} type="image/png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Fair Benchmarks" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <title>{title} · Fair Benchmarks</title>
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="masthead">
+      <div class="frame masthead-inner">
+        <a class="brand" href={route()}><span class="mark" aria-hidden="true"></span>Fair Benchmarks</a>
+        <nav aria-label="Main navigation">
+          <a class="masthead-results" href={route()} aria-current={Astro.url.pathname === route() ? "page" : undefined}>Results</a>
+          <a href={route("methodology/")} aria-current={Astro.url.pathname === route("methodology/") ? "page" : undefined}>Methodology</a>
+          <a class="masthead-source" href={repository}>GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+      </div>
+    </header>
+    <main id="content" class="frame"><slot /></main>
+    <footer class="frame footer">
+      <a class="brand" href={route()}>Fair Benchmarks</a>
+      <div><a href={route("methodology/")}>Methodology</a><a href={repository}>Source on GitHub ↗</a></div>
+    </footer>
+    <script>
+      for (const panel of document.querySelectorAll<HTMLDetailsElement>("[data-collapsed]")) {
+        panel.open = false;
+      }
+    </script>
+  </body>
+</html>

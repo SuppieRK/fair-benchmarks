@@ -1,0 +1,412 @@
+"""Reconcile native HTTP/1.1 window counts with workload verification evidence."""
+
+from collections import Counter
+from dataclasses import dataclass, field
+from math import ceil
+from mmap import ACCESS_READ, mmap
+
+from harness.corpus import FILES, read_rows
+
+PHASES = ("measured", "drain")
+TERMINALS = ("responses", "write_errors", "read_errors", "timeouts", "capture_errors")
+FAILURES = TERMINALS[1:]
+FILE_BOUNDS = tuple((lower + upper) // 2 for lower, upper in zip(FILES, FILES[1:]))
+GOODPUT_UNITS = {
+    "health": "verified_responses/s",
+    "json": "verified_batches/s",
+    "upload": "verified_files/s",
+    "download": "verified_file_responses/s",
+    "catalog": "verified_pages/s",
+}
+
+
+def nonnegative(value):
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Invalid HTTP window count: {value!r}")
+    return value
+
+
+def file_band(size):
+    return sum(size >= boundary for boundary in FILE_BOUNDS) + 1
+
+
+def shard_slot(connection, sequence, connections, workers):
+    lanes = (connections - 1 - connection % workers) // workers + 1
+    return sequence * lanes + connection // workers
+
+
+def cyclic_slot(connection, sequence, count):
+    return (connection * 8 + sequence) % count
+
+
+def read_transport(report, seconds, connections):
+    transport = report.get("closed_window") if isinstance(report, dict) else None
+    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 2:
+        raise ValueError("Missing supported zrk closed-window evidence")
+    start, cutoff, drain_end = (
+        nonnegative(transport.get(key)) for key in ("start_ns", "cutoff_ns", "drain_end_ns")
+    )
+    if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
+        raise ValueError("Invalid zrk cutoff or drain duration")
+    if type(transport.get("drain_complete")) is not bool:
+        raise ValueError("Missing zrk drain verdict")
+    issued = nonnegative(transport.get("issued"))
+    assigned = transport.get("issued_by_connection")
+    if (
+        not isinstance(assigned, list)
+        or len(assigned) != connections
+        or sum(map(nonnegative, assigned)) != issued
+    ):
+        raise ValueError("zrk admissions do not reconcile across connections")
+    validate_transport_terminals(transport, assigned, issued, connections)
+    return transport
+
+
+def validate_transport_terminals(transport, assigned, issued, connections):
+    terminals = []
+    for phase in PHASES:
+        values = transport.get(phase)
+        if not isinstance(values, dict) or set(values) != set(TERMINALS):
+            raise ValueError(f"Missing zrk {phase} terminal counters")
+        terminals.append(sum(map(nonnegative, values.values())))
+    outstanding = nonnegative(transport.get("outstanding_at_cutoff"))
+    unresolved = nonnegative(transport.get("unresolved_after_drain"))
+    if outstanding != issued - terminals[0] or unresolved != outstanding - terminals[1]:
+        raise ValueError("zrk terminal counters do not reconcile")
+    for key in (
+        "cancellations",
+        "after_drain",
+        "watchdog_unavailable",
+        "input_exhausted_connections",
+    ):
+        nonnegative(transport.get(key))
+    if transport["cancellations"] + transport["after_drain"] > unresolved:
+        raise ValueError("zrk unresolved dispositions do not reconcile")
+    if outstanding > sum(count > 0 for count in assigned):
+        raise ValueError("Too many outstanding HTTP requests for the connection profile")
+    if transport["input_exhausted_connections"] > connections:
+        raise ValueError("Invalid zrk exhausted connection count")
+
+
+@dataclass
+class Verification:
+    correct: int = 0
+    incorrect: int = 0
+    deferred: int = 0
+    response_bytes: int = 0
+    payload_bytes: int = 0
+    latency: Counter = field(default_factory=Counter)
+    failures: Counter = field(default_factory=Counter)
+
+    @classmethod
+    def from_row(cls, fields):
+        correct, incorrect, deferred, response_bytes, payload_bytes = (
+            nonnegative(int(value)) for value in fields[:5]
+        )
+        latency = Counter()
+        for bin_ in fields[5].split(",") if fields[5] else ():
+            bucket, count = (nonnegative(int(value)) for value in bin_.split("="))
+            if not count or bucket in latency:
+                raise ValueError("Invalid verified HTTP latency histogram")
+            latency[bucket] = count
+        if payload_bytes > response_bytes or (not correct and payload_bytes):
+            raise ValueError("Invalid immediate HTTP response byte accounting")
+        if sum(latency.values()) != correct:
+            raise ValueError("Verified HTTP latency samples do not match completions")
+        failures = Counter()
+        for item in fields[6].split(",") if fields[6] else ():
+            outcome, raw_count = item.split("=")
+            count = nonnegative(int(raw_count))
+            if outcome not in FAILURES or not count or outcome in failures:
+                raise ValueError("Invalid HTTP size-band failure evidence")
+            failures[outcome] = count
+        return cls(correct, incorrect, deferred, response_bytes, payload_bytes, latency, failures)
+
+    def merge(self, other):
+        self.correct += other.correct
+        self.incorrect += other.incorrect
+        self.deferred += other.deferred
+        self.response_bytes += other.response_bytes
+        self.payload_bytes += other.payload_bytes
+        self.latency.update(other.latency)
+        self.failures.update(other.failures)
+
+    def verify_receipt(self, receipt, credited_bytes):
+        self.response_bytes += len(receipt.body)
+        if credited_bytes is None:
+            self.incorrect += 1
+        else:
+            self.correct += 1
+            self.payload_bytes += credited_bytes
+            self.latency[(receipt.latency_ns + 9999) // 10000] += 1
+
+    def summary(self):
+        histogram = sorted((bucket * 10, count) for bucket, count in self.latency.items())
+        p95 = None
+        pending = ceil(0.95 * self.correct)
+        for upper_us, count in histogram:
+            pending -= count
+            if pending <= 0:
+                p95 = upper_us / 1000
+                break
+        return {
+            "correct": self.correct,
+            "incorrect": self.incorrect,
+            "response_body_bytes": self.response_bytes,
+            "verified_payload_bytes": self.payload_bytes,
+            "latency_samples": self.correct,
+            "latency_histogram_us": histogram,
+            "p95_ms": p95,
+        }
+
+
+@dataclass(frozen=True)
+class Receipt:
+    connection: int
+    sequence: int
+    phase: str
+    latency_ns: int
+    body: bytes
+
+
+def worker_verification(path, worker, latency_limits):
+    reports = {}
+    for phase, band, *fields in read_rows(path / f"worker-{worker}.window.tsv"):
+        band = nonnegative(int(band))
+        key = (phase, band)
+        if phase not in PHASES or band > len(FILE_BOUNDS) + 1 or key in reports or len(fields) != 7:
+            raise ValueError(f"Invalid HTTP verification row for worker {worker}")
+        value = Verification.from_row(fields)
+        if any(bucket * 10000 > latency_limits[phase] for bucket in value.latency):
+            raise ValueError(f"Verified HTTP latency exceeds the {phase} boundary")
+        if not band and value.failures:
+            raise ValueError("Transport outcomes belong in file size-band evidence")
+        if band and value.deferred:
+            raise ValueError("Deferred receipts cannot appear in HTTP size-band counts")
+        reports[key] = value
+    if not all((phase, 0) in reports for phase in PHASES):
+        raise ValueError(f"Missing HTTP verification totals for worker {worker}")
+    return reports
+
+
+def keyed_receipts(path, worker, workers, issued, expected, latency_limits):
+    receipts = path / f"worker-{worker}.receipts"
+    observed = Counter()
+    seen = {}
+    if receipts.exists() and receipts.stat().st_size:
+        with receipts.open("rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
+            start = 0
+            while start < len(data):
+                end = data.find(b"\0", start)
+                if end < 0:
+                    raise ValueError("Truncated HTTP receipt evidence")
+                connection, sequence, raw_phase, latency_ns, body = data[start:end].split(b"\t", 4)
+                start = end + 1
+                connection, sequence, latency_ns = map(int, (connection, sequence, latency_ns))
+                phase = raw_phase.decode("ascii")
+                if (
+                    not 0 <= connection < len(issued)
+                    or connection % workers + 1 != worker
+                    or not seen.get(connection, -1) < sequence < issued[connection]
+                    or phase not in PHASES
+                    or (phase == "drain" and sequence != issued[connection] - 1)
+                    or not 0 <= latency_ns < latency_limits[phase]
+                ):
+                    raise ValueError("Unreconciled HTTP receipt identity or phase")
+                seen[connection] = sequence
+                observed[phase] += 1
+                yield Receipt(connection, sequence, phase, latency_ns, body)
+    if any(observed[phase] != expected[phase] for phase in PHASES):
+        raise ValueError(f"HTTP receipt file does not reconcile for worker {worker}")
+
+
+def generator_utilization(transport, cpu_capacity):
+    start, cutoff = (transport.get(key) for key in ("cpu_start", "cpu_cutoff"))
+    if not isinstance(start, dict) or not isinstance(cutoff, dict):
+        raise ValueError("Missing zrk CPU boundary samples")
+    start_ns = nonnegative(start.get("monotonic_ns"))
+    cutoff_ns = nonnegative(cutoff.get("monotonic_ns"))
+    cpu_ns = nonnegative(cutoff.get("process_ns")) - nonnegative(start.get("process_ns"))
+    measured_ns = transport["cutoff_ns"] - transport["start_ns"]
+    lua_ns = nonnegative(transport.get("measured_max_lua_worker_ns"))
+    if (
+        start_ns != transport["start_ns"]
+        or cutoff_ns <= start_ns
+        or cpu_ns < 0
+        or lua_ns > measured_ns
+        or (transport["drain_complete"] and cutoff_ns < transport["cutoff_ns"])
+    ):
+        raise ValueError("Invalid zrk CPU boundary samples")
+    cutoff_offset = cutoff_ns - transport["cutoff_ns"]
+    return {
+        "generator_busy": cpu_ns / ((cutoff_ns - start_ns) * cpu_capacity),
+        "measurement_cpu_share_upper_bound": cpu_ns / (measured_ns * cpu_capacity),
+        "verification_thread_share": lua_ns / measured_ns,
+        "process_cpu_seconds_through_boundary_sample": cpu_ns / 1e9,
+        "cpu_sample_interval_seconds": (cutoff_ns - start_ns) / 1e9,
+        "cpu_sample_cutoff_offset_ns": cutoff_offset,
+    }
+
+
+def verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase):
+    for worker in range(1, workers + 1):
+        evidence = worker_verification(path, worker, latency_limits)
+        summaries = [evidence[(phase, 0)] for phase in PHASES]
+        if scenario in {"catalog", "upload"} and any(row.correct for row in evidence.values()):
+            raise ValueError("Deferred HTTP workload credited a response without a keyed receipt")
+        observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
+        observed += sum(sum(row.failures.values()) for row in evidence.values())
+        if observed > sum(issued[worker - 1 :: workers]):
+            raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
+        if scenario == "health" and any(row.payload_bytes != row.correct * 3 for row in summaries):
+            raise ValueError("Invalid verified health response size")
+        for key, metrics in evidence.items():
+            by_phase.setdefault(key, Verification()).merge(metrics)
+        expected = {phase: evidence[(phase, 0)].deferred for phase in PHASES}
+        yield from keyed_receipts(path, worker, workers, issued, expected, latency_limits)
+
+
+def verified_file_bands(by_phase, phase, scenario, counts, terminal):
+    bands = {
+        str(band): {**metrics.summary(), **{key: metrics.failures[key] for key in FAILURES}}
+        for (bucket_phase, band), metrics in sorted(by_phase.items())
+        if bucket_phase == phase and band
+    }
+    band_latency = Counter()
+    for (bucket_phase, band), metrics in by_phase.items():
+        if bucket_phase == phase and band:
+            band_latency.update(metrics.latency)
+    if scenario in {"upload", "download"} and (
+        band_latency != counts.latency
+        or any(
+            sum(band[field] for band in bands.values()) != value
+            for field, value in (
+                ("correct", counts.correct),
+                ("incorrect", counts.incorrect),
+                ("response_body_bytes", counts.response_bytes),
+                ("verified_payload_bytes", counts.payload_bytes),
+                *((key, terminal[key]) for key in FAILURES),
+            )
+        )
+    ):
+        raise ValueError(f"HTTP {phase} size-band evidence does not reconcile")
+    return bands
+
+
+def verified_phase_counts(by_phase, transport, scenario):
+    groups = {}
+    for phase in PHASES:
+        counts = by_phase[(phase, 0)]
+        terminal = transport[phase]
+        if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
+            raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+        if counts.correct + counts.incorrect != terminal["responses"]:
+            raise ValueError(f"HTTP {phase} response verification does not reconcile")
+        bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)
+        groups[phase] = {**terminal, **counts.summary(), "by_file_size_band": bands}
+    return groups
+
+
+def verify_deferred_receipts(receipts, verify, by_phase):
+    if verify is None:
+        if next(receipts, None) is not None:
+            raise ValueError("Unexpected deferred HTTP receipt")
+        return
+    for receipt, credited_bytes, size in verify(receipts):
+        by_phase[(receipt.phase, 0)].verify_receipt(receipt, credited_bytes)
+        if size is not None:
+            band = by_phase.setdefault((receipt.phase, file_band(size)), Verification())
+            band.verify_receipt(receipt, credited_bytes)
+
+
+def reconcile_http_window(
+    path, report, seconds, scenario, connections, workers, verify=None, *, cpu_capacity=None
+):
+    transport = read_transport(report, seconds, connections)
+    issued = transport["issued_by_connection"]
+    latency_limits = {
+        "measured": transport["cutoff_ns"] - transport["start_ns"],
+        "drain": transport["drain_end_ns"] - transport["start_ns"],
+    }
+    by_phase = {(phase, 0): Verification() for phase in PHASES}
+
+    receipts = verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase)
+    verify_deferred_receipts(receipts, verify, by_phase)
+
+    groups = verified_phase_counts(by_phase, transport, scenario)
+    measured, late = (groups[phase] for phase in PHASES)
+    for metrics in measured["by_file_size_band"].values():
+        metrics["verified_bytes_per_second"] = metrics["verified_payload_bytes"] / seconds
+    errors = {key: measured[key] + late[key] for key in TERMINALS if key != "responses"}
+    errors["unresolved_after_drain"] = transport["unresolved_after_drain"]
+    diagnostics = report.get("errors")
+    if not isinstance(diagnostics, dict):
+        raise ValueError("Missing zrk diagnostic counters")
+    errors["connect"] = nonnegative(diagnostics.get("connect"))
+
+    configuration = report.get("config")
+    if not isinstance(configuration, dict):
+        raise ValueError("Missing zrk connection configuration")
+    launched = configuration.get("launched")
+    worker_failures = transport["watchdog_unavailable"]
+    if nonnegative(launched) > connections or any(issued[launched:]):
+        raise ValueError("Invalid zrk connection launch count")
+    return {
+        **generator_utilization(transport, cpu_capacity or workers),
+        "measured_seconds": seconds,
+        "issued": transport["issued"],
+        "issued_by_connection": issued,
+        "reported_completions": measured["responses"],
+        "correct": measured["correct"],
+        "wrong": measured["incorrect"] + late["incorrect"],
+        "correct_completion_share": (
+            measured["correct"] / transport["issued"]
+            if transport["drain_complete"] and transport["issued"]
+            else None
+        ),
+        "outstanding_at_cutoff": transport["outstanding_at_cutoff"],
+        "unresolved_after_drain": transport["unresolved_after_drain"],
+        "late_correct": late["correct"],
+        "p95_ms": measured["p95_ms"],
+        "verified_bytes": measured["verified_payload_bytes"],
+        "verified_bytes_per_second": measured["verified_payload_bytes"] / seconds,
+        "goodput_unit": GOODPUT_UNITS[scenario],
+        "latency_scope": "request_admission_to_final_response_parse",
+        "file_size_band_boundaries_bytes": FILE_BOUNDS
+        if scenario in {"upload", "download"}
+        else (),
+        "window": {key: transport[key] for key in ("start_ns", "cutoff_ns", "drain_end_ns")},
+        "window_complete": transport["drain_complete"],
+        "groups": groups,
+        "errors": errors,
+        "generator_capacity": {
+            "connections_launched": launched,
+            "cpu_capacity": cpu_capacity or workers,
+            "watchdogs_unavailable": worker_failures,
+            "exhausted_connections": transport["input_exhausted_connections"],
+        },
+        "generator_unavailable": launched != connections or bool(worker_failures),
+        "corpus_exhausted": bool(transport["input_exhausted_connections"]),
+    }
+
+
+def file_admissions(report, offered):
+    measured, drain = (report["groups"][phase]["by_file_size_band"] for phase in PHASES)
+    bands = {}
+    for band in sorted(set(offered) | set(measured) | set(drain)):
+        issued = offered.get(band, {}).get("issued", 0)
+        on_time, late = measured.get(band, {}), drain.get(band, {})
+        counted = ("correct", "incorrect", *FAILURES)
+        outstanding = issued - sum(on_time.get(key, 0) for key in counted)
+        unresolved = outstanding - sum(late.get(key, 0) for key in counted)
+        if unresolved < 0:
+            raise ValueError(f"HTTP size-band {band} terminals exceed admissions")
+        bands[band] = {
+            "issued": issued,
+            "outstanding_at_cutoff": outstanding,
+            "unresolved_after_drain": unresolved,
+        }
+    for key in ("issued", "outstanding_at_cutoff", "unresolved_after_drain"):
+        if sum(band[key] for band in bands.values()) != report[key]:
+            raise ValueError(f"HTTP size-band {key} evidence does not reconcile")
+    return bands

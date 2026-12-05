@@ -1,0 +1,143 @@
+"""Own target-side setup, checks, and resource samples for the timed runner."""
+
+import os
+from contextlib import contextmanager
+from time import monotonic_ns
+
+from harness.corpus import CORPUS_FILE, catalog_fixture, file_corpus, read_rows
+from harness.events import wire
+from harness.host_inventory import check_cpu_cores, host_inventory
+from harness.lifecycle import (
+    Target,
+    expect_health,
+    prepare_fixtures,
+    process_resources,
+)
+from harness.measure import open_upload_writers
+from harness.peak_messages import signing_key
+from harness.probes import complete_routes
+from harness.resource_timeline import ResourceTimeline, clock_anchor
+from harness.runtime import sha256_file, source_hashes, write_json
+from harness.verify import conformance, prepare_download_paths, verification_target
+
+
+class LocalTargetSession:
+    def __init__(self, adapter, workspace, cpus, *, load_cpus, bind_port=0):
+        effective = cpus or tuple(sorted(os.sched_getaffinity(0)))
+        context = workspace / "evidence/target"
+        context.mkdir(parents=True)
+        inventory = host_inventory(workspace, effective, role="target")
+        self.limits = inventory["resource_limits"]
+        write_json(context / "host.json", inventory)
+        if load_cpus:
+            check_cpu_cores((*effective, *load_cpus))
+        fixtures = workspace / "fixtures"
+        prepare_fixtures(fixtures)
+        self.target = Target(
+            adapter.prepare(workspace), context, fixtures, cpus=cpus, bind_port=bind_port
+        )
+        source_hashes(adapter, context / "source.sha256")
+
+    @contextmanager
+    def running(self, scenario, *, seed):
+        fixtures = self.target.fixtures
+        if scenario == "catalog":
+            (fixtures / "catalog.json").write_bytes(wire(catalog_fixture(seed)))
+        if scenario == "download":
+            file_corpus(
+                self.target.context / "download", seed, 128, 128, 0, served=fixtures / "files"
+            )
+            self.target.download_paths = prepare_download_paths(fixtures)
+            audit = verification_target(
+                self.target.adapter,
+                fixtures.parent / "audit-fixtures",
+                self.target.context.parent / "download-audit",
+                audit=True,
+            )
+            if audit.trace:
+                with audit.running():
+                    conformance(audit, "download")
+        if scenario == "webhook":
+            (fixtures / "signing-key").write_bytes(signing_key(seed))
+        path = self.target.context / "target-resources.ndjson"
+        with ResourceTimeline(path).recording() as timeline:
+            self.target.resource_timeline = timeline
+            try:
+                with self.target.running(startup_seed=seed):
+                    conformance(self.target, scenario, measurement=scenario != "upload")
+                    yield f"http://127.0.0.1:{self.target.port}"
+                    complete_routes(self.target)
+            finally:
+                self.target.resource_timeline = None
+
+    def ready(self):
+        expect_health(self.target.request("GET", "/health"))
+
+    def warm_download_cache(self):
+        files = self.target.fixtures / "files"
+        rows = read_rows(self.target.context / "download" / CORPUS_FILE)
+        size = 0
+        for name, length, _ in rows:
+            data = (files / name).read_bytes()
+            assert len(data) == int(length), f"Download fixture {name} has unexpected length"
+            size += len(data)
+        return {"files": len(rows), "bytes": size}
+
+    def verify_uploads(self, receipts):
+        saved = {}
+        failures = {}
+        staged = {
+            (stat.st_dev, stat.st_ino)
+            for path in self.target.spool.rglob("*")
+            if path.is_file()
+            for stat in (path.stat(),)
+        }
+        for name, size, digest in receipts:
+            path = self.target.uploads / f"{name}.bin"
+            try:
+                if not path.is_file() or path.is_symlink() or path.stat().st_size != int(size):
+                    failures[name] = f"Upload {name} has no complete stored file"
+                    continue
+                if sha256_file(path) != digest:
+                    failures[name] = f"Stored upload {name} has incorrect bytes"
+                    continue
+                stat = path.stat()
+                if (stat.st_dev, stat.st_ino) in staged:
+                    failures[name] = f"Upload {name} still links to spool"
+                    continue
+            except FileNotFoundError:
+                failures[name] = f"Stored upload {name} disappeared during verification"
+            else:
+                saved[path] = name
+        still_open = open_upload_writers(self.target, saved) if saved else {}
+        for path, error in still_open.items():
+            failures[saved.pop(path)] = error
+        for path in saved:
+            path.unlink()
+        return failures
+
+    def sample(self, phase=None):
+        process = self.target.process
+        if process is None:
+            raise ValueError("Adapter is stopped during resource sampling")
+        if process.poll() is not None:
+            raise ValueError(
+                f"Adapter exited before resource sampling with code {process.returncode}"
+            )
+        pid = process.pid
+        if phase and self.target.resource_timeline:
+            self.target.resource_timeline.mark(phase, pid=pid)
+        before = monotonic_ns()
+        try:
+            resources = process_resources(pid)
+            cpus = sorted(os.sched_getaffinity(pid))
+        except OSError:
+            process.poll()
+            raise
+        return {
+            **resources,
+            "cpus": cpus,
+            "cpu_capacity": self.limits["cpu_capacity"],
+            "resource_read_started_ns": before,
+            **clock_anchor(),
+        }

@@ -1,0 +1,8 @@
+**
+!.python-version
+!requirements-test.txt
+!harness/
+!harness/**
+!python/
+!python/**
+python/**/__pycache__/
