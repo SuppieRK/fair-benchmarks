@@ -69,6 +69,7 @@ jobs:
        (vars.BENCHMARK_SCALEWAY_PROJECT_ID == '' && needs.allocate.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    environment: benchmark-handoff
     strategy:
       max-parallel: 1
       fail-fast: false

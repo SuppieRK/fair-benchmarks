@@ -271,7 +271,6 @@ def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypat
 
 
 def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
-    payload = tmp_path / "event.json"
     source = {
         "id": 220,
         "run_attempt": 2,
@@ -280,30 +279,49 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
         "head_branch": "main",
         "head_repository": {"full_name": "example/fair-benchmarks"},
         "status": "completed",
+        "head_sha": "a" * 40,
     }
-    payload.write_text(json.dumps({"workflow_run": source}))
     seen = []
     environment = {
-        "GITHUB_EVENT_NAME": "workflow_run",
-        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_REPOSITORY": "example/fair-benchmarks",
         "GITHUB_REPOSITORY_ID": "11",
+        "GITHUB_RUN_ID": "999",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "BENCHMARK_SOURCE_RUN_ID": "220",
+        "BENCHMARK_SOURCE_ATTEMPT": "2",
         "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
         "BENCHMARK_SCALEWAY_PROJECT_ID": PROJECT,
         "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
         "RUNNER_TEMP": str(tmp_path),
     }
-    receipt = tmp_path / target.RECEIPT
-    receipt.parent.mkdir()
-    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
+
+    def request(command):
+        assert command == ["gh", "api", "repos/example/fair-benchmarks/actions/runs/220/attempts/2"]
+        return json.dumps(source)
+
+    monkeypatch.setattr(target.subprocess, "check_output", request)
     monkeypatch.setattr(
         target.TargetLease,
         "teardown",
         lambda lease: seen.append((lease.label, lease.client.instances)),
     )
-    target.run("teardown", environment)
+    target.run("verify-recovery", environment)
+    assert not seen
+
+    receipt = tmp_path / target.RECEIPT
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
+    target.run("recover", environment)
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
+    source["status"] = "in_progress"
+    with pytest.raises(ValueError, match="completed attempt"):
+        target.run("recover", environment)
+    source["status"] = "completed"
     source["head_branch"] = "develop"
-    payload.write_text(json.dumps({"workflow_run": source}))
-    with pytest.raises(ValueError, match="completed benchmark"):
-        target.run("teardown", environment)
+    with pytest.raises(ValueError, match="completed attempt"):
+        target.run("recover", environment)
+    with pytest.raises(ValueError, match="cleanup from main"):
+        target.run("recover", {**environment, "GITHUB_REF": "refs/heads/develop"})
+    assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
