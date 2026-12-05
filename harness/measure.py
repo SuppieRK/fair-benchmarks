@@ -44,6 +44,7 @@ from harness.runtime import (
     read_json,
     sha256_file,
     source_hashes,
+    write_hash_manifest,
     write_json,
 )
 from harness.trace import download_trace
@@ -483,12 +484,18 @@ def build_gatling(environment, workspace, window):
     (window / "gatling-runtime-artifacts.txt").write_text(
         "".join(f"{sha256_file(Path(jar))}  {jar}\n" for jar in jars)
     )
+    classes = runner / "classes"
+    write_hash_manifest(
+        window / "gatling-build.sha256",
+        runner,
+        (file for file in classes.rglob("*") if file.is_file()),
+    )
     return (
         java,
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--enable-native-access=ALL-UNNAMED",
         "-cp",
-        os.pathsep.join((str(runner / "classes"), *jars)),
+        os.pathsep.join((str(classes), *jars)),
     )
 
 
