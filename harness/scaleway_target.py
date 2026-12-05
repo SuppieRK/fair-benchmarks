@@ -427,10 +427,12 @@ def run(action, environment):
         "refs/heads/main",
     ):
         raise ValueError("Dispatch benchmark provisioning and cleanup from main")
-    if action == "recover":
+    if action in {"verify-recovery", "recover"}:
         run_id = environment["BENCHMARK_SOURCE_RUN_ID"]
         attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
         completed_attempt(environment["GITHUB_REPOSITORY"], run_id, attempt)
+        if action == "verify-recovery":
+            return
     else:
         run_id = environment["GITHUB_RUN_ID"]
         attempt = environment["GITHUB_RUN_ATTEMPT"]
@@ -463,7 +465,9 @@ def run(action, environment):
 if __name__ == "__main__":
     require_python()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("record", "provision", "teardown", "recover"))
+    parser.add_argument(
+        "action", choices=("record", "provision", "teardown", "verify-recovery", "recover")
+    )
     try:
         run(parser.parse_args().action, os.environ)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

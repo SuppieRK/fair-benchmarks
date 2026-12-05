@@ -17,6 +17,14 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Verify the completed benchmark attempt
+      if: inputs.recovery == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        BENCHMARK_SOURCE_RUN_ID: ${{ inputs.run-id }}
+        BENCHMARK_SOURCE_ATTEMPT: ${{ inputs.attempt }}
+      run: python -B -m harness.scaleway_target verify-recovery
     - name: Locate the allocation receipt
       id: receipt
       shell: bash
