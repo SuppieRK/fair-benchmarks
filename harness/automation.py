@@ -342,6 +342,7 @@ def adapter_matrix(root, changed=None):
             ".gitattributes",
             ".python-version",
             "requirements-test.txt",
+            "compose.yaml",
             ".github/workflows/ci.yml",
         } or path.startswith(("harness/", ".github/scripts/")):
             return matrix(adapters)

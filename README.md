@@ -2,6 +2,18 @@
 
 Fair Benchmarks compares how HTTP frameworks handle the same work on a small Linux host. Each adapter uses its framework's usual APIs and runs with a pinned language runtime and dependency policy. The harness supplies the inputs, checks the results, and records enough evidence to inspect or replay a run.
 
+## Quick start
+
+Start Docker with Linux containers and run this from the checkout root in PowerShell, macOS, or Linux:
+
+```sh
+docker compose run --build --rm java --adapter javalin --all
+```
+
+Docker supplies the pinned Python, Maven, JDK, and syscall tracer. The command builds the adapter from the checkout and runs the untimed startup, conformance, and download audit checks. It prints a path under `benchmark-results/` for the reports and diagnostics.
+
+Use the adapter's directory name to test another framework. For Python, run `docker compose run --build --rm python --adapter aiohttp --all`. [Verification options](CONTRIBUTING.md#verifying-locally)
+
 ## Workloads
 
 | Scenario | What the adapter does |
@@ -16,13 +28,7 @@ Fair Benchmarks compares how HTTP frameworks handle the same work on a small Lin
 
 JSON and multipart inputs use unique sizes across four bands. In the measured window, JSON request bodies average 5,490 bytes and multipart bodies average 87,895 bytes, including 87,552 file bytes on average. Download responses average 87,552 bytes. WebSocket payload strings span four size bands and average 1,696 bytes. Separate warmup inputs keep those checks from consuming the measured fixtures.
 
-## Check dependencies locally
-
-Use Docker Compose in Linux container mode to check startup and all seven scenarios on Windows, macOS, or Linux. [Verifying locally](CONTRIBUTING.md#verifying-locally)
-
-```sh
-docker compose run --build --rm java --adapter javalin --all
-```
+## Use the native harness
 
 Run the harness on Linux or WSL2 with CPython 3.15.2 and install the pinned test dependencies with `python -m pip install -r requirements-test.txt`. For Java adapters and Gatling, install Maven 3.9 or newer and set `JAVA_HOME` to Temurin HotSpot 27.0.1.1+4. [Temurin release](https://github.com/adoptium/temurin27-binaries/releases/tag/jdk-27.0.1.1%2B4)
 

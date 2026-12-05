@@ -21,6 +21,7 @@ def test_selects_individual_adapters_and_shared_changes(tmp_path):
     }
     assert adapter_matrix(tmp_path, ["java/pom.xml"])["include"] == full["include"][:79]
     assert adapter_matrix(tmp_path, ["harness/verify.py"]) == full
+    assert adapter_matrix(tmp_path, ["compose.yaml"]) == full
 
 
 def test_java_common_pom_selects_java_adapters_without_becoming_one(tmp_path):
