@@ -1,5 +1,6 @@
 """Run one comparable scenario cohort on a GitHub-hosted Actions runner."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -13,11 +14,13 @@ from harness.corpus import fixed_seed
 from harness.host_inventory import check_cpu_cores, host_inventory, runner_identity
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
-from harness.runtime import ROOT, require_python, write_json
+from harness.runtime import ROOT, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("load_cpus", "concurrency", "seconds", "warmup_seconds", "repeat")
+DEFAULT_LAUNCHES = 6
+METHODOLOGY_VERSION = 1
 
 
 def profile_arguments(scenario, raw_profiles):
@@ -25,13 +28,18 @@ def profile_arguments(scenario, raw_profiles):
     if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
         raise ValueError(f"Configure a load profile for every scenario: {', '.join(SCENARIOS)}")
     profile = profiles[scenario]
-    if not isinstance(profile, dict) or set(profile) not in (
-        set(PROFILE_OPTIONS),
-        {*PROFILE_OPTIONS, "fixture_rate"},
+    if (
+        not isinstance(profile, dict)
+        or not set(PROFILE_OPTIONS) <= profile.keys()
+        or (profile.keys() - {*PROFILE_OPTIONS, "fixture_rate", "launches"})
     ):
         raise ValueError(
-            f"Set {', '.join(PROFILE_OPTIONS)} and optional fixture_rate for {scenario}"
+            f"Set {', '.join(PROFILE_OPTIONS)} and optional fixture_rate and launches for {scenario}"
         )
+    launches = profile.get("launches", DEFAULT_LAUNCHES)
+    if type(launches) is not int or launches < 2:
+        raise ValueError(f"Set launches to an integer of at least two for {scenario}")
+    profile["launches"] = launches
     cpus = profile["load_cpus"]
     if (
         not isinstance(cpus, list)
@@ -97,6 +105,15 @@ def target_settings(environment):
     }
 
 
+def launch_schedule(adapters, launches, seed):
+    order = sorted(
+        adapters,
+        key=lambda a: hashlib.sha256(f"{seed}:{a['language']}/{a['adapter']}".encode()).digest(),
+    )
+    offsets = (index % len(order) for index in range(launches))
+    return [order[offset:] + order[:offset] for offset in offsets]
+
+
 def run_cohort(environment):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
@@ -121,6 +138,10 @@ def run_cohort(environment):
     adapters = adapter_matrix(ROOT)["include"]
     if not adapters:
         raise ValueError("No benchmark adapters are available")
+    order_seed = (
+        f"{revision}:{environment['GITHUB_RUN_ID']}:{environment['GITHUB_RUN_ATTEMPT']}:{scenario}"
+    )
+    rounds = launch_schedule(adapters, profile["launches"], order_seed)
     cohort = {
         "scenario": scenario,
         "revision": revision,
@@ -129,8 +150,12 @@ def run_cohort(environment):
         "runner": environment.get("RUNNER_NAME"),
         "runner_image": environment.get("ImageVersion"),
         "load_profile": profile,
+        "methodology_version": METHODOLOGY_VERSION,
+        "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
         "seed": seed,
         "adapters": adapters,
+        "order_seed": order_seed,
+        "rounds": rounds,
         "outcomes": [],
     }
     manifest = results / "cohort.json"
@@ -153,36 +178,41 @@ def run_cohort(environment):
             "BENCHMARK_SSH_CONFIG": str(ssh_config(directory, key, host_keys)),
             seed_key: seed,
         }
-        for adapter in adapters:
-            name = f"{adapter['language']}-{adapter['adapter']}"
-            print(f"Running {scenario} for {name}", flush=True)
-            with (results / f"{name}.log").open("wb") as log:
-                result = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        "-m",
-                        "harness",
-                        "run",
-                        "--scenario",
-                        scenario,
-                        "--language",
-                        adapter["language"],
-                        "--adapter",
-                        adapter["adapter"],
-                        "--out",
-                        str(results),
-                        "--target-profile",
-                        str(target_file),
-                        *arguments,
-                    ],
-                    env=child_environment,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=False,
+        for number, order in enumerate(rounds, start=1):
+            output = results / f"launch-{number}"
+            output.mkdir()
+            for adapter in order:
+                name = f"{adapter['language']}-{adapter['adapter']}"
+                print(f"Running {scenario} for {name}, launch {number}", flush=True)
+                with (output / f"{name}.log").open("wb") as log:
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "harness",
+                            "run",
+                            "--scenario",
+                            scenario,
+                            "--language",
+                            adapter["language"],
+                            "--adapter",
+                            adapter["adapter"],
+                            "--out",
+                            str(output),
+                            "--target-profile",
+                            str(target_file),
+                            *arguments,
+                        ],
+                        env=child_environment,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                    )
+                cohort["outcomes"].append(
+                    {**adapter, "launch": number, "exit_code": result.returncode}
                 )
-            cohort["outcomes"].append({**adapter, "exit_code": result.returncode})
-            write_json(manifest, cohort)
+                write_json(manifest, cohort)
     return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
 
 

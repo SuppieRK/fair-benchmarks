@@ -47,8 +47,16 @@ jobs:
           BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
           BENCHMARK_SSH_HOST_KEYS: ${{ secrets.BENCHMARK_SSH_HOST_KEYS }}
         run: python -B -m harness.benchmark_actions
-      - name: Upload benchmark evidence
-        if: always()
+      - name: Audit evidence for private connection details
+        id: audit
+        if: ${{ !cancelled() }}
+        env:
+          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
+          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
+          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
+        run: python -B -m harness.evidence_audit
+      - name: Upload audited benchmark evidence
+        if: ${{ always() && steps.audit.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-${{ matrix.scenario }}-${{ github.run_attempt }}
@@ -56,8 +64,8 @@ jobs:
             ${{ runner.temp }}/benchmark-evidence/cohort.json
             ${{ runner.temp }}/benchmark-evidence/generator-host.json
             ${{ runner.temp }}/benchmark-evidence/**/evidence/generator-host.json
-            ${{ runner.temp }}/benchmark-evidence/*.log
+            ${{ runner.temp }}/benchmark-evidence/**/*.log
             ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz
             ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz.sha256
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 30

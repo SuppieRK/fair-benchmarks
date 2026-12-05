@@ -1,0 +1,88 @@
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+
+from harness.runtime import read_json
+from harness.scoring import median_interval, snapshot_scores
+from harness.verify import SCENARIOS
+
+
+def qualified_snapshot():
+    policy = read_json(Path("site/scoring.json"))
+    profile = {"seconds": 20, "warmup_seconds": 30}
+    references = {
+        "workloads": dict.fromkeys(SCENARIOS, 100),
+        "startup": {
+            "readiness_elapsed_ns": 200000000,
+            "cpu_seconds": 0.1,
+            "peak_memory_bytes": 2048,
+        },
+    }
+    policy["qualification"] = {
+        "target_fingerprint": "dedicated-machine",
+        "methodology_sha256": "a" * 64,
+        "minimum_launches": 9,
+        "load_profiles": dict.fromkeys(SCENARIOS, profile),
+        "references": references,
+    }
+    result = {
+        "eligible_windows": True,
+        "median_goodput": 100,
+        "launches": [{"median_goodput": 100}] * 9,
+        "startup": [{"status": "ready", "attempt": 1, **references["startup"]}] * 9,
+    }
+    return {
+        "scoring": policy,
+        "methodology_version": 1,
+        "methodology_sha256": "a" * 64,
+        "target_fingerprint": "dedicated-machine",
+        "scenarios": {
+            key: {"load_profile": profile, "adapters": {"java/javalin": deepcopy(result)}}
+            for key in SCENARIOS
+        },
+    }
+
+
+def test_qualified_scores_are_frozen_from_the_policy_and_capture_bounds():
+    run = qualified_snapshot()
+    score = snapshot_scores(run)["java/javalin"]
+    assert score["displayed"] == 50.5
+    assert score["bounds"] == pytest.approx([50.5, 50.5])
+    assert sum(part["contribution"] for part in score["startup"]) == pytest.approx(5.05)
+    run["scoring"]["formula"]["span"] = 49
+    assert snapshot_scores(run)["java/javalin"]["displayed"] == 25.5
+    assert score["displayed"] == 50.5
+
+
+@pytest.mark.parametrize(
+    "reason", ["machine", "methodology", "load", "windows", "minimum", "interval", "startup"]
+)
+def test_withholds_scores_without_matched_qualification(reason):
+    run = qualified_snapshot()
+    health = run["scenarios"]["health"]
+    result = health["adapters"]["java/javalin"]
+    match reason:
+        case "machine":
+            run["target_fingerprint"] = "another-machine"
+        case "methodology":
+            run["methodology_sha256"] = "b" * 64
+        case "load":
+            health["load_profile"] = {}
+        case "windows":
+            result["eligible_windows"] = False
+        case "minimum":
+            result["launches"] = result["launches"][:2]
+        case "interval":
+            result["launches"] = result["launches"][:8]
+            run["scoring"]["qualification"]["minimum_launches"] = 8
+        case "startup":
+            for attempt in result["startup"]:
+                attempt["cpu_seconds"] = None
+    assert snapshot_scores(run) == {}
+
+
+def test_confidence_interval_treats_launches_as_independent_samples():
+    assert median_interval([42] * 5) is None
+    assert median_interval([1, 2, 3, 4, 5, 6]) == {"low": 1, "high": 6, "confidence": 0.95}
+    assert median_interval(list(range(12))) == {"low": 2, "high": 9, "confidence": 0.95}

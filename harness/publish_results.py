@@ -1,5 +1,6 @@
 """Publish reviewed Actions evidence as one GitHub Release."""
 
+import base64
 import hashlib
 import json
 import os
@@ -11,9 +12,12 @@ from tempfile import TemporaryDirectory
 from harness.publication import build_snapshot
 from harness.runtime import read_json, sha256_file
 
+INDEX_BRANCH = "benchmark-release-index"
+INDEX_FILE = "benchmark-releases.json"
+
 
 def github(*arguments):
-    return subprocess.check_output(["gh", *arguments], text=True)
+    return subprocess.check_output(["gh", *arguments])
 
 
 def run_attempt(repository, run_id, attempt):
@@ -40,7 +44,7 @@ def find_release(repository, tag):
         "--paginate",
         f"repos/{repository}/releases",
         "--jq",
-        ".[] | {tag_name, draft, assets: [.assets[] | {name, id, digest, state}]} | @json",
+        ".[] | {tag_name, draft, immutable, assets: [.assets[] | {name, id, digest, state}]} | @json",
     )
     releases = map(json.loads, lines.splitlines())
     return next((release for release in releases if release["tag_name"] == tag), None)
@@ -55,6 +59,11 @@ def published_assets(release):
 
 
 def verify_published(repository, release, run):
+    if not release or release["immutable"] is not True:
+        raise ValueError("The published benchmark release is not immutable")
+    revision = github("api", f"repos/{repository}/commits/{release['tag_name']}", "--jq", ".sha")
+    if revision.strip().decode("ascii") != run["head_sha"]:
+        raise ValueError("The release tag does not point to the measured revision")
     manifest = next(
         (asset for asset in release["assets"] if asset["name"] == "snapshot.json"), None
     )
@@ -81,9 +90,40 @@ def verify_published(repository, release, run):
         for result in scenario["adapters"].values()
         if "asset" in result
     }
-    expected["snapshot.json"] = "sha256:" + hashlib.sha256(contents.encode()).hexdigest()
+    expected["snapshot.json"] = "sha256:" + hashlib.sha256(contents).hexdigest()
     if published_assets(release) != expected:
         raise ValueError("The published release does not match its evidence digests")
+
+
+def record_release(repository, tag):
+    endpoint = f"repos/{repository}/contents/{INDEX_FILE}"
+    current = json.loads(github("api", f"{endpoint}?ref={INDEX_BRANCH}"))
+    tags = json.loads(base64.b64decode(current["content"]))
+    if tag in tags:
+        return
+    contents = base64.b64encode((json.dumps(sorted([*tags, tag]), indent=2) + "\n").encode())
+    github(
+        "api",
+        "--method",
+        "PUT",
+        endpoint,
+        "-f",
+        f"branch={INDEX_BRANCH}",
+        "-f",
+        f"message=Record published {tag}",
+        "-f",
+        f"sha={current['sha']}",
+        "-f",
+        f"content={contents.decode('ascii')}",
+    )
+
+
+def verify_tag_if_present(repository, tag, revision):
+    refs = json.loads(github("api", f"repos/{repository}/git/matching-refs/tags/{tag}"))
+    if any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
+        resolved = github("api", f"repos/{repository}/commits/{tag}", "--jq", ".sha")
+        if resolved.strip().decode("ascii") != revision:
+            raise ValueError("The existing release tag points to another revision")
 
 
 def publish(repository, run_id, attempt, policy_file, revision):
@@ -92,8 +132,30 @@ def publish(repository, run_id, attempt, policy_file, revision):
     existing = find_release(repository, tag)
     if existing is not None and not existing["draft"]:
         verify_published(repository, existing, run)
+        record_release(repository, tag)
         print(f"Already published {tag}")
         return
+    settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
+    if settings.get("enabled") is not True:
+        raise ValueError("Enable immutable releases before publishing benchmark results")
+    verify_tag_if_present(repository, tag, run["head_sha"])
+    artifact_lines = github(
+        "api",
+        "--paginate",
+        f"repos/{repository}/actions/runs/{run_id}/artifacts",
+        "--jq",
+        ".artifacts[] | {name, expired} | @json",
+    )
+    matching = [
+        asset
+        for line in artifact_lines.splitlines()
+        if (asset := json.loads(line))
+        and re.fullmatch(rf"benchmark-[a-z]+-{attempt}", asset["name"])
+    ]
+    if not matching or any(asset["expired"] for asset in matching):
+        raise ValueError(
+            f"No usable evidence remains for run {run_id}, attempt {attempt}. Artifacts expire after 30 days."
+        )
     scoring = read_json(policy_file) if policy_file.is_file() else None
     with TemporaryDirectory(prefix="benchmark-publication-") as directory:
         artifacts = Path(directory) / "artifacts"
@@ -118,6 +180,8 @@ def publish(repository, run_id, attempt, policy_file, revision):
                 "--repo",
                 repository,
                 "--draft",
+                "--target",
+                run["head_sha"],
                 "--latest=false",
                 "--title",
                 f"Benchmark run {run_id}, attempt {attempt}",
@@ -125,15 +189,31 @@ def publish(repository, run_id, attempt, policy_file, revision):
                 f"Measured revision: {run['head_sha']}\n\n"
                 f"Source: https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}",
             )
+        for asset in (existing or {}).get("assets", []):
+            if not (release / asset["name"]).is_file():
+                github(
+                    "api", "--method", "DELETE", f"repos/{repository}/releases/assets/{asset['id']}"
+                )
         for asset in sorted(release.iterdir()):
             github("release", "upload", tag, str(asset), "--repo", repository, "--clobber")
         draft = find_release(repository, tag)
         expected = {asset.name: f"sha256:{sha256_file(asset)}" for asset in release.iterdir()}
         if draft is None or not draft["draft"] or published_assets(draft) != expected:
             raise ValueError("Uploaded evidence digests do not match the local snapshot")
-        print(
-            github("release", "edit", tag, "--repo", repository, "--draft=false", "--latest=false")
+        github(
+            "release",
+            "edit",
+            tag,
+            "--repo",
+            repository,
+            "--target",
+            run["head_sha"],
+            "--draft=false",
+            "--latest=false",
         )
+        verify_published(repository, find_release(repository, tag), run)
+        record_release(repository, tag)
+        print(f"Published {tag}")
 
 
 def main(environment):

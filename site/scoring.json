@@ -1,0 +1,18 @@
+{
+  "version": "v1",
+  "methodology_version": 1,
+  "qualification": null,
+  "precision": 2,
+  "formula": {
+    "normalization": "bounded-ratio",
+    "aggregation": "weighted-arithmetic",
+    "floor": 1,
+    "span": 99
+  },
+  "shares": { "workloads": 0.9, "startup": 0.1 },
+  "workloads": {
+    "health": 0.05, "json": 0.20, "catalog": 0.20, "upload": 0.15,
+    "download": 0.10, "webhook": 0.15, "websocket": 0.15
+  },
+  "startup": { "readiness_elapsed_ns": 0.5, "cpu_seconds": 0.25, "peak_memory_bytes": 0.25 }
+}
