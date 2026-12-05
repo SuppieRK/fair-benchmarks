@@ -28,25 +28,39 @@ public final class Rooms {
     private static final int MAX_PENDING_WRITES = 64;
 
     // Guards both indexes and each peer's room. Queue state has its own lock.
-    private final ReentrantLock membershipLock = new ReentrantLock();
-    private final Map<Object, Peer> peers = new HashMap<>();
-    private final Map<String, Set<Peer>> membersByRoom = new HashMap<>();
+    private final ReentrantLock membershipLock;
+    private final Map<Object, Peer> peers;
+    private final Map<String, Set<Peer>> membersByRoom;
 
-    /**
-     * Sends outbound text through the framework's WebSocket connection.
-     */
-    @FunctionalInterface
-    public interface Send {
-        /**
-         * Sends one text message. The room handler calls this from a virtual thread and waits
-         * for it to return before sending the next message on the same connection.
-         *
-         * @param value serialized JSON message
-         * @throws IOException          if the transport cannot write the message
-         * @throws ExecutionException   if an asynchronous write fails
-         * @throws InterruptedException if waiting for a write is interrupted
-         */
-        void text(String value) throws IOException, ExecutionException, InterruptedException;
+    public Rooms() {
+        this.membershipLock = new ReentrantLock();
+        this.peers = new HashMap<>();
+        this.membersByRoom = new HashMap<>();
+    }
+
+    private static JsonNode readMessage(String text) {
+        try {
+            return JsonCodecs.readRoomMessage(text);
+        } catch (JacksonException _) {
+            return null;
+        }
+    }
+
+    private static void reply(Peer peer, Map<String, Object> response) {
+        peer.offer(JsonCodecs.writeRoomMessage(response));
+    }
+
+    private static String field(JsonNode node, String key) {
+        var value = node.get(key);
+        return value != null && value.isString() ? value.asString() : null;
+    }
+
+    private static boolean token(String value) {
+        return value != null && value.matches("[a-z0-9-]{1,64}");
+    }
+
+    private static Map<String, Object> error(String code) {
+        return Map.of("type", "error", "code", code);
     }
 
     /**
@@ -107,14 +121,6 @@ public final class Rooms {
             case "subscribe" -> subscribe(key, input);
             case "publish" -> publish(key, input);
             case null, default -> rejectMessage(key);
-        }
-    }
-
-    private static JsonNode readMessage(String text) {
-        try {
-            return JsonCodecs.readRoomMessage(text);
-        } catch (JacksonException _) {
-            return null;
         }
     }
 
@@ -188,10 +194,6 @@ public final class Rooms {
         }
     }
 
-    private static void reply(Peer peer, Map<String, Object> response) {
-        peer.offer(JsonCodecs.writeRoomMessage(response));
-    }
-
     // Called under the room lock so membership takes effect before the acknowledgement.
     private Map<String, Object> subscribeToRoom(Peer sender, String room) {
         if (sender.room != null && !sender.room.equals(room)) {
@@ -236,17 +238,21 @@ public final class Rooms {
         return peer;
     }
 
-    private static String field(JsonNode node, String key) {
-        var value = node.get(key);
-        return value != null && value.isString() ? value.asString() : null;
-    }
-
-    private static boolean token(String value) {
-        return value != null && value.matches("[a-z0-9-]{1,64}");
-    }
-
-    private static Map<String, Object> error(String code) {
-        return Map.of("type", "error", "code", code);
+    /**
+     * Sends outbound text through the framework's WebSocket connection.
+     */
+    @FunctionalInterface
+    public interface Send {
+        /**
+         * Sends one text message. The room handler calls this from a virtual thread and waits
+         * for it to return before sending the next message on the same connection.
+         *
+         * @param value serialized JSON message
+         * @throws IOException          if the transport cannot write the message
+         * @throws ExecutionException   if an asynchronous write fails
+         * @throws InterruptedException if waiting until write is interrupted
+         */
+        void text(String value) throws IOException, ExecutionException, InterruptedException;
     }
 
     private static final class Peer {

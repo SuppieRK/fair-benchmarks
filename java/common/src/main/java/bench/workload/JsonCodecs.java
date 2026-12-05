@@ -21,6 +21,7 @@ public final class JsonCodecs {
     private static final JsonMapper INTERNAL = strictMapper(JsonFactory.builder().build());
 
     private JsonCodecs() {
+        throw new UnsupportedOperationException("Cannot create instance directly");
     }
 
     /**

@@ -1,5 +1,9 @@
 package bench.adapter;
 
+import static bench.workload.HttpFields.CACHE_CONTROL;
+import static bench.workload.HttpFields.CONTENT_TYPE;
+import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
+import static bench.workload.HttpFields.NO_STORE;
 import bench.workload.JsonCodecs;
 import bench.workload.Rooms;
 import bench.workload.Workloads;
@@ -12,53 +16,45 @@ import io.github.suppierk.shoostr.Routes;
 import io.github.suppierk.shoostr.Shoostr;
 import io.github.suppierk.shoostr.http.exceptions.BadRequestException;
 import io.github.suppierk.shoostr.http.exceptions.ContentTooLargeException;
-import org.slf4j.LoggerFactory;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-
-import static bench.workload.HttpFields.CACHE_CONTROL;
-import static bench.workload.HttpFields.CONTENT_TYPE;
-import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
-import static bench.workload.HttpFields.NO_STORE;
+import java.util.Objects;
 
 public final class Main {
     private static final String ERROR_FIELD = "error";
     private static final String BODY_TOO_LARGE = "body_too_large";
 
     private Main() {
+        throw new UnsupportedOperationException("Cannot create instance directly");
     }
 
-    public static void main() throws Exception {
-        var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
-        var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
-        var catalog = Workloads.loadCatalog(fixtures);
-        var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
-        var rooms = new Rooms();
-        var app = new Shoostr(serverOptions()).codec(new JsonCodec())
+    static void main() throws Exception {
+        final var fixtures = Path.of(Objects.requireNonNull(System.getenv("BENCH_FIXTURE_DIR")));
+        final var uploads = Path.of(Objects.requireNonNull(System.getenv("BENCH_UPLOAD_DIR")));
+        final var cacheDirectory = Path.of(Objects.requireNonNull(System.getenv("BENCH_SPOOL_DIR")));
+        final var key = Files.readAllBytes(Path.of(Objects.requireNonNull(System.getenv("BENCH_SIGNING_KEY_FILE"))));
+
+        final var catalog = Workloads.loadCatalog(fixtures);
+        final var rooms = new Rooms();
+
+        new Shoostr(serverOptions(cacheDirectory))
+                .codec(new JsonCodec())
                 .routes(routes -> registerRoutes(routes, fixtures, uploads, catalog, key, rooms))
                 .start();
-        Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(() -> {
-            try {
-                app.close();
-            } catch (IOException failure) {
-                LoggerFactory.getLogger(Main.class).warn("Shoostr shutdown failed", failure);
-            }
-        }));
     }
 
-    private static Options serverOptions() {
+    private static Options serverOptions(Path cacheDirectory) {
         var options = new Options();
         options.setHost("127.0.0.1");
         options.setPort(Workloads.port());
         options.setMaxRequestBytes(Workloads.MAX_BATCH_BYTES);
-        options.getMultipart().setTemporaryDirectory(Path.of(System.getenv("BENCH_SPOOL_DIR")));
+        options.getMultipart().setTemporaryDirectory(cacheDirectory);
         options.getMultipart().setMaxBytes((long) Workloads.MAX_MULTIPART_BYTES);
         options.getMultipart().setMaxFileBytes((long) Workloads.MAX_FILE_BYTES);
         return options;
@@ -67,28 +63,33 @@ public final class Main {
     private static void registerRoutes(Routes.Typed routes, Path fixtures, Path uploads,
                                        Workloads.Catalog catalog, byte[] key, Rooms rooms) {
         routes
-                .get("/health", (request, response) -> response.setHeader(CACHE_CONTROL, NO_STORE).text("ok\n"))
+                .get("/health", (_, response) -> health(response))
                 .path("/uploads", documents -> documents
-                        .exception(ContentTooLargeException.class,
-                                (failure, request, response) ->
-                                        json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE)))
+                        .exception(
+                                ContentTooLargeException.class,
+                                (_, _, response) -> json(response, 413, Map.of(ERROR_FIELD, BODY_TOO_LARGE)))
                         .post((request, response) -> upload(request, response, uploads)))
                 .get("/files/{name}", (request, response) -> download(request, response, fixtures))
                 .get("/catalog", (request, response) -> catalog(request, response, catalog))
                 .path("/webhooks", hooks -> hooks
-                        .exception(ContentTooLargeException.class,
-                                (failure, request, response) -> rejectOversizedJsonBody(request, response))
+                        .exception(
+                                ContentTooLargeException.class,
+                                (_, request, response) -> rejectOversizedJsonBody(request, response))
                         .post((request, response) -> webhook(request, response, key)))
                 .websocket("/ws", ws -> ws
-                        .onOpen(connection -> rooms.open(connection, connection::send,
-                                code -> connection.close(code, "")))
+                        .onOpen(connection -> rooms.open(connection, connection::send, code -> connection.close(code, "")))
                         .onText(rooms::text)
                         .onBinary((connection, ignored) -> rooms.binary(connection))
-                        .onClose((connection, code, reason) -> rooms.closed(connection)))
+                        .onClose((connection, _, _) -> rooms.closed(connection)))
                 .path("/events", events -> events
-                        .exception(ContentTooLargeException.class,
-                                (failure, request, response) -> rejectOversizedJsonBody(request, response))
+                        .exception(
+                                ContentTooLargeException.class,
+                                (_, request, response) -> rejectOversizedJsonBody(request, response))
                         .post(Main::ingest));
+    }
+
+    private static void health(Response response) {
+        response.setHeader(CACHE_CONTROL, NO_STORE).text("ok\n");
     }
 
     private static void download(Request request, Response.Typed response, Path fixtures) throws Exception {
@@ -138,28 +139,6 @@ public final class Main {
         }
     }
 
-    private static final class JsonCodec implements Codec {
-        private final JsonMapper mapper = JsonCodecs.httpMapper();
-
-        @Override
-        public <T> T read(byte[] body, Class<T> type) {
-            try {
-                var value = mapper.readValue(body, type);
-                if (value != null) {
-                    return value;
-                }
-            } catch (JacksonException _) {
-                throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
-            }
-            throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
-        }
-
-        @Override
-        public byte[] write(Object value) {
-            return mapper.writeValueAsBytes(value);
-        }
-    }
-
     private static void upload(Request request, Response.Typed response, Path uploads) throws Exception {
         try {
             Workloads.requireMediaType(request.header(CONTENT_TYPE).orElse(null), "multipart/form-data");
@@ -191,5 +170,27 @@ public final class Main {
     private static void json(Response.Typed response, int status, Object value) throws Exception {
         response.status(status).setHeader(CACHE_CONTROL, NO_STORE);
         response.body(JSON_MEDIA_TYPE, value);
+    }
+
+    private static final class JsonCodec implements Codec {
+        private final JsonMapper mapper = JsonCodecs.httpMapper();
+
+        @Override
+        public <T> T read(byte[] body, Class<T> type) {
+            try {
+                var value = mapper.readValue(body, type);
+                if (value != null) {
+                    return value;
+                }
+            } catch (JacksonException _) {
+                throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
+            }
+            throw new Rejection(HttpURLConnection.HTTP_BAD_REQUEST, "invalid_batch");
+        }
+
+        @Override
+        public byte[] write(Object value) {
+            return mapper.writeValueAsBytes(value);
+        }
     }
 }

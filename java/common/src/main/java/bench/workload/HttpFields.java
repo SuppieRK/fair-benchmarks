@@ -22,5 +22,6 @@ public final class HttpFields {
     public static final String JSON_MEDIA_TYPE = "application/json";
 
     private HttpFields() {
+        throw new UnsupportedOperationException("Cannot create instance directly");
     }
 }

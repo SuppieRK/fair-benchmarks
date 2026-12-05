@@ -1,5 +1,9 @@
 package bench.adapter;
 
+import static bench.workload.HttpFields.CACHE_CONTROL;
+import static bench.workload.HttpFields.CONTENT_TYPE;
+import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
+import static bench.workload.HttpFields.NO_STORE;
 import bench.workload.JsonCodecs;
 import bench.workload.Rooms;
 import bench.workload.Workloads;
@@ -24,35 +28,36 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
-import static bench.workload.HttpFields.CACHE_CONTROL;
-import static bench.workload.HttpFields.CONTENT_TYPE;
-import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
-import static bench.workload.HttpFields.NO_STORE;
-
 public final class Main {
     private Main() {
+        throw new UnsupportedOperationException("Cannot create instance directly");
     }
 
-    public static void main() throws IOException {
-        var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
-        var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
-        var catalog = Workloads.loadCatalog(fixtures);
-        var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
-        var rooms = new Rooms();
+    static void main() throws IOException {
+        final var fixtures = Path.of(Objects.requireNonNull(System.getenv("BENCH_FIXTURE_DIR")));
+        final var uploads = Path.of(Objects.requireNonNull(System.getenv("BENCH_UPLOAD_DIR")));
+        final var cacheDirectory = Objects.requireNonNull(System.getenv("BENCH_SPOOL_DIR"));
+        final var key = Files.readAllBytes(Path.of(Objects.requireNonNull(System.getenv("BENCH_SIGNING_KEY_FILE"))));
+
+        final var catalog = Workloads.loadCatalog(fixtures);
+        final var rooms = new Rooms();
+
         Javalin.create(config -> {
             config.jsonMapper(new Jackson3JsonMapper());
-            config.jetty.multipartConfig.cacheDirectory(System.getenv("BENCH_SPOOL_DIR"));
+            config.jetty.multipartConfig.cacheDirectory(cacheDirectory);
             config.jetty.multipartConfig.maxTotalRequestSize(Workloads.MAX_MULTIPART_BYTES, SizeUnit.BYTES);
-            config.routes.get("/health", ctx -> ctx.header(CACHE_CONTROL, NO_STORE)
-                    .contentType("text/plain; charset=utf-8").result("ok\n"));
+
+            config.routes.get("/health", Main::health);
             config.routes.post("/events", Main::ingest);
             config.routes.post("/uploads", ctx -> upload(ctx, uploads));
             config.routes.get("/files/{name}", ctx -> download(ctx, fixtures));
             config.routes.get("/catalog", ctx -> catalog(ctx, catalog));
             config.routes.post("/webhooks", ctx -> webhook(ctx, key));
+
             config.routes.ws("/ws", ws -> {
                 ws.onConnect(ctx -> rooms.open(ctx.sessionId(), value -> sendText(ctx.session, value),
                         code -> ctx.closeSession(code, "")));
@@ -62,6 +67,10 @@ public final class Main {
                 ws.onError(ctx -> rooms.closed(ctx.sessionId()));
             });
         }).start("127.0.0.1", Workloads.port());
+    }
+
+    private static void health(Context ctx) {
+        ctx.header(CACHE_CONTROL, NO_STORE).contentType("text/plain; charset=utf-8").result("ok\n");
     }
 
     private static void ingest(Context ctx) {
