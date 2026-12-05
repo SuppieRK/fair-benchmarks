@@ -31,6 +31,20 @@ METHODOLOGY_VERSION = 1
 CONNECTION_FILE = "benchmark-connection.json"
 
 
+def load_cpu_ids(profile, scenario):
+    if "load_cores" in profile:
+        return select_guest_cpus(profile["load_cores"])
+    cpus = profile["load_cpus"]
+    if (
+        not isinstance(cpus, list)
+        or not cpus
+        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+        or len(cpus) != len(set(cpus))
+    ):
+        raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
+    return cpus
+
+
 def profile_arguments(scenario, raw_profiles):
     profiles = json.loads(raw_profiles)
     if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
@@ -49,18 +63,11 @@ def profile_arguments(scenario, raw_profiles):
     if type(launches) is not int or launches < 2:
         raise ValueError(f"Set launches to an integer of at least two for {scenario}")
     profile["launches"] = launches
-    if "load_cores" in profile:
-        profile["load_cpus"] = select_guest_cpus(profile.pop("load_cores"))
-    cpus = profile["load_cpus"]
-    if (
-        not isinstance(cpus, list)
-        or not cpus
-        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
-        or len(cpus) != len(set(cpus))
-    ):
-        raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
-    arguments = ["--load-cpus", ",".join(map(str, cpus))]
+    cpus = load_cpu_ids(profile, scenario)
+    profile["load_cpus"] = cpus
+    profile.pop("load_cores", None)
     check_cpu_cores(cpus)
+    arguments = ["--load-cpus", ",".join(map(str, cpus))]
     for name in (*PROFILE_OPTIONS, "fixture_rate"):
         if name in profile:
             value = profile[name]
