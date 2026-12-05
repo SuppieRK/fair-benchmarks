@@ -17,26 +17,29 @@ const { score, rank } = rankings(run).find((row) => row.id === id);
 const workloads = Object.entries(scenarios);
 ---
 <Site title={`${name} · Run ${keyFor(run)}`}>
-  <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a> / {name}</p>
+  <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a></p>
   <div class="page-intro framework-intro">
     <div>
       <h1>{name}</h1>
-      <p class="lead">{language}{frameworkVersion && ` · ${frameworkVersion}`}{runtimeVersion && ` · ${runtimeVersion}`}</p>
+      <p class="page-description">{language}{frameworkVersion && ` · ${frameworkVersion}`}{runtimeVersion && <small class="metric-note">{runtimeVersion}</small>}</p>
     </div>
     <div class="framework-score">
       {score ? <>
-        <strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
-        <p>Rank {rank}</p>
+        <span class="sr-only">Overall score </span><strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
+        <p>Rank {rank}{score.bounds && ` · 95% CI ${intervalText(score.bounds)}`}</p>
       </> : <strong>Unranked</strong>}
     </div>
   </div>
+  <nav class="page-links" aria-label="Framework results">
+    <a href="#evidence-heading">Measurements <span aria-hidden="true">↓</span></a>
+    <a href={route(`${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
+  </nav>
   <section class="section" aria-labelledby="score-heading">
     <div class="section-heading">
       <h2 id="score-heading">How the score is made</h2>
-      <a href={route(`${runPath(run)}compare/`)}>Compare with other frameworks</a>
     </div>
     <p class="status">
-      {score ? `Overall 95% interval ${intervalText(score.bounds)}. Frameworks whose intervals overlap share a rank.`
+      {score ? "Frameworks whose score intervals overlap share a rank."
         : "Measured results appear below. An overall score requires qualification and eligible results for every workload."}
       {" "}<a href={methodologyURL(run)}>Scoring method at this revision</a>
     </p>

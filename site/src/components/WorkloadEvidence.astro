@@ -34,7 +34,10 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
       </dl>
       <div class="evidence-link">
         <a href={assetURL(run, result.asset)}>Download scenario evidence</a>
-        <small>SHA-256 <code class="checksum">{result.sha256}</code></small>
+        <details open data-collapsed class="evidence-checksum">
+          <summary>SHA-256 checksum</summary>
+          <code class="checksum">{result.sha256}</code>
+        </details>
       </div>
       {workload === "websocket" && <p class="status">{websocketMetrics}</p>}
       <details open data-collapsed class="disclosure">

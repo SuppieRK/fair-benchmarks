@@ -1,7 +1,7 @@
 ---
 import Site from "../../../layouts/Site.astro";
 import ResultBar from "../../../components/ResultBar.astro";
-import { intervalText, workloadRanking } from "../../../lib/presentation.mjs";
+import { frameworkProfile, intervalText, workloadRanking } from "../../../lib/presentation.mjs";
 import {
   adaptersFor, format, keyFor, mib, passingStats, percentage, readSnapshots, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
 } from "../../../lib/results.mjs";
@@ -19,20 +19,19 @@ const observation = (key) => {
 };
 ---
 <Site title={`Compare frameworks · Run ${keyFor(run)}`}>
-  <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a> / Compare</p>
+  <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a></p>
   <header class="page-intro">
     <h1>Compare frameworks</h1>
-    <p class="lead">Pick a workload to see each framework’s median result. Latency, startup and individual windows are one step further down.</p>
   </header>
-  <form class="selectors" data-compare-controls hidden>
+  <form class="selectors compare-controls" data-compare-controls hidden>
     <label>Workload
       <select name="scenario">{workloads.map(([id, info]) => <option value={id}>{info.name}</option>)}</select>
     </label>
-    <label>First framework
-      <select name="first"><option value="">All frameworks</option>{adapters.map((id) => <option>{id}</option>)}</select>
+    <label>Framework 1
+      <select name="first"><option value="">All</option>{adapters.map((id) => <option>{id}</option>)}</select>
     </label>
-    <label>Second framework
-      <select name="second"><option value="">Any framework</option>{adapters.map((id) => <option>{id}</option>)}</select>
+    <label>Framework 2
+      <select name="second"><option value="">Any</option>{adapters.map((id) => <option>{id}</option>)}</select>
     </label>
   </form>
   {workloads.map(([scenario, info]) => {
@@ -41,22 +40,36 @@ const observation = (key) => {
       .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     const ordered = workloadRanking(run, scenario);
     return (
-      <section class="section" data-compare-scene={scenario} aria-labelledby={`compare-${scenario}`}>
-        <h2 id={`compare-${scenario}`}>{info.name}</h2>
-        <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} median results`}>
+      <section class="compare-scene" data-compare-scene={scenario} aria-labelledby={`compare-${scenario}`}>
+        <h2 class="compare-workload" id={`compare-${scenario}`}>{info.name}</h2>
+        <div class="comparison-results">
           <table class="comparison-table">
             <caption class="sr-only">Passing windows (median)</caption>
-            <thead><tr><th scope="col">Framework</th><th scope="col" class="number">Median {info.unit}</th><th scope="col">Compared with the best</th><th scope="col" class="number">Range across windows</th><th scope="col">Status</th></tr></thead>
+            <thead><tr>
+              <th scope="col">Framework</th>
+              <th scope="col">
+                <div class="comparison-median">
+                  <span>Median <small class="metric-note">{info.unit}</small></span><span class="comparison-bar-heading">Share of best</span>
+                </div>
+              </th>
+              <th scope="col">Passing range and status</th>
+            </tr></thead>
             <tbody>
               {ordered.map(({ id, result, share, status }) => {
                 const stats = passingStats(result);
+                const { language, name } = frameworkProfile(run, id);
                 return (
                   <tr data-compare-adapter={id}>
-                    <th scope="row"><a href={route(`${runPath(run)}${id}/#${scenario}`)}>{id}</a></th>
-                    <td class="number">{format(stats.goodput)}</td>
-                    <td><ResultBar value={share} caption /></td>
-                    <td class="number">{stats.min == null ? "—" : `${format(stats.min)}–${format(stats.max)}`}</td>
-                    <td>{status}
+                    <th scope="row"><a href={route(`${runPath(run)}${id}/#${scenario}`)}>{name}</a><small class="metric-note">{language}</small></th>
+                    <td>
+                      <div class="comparison-median">
+                        <strong class="metric-number">{format(stats.goodput)}</strong>
+                        <ResultBar value={share} caption />
+                      </div>
+                    </td>
+                    <td>
+                      <span class="metric-number comparison-range">{stats.min == null ? "—" : `${format(stats.min)}–${format(stats.max)}`}</span>
+                      <small class="metric-note">{status}</small>
                       {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
                       {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
                       {stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}

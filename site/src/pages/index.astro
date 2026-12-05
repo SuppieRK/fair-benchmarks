@@ -18,9 +18,9 @@ const workloads = [
 <Site title="HTTP framework results">
   <div class="page-intro">
     <h1>HTTP framework results</h1>
-    <p class="lead">How much correct work can each framework do on the same machine? The benchmark covers seven workloads, from a tiny GET to WebSocket room fan-out.</p>
+    <p class="page-description">Seven workloads on the same machine.</p>
   </div>
-  {latest ? <>{latest !== runs[0] && <p class="panel notice">Showing the latest complete run. The archive includes newer incomplete runs.</p>}<RunOverview run={latest} /></> : (
+  {latest ? <RunOverview run={latest} hasNewerRuns={latest !== runs[0]} /> : (
     <section class="panel notice" aria-labelledby="results">
       <h2 id="results">Results are pending</h2>
       <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>
