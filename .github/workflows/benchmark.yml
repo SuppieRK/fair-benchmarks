@@ -21,7 +21,6 @@ jobs:
     name: Benchmark ${{ matrix.scenario }}
     if: inputs.java_reviewed && github.ref == 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
-    environment: benchmark
     timeout-minutes: 180
     strategy:
       max-parallel: 1
@@ -43,6 +42,8 @@ jobs:
           BENCHMARK_SCENARIO: ${{ matrix.scenario }}
           BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
           BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
+          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
+          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
           BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
           BENCHMARK_SSH_HOST_KEYS: ${{ secrets.BENCHMARK_SSH_HOST_KEYS }}
         run: python -B -m harness.benchmark_actions

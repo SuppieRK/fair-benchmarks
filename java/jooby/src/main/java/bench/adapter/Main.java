@@ -1,5 +1,9 @@
 package bench.adapter;
 
+import static bench.workload.HttpFields.CACHE_CONTROL;
+import static bench.workload.HttpFields.CONTENT_TYPE;
+import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
+import static bench.workload.HttpFields.NO_STORE;
 import bench.workload.JsonCodecs;
 import bench.workload.Rooms;
 import bench.workload.Workloads;
@@ -25,42 +29,49 @@ import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
-import static bench.workload.HttpFields.CACHE_CONTROL;
-import static bench.workload.HttpFields.CONTENT_TYPE;
-import static bench.workload.HttpFields.JSON_MEDIA_TYPE;
-import static bench.workload.HttpFields.NO_STORE;
-
 public final class Main {
     private Main() {
+        throw new UnsupportedOperationException("Cannot create instance directly");
     }
 
-    public static void main() throws Exception {
-        var uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
-        var fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
-        var catalog = Workloads.loadCatalog(fixtures);
-        var key = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
-        var rooms = new Rooms();
-        var options = new ServerOptions().setHost("127.0.0.1").setPort(Workloads.port())
+    static void main() throws Exception {
+        final var fixtures = Path.of(Objects.requireNonNull(System.getenv("BENCH_FIXTURE_DIR")));
+        final var uploads = Path.of(Objects.requireNonNull(System.getenv("BENCH_UPLOAD_DIR")));
+        final var cacheDirectory = Path.of(Objects.requireNonNull(System.getenv("BENCH_SPOOL_DIR")));
+        final var key = Files.readAllBytes(Path.of(Objects.requireNonNull(System.getenv("BENCH_SIGNING_KEY_FILE"))));
+
+        final var catalog = Workloads.loadCatalog(fixtures);
+        final var rooms = new Rooms();
+
+        var options = new ServerOptions()
+                .setHost("127.0.0.1")
+                .setPort(Workloads.port())
                 .setMaxRequestSize(Workloads.MAX_MULTIPART_BYTES);
-        var app = new Jooby();
-        app.setTmpdir(Path.of(System.getenv("BENCH_SPOOL_DIR")));
-        app.install(new EventJacksonModule());
+
+        var app = new Jooby()
+                .setTmpdir(cacheDirectory)
+                .install(new EventJacksonModule());
+
         registerHttpRoutes(app, fixtures, uploads, catalog, key);
         app.onStarting(() -> installRoomUpgrade(app, rooms));
 
         var server = new JettyServer(options);
         server.init(app);
         server.start(app);
+
         Runtime.getRuntime().addShutdownHook(Thread.ofPlatform().unstarted(server::stop));
     }
 
-    private static void registerHttpRoutes(Jooby app, Path fixtures, Path uploads,
-                                          Workloads.Catalog catalog, byte[] key) {
-        app.get("/health", ctx -> ctx.setResponseHeader(CACHE_CONTROL, NO_STORE)
-                .setResponseType("text/plain; charset=utf-8").send("ok\n"));
+    private static void registerHttpRoutes(Jooby app,
+                                           Path fixtures,
+                                           Path uploads,
+                                           Workloads.Catalog catalog,
+                                           byte[] key) {
+        app.get("/health", Main::health);
         app.post("/events", Main::ingest);
         app.post("/uploads", ctx -> upload(ctx, uploads));
         app.get("/files/{name}", ctx -> download(ctx, fixtures));
@@ -76,45 +87,10 @@ public final class Main {
                 container.addMapping("/ws", (request, response, callback) -> new RoomEndpoint(rooms))));
     }
 
-    public static final class RoomEndpoint implements Session.Listener.AutoDemanding {
-        private final Rooms rooms;
-
-        private RoomEndpoint(Rooms rooms) {
-            this.rooms = rooms;
-        }
-
-        @Override
-        public void onWebSocketOpen(Session session) {
-            rooms.open(this, value -> sendText(session, value), code -> session.close(code, "", Callback.NOOP));
-        }
-
-        @Override
-        public void onWebSocketText(String body) {
-            rooms.text(this, body);
-        }
-
-        @Override
-        public void onWebSocketBinary(ByteBuffer body, Callback callback) {
-            rooms.binary(this);
-            callback.succeed();
-        }
-
-        @Override
-        public void onWebSocketClose(int code, String reason, Callback callback) {
-            rooms.closed(this);
-            callback.succeed();
-        }
-
-        @Override
-        public void onWebSocketError(Throwable error) {
-            rooms.closed(this);
-        }
-
-        private static void sendText(Session session, String value) throws ExecutionException, InterruptedException {
-            var completion = new CompletableFuture<Void>();
-            session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
-            completion.get();
-        }
+    private static Context health(Context ctx) {
+        return ctx.setResponseHeader(CACHE_CONTROL, NO_STORE)
+                .setResponseType("text/plain; charset=utf-8")
+                .send("ok\n");
     }
 
     private static Context ingest(Context ctx) {
@@ -124,32 +100,6 @@ public final class Main {
             return ctx.render(Workloads.ingest(ctx.body(Workloads.Batch.class)));
         } catch (Rejection rejection) {
             return ctx.setResponseCode(rejection.status()).render(rejection.body());
-        }
-    }
-
-    private static final class EventJacksonModule extends Jackson3Module {
-        private EventJacksonModule() {
-            super(JsonCodecs.httpMapper());
-        }
-
-        @Override
-        public Object decode(Context ctx, Type type) throws Exception {
-            if (type != Workloads.Batch.class) {
-                return super.decode(ctx, type);
-            }
-            var bytes = Workloads.readBatchBody(ctx.body().stream());
-            var body = Body.of(ctx, bytes);
-            var bounded = new ForwardingContext(ctx) {
-                @Override
-                public Body body() {
-                    return body;
-                }
-            };
-            try {
-                return super.decode(bounded, type);
-            } catch (JacksonException _) {
-                throw new Rejection(400, "invalid_batch");
-            }
         }
     }
 
@@ -223,5 +173,72 @@ public final class Main {
     private static Context json(Context ctx, int status, Object value) {
         return ctx.setResponseCode(status).setResponseHeader(CACHE_CONTROL, NO_STORE)
                 .setResponseType(JSON_MEDIA_TYPE).render(value);
+    }
+
+    public static final class RoomEndpoint implements Session.Listener.AutoDemanding {
+        private final Rooms rooms;
+
+        private RoomEndpoint(Rooms rooms) {
+            this.rooms = rooms;
+        }
+
+        private static void sendText(Session session, String value) throws ExecutionException, InterruptedException {
+            var completion = new CompletableFuture<Void>();
+            session.sendText(value, Callback.from(() -> completion.complete(null), completion::completeExceptionally));
+            completion.get();
+        }
+
+        @Override
+        public void onWebSocketOpen(Session session) {
+            rooms.open(this, value -> sendText(session, value), code -> session.close(code, "", Callback.NOOP));
+        }
+
+        @Override
+        public void onWebSocketText(String body) {
+            rooms.text(this, body);
+        }
+
+        @Override
+        public void onWebSocketBinary(ByteBuffer body, Callback callback) {
+            rooms.binary(this);
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketClose(int code, String reason, Callback callback) {
+            rooms.closed(this);
+            callback.succeed();
+        }
+
+        @Override
+        public void onWebSocketError(Throwable error) {
+            rooms.closed(this);
+        }
+    }
+
+    private static final class EventJacksonModule extends Jackson3Module {
+        private EventJacksonModule() {
+            super(JsonCodecs.httpMapper());
+        }
+
+        @Override
+        public Object decode(Context ctx, Type type) throws Exception {
+            if (type != Workloads.Batch.class) {
+                return super.decode(ctx, type);
+            }
+            var bytes = Workloads.readBatchBody(ctx.body().stream());
+            var body = Body.of(ctx, bytes);
+            var bounded = new ForwardingContext(ctx) {
+                @Override
+                public Body body() {
+                    return body;
+                }
+            };
+            try {
+                return super.decode(bounded, type);
+            } catch (JacksonException _) {
+                throw new Rejection(400, "invalid_batch");
+            }
+        }
     }
 }

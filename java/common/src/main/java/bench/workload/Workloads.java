@@ -93,17 +93,6 @@ public final class Workloads {
     }
 
     /**
-     * The immutable catalog fixture, loaded once and passed to {@link Workloads#page}.
-     */
-    public static final class Catalog {
-        private final Map<String, List<CatalogItem>> categories;
-
-        private Catalog(Map<String, List<CatalogItem>> categories) {
-            this.categories = categories;
-        }
-    }
-
-    /**
      * Looks up the category, then returns the requested one-based page in ascending ID order.
      * The total covers all category matches, including when the requested page is empty.
      *
@@ -390,6 +379,33 @@ public final class Workloads {
     }
 
     /**
+     * Event categories accepted by the ingestion workload.
+     */
+    public enum Kind {
+        VIEW, CLICK;
+
+        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+        static Kind fromJson(String value) {
+            return switch (value) {
+                case "view" -> VIEW;
+                case "click" -> CLICK;
+                case null, default -> throw new IllegalArgumentException("Invalid event kind");
+            };
+        }
+    }
+
+    /**
+     * The immutable catalog fixture, loaded once and passed to {@link Workloads#page}.
+     */
+    public static final class Catalog {
+        private final Map<String, List<CatalogItem>> categories;
+
+        private Catalog(Map<String, List<CatalogItem>> categories) {
+            this.categories = categories;
+        }
+    }
+
+    /**
      * Expected workload rejection carrying the status and error code for the adapter's response.
      */
     public static final class Rejection extends RuntimeException {
@@ -432,22 +448,6 @@ public final class Workloads {
      * JSON request containing all events in one batch.
      */
     public record Batch(List<Event> events) {
-    }
-
-    /**
-     * Event categories accepted by the ingestion workload.
-     */
-    public enum Kind {
-        VIEW, CLICK;
-
-        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
-        static Kind fromJson(String value) {
-            return switch (value) {
-                case "view" -> VIEW;
-                case "click" -> CLICK;
-                case null, default -> throw new IllegalArgumentException("Invalid event kind");
-            };
-        }
     }
 
     /**

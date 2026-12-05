@@ -25,6 +25,8 @@ PROFILE = {
 def runner(tmp_path, monkeypatch):
     values = {
         "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
         "BENCHMARK_RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_SHA": "a" * 40,
@@ -34,17 +36,19 @@ def runner(tmp_path, monkeypatch):
         "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
         "BENCHMARK_TARGET_PROFILE": json.dumps(
             {
-                "ssh_destination": "user@target",
+                "ssh_destination": "user@old-target",
                 "checkout": "/checkout",
                 "python": "/bench/bin/python",
                 "workspace_dir": "/runs",
                 "revision": "a" * 40,
                 "backend_port": 8080,
-                "benchmark_endpoint": "http://target:8080",
+                "benchmark_endpoint": "http://old-target:8080",
                 "traffic_path": "test TCP forwarding",
                 "lease_seconds": 900,
             }
         ),
+        "BENCHMARK_SSH_DESTINATION": "user@target",
+        "BENCHMARK_ENDPOINT": "http://target:8080",
         "BENCHMARK_SSH_PRIVATE_KEY": "test-private-key",
         "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
     }
@@ -67,6 +71,8 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
         stdout.write(b"synthetic benchmark log\n")
         assert {
             "BENCHMARK_TARGET_PROFILE",
+            "BENCHMARK_SSH_DESTINATION",
+            "BENCHMARK_ENDPOINT",
             "BENCHMARK_SSH_PRIVATE_KEY",
             "BENCHMARK_SSH_HOST_KEYS",
         }.isdisjoint(env)
@@ -74,7 +80,12 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
         assert (config.parent / "target.key").stat().st_mode & 0o777 == 0o600
         assert (config.parent / "known_hosts").read_text() == "known-host-key\n"
         assert not config.is_relative_to(tmp_path / "benchmark-evidence")
-        target = TargetProfile.read(Path(command[command.index("--target-profile") + 1]))
+        target_file = Path(command[command.index("--target-profile") + 1])
+        assert target_file.stat().st_mode & 0o777 == 0o600
+        assert not target_file.is_relative_to(tmp_path / "benchmark-evidence")
+        target = TargetProfile.read(target_file)
+        assert target.ssh_destination == "user@target"
+        assert target.benchmark_endpoint == "http://target:8080"
         monkeypatch.setenv("BENCHMARK_SSH_CONFIG", str(config))
         assert target.command()[2:4] == ["-F", str(config)]
         return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)
@@ -106,6 +117,45 @@ def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypat
     monkeypatch.setattr(benchmark_actions, "install_generator", unexpected)
     with pytest.raises(ValueError, match="target revision must match"):
         benchmark_actions.run_cohort(runner)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("GITHUB_REF", "refs/heads/develop"),
+        ("GITHUB_REF", "refs/heads/Main"),
+        ("GITHUB_REF", "refs/tags/main"),
+        ("GITHUB_EVENT_NAME", "push"),
+    ],
+)
+def test_cohort_requires_manual_dispatch_on_exact_main(runner, tmp_path, name, value):
+    runner[name] = value
+    with pytest.raises(ValueError, match="Dispatch the benchmark manually from refs/heads/main"):
+        benchmark_actions.run_cohort(runner)
+    assert not (tmp_path / "benchmark-evidence").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "BENCHMARK_SSH_DESTINATION",
+        "BENCHMARK_ENDPOINT",
+        "BENCHMARK_SSH_PRIVATE_KEY",
+        "BENCHMARK_SSH_HOST_KEYS",
+    ],
+)
+def test_cohort_requires_each_repository_secret(runner, tmp_path, name):
+    runner[name] = ""
+    with pytest.raises(ValueError, match=f"Configure the {name} repository secret"):
+        benchmark_actions.run_cohort(runner)
+    assert not (tmp_path / "benchmark-evidence").exists()
+
+
+def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
+    runner["BENCHMARK_ENDPOINT"] = "http://secret-host：8080"
+    with pytest.raises(ValueError, match="benchmark_endpoint") as error:
+        benchmark_actions.run_cohort(runner)
+    assert "secret-host" not in str(error.value)
 
 
 @pytest.mark.parametrize(

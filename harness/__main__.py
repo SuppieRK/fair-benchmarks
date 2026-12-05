@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from harness.runtime import ROOT, Adapter, require_python
-from harness.verify import SCENARIOS, verify_adapter
 
 
 def arguments(argv):
+    from harness.verify import SCENARIOS
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode in ("verify", "dependencies", "run"):
@@ -34,7 +35,6 @@ def arguments(argv):
 
 
 def execute(config):
-    require_python()
     adapter = Adapter(config.language, config.adapter)
     config.out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -49,6 +49,8 @@ def execute(config):
 
         with benchmark_interrupts():
             return measure_peak(adapter, config, workspace)
+    from harness.verify import SCENARIOS, verify_adapter
+
     if config.all or config.ci:
         checks = ("startup", *SCENARIOS)
     elif config.startup:
@@ -67,6 +69,12 @@ def execute(config):
 
 def main(argv=None):
     try:
+        if sys.platform != "linux":
+            raise ValueError(
+                "Use Linux or WSL2 for the benchmark harness. "
+                "For verification from Windows or macOS, use Docker Compose in Linux container mode."
+            )
+        require_python()
         return execute(arguments(argv))
     except (AssertionError, OSError, RuntimeError, ValueError) as error:
         if str(error):

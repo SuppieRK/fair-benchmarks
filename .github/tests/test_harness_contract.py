@@ -3,6 +3,7 @@
 import hashlib
 import json
 import subprocess
+import sys
 
 import pytest
 
@@ -25,6 +26,33 @@ from harness.runtime import java_inventory, write_json
 from harness.trace import bytes_read, expect_file_reads, trace_position
 
 SEED = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ('sys.platform = "win32"', "Use Linux or WSL2"),
+        ('platform.python_version = lambda: "3.12.3"', "Use CPython"),
+    ],
+)
+def test_cli_validates_environment_before_importing_verifier(environment, expected):
+    bootstrap = f"""
+import platform
+import runpy
+import sys
+import harness.runtime
+{environment}
+sys.modules["harness.verify"] = None
+runpy.run_module("harness", run_name="__main__")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", bootstrap, "verify", "--all", "--adapter", "javalin"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert result.stderr.startswith(expected)
 
 
 def test_seeded_event_sizes_and_expected_receipts(tmp_path):

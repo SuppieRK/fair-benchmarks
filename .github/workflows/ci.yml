@@ -139,6 +139,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  docker-verify:
+    name: Docker verifier ${{ matrix.language }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.matrix).include[0] != null
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: java
+            adapter: javalin
+          - language: python
+            adapter: aiohttp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the contributor verification command
+        shell: bash
+        env:
+          LANGUAGE: ${{ matrix.language }}
+          ADAPTER: ${{ matrix.adapter }}
+        run: docker compose run --build --rm -T "$LANGUAGE" --adapter "$ADAPTER" --all
+
   sonar:
     name: SonarQube Cloud
     needs: [changes, harness, verify]

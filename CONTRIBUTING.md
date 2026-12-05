@@ -109,13 +109,15 @@ The command prints a host path under `benchmark-results/` containing the logs an
 
 Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. The full suite checks all seven routes again after the upload restart. Full and download-only verification run the download syscall audit on a separate instance. If a local installation lacks strace, the verifier prints `download audit skipped`.
 
-On Linux or WSL2 with the [pinned tools](README.md#check-dependencies-locally) installed, run the same suite with `python -m harness verify --all --language java --adapter javalin`.
+On Linux or WSL2 with the [pinned tools](README.md#use-the-native-harness) installed, run the same suite with `python -m harness verify --all --language java --adapter javalin`.
 
 ## Branches and CI
 
 Open contribution PRs against `develop`. PR conformance runs the fresh-launch check and all seven scenario suites for each changed adapter. Changes to language-wide inputs check that language's adapters. Changes to the shared harness check every adapter. Documentation-only PRs skip adapter checks. Each selected adapter runs in its own job, with up to eight jobs running concurrently. Pushes to `develop` and `main` and manual Conformance runs check every adapter.
 
 CI uses `python -m harness verify --ci` to validate dependencies and workload behavior. Each adapter job has a two-minute timeout. The main suite runs without tracing and checks all seven routes again after the upload restart. A separate instance runs only the download feature under the pinned strace binary. The job fails if strace is unavailable. Failed jobs upload adapter and build logs. Timed runs collect their own benchmark evidence.
+
+The Docker verifier jobs run the contributor command for Javalin and aiohttp. Changes to `compose.yaml` trigger verification for both languages.
 
 Adapter verification starts after adapter selection. The required `Harness checks` job runs in parallel and checks Ruff lint and formatting. To run those checks locally, install `requirements-lint.txt`, then run `python -m ruff check harness .github python` and `python -m ruff format --check harness .github python`.
 

@@ -28,9 +28,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
-import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartException;
+import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
 import org.springframework.web.socket.BinaryMessage;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
@@ -53,29 +53,49 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 @SpringBootApplication
 @RestController
 @EnableWebSocket
 public class Main implements WebSocketConfigurer {
-    private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
-    private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
+    private static final String CACHE_DIRECTORY = System.getenv("BENCH_SPOOL_DIR");
+
+    private final Path fixtures;
+    private final Path uploads;
     private final Workloads.Catalog catalog;
     private final byte[] webhookKey;
-    private final Rooms rooms = new Rooms();
+    private final Rooms rooms;
 
-    public static void main() {
+    public Main() throws IOException {
+        this.fixtures = Path.of(Objects.requireNonNull(System.getenv("BENCH_FIXTURE_DIR")));
+        this.uploads = Path.of(Objects.requireNonNull(System.getenv("BENCH_UPLOAD_DIR")));
+        this.webhookKey = Files.readAllBytes(Path.of(Objects.requireNonNull(System.getenv("BENCH_SIGNING_KEY_FILE"))));
+
+        this.catalog = Workloads.loadCatalog(fixtures);
+        this.rooms = new Rooms();
+    }
+
+    static void main() {
         var application = new SpringApplication(Main.class);
-        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
-                "spring.servlet.multipart.location", System.getenv("BENCH_SPOOL_DIR"),
+        application.setDefaultProperties(Map.of(
+                "server.address", "127.0.0.1",
+                "server.port", Workloads.port(),
+                "spring.servlet.multipart.location", Objects.requireNonNull(CACHE_DIRECTORY),
                 "spring.servlet.multipart.max-file-size", Workloads.MAX_FILE_BYTES + "B",
                 "spring.servlet.multipart.max-request-size", Workloads.MAX_MULTIPART_BYTES + "B"));
         application.run();
     }
 
-    public Main() throws IOException {
-        catalog = Workloads.loadCatalog(fixtures);
-        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
+    private static String readDocumentId(Part part) throws IOException {
+        try (var field = part.getInputStream()) {
+            return new String(field.readNBytes(65), StandardCharsets.UTF_8);
+        }
+    }
+
+    @Bean
+    JsonMapper jsonMapper() {
+        return JsonCodecs.httpMapper();
     }
 
     @Override
@@ -83,50 +103,9 @@ public class Main implements WebSocketConfigurer {
         registry.addHandler(new RoomHandler(), "/ws");
     }
 
-    private final class RoomHandler extends AbstractWebSocketHandler {
-        @Override
-        public void afterConnectionEstablished(WebSocketSession session) {
-            rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)),
-                    code -> closeSession(session, code));
-        }
-
-        @Override
-        protected void handleTextMessage(WebSocketSession session, TextMessage message) {
-            rooms.text(session.getId(), message.getPayload());
-        }
-
-        @Override
-        protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
-            rooms.binary(session.getId());
-        }
-
-        @Override
-        public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-            rooms.closed(session.getId());
-        }
-
-        @Override
-        public void handleTransportError(WebSocketSession session, Throwable error) {
-            rooms.closed(session.getId());
-        }
-
-        private static void closeSession(WebSocketSession session, int code) {
-            try {
-                session.close(new CloseStatus(code));
-            } catch (IOException _) {
-                // The transport may already have closed.
-            }
-        }
-    }
-
     @GetMapping(value = "/health", produces = "text/plain;charset=UTF-8")
     public ResponseEntity<String> health() {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body("ok\n");
-    }
-
-    @Bean
-    JsonMapper jsonMapper() {
-        return JsonCodecs.httpMapper();
     }
 
     @PostMapping(value = "/events", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -158,12 +137,6 @@ public class Main implements WebSocketConfigurer {
         var id = Workloads.documentId(Map.of("documentId", List.of(readDocumentId(ids.getFirst()))),
                 file.getSubmittedFileName());
         return Workloads.store(uploads, id, file.getInputStream());
-    }
-
-    private static String readDocumentId(Part part) throws IOException {
-        try (var field = part.getInputStream()) {
-            return new String(field.readNBytes(65), StandardCharsets.UTF_8);
-        }
     }
 
     @GetMapping("/files/{name}")
@@ -239,6 +212,42 @@ public class Main implements WebSocketConfigurer {
         @ExceptionHandler(MultipartException.class)
         ResponseEntity<Map<String, String>> invalidUpload() {
             return rejected(new Workloads.Rejection(400, "invalid_upload"));
+        }
+    }
+
+    private final class RoomHandler extends AbstractWebSocketHandler {
+        private static void closeSession(WebSocketSession session, int code) {
+            try {
+                session.close(new CloseStatus(code));
+            } catch (IOException _) {
+                // The transport may already have closed.
+            }
+        }
+
+        @Override
+        public void afterConnectionEstablished(WebSocketSession session) {
+            rooms.open(session.getId(), text -> session.sendMessage(new TextMessage(text)),
+                    code -> closeSession(session, code));
+        }
+
+        @Override
+        protected void handleTextMessage(WebSocketSession session, TextMessage message) {
+            rooms.text(session.getId(), message.getPayload());
+        }
+
+        @Override
+        protected void handleBinaryMessage(WebSocketSession session, BinaryMessage message) {
+            rooms.binary(session.getId());
+        }
+
+        @Override
+        public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
+            rooms.closed(session.getId());
+        }
+
+        @Override
+        public void handleTransportError(WebSocketSession session, Throwable error) {
+            rooms.closed(session.getId());
         }
     }
 }

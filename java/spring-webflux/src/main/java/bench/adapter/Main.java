@@ -32,14 +32,14 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
-import org.springframework.web.server.ContentTooLargeException;
-import org.springframework.web.server.ServerWebInputException;
-import org.springframework.web.server.UnsupportedMediaTypeStatusException;
 import org.springframework.web.reactive.handler.SimpleUrlHandlerMapping;
 import org.springframework.web.reactive.socket.CloseStatus;
 import org.springframework.web.reactive.socket.WebSocketHandler;
 import org.springframework.web.reactive.socket.WebSocketMessage;
 import org.springframework.web.reactive.socket.WebSocketSession;
+import org.springframework.web.server.ContentTooLargeException;
+import org.springframework.web.server.ServerWebInputException;
+import org.springframework.web.server.UnsupportedMediaTypeStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
@@ -50,6 +50,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -59,35 +60,77 @@ public class Main {
     private static final String BODY_TOO_LARGE = "body_too_large";
     private static final String DOCUMENT_ID = "documentId";
 
-    private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(
-            MultiValueMap.class, String.class, Part.class);
-    private final Path fixtures = Path.of(System.getenv("BENCH_FIXTURE_DIR"));
-    private final Path uploads = Path.of(System.getenv("BENCH_UPLOAD_DIR"));
+    private static final String CACHE_DIRECTORY = System.getenv("BENCH_SPOOL_DIR");
+    private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(MultiValueMap.class, String.class, Part.class);
+
+    private final Path fixtures;
+    private final Path uploads;
     private final Workloads.Catalog catalog;
     private final byte[] webhookKey;
     private final MultipartHttpMessageReader multipart;
-    private final Rooms rooms = new Rooms();
+    private final Rooms rooms;
 
-    public static void main() {
+    public Main(ServerCodecConfigurer codecs) throws IOException {
+        this.fixtures = Path.of(Objects.requireNonNull(System.getenv("BENCH_FIXTURE_DIR")));
+        this.uploads = Path.of(Objects.requireNonNull(System.getenv("BENCH_UPLOAD_DIR")));
+        this.webhookKey = Files.readAllBytes(Path.of(Objects.requireNonNull(System.getenv("BENCH_SIGNING_KEY_FILE"))));
+
+        this.catalog = Workloads.loadCatalog(fixtures);
+        this.multipart = codecs.getReaders().stream()
+                .filter(MultipartHttpMessageReader.class::isInstance)
+                .map(MultipartHttpMessageReader.class::cast)
+                .findFirst()
+                .orElseThrow();
+        this.rooms = new Rooms();
+    }
+
+    static void main() {
         var application = new SpringApplication(Main.class);
-        application.setDefaultProperties(Map.of("server.address", "127.0.0.1", "server.port", Workloads.port(),
+        application.setDefaultProperties(Map.of(
+                "server.address", "127.0.0.1",
+                "server.port", Workloads.port(),
+                "spring.webflux.multipart.file-storage-directory", Objects.requireNonNull(CACHE_DIRECTORY),
                 "spring.http.codecs.max-in-memory-size", Workloads.MAX_BATCH_BYTES + "B",
-                "spring.webflux.multipart.file-storage-directory", System.getenv("BENCH_SPOOL_DIR"),
-                "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"));
+                "spring.webflux.multipart.max-disk-usage-per-part", Workloads.MAX_FILE_BYTES + "B"
+        ));
         application.run();
     }
 
-    public Main(ServerCodecConfigurer codecs) throws IOException {
-        catalog = Workloads.loadCatalog(fixtures);
-        webhookKey = Files.readAllBytes(Path.of(System.getenv("BENCH_SIGNING_KEY_FILE")));
-        multipart = codecs.getReaders().stream().filter(MultipartHttpMessageReader.class::isInstance)
-                .map(MultipartHttpMessageReader.class::cast).findFirst().orElseThrow();
+    @Bean
+    static JsonMapper jsonMapper() {
+        return JsonCodecs.httpMapper();
     }
 
     @Bean
     SimpleUrlHandlerMapping roomWebSockets() {
         WebSocketHandler handler = this::handleRoom;
         return new SimpleUrlHandlerMapping(Map.of("/ws", handler), -1);
+    }
+
+    private static Flux<DataBuffer> limitMultipartBody(Flux<DataBuffer> body) {
+        var bytes = new AtomicLong();
+        return body.handle((buffer, sink) -> {
+            if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
+                DataBuffers.release(buffer);
+                sink.error(new Workloads.Rejection(413, BODY_TOO_LARGE));
+            } else {
+                sink.next(buffer);
+            }
+        });
+    }
+
+    private static Mono<Void> deleteParts(MultiValueMap<String, Part> parts) {
+        return Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable).flatMap(Part::delete).then();
+    }
+
+    private static byte[] copyAndRelease(DataBuffer buffer) {
+        try {
+            var bytes = new byte[buffer.readableByteCount()];
+            buffer.read(bytes);
+            return bytes;
+        } finally {
+            DataBuffers.release(buffer);
+        }
     }
 
     private Mono<Void> handleRoom(WebSocketSession session) {
@@ -117,11 +160,6 @@ public class Main {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body("ok\n");
     }
 
-    @Bean
-    static JsonMapper jsonMapper() {
-        return JsonCodecs.httpMapper();
-    }
-
     @PostMapping(value = "/events", consumes = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<Workloads.BatchAnswer> events(@RequestBody Workloads.Batch batch) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
@@ -143,18 +181,6 @@ public class Main {
                         .contentType(MediaType.APPLICATION_JSON).body(answer));
     }
 
-    private static Flux<DataBuffer> limitMultipartBody(Flux<DataBuffer> body) {
-        var bytes = new AtomicLong();
-        return body.handle((buffer, sink) -> {
-            if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
-                DataBuffers.release(buffer);
-                sink.error(new Workloads.Rejection(413, BODY_TOO_LARGE));
-            } else {
-                sink.next(buffer);
-            }
-        });
-    }
-
     private Mono<Workloads.UploadAnswer> parseAndStoreUpload(ServerHttpRequest request, Flux<DataBuffer> body) {
         var bounded = new ServerHttpRequestDecorator(request) {
             @Override
@@ -166,10 +192,6 @@ public class Main {
         return Mono.usingWhen(multipart.readMono(FORM_TYPE, bounded, Map.of()),
                 parts -> body.doOnNext(DataBuffers::release).then(Mono.defer(() -> storeUpload(parts))),
                 Main::deleteParts);
-    }
-
-    private static Mono<Void> deleteParts(MultiValueMap<String, Part> parts) {
-        return Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable).flatMap(Part::delete).then();
     }
 
     private Mono<Workloads.UploadAnswer> storeUpload(MultiValueMap<String, Part> parts) {
@@ -210,16 +232,6 @@ public class Main {
                 .defaultIfEmpty(new byte[0])
                 .map(bytes -> ResponseEntity.ok().cacheControl(CacheControl.noStore())
                         .contentType(MediaType.APPLICATION_JSON).body(Workloads.webhook(bytes, webhookKey, signatures)));
-    }
-
-    private static byte[] copyAndRelease(DataBuffer buffer) {
-        try {
-            var bytes = new byte[buffer.readableByteCount()];
-            buffer.read(bytes);
-            return bytes;
-        } finally {
-            DataBuffers.release(buffer);
-        }
     }
 
     @RestControllerAdvice

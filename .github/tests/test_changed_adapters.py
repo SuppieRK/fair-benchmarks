@@ -21,3 +21,19 @@ def test_selects_individual_adapters_and_shared_changes(tmp_path):
     }
     assert adapter_matrix(tmp_path, ["java/pom.xml"])["include"] == full["include"][:79]
     assert adapter_matrix(tmp_path, ["harness/verify.py"]) == full
+    assert adapter_matrix(tmp_path, ["compose.yaml"]) == full
+
+
+def test_java_common_pom_selects_java_adapters_without_becoming_one(tmp_path):
+    for language, name, manifest in (
+        ("java", "common", "pom.xml"),
+        ("java", "javalin", "pom.xml"),
+        ("python", "aiohttp", "requirements.txt"),
+    ):
+        module = tmp_path / language / name
+        module.mkdir(parents=True)
+        (module / manifest).touch()
+    javalin = {"language": "java", "adapter": "javalin"}
+    aiohttp = {"language": "python", "adapter": "aiohttp"}
+    assert adapter_matrix(tmp_path) == {"include": [javalin, aiohttp]}
+    assert adapter_matrix(tmp_path, ["java/common/pom.xml"]) == {"include": [javalin]}
