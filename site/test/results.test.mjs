@@ -187,6 +187,8 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     build("");
     assert.match(html(), /Results are pending/);
     assert.match(html("methodology"), /whole machine/i);
+    assert.match(html("methodology"), /id="workloads"/);
+    assert.match(html("methodology"), /verified subscriber deliveries per second/);
     const run = snapshot();
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
     const later = external
@@ -198,6 +200,9 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
     build(input);
     assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/compare\/"/);
+    assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/#run-details"/);
+    assert.match(html(), /href="\/fair-benchmarks\/methodology\/#workloads"/);
+    assert.doesNotMatch(html(), /For benchmark developers|What the workloads measure/);
     assert.match(html(), /Run 129-2/);
     assert.match(html(), /<details open[^>]+data-score-details/);
     assert.match(html(), /9\.09<small> of 18<\/small>/);
@@ -210,7 +215,12 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(detail, /8\.8–9\.4/);
     assert.match(detail, /<details id="health" open/);
     assert.match(html("runs", "129-2", "java", "javalin"), /no published evidence/);
-    assert.match(html("runs", "128-2"), /blob|commit\/a{40}/);
+    const runDetail = html("runs", "128-2");
+    assert.match(runDetail, /id="run-details"/);
+    assert.match(runDetail, /id="run-load"/);
+    assert.match(runDetail, /id="run-machines"/);
+    assert.match(runDetail, /benchmark-128-2\/snapshot\.json/);
+    assert.match(runDetail, /blob\/a{40}\/site\/METHODOLOGY\.md/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

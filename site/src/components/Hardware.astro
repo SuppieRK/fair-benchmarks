@@ -1,10 +1,10 @@
 ---
 import { mib } from "../lib/results.mjs";
-const { title, host } = Astro.props;
+const { title, host, heading: Heading = "h3" } = Astro.props;
 const cpu = Object.values(host?.cpu_models ?? {})[0]?.["model name"];
 ---
 <div>
-  <h3>{title}</h3>
+  <Heading>{title}</Heading>
   {host?.architecture ? (
     <dl class="fact-grid">
       <div><dt>CPU</dt><dd>{cpu ?? host.architecture}</dd></div>
@@ -12,7 +12,7 @@ const cpu = Object.values(host?.cpu_models ?? {})[0]?.["model name"];
       <div><dt>Machine RAM</dt><dd>{host.machine_memory_bytes == null ? "Unavailable" : `${mib(host.machine_memory_bytes)} MiB`}</dd></div>
       <div><dt>Effective RAM limit</dt><dd>{host.memory_limit_bytes == null ? "Unavailable" : `${mib(host.memory_limit_bytes)} MiB`}</dd></div>
       <div><dt>Operating system</dt><dd>{host.os?.PRETTY_NAME ?? "Unavailable"}</dd></div>
-      <div><dt>Kernel</dt><dd>{host.kernel}</dd></div>
+      <div><dt>Kernel</dt><dd>{host.kernel ?? "Unavailable"}</dd></div>
       <div><dt>Architecture</dt><dd>{host.architecture}</dd></div>
       {host.filesystem && <div><dt>Filesystem</dt><dd>{host.filesystem}</dd></div>}
       {host.runner?.image_version && <div><dt>Runner image</dt><dd>{host.runner.image_version}</dd></div>}

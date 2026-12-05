@@ -1,6 +1,5 @@
 ---
 import ResultBar from "./ResultBar.astro";
-import RunSetup from "./RunSetup.astro";
 import ScoreBreakdown from "./ScoreBreakdown.astro";
 import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
 import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
@@ -81,7 +80,6 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
       );
     })}
   </ol>
-  <RunSetup run={run} />
 </section>
 <script>
   for (const root of document.querySelectorAll<HTMLElement>("[data-rankings]")) {

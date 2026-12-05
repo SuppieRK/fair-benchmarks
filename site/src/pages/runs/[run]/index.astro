@@ -1,6 +1,7 @@
 ---
 import Site from "../../../layouts/Site.astro";
 import RunOverview from "../../../components/RunOverview.astro";
+import RunSetup from "../../../components/RunSetup.astro";
 import { keyFor, readSnapshots, route } from "../../../lib/results.mjs";
 export function getStaticPaths() {
   return readSnapshots().map((run) => ({ params: { run: keyFor(run) }, props: { run } }));
@@ -11,4 +12,5 @@ const { run } = Astro.props;
   <p class="crumbs"><a href={route()}>Results</a></p>
   <header class="page-intro"><h1>Run {keyFor(run)}</h1></header>
   <RunOverview run={run} showRunId={false} />
+  <RunSetup run={run} />
 </Site>
