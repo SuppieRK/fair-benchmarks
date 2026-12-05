@@ -164,9 +164,36 @@ jobs:
           ADAPTER: ${{ matrix.adapter }}
         run: docker compose run --build --rm -T "$LANGUAGE" --adapter "$ADAPTER" --all
 
+  site:
+    name: Verify results site
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: site/.node-version
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install pinned site dependencies
+        shell: bash
+        run: npm ci --prefix site
+      - name: Check scoring, snapshot loading, and rendered routes
+        shell: bash
+        run: node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
+        with:
+          name: coverage-site
+          path: ${{ runner.temp }}/site.lcov
+          if-no-files-found: error
+          retention-days: 7
+
   sonar:
     name: SonarQube Cloud
-    needs: [changes, harness, verify]
+    needs: [changes, harness, verify, site]
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
@@ -230,3 +257,4 @@ jobs:
             -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
             -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/**/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml
+            -Dsonar.javascript.lcov.reportPaths=${{ runner.temp }}/coverage/coverage-site/site.lcov

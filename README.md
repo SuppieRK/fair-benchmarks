@@ -112,6 +112,8 @@ Optional `machine` fields identify the declared provider, plan, zone, or allocat
 
 After the maintainer has reviewed the Java code and authorized timed execution at the selected revision, dispatch the [Benchmark workflow](.github/workflows/benchmark.yml) from `main` and confirm the Java review input. The workflow runs one scenario at a time. Every framework in a scenario shares the same GitHub-hosted runner, workload profile, and generated seed. Each framework uses the dedicated target's entire allocation during its run.
 
+Review the evidence from the exact run attempt before dispatching [Publish benchmark results](.github/workflows/publish-benchmark.yml) from `develop`. It saves the snapshot and evidence archives in a GitHub Release, then rebuilds the Astro results site. The [site guide](site/README.md) covers publication, Pages setup, and local preview.
+
 Keep the workflow on the repository's default branch so GitHub registers manual dispatch. The reviewed revision and the workflow changes must also be on `main` for the benchmark to run. [GitHub manual dispatch requirements](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 
 Set these repository-level values under **Settings → Secrets and variables → Actions**.

@@ -1,0 +1,53 @@
+---
+import Site from "../layouts/Site.astro";
+import RunOverview from "../components/RunOverview.astro";
+import { complete, formatDate, keyFor, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
+const runs = readSnapshots();
+const latest = runs.find(complete) ?? runs[0];
+const workloads = [
+  ["health", "A tiny GET with an exact response."],
+  ["json", "Validate a batch and acknowledge accepted event data."],
+  ["catalog", "Return the requested page from a shared catalog."],
+  ["upload", "Validate and persist an uploaded file."],
+  ["download", "Serve files with the framework’s native response."],
+  ["webhook", "Verify valid and invalid signatures on mixed traffic."],
+  ["websocket", "Fan out messages to the right subscribers."],
+];
+---
+<Site title="HTTP framework results">
+  <div class="hero">
+    <h1>HTTP framework benchmarks</h1>
+    <p class="lead">See how much correct work each framework can do on the same machine, from a tiny GET to WebSocket room fan-out.</p>
+    <div class="actions">
+      {latest && <a class="button" href="#run">View results</a>}
+      <a class="button" href={route("methodology/")}>Read the methodology</a>
+    </div>
+  </div>
+  {latest ? <RunOverview run={latest} /> : (
+    <section class="panel notice" aria-labelledby="results">
+      <h2 id="results">Results are pending</h2>
+      <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>
+    </section>
+  )}
+  {runs.length > 0 && (
+    <section class="section" aria-labelledby="archive">
+      <h2 id="archive">Run archive</h2>
+      <ul class="cards">
+        {runs.map((run) => (
+          <li class="panel card">
+            <strong><a href={route(runPath(run))}>{formatDate(run.started_at)}</a></strong>
+            <span>Run {keyFor(run)} · {complete(run) ? "Complete" : "Incomplete"}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )}
+  <section class="section" aria-labelledby="workloads">
+    <h2 id="workloads">The seven workloads</h2>
+    <ul class="cards">
+      {workloads.map(([id, summary]) => (
+        <li class="panel card"><strong>{scenarios[id].name}</strong><span>{summary}</span></li>
+      ))}
+    </ul>
+  </section>
+</Site>

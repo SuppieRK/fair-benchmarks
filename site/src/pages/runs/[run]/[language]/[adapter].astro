@@ -1,0 +1,142 @@
+---
+import Site from "../../../../layouts/Site.astro";
+import Hardware from "../../../../components/Hardware.astro";
+import {
+  adaptersFor, assetURL, format, keyFor, percentage, readSnapshots, repository, route,
+  runPath, scaled, scenarios, scoreFor,
+} from "../../../../lib/results.mjs";
+
+export function getStaticPaths() {
+  return readSnapshots().flatMap((run) => adaptersFor(run).map((id) => {
+    const [language, adapter] = id.split("/");
+    return { params: { run: keyFor(run), language, adapter }, props: { run, id } };
+  }));
+}
+const { run, id } = Astro.props;
+const [language, name] = id.split("/");
+const score = scoreFor(run, id);
+---
+<Site title={`${name} · Run ${keyFor(run)}`}>
+  <p class="crumbs"><a href={route(runPath(run))}>Run {keyFor(run)}</a> / {name}</p>
+  <div class="hero">
+    <h1>{name}</h1>
+    <p class="lead">{language} · {score ? `Overall score ${score.displayed.toFixed(score.precision)}` : "Unranked"}</p>
+    <div class="actions">
+      <a class="button" href={route(`${runPath(run)}compare/`)}>Compare frameworks</a>
+      <a href={`${repository}/tree/${run.revision}/${id}`}>Adapter source ↗</a>
+    </div>
+  </div>
+  {score && (
+    <details class="panel">
+      <summary>Overall score breakdown · {run.scoring.version}</summary>
+      <ul>
+        {score.workload.map((part) => <li>{scenarios[part.id].name} · {format(part.contribution)} points · {format(part.goodput)} measured / {format(part.reference)} reference</li>)}
+        {score.startup.map((part) => <li>{part.key} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
+      </ul>
+    </details>
+  )}
+  <nav class="actions" aria-label="Scenarios">
+    {Object.entries(scenarios).map(([scenario, info]) => <a href={`#${scenario}`}>{info.name}</a>)}
+  </nav>
+  {Object.entries(scenarios).map(([scenario, info]) => {
+    const cohort = run.scenarios[scenario];
+    const result = cohort?.adapters[id];
+    return (
+      <section id={scenario} class="section" aria-labelledby={`${scenario}-title`}>
+        <div class="section-heading">
+          <h2 id={`${scenario}-title`}>{info.name}</h2>
+          <span class="status">{result?.status?.replaceAll("_", " ") ?? "Missing evidence"}</span>
+        </div>
+        {result?.asset ? (
+          <>
+            <div class="panel">
+              <dl class="fact-grid">
+                <div><dt>Median valid goodput</dt><dd>{format(result.median_goodput)} {info.unit}</dd></div>
+                <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>
+                <div><dt>Warm-up</dt><dd>{cohort.load_profile.warmup_seconds} s</dd></div>
+                <div><dt>Measurement window</dt><dd>{cohort.load_profile.seconds} s</dd></div>
+                <div><dt>Runtime</dt><dd>{result.runtime?.version ?? "Unavailable"}</dd></div>
+                <div><dt>Load generator</dt><dd>{result.generator ?? "Unavailable"}</dd></div>
+              </dl>
+              <p class="actions"><a href={assetURL(run, result.asset)}>Download scenario evidence ↗</a></p>
+              <small>SHA-256 <code class="checksum">{result.sha256}</code></small>
+            </div>
+            {result.windows?.length ? (
+              <>
+                <div class="selectors" data-measure-filter hidden>
+                  <label>Measurement
+                    <select><option value="">All windows</option>{result.windows.map((_window, i) => <option value={i + 1}>Window {i + 1}</option>)}</select>
+                  </label>
+                </div>
+                <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} measurement results`}>
+                  <table>
+                    <thead><tr><th scope="col">Window</th><th scope="col">Verdict</th><th scope="col">Issued</th><th scope="col">Correct</th><th scope="col">Completion share</th><th scope="col">{info.unit}</th><th scope="col">p95 (ms)</th><th scope="col">Outstanding at cutoff</th></tr></thead>
+                    <tbody>
+                      {result.windows.map((window, i) => (
+                        <tr data-window={i + 1}>
+                          <th scope="row">{i + 1}</th><td>{window.verdict.replaceAll("_", " ")}</td>
+                          <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
+                          <td class="number">{percentage(window.correct_completion_share)}</td>
+                          <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
+                          <td class="number">{format(window.outstanding_at_cutoff)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : <p class="status">No measurement windows were recorded.</p>}
+            {scenario === "websocket" && <p class="status">Issued and correct count publishes and acknowledgements. Goodput and p95 measure subscriber deliveries.</p>}
+            <details class="panel section">
+              <summary>Startup and machine details</summary>
+              {result.startup?.length ? (
+                <ul>
+                  {result.startup.map((entry) => (
+                    <li>Attempt {entry.attempt} · {entry.status} · {scaled(entry.readiness_elapsed_ns, 1e6)} ms to readiness · {format(entry.cpu_seconds)} CPU seconds · {scaled(entry.peak_rss_kib, 1024)} MiB peak process RSS</li>
+                  ))}
+                </ul>
+              ) : <p class="status">No startup attempts were recorded.</p>}
+              <div class="cards">
+                <Hardware title="Benchmark target" host={result.target} />
+                <Hardware title="GitHub Actions generator" host={result.generator_host ?? cohort.generator_host} />
+              </div>
+            </details>
+            {result.windows?.length > 0 && (
+              <details class="panel section">
+                <summary>Measurement diagnostics</summary>
+                <ul>
+                  {result.windows.map((window, index) => (
+                    <li>
+                      <strong>Window {index + 1}</strong>
+                      <dl class="fact-grid">
+                        <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>
+                        <div><dt>Target peak RSS at end</dt><dd>{scaled(window.target_after?.peak_rss_kib, 1024)} MiB</dd></div>
+                        <div><dt>Generator CPU time</dt><dd>{format(window.generator_cpu_seconds)} s</dd></div>
+                        <div><dt>Generator peak RSS</dt><dd>{scaled(window.generator_peak_rss_kib, 1024)} MiB</dd></div>
+                        <div><dt>Incorrect outcomes</dt><dd>{format(window.wrong)}</dd></div>
+                        <div><dt>Correct after cutoff</dt><dd>{format(window.late_correct)}</dd></div>
+                        <div><dt>Unresolved after drain</dt><dd>{format(window.unresolved_after_drain ?? window.missing_after_drain)}</dd></div>
+                        {scenario === "websocket" && <div><dt>Verified deliveries</dt><dd>{format(window.delivery?.correct)} / {format(window.delivery?.expected)}</dd></div>}
+                      </dl>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </>
+        ) : <p class="panel notice">This snapshot has no published evidence for this scenario.</p>}
+      </section>
+    );
+  })}
+</Site>
+<script>
+  for (const filter of document.querySelectorAll<HTMLElement>("[data-measure-filter]")) {
+    const select = filter.querySelector("select");
+    const rows = filter.parentElement?.querySelectorAll<HTMLTableRowElement>("[data-window]");
+    if (!select || !rows) continue;
+    filter.hidden = false;
+    select.addEventListener("change", () => {
+      for (const row of rows) row.hidden = Boolean(select.value && row.dataset.window !== select.value);
+    });
+  }
+</script>
