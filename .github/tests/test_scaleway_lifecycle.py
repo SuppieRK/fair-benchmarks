@@ -42,6 +42,35 @@ def test_slow_target_times_out(monkeypatch):
     instance.action.assert_not_called()
 
 
+def test_cleanup_retries_transient_reads_and_reconciles_an_ambiguous_request(monkeypatch):
+    monkeypatch.setattr(lifecycle, "sleep", lambda _: None)
+    instance = Mock()
+    instance.state.side_effect = [OSError("read timed out"), "running", "stopping", "stopped"]
+    instance.action.side_effect = OSError("the response was lost")
+
+    lifecycle.set_power(instance, running=False)
+
+    instance.action.assert_called_once_with("poweroff")
+
+
+def test_ssh_readiness_retries_before_accepting_a_banner(monkeypatch):
+    monkeypatch.setattr(lifecycle, "sleep", lambda _: None)
+    socket = Mock()
+    socket.__enter__ = Mock(return_value=socket)
+    socket.__exit__ = Mock(return_value=False)
+    stream = socket.makefile.return_value
+    stream.__enter__ = Mock(return_value=stream)
+    stream.__exit__ = Mock(return_value=False)
+    stream.read.return_value = b"SSH-"
+    connect = Mock(side_effect=[OSError("not listening yet"), socket])
+    monkeypatch.setattr(lifecycle, "create_connection", connect)
+
+    lifecycle.wait_for_ssh("benchmark@example.com")
+
+    assert connect.call_count == 2
+    connect.assert_called_with(("example.com", 22), timeout=5)
+
+
 def test_scaleway_power_requests_use_only_the_configured_instance(monkeypatch):
     connection = Mock()
     transport = Mock(return_value=connection)
@@ -81,6 +110,7 @@ def test_start_records_cleanup_target_even_if_power_on_fails(monkeypatch, tmp_pa
         "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
         "BENCHMARK_SCALEWAY_INSTANCE_ID": instance_id,
         "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "BENCHMARK_SSH_DESTINATION": "benchmark@example.com",
         "BENCHMARK_TARGET_PROFILE": '{"revision":"' + "a" * 40 + '"}',
     }
     monkeypatch.setattr(lifecycle, "set_power", Mock(side_effect=TimeoutError("fixture")))

@@ -21,7 +21,8 @@ jobs:
     name: Start Scaleway target
     if: inputs.java_reviewed && github.ref == 'refs/heads/main' && vars.BENCHMARK_SCALEWAY_INSTANCE_ID != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    environment: benchmark-lifecycle
+    timeout-minutes: 10
     outputs:
       zone: ${{ steps.start.outputs.zone }}
       instance_id: ${{ steps.start.outputs.instance_id }}
@@ -30,13 +31,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465bcc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
       - name: Power on the target
         id: start
         env:
           BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
+          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
           BENCHMARK_SCALEWAY_ZONE: ${{ vars.BENCHMARK_SCALEWAY_ZONE }}
           BENCHMARK_SCALEWAY_INSTANCE_ID: ${{ vars.BENCHMARK_SCALEWAY_INSTANCE_ID }}
           BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
@@ -113,14 +115,15 @@ jobs:
     needs: [start-target, benchmark]
     if: >-
       always() && inputs.java_reviewed && github.ref == 'refs/heads/main' &&
-      needs.start-target.outputs.instance_id != ''
+      needs.start-target.outputs.instance_id != '' && needs.start-target.outputs.attempt == github.run_attempt
     runs-on: ubuntu-24.04
+    environment: benchmark-lifecycle
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465bcc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
       - name: Power off the target

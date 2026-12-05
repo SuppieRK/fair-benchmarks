@@ -6,6 +6,7 @@ import os
 import re
 from http.client import HTTPSConnection
 from pathlib import Path
+from socket import create_connection
 from time import monotonic, sleep
 from uuid import UUID
 
@@ -37,6 +38,8 @@ class Instance:
             )
             response = connection.getresponse()
             body = response.read()
+            if response.status in {409, 429} or response.status >= 500:
+                raise OSError(f"Temporary Scaleway HTTP {response.status}")
             if not 200 <= response.status < 300:
                 raise ValueError(f"Scaleway rejected the {method} request with HTTP {response.status}")
             return json.loads(body) if body else {}
@@ -57,16 +60,40 @@ def set_power(instance, *, running):
     requested = False
     deadline = monotonic() + DEADLINE_SECONDS
     while monotonic() < deadline:
-        state = instance.state()
+        try:
+            state = instance.state()
+        except OSError:
+            sleep(5)
+            continue
         if state in desired:
             return
         if state in eligible and not requested:
-            instance.action(action)
-            requested = True
+            try:
+                instance.action(action)
+            except OSError:
+                # The action may have succeeded. Check the instance state before retrying.
+                pass
+            else:
+                requested = True
         elif state not in eligible | {"starting", "stopping"}:
             raise ValueError(f"Scaleway instance is in unexpected state {state!r}")
         sleep(5)
     raise TimeoutError(f"Scaleway instance did not complete {action} within {DEADLINE_SECONDS} seconds")
+
+
+def wait_for_ssh(destination):
+    host = destination.rpartition("@")[2]
+    deadline = monotonic() + 90
+    while monotonic() < deadline:
+        try:
+            with create_connection((host, 22), timeout=5) as connection:
+                with connection.makefile("rb") as stream:
+                    if stream.read(4) == b"SSH-":
+                        return
+        except OSError:
+            pass
+        sleep(5)
+    raise TimeoutError("The benchmark target did not present an SSH banner within 90 seconds of boot")
 
 
 def run(action, environment):
@@ -78,6 +105,9 @@ def run(action, environment):
     instance_id = environment.get("BENCHMARK_SCALEWAY_INSTANCE_ID", "")
     instance = Instance(zone, instance_id, environment.get("BENCHMARK_SCALEWAY_SECRET_KEY", ""))
     if action == "start":
+        ssh_destination = environment.get("BENCHMARK_SSH_DESTINATION", "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9_.-]*", ssh_destination):
+            raise ValueError("Set BENCHMARK_SSH_DESTINATION in user@host form for a managed target")
         profile = json.loads(environment.get("BENCHMARK_TARGET_PROFILE", "{}"))
         if not isinstance(profile, dict) or profile.get("revision") != environment["GITHUB_SHA"]:
             raise ValueError("The benchmark target profile must use the exact main revision")
@@ -85,6 +115,8 @@ def run(action, environment):
         with Path(environment["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"zone={zone}\ninstance_id={instance_id}\nattempt={environment['GITHUB_RUN_ATTEMPT']}\n")
     set_power(instance, running=action == "start")
+    if action == "start":
+        wait_for_ssh(ssh_destination)
     print("Scaleway target is running." if action == "start" else "Scaleway target is stopped.")
 
 
