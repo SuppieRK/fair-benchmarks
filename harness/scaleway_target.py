@@ -149,7 +149,6 @@ class TargetLease:
                 "dynamic_ip_required": False,
                 "volumes": {
                     "0": {
-                        "name": self.label,
                         "volume_type": "sbs_volume",
                         "size": BOOT_DISK_BYTES,
                         "boot": True,
@@ -159,6 +158,9 @@ class TargetLease:
                 "security_group": group,
             },
         )["server"]
+        # Scaleway assigns the name when creating a boot disk from a Marketplace image.
+        if self.claim_boot_volume(server["volumes"]["0"]) is None:
+            raise RuntimeError("Scaleway has not exposed the new benchmark boot disk")
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
     def delete(self, root, kind, identity):
