@@ -290,6 +290,15 @@ def fixture_rate(config):
     }.get(config.scenario, 1)
 
 
+def record_window_input(path, command, seed, endpoint):
+    replay = []
+    websocket = websocket_endpoint(endpoint)
+    for argument in map(str, command):
+        argument = argument.replace(endpoint, "${BENCHMARK_HTTP_ORIGIN}")
+        replay.append(argument.replace(websocket, "${BENCHMARK_WS_ORIGIN}"))
+    write_json(path / "input.json", {"command": replay, "seed": seed})
+
+
 class MessageWindows:
     def __init__(self, config, workspace):
         check_cpu_cores(config.load_cpus)
@@ -332,7 +341,7 @@ class MessageWindows:
                 str(seconds),
                 str(config.concurrency),
             ]
-        write_json(path / "input.json", {"command": list(map(str, command)), "seed": seed})
+        record_window_input(path, command, seed, endpoint)
         return command
 
     def run(self, session, command, path, seconds):
@@ -434,7 +443,7 @@ class ZrkWindows:
             ",".join(map(str, FILE_BOUNDS)),
             *args,
         ]
-        write_json(path / "input.json", {"command": list(map(str, command)), "seed": seed})
+        record_window_input(path, command, seed, endpoint)
         return command
 
     def run(self, session, command, path, seconds):

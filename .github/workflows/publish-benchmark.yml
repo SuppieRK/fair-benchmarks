@@ -1,0 +1,60 @@
+name: Publish benchmark results
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: GitHub Actions run ID from the Benchmark workflow on main.
+        required: true
+        type: string
+      attempt:
+        description: Exact attempt number to publish.
+        required: true
+        type: string
+        default: '1'
+      evidence_reviewed:
+        description: I have inspected this attempt's evidence archives and approve their public release.
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-publication-${{ inputs.run_id }}-${{ inputs.attempt }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: inputs.evidence_reviewed && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      release_tag: benchmark-${{ inputs.run_id }}-${{ inputs.attempt }}
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Publish reviewed result snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCHMARK_RUN_ID: ${{ inputs.run_id }}
+          BENCHMARK_RUN_ATTEMPT: ${{ inputs.attempt }}
+        run: python -B -m harness.publish_results
+
+  site:
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      release_tag: ${{ needs.publish.outputs.release_tag }}

@@ -1,0 +1,21 @@
+---
+import { mib } from "../lib/results.mjs";
+const { title, host } = Astro.props;
+const cpu = Object.values(host?.cpu_models ?? {})[0]?.["model name"];
+---
+<div>
+  <h3>{title}</h3>
+  {host?.architecture ? (
+    <dl class="fact-grid">
+      <div><dt>CPU</dt><dd>{cpu ?? host.architecture}</dd></div>
+      <div><dt>CPU allocation</dt><dd>{host.cpu_capacity ?? "Unavailable"}</dd></div>
+      <div><dt>Machine RAM</dt><dd>{mib(host.machine_memory_bytes)} MiB</dd></div>
+      <div><dt>Effective RAM limit</dt><dd>{mib(host.memory_limit_bytes)} MiB</dd></div>
+      <div><dt>Operating system</dt><dd>{host.os?.PRETTY_NAME ?? "Unavailable"}</dd></div>
+      <div><dt>Kernel</dt><dd>{host.kernel}</dd></div>
+      <div><dt>Architecture</dt><dd>{host.architecture}</dd></div>
+      {host.filesystem && <div><dt>Filesystem</dt><dd>{host.filesystem}</dd></div>}
+      {host.runner?.image_version && <div><dt>Runner image</dt><dd>{host.runner.image_version}</dd></div>}
+    </dl>
+  ) : <p class="muted">Machine inventory unavailable.</p>}
+</div>
