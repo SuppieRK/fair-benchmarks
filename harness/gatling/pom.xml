@@ -4,7 +4,7 @@
   <artifactId>gatling-runner</artifactId>
   <version>1</version>
   <properties>
-    <maven.compiler.release>17</maven.compiler.release>
+    <maven.compiler.release>27</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <bench.build.directory>${project.basedir}/target</bench.build.directory>
   </properties>
@@ -13,6 +13,11 @@
       <groupId>io.gatling.highcharts</groupId>
       <artifactId>gatling-charts-highcharts</artifactId>
       <version>3.16.1</version>
+    </dependency>
+    <dependency>
+      <groupId>tools.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+      <version>3.3.0</version>
     </dependency>
   </dependencies>
   <build>

@@ -1,0 +1,1499 @@
+diff --git a/README.md b/README.md
+index 3a7f048..af7e584 100644
+--- a/README.md
++++ b/README.md
+@@ -112,6 +112,9 @@ Options:
+       --plain               Append-only output instead of a live dashboard
+ 
+ Reporting:
++      --closed-window       Capture admissions and terminal outcomes with a
++                            one-second drain. Requires --closed, plaintext
++                            HTTP/1.1 and --format json
+       --format  <text|json> Final report format            (default text)
+   -o, --output      <FILE>  Write the final report to FILE (default stdout)
+       --hdr         <FILE>  Also write the HdrHistogram percentile
+diff --git a/build.zig b/build.zig
+index 9883e30..8b2fbec 100644
+--- a/build.zig
++++ b/build.zig
+@@ -144,6 +144,11 @@ pub fn build(b: *std.Build) void {
+     mod.addAnonymousImport("readme", .{ .root_source_file = b.path("README.md") });
+     mod.linkLibrary(luajit);
+ 
++    const test_filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Select tests by name")) |filter|
++        b.dupeStrings(&.{filter})
++    else
++        &.{};
++
+     // A standing check that the dependency options above actually applied.
+     const pin_tests = b.addTest(.{
+         .root_module = b.createModule(.{
+@@ -161,6 +166,7 @@ pub fn build(b: *std.Build) void {
+             .root_source_file = b.path("src/main.zig"),
+             .target = target,
+             .optimize = optimize,
++            .strip = b.option(bool, "strip", "Strip debug information from zrk"),
+             .imports = &.{
+                 .{ .name = "zrk", .module = mod },
+                 .{ .name = "build_info", .module = build_info_mod },
+@@ -225,11 +231,13 @@ pub fn build(b: *std.Build) void {
+     // `zig build test`: a test binary per module (a test executable covers
+     // exactly one module, hence two of them).
+     const mod_tests = b.addTest(.{
++        .filters = test_filters,
+         .root_module = mod,
+     });
+     const run_mod_tests = b.addRunArtifact(mod_tests);
+ 
+     const exe_tests = b.addTest(.{
++        .filters = test_filters,
+         .root_module = exe.root_module,
+     });
+     const run_exe_tests = b.addRunArtifact(exe_tests);
+diff --git a/src/cli.zig b/src/cli.zig
+index 832ffea..7601a49 100644
+--- a/src/cli.zig
++++ b/src/cli.zig
+@@ -61,6 +61,8 @@ pub const Config = struct {
+     /// form and with `--deadline`, both of which presuppose an offered
+     /// schedule to fall behind.
+     closed: bool = false,
++    /// Exact transport accounting with a one-second receive drain.
++    closed_window: bool = false,
+     /// Close the connection after every response and reconnect for the next
+     /// request (`--disable-keepalive`): one TCP connection per request, like
+     /// `ab` or oha's flag of the same name.
+@@ -220,6 +222,7 @@ pub const ParseError = error{
+     ZeroRefresh,
+     ClosedWithRamp,
+     ClosedWithDeadline,
++    InvalidClosedWindow,
+     KeepaliveWithHttp2,
+     ZeroStreams,
+     StreamsWithoutHttp2,
+@@ -305,6 +308,9 @@ pub const usage =
+     \\      --plain               Append-only output instead of a live dashboard
+     \\
+     \\Reporting:
++    \\      --closed-window       Capture admissions and terminal outcomes with a
++    \\                            one-second drain. Requires --closed, plaintext
++    \\                            HTTP/1.1 and --format json
+     \\      --format  <text|json> Final report format            (default text)
+     \\  -o, --output      <FILE>  Write the final report to FILE (default stdout)
+     \\      --hdr         <FILE>  Also write the HdrHistogram percentile
+@@ -395,6 +401,8 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
+             cfg.plain = true;
+         } else if (eq(arg, "--closed")) {
+             cfg.closed = true;
++        } else if (eq(arg, "--closed-window")) {
++            cfg.closed_window = true;
+         } else if (eq(arg, "--disable-keepalive")) {
+             cfg.disable_keepalive = true;
+         } else if (eq(arg, "--no-record-timeouts")) {
+@@ -512,6 +520,7 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
+ 
+     const raw_url = url_arg orelse return error.MissingUrl;
+     cfg.url = try parseUrl(raw_url);
++    try validateClosedWindow(&cfg);
+ 
+     // Only a script reads them; without one, a second positional is a
+     // mistake to report rather than an argument to drop.
+@@ -551,6 +560,14 @@ fn nextValue(args: []const []const u8, i: *usize) ParseError![]const u8 {
+     return args[i.*];
+ }
+ 
++pub fn validateClosedWindow(cfg: *const Config) ParseError!void {
++    if (cfg.closed_window and (!cfg.closed or cfg.rate_end != null or cfg.deadline_ns != 0 or
++        cfg.http2 or cfg.http3 or cfg.url.isTls() or cfg.streams != 1 or cfg.format != .json or cfg.duration_ns == 0))
++    {
++        return error.InvalidClosedWindow;
++    }
++}
++
+ fn parseU8(s: []const u8) ParseError!u8 {
+     return std.fmt.parseInt(u8, s, 10) catch error.InvalidNumber;
+ }
+@@ -1164,3 +1181,18 @@ test "--script takes the arguments after the URL, wrk-style" {
+     try testing.expectError(error.ScriptViaStreams, parse(a, &[_][]const u8{ "-s", "post.lua", "http://x/" }));
+     try testing.expectError(error.InvalidNumber, parse(a, &[_][]const u8{ "-s", "x", "http://x/" }));
+ }
++
++test "closed window requires serial plaintext HTTP/1.1 closed loop and JSON" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg = (try parse(a, &.{ "--closed", "--closed-window", "--format", "json", "http://example.test/" })).config;
++    try testing.expect(cfg.closed_window);
++    try testing.expectError(error.InvalidClosedWindow, parse(a, &.{ "--closed-window", "--format", "json", "http://example.test/" }));
++    try testing.expectError(error.InvalidClosedWindow, parse(a, &.{ "--closed", "--closed-window", "http://example.test/" }));
++    try testing.expectError(error.InvalidClosedWindow, parse(a, &.{ "--closed", "--closed-window", "--format", "json", "https://example.test/" }));
++    try testing.expectError(error.InvalidClosedWindow, parse(a, &.{ "--closed", "--closed-window", "--http2", "--format", "json", "http://example.test/" }));
++    try testing.expectError(error.InvalidClosedWindow, parse(a, &.{ "--closed", "--closed-window", "--format", "json", "-d0", "http://example.test/" }));
++    const stock = (try parse(a, &.{ "--closed", "https://example.test/" })).config;
++    try testing.expect(!stock.closed_window);
++}
+diff --git a/src/connection.zig b/src/connection.zig
+index 15d34d8..66d617a 100644
+--- a/src/connection.zig
++++ b/src/connection.zig
+@@ -20,6 +20,7 @@ const h2conn = @import("h2conn.zig");
+ const h3conn = @import("h3conn.zig");
+ const pace = @import("pace.zig");
+ const workload = @import("workload.zig");
++const window = @import("window.zig");
+ const StatusClass = httpmod.StatusClass;
+ 
+ /// Request counters. The fleet shares these within each statistics shard;
+@@ -114,6 +115,8 @@ pub const Publish = struct {
+ /// `counters` across connections and supplies `stats_mutex` to guard them.
+ /// Standalone callers may omit the mutex when these are exclusively owned.
+ pub const Params = struct {
++    /// Exclusively owned by this connection until the fleet joins.
++    closed_window: ?*window.Connection = null,
+     io: Io,
+     address: net.IpAddress,
+     host: []const u8,
+@@ -444,10 +447,16 @@ pub fn run(p: *Params) void {
+         var wd_group: Io.Group = .init;
+         defer wd_group.cancel(io);
+         if (wd_active)
+-            wd_group.concurrent(io, watchConnection, .{ io, &stream, &wd, p.timeout_ns }) catch {};
++            wd_group.concurrent(io, watchConnection, .{ io, &stream, &wd, p.timeout_ns }) catch {
++                if (p.closed_window) |accounting| {
++                    accounting.watchdog_unavailable += 1;
++                    return;
++                }
++            };
+ 
+         // Serve requests on this connection until it must close or the test ends.
+         while (conn_open and !p.stop.load(.monotonic)) {
++            if (p.closed_window != null and now(io).nanoseconds >= p.end.nanoseconds) return;
+             // Generated before the clock is read, so the generator's cost is
+             // never part of a latency: an open-loop send pays it before the
+             // pacing wait, which `t` below then measures from, and a
+@@ -455,6 +464,13 @@ pub fn run(p: *Params) void {
+             // held for this index — generated before a reconnect, or declined
+             // and being resent — costs nothing.
+             const wire = if (generator) |g| g.at(send_index) catch |err| {
++                if (err == error.ClosedWindowInputExhausted) {
++                    if (p.closed_window) |accounting| {
++                        accounting.input_exhausted = !p.stop.load(.monotonic) and
++                            now(io).nanoseconds < p.end.nanoseconds;
++                        return;
++                    }
++                }
+                 failWorkload(p, err);
+                 return;
+             } else fixed;
+@@ -509,6 +525,13 @@ pub fn run(p: *Params) void {
+                 io.sleep(wait, .awake) catch return;
+                 send_ts = now(io);
+             }
++            if (p.closed_window) |accounting| {
++                // A fixture prepared before cutoff only counts when admitted.
++                if (p.stop.load(.monotonic)) return;
++                send_ts = now(io);
++                if (!accounting.admit(send_ts.nanoseconds)) return;
++            }
++            const latency_start = if (p.closed_window != null) send_ts else scheduled;
+             send_index += 1;
+ 
+             // Publish this request's bound to the connection's watcher. Both
+@@ -530,20 +553,41 @@ pub fn run(p: *Params) void {
+                 co_binds,
+             );
+ 
+-            const work = performWork(&wire, app_reader, app_writer, if (p.http2) &h2_session else null, collector);
+-            if (wd_active) wd.disarm();
+-            const timed_out = wd.fired.load(.acquire);
+-            const deadline_hit = timed_out and wd.fired_co.load(.acquire);
++            const work = performWork(&wire, app_reader, app_writer, if (p.http2) &h2_session else null, collector, p.closed_window != null);
++            const observed = if (p.closed_window != null) now(io) else null;
++            const expired = if (wd_active) wd.disarm() else null;
++            const timed_out = if (expired) |attempt| attempt.appliesAt(observed) else false;
++            const deadline_hit = timed_out and expired.?.co_bound;
++            const terminal = if (p.closed_window) |accounting| recordClosedOutcome(
++                accounting,
++                work,
++                observed.?.nanoseconds,
++                if (plain_reader.err) |err| err == error.Canceled else false,
++                if (plain_writer.err) |err| err == error.Canceled else false,
++                timed_out,
++                if (collector) |c| c.captures[0].failed else false,
++            ) else null;
++
++            if (terminal) |event| {
++                if (event.outcome != .responses) {
++                    if (generator) |request_generator| {
++                        request_generator.recordFailure(send_index - 1, event) catch |err| {
++                            failWorkload(p, err);
++                            return;
++                        };
++                    }
++                }
++            }
+ 
+             switch (work) {
+                 .write_failed => {
+                     resending = false;
+-                    if (deadline_hit) noteDeadline(p) else if (timed_out) noteTimeout(p, io, scheduled) else noteError(p, .write);
++                    if (deadline_hit) noteDeadline(p) else if (timed_out) noteTimeout(p, io, latency_start) else noteError(p, .write);
+                     conn_open = false;
+                 },
+                 .read_failed => {
+                     resending = false;
+-                    if (deadline_hit) noteDeadline(p) else if (timed_out) noteTimeout(p, io, scheduled) else noteError(p, .read);
++                    if (deadline_hit) noteDeadline(p) else if (timed_out) noteTimeout(p, io, latency_start) else noteError(p, .read);
+                     conn_open = false;
+                 },
+                 // The peer declined the request without processing it, so it
+@@ -553,7 +597,7 @@ pub fn run(p: *Params) void {
+                     if (deadline_hit) {
+                         noteDeadline(p);
+                     } else if (timed_out) {
+-                        noteTimeout(p, io, scheduled);
++                        noteTimeout(p, io, latency_start);
+                     } else if (!resending) {
+                         send_index -= 1;
+                         resending = true;
+@@ -570,17 +614,26 @@ pub fn run(p: *Params) void {
+                     // Coordinated-omission-corrected latency: measured from the
+                     // time the request *should* have been sent, not when it
+                     // actually went out.
+-                    const done = now(io);
+-                    const latency_ns = done.nanoseconds - scheduled.nanoseconds;
++                    const done = observed orelse now(io);
++                    const latency_ns = done.nanoseconds - latency_start.nanoseconds;
+                     const latency_us: u64 = if (latency_ns > 0) @intCast(@divTrunc(latency_ns, std.time.ns_per_us)) else 0;
+                     noteResponse(p, latency_us, resp.bytes, resp.status, done.nanoseconds);
+ 
+                     // After the latency is taken, so the hook's cost is not
+                     // the server's. `send_index` already moved past it.
+-                    if (collector) |c| c.respond(send_index - 1, 0) catch |err| {
+-                        failWorkload(p, err);
+-                        return;
+-                    };
++                    if (collector) |c| {
++                        if (p.closed_window == null or terminal != null) {
++                            const context: ?window.ResponseContext = if (terminal) |value| .{
++                                .phase = value.phase,
++                                .admitted_ns = send_ts.nanoseconds,
++                                .completed_ns = done.nanoseconds,
++                            } else null;
++                            c.generator.respondWithContext(send_index - 1, &c.captures[0], context) catch |err| {
++                                failWorkload(p, err);
++                                return;
++                            };
++                        }
++                    }
+ 
+                     // A timer may have fired in the same event batch as the
+                     // response; the response still counts, but the socket is
+@@ -593,7 +646,7 @@ pub fn run(p: *Params) void {
+                     // compliant one paid for a connection per request, which
+                     // would make the two incomparable in the one mode whose
+                     // entire purpose is comparing them.
+-                    if (timed_out or !resp.keep_alive or p.disable_keepalive) {
++                    if (expired != null or !resp.keep_alive or p.disable_keepalive) {
+                         conn_open = false;
+                     }
+                 },
+@@ -656,6 +709,32 @@ const WorkResult = union(enum) {
+     refused,
+ };
+ 
++fn recordClosedOutcome(
++    accounting: *window.Connection,
++    work: WorkResult,
++    observed_ns: i128,
++    read_canceled: bool,
++    write_canceled: bool,
++    timed_out: bool,
++    capture_failed: bool,
++) ?window.Terminal {
++    const canceled = (work == .read_failed and read_canceled) or
++        (work == .write_failed and write_canceled);
++    if (canceled) {
++        accounting.cancellations += 1;
++        return null;
++    }
++    const outcome: window.Outcome = switch (work) {
++        .ok => .responses,
++        .write_failed => if (timed_out) .timeouts else .write_errors,
++        .read_failed => if (capture_failed) .capture_errors else if (timed_out) .timeouts else .read_errors,
++        .refused => unreachable, // HTTP/2 only.
++    };
++    const phase = accounting.record(observed_ns, outcome) orelse return null;
++    if (work == .ok) accounting.response_body_bytes[@backingInt(phase)] += work.ok.body_bytes;
++    return .{ .phase = phase, .outcome = outcome };
++}
++
+ /// One connection's wire-timeout/CO-abort state, enforced by a single
+ /// long-lived `watchConnection` task instead of a task spawned per request.
+ ///
+@@ -670,30 +749,47 @@ const Watchdog = struct {
+     /// Whether `deadline_ns` came from the CO abort bound rather than the wire
+     /// timeout, so a fire lands in the right error class.
+     co_bound: std.atomic.Value(bool) = .init(false),
+-    /// Seqlock counter, bumped on every `arm` and every `disarm`. A watcher
+-    /// that finds it unchanged across its wait knows no request started or
+-    /// finished meanwhile, so the one it timed is still on the wire. That is
+-    /// what makes firing safe without a fresh task per request — and it does
+-    /// not depend on consecutive deadlines being distinct, which two sends in
+-    /// the same nanosecond would break.
++    /// The low bits describe the attempt state. Disarm advances the
++    /// generation, so a watcher can only claim the attempt it observed.
+     epoch: std.atomic.Value(u64) = .init(0),
+-    /// Set by the watcher when it actually shut the stream down.
+-    fired: std.atomic.Value(bool) = .init(false),
+-    /// `co_bound` as of the fire, read by the request loop after `fired`.
+-    fired_co: std.atomic.Value(bool) = .init(false),
+ 
+-    /// Publish the deadline for the request about to go on the wire.
++    const mask: u64 = 3;
++    const armed: u64 = 1;
++    const claimed: u64 = 2;
++
++    const Expired = struct {
++        deadline_ns: u64,
++        co_bound: bool,
++
++        fn appliesAt(expired: Expired, observed: ?Io.Timestamp) bool {
++            return if (observed) |time| time.nanoseconds >= expired.deadline_ns else true;
++        }
++    };
++
+     fn arm(self: *Watchdog, deadline_ns: u64, co_bound: bool) void {
++        const idle = self.epoch.load(.monotonic);
+         self.co_bound.store(co_bound, .monotonic);
+         self.deadline_ns.store(deadline_ns, .monotonic);
+-        // Release so a watcher observing this epoch also observes both stores.
+-        _ = self.epoch.fetchAdd(1, .release);
++        self.epoch.store(idle | armed, .release);
++    }
++
++    /// Retire the attempt and tell the request loop whether it must retire
++    /// the socket as well. If the watcher won, no later request can use
++    /// this socket even if shutdown has not yet reached it.
++    fn disarm(self: *Watchdog) ?Expired {
++        const generation = self.epoch.load(.monotonic) & ~mask;
++        const previous = self.epoch.swap(generation +% (mask + 1), .acq_rel);
++        if (previous & mask != claimed) return null;
++        return .{
++            .deadline_ns = self.deadline_ns.load(.monotonic),
++            .co_bound = self.co_bound.load(.monotonic),
++        };
+     }
+ 
+-    /// Withdraw the deadline once the request is off the wire.
+-    fn disarm(self: *Watchdog) void {
+-        self.deadline_ns.store(0, .monotonic);
+-        _ = self.epoch.fetchAdd(1, .release);
++    fn claim(self: *Watchdog, observed_epoch: u64) bool {
++        if (observed_epoch & mask != armed) return false;
++        const claim_epoch = (observed_epoch & ~mask) | claimed;
++        return self.epoch.cmpxchgStrong(observed_epoch, claim_epoch, .acq_rel, .acquire) == null;
+     }
+ };
+ 
+@@ -721,17 +817,13 @@ fn watchConnection(
+     const idle_slice_ns: u64 = @max(timeout_ns / 4, std.time.ns_per_ms);
+ 
+     while (true) {
+-        // Seqlock read: an epoch that moved across the three loads means we
+-        // caught a torn arm/disarm, so take the state again.
+-        const e1 = wd.epoch.load(.acquire);
+-        const deadline = wd.deadline_ns.load(.monotonic);
+-        const co_bound = wd.co_bound.load(.monotonic);
+-        if (wd.epoch.load(.acquire) != e1) continue;
+-
+-        if (deadline == 0) {
++        const epoch = wd.epoch.load(.acquire);
++        if (epoch & Watchdog.mask != Watchdog.armed) {
+             io.sleep(Io.Duration.fromNanoseconds(@intCast(idle_slice_ns)), .awake) catch return;
+             continue;
+         }
++        const deadline = wd.deadline_ns.load(.monotonic);
++        if (wd.epoch.load(.acquire) != epoch) continue;
+ 
+         const remaining: i128 = @as(i128, deadline) - now(io).nanoseconds;
+         if (remaining > 0) {
+@@ -741,12 +833,9 @@ fn watchConnection(
+             if (@as(i128, deadline) > now(io).nanoseconds) continue;
+         }
+ 
+-        // Unchanged epoch: the request we timed never left the wire, so this
+-        // deadline is genuinely blown. Anything else and the state moved on.
+-        if (wd.epoch.load(.acquire) != e1) continue;
+-
+-        wd.fired_co.store(co_bound, .release);
+-        wd.fired.store(true, .release);
++        // Claim and retirement compete on the same generation. Once the
++        // claim wins, the owner will close the socket before its next send.
++        if (!wd.claim(epoch)) continue;
+         stream.shutdown(io, .both) catch {};
+         return;
+     }
+@@ -1719,6 +1808,7 @@ fn performWork(
+     app_writer: *Io.Writer,
+     session: ?*h2conn.Session,
+     collector: ?*Collector,
++    final_http1: bool,
+ ) WorkResult {
+     if (session) |active| {
+         const c = collector orelse return performWorkHttp2(wire, active);
+@@ -1735,11 +1825,20 @@ fn performWork(
+     // encrypted into the socket writer's buffer and needed a second flush
+     // behind it.
+     app_writer.flush() catch return .write_failed;
+-    const resp = if (collector) |c|
+-        httpmod.parseResponseCapturing(app_reader, wire.method, c.gpa, &c.captures[0]) catch return .read_failed
+-    else
+-        httpmod.parseResponse(app_reader, wire.method) catch return .read_failed;
+-    return .{ .ok = resp };
++    var interim_bytes: u64 = 0;
++    while (true) {
++        var resp = if (collector) |c|
++            httpmod.parseResponseCapturing(app_reader, wire.method, c.gpa, &c.captures[0]) catch return .read_failed
++        else
++            httpmod.parseResponse(app_reader, wire.method) catch return .read_failed;
++        if (!final_http1 or resp.status >= 200) {
++            resp.bytes += interim_bytes;
++            return .{ .ok = resp };
++        }
++        // A protocol upgrade would put a non-HTTP stream on this connection.
++        if (resp.status == 101) return .read_failed;
++        interim_bytes += resp.bytes;
++    }
+ }
+ 
+ /// The HTTP/2 half of `performWork`.
+@@ -3650,3 +3749,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
+         try testing.expectEqual(@as(u64, 0), responses.repeated);
+     }
+ }
++
++test "closed window keeps interim responses in their exchange" {
++    const interim = "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
++    const final = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
++    const response_after_reconnect = "HTTP/1.1 201 Created\r\nContent-Length: 1\r\n\r\nx";
++    var source: Io.Reader = .fixed(interim ++ final ++ response_after_reconnect);
++    var sink = Io.Writer.Allocating.init(testing.allocator);
++    defer sink.deinit();
++    const wire: workload.Wire = .{ .http1 = "GET / HTTP/1.1\r\nHost: test\r\n\r\n" };
++    const first = performWork(&wire, &source, &sink.writer, null, null, true);
++    try testing.expectEqual(@as(u16, 200), first.ok.status);
++    try testing.expectEqual(@as(u64, interim.len + final.len), first.ok.bytes);
++    try testing.expectEqual(@as(u16, 201), performWork(&wire, &source, &sink.writer, null, null, true).ok.status);
++    try testing.expectEqualStrings(wire.http1 ++ wire.http1, sink.written());
++    source = .fixed(interim ++ final);
++    try testing.expectEqual(@as(u16, 103), performWork(&wire, &source, &sink.writer, null, null, false).ok.status);
++    source = .fixed(interim ++ final);
++    var captures = [_]workload.Capture{.{}};
++    defer captures[0].deinit(testing.allocator);
++    var collector: Collector = .{ .generator = undefined, .gpa = testing.allocator, .captures = &captures };
++    try testing.expectEqual(@as(u16, 200), performWork(&wire, &source, &sink.writer, null, &collector, true).ok.status);
++    const captured = try captures[0].view(testing.allocator);
++    try testing.expectEqualStrings("ok", captured.body);
++    try testing.expectEqual(@as(usize, 1), captured.headers.len);
++    try testing.expect(std.ascii.eqlIgnoreCase("Content-Length", captured.headers[0].name));
++
++    source = .fixed("HTTP/1.1 101 Switching Protocols\r\n\r\n" ++ final);
++    try testing.expect(performWork(&wire, &source, &sink.writer, null, null, true) == .read_failed);
++}
++
++test "closed window keeps genuine failures, watchdog timeouts and cancellations separate" {
++    const bounds = window.Bounds.init(10, 100);
++    var accounting: window.Connection = .{ .bounds = bounds };
++    try testing.expect(accounting.admit(11));
++    var broken_read: Io.Reader = .fixed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx");
++    var sink = Io.Writer.Allocating.init(testing.allocator);
++    defer sink.deinit();
++    const wire: workload.Wire = .{ .http1 = "GET / HTTP/1.1\r\nHost: test\r\n\r\n" };
++    const failed = performWork(&wire, &broken_read, &sink.writer, null, null, true);
++    try testing.expect(failed == .read_failed);
++    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, failed, 12, false, false, false, false).?.phase);
++    try testing.expect(accounting.admit(13));
++    var response: Io.Reader = .fixed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
++    const complete = performWork(&wire, &response, &sink.writer, null, null, true);
++    // A fully parsed response wins even when the watchdog also fired.
++    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, complete, 14, false, false, true, false).?.phase);
++    try testing.expect(accounting.admit(15));
++    try testing.expectEqual(window.Phase.drain, recordClosedOutcome(&accounting, .write_failed, 120, false, false, true, false).?.phase);
++
++    var canceled: window.Connection = .{ .bounds = bounds };
++    try testing.expect(canceled.admit(20));
++    try testing.expect(recordClosedOutcome(&canceled, .read_failed, bounds.drain_end_ns, true, false, false, false) == null);
++    const report = window.Report.merge(bounds, &.{ accounting, canceled }, true);
++    try testing.expectEqual(@as(u64, 4), report.issued);
++    try testing.expectEqual(@as(u64, 1), report.measured.read_errors);
++    try testing.expectEqual(@as(u64, 1), report.measured.responses);
++    try testing.expectEqual(@as(u64, 1), report.drain.timeouts);
++    try testing.expectEqual(@as(u64, 1), report.unresolved_after_drain);
++    try testing.expectEqual(@as(u64, 1), report.cancellations);
++}
++
++test "closed window watchdog claims only the attempt it timed" {
++    var wd: Watchdog = .{};
++    wd.arm(20, false);
++    const first = wd.epoch.load(.acquire);
++    try testing.expect(wd.disarm() == null);
++
++    wd.arm(40, false);
++    try testing.expect(!wd.claim(first));
++    const second = wd.epoch.load(.acquire);
++    try testing.expect(wd.claim(second));
++    const expired = wd.disarm().?;
++    try testing.expectEqual(@as(u64, 40), expired.deadline_ns);
++    try testing.expect(!expired.appliesAt(.{ .nanoseconds = 39 }));
++    try testing.expect(expired.appliesAt(.{ .nanoseconds = 40 }));
++}
+diff --git a/src/http.zig b/src/http.zig
+index 4b1ff6d..d854aa2 100644
+--- a/src/http.zig
++++ b/src/http.zig
+@@ -301,6 +301,8 @@ pub const Response = struct {
+     status: u16,
+     /// Total bytes consumed from the wire for this response (headers + body).
+     bytes: u64,
++    /// Decoded HTTP/1.1 framing, before any content-coding decompression.
++    body_bytes: u64 = 0,
+     /// Whether the server indicated the connection may be reused.
+     keep_alive: bool,
+ };
+@@ -376,6 +378,7 @@ pub fn parseResponse(r: *Io.Reader, method: RequestMethod) ParseError!Response {
+         // would be the DECODED size and would under-report every chunked
+         // response by exactly its framing.
+         .bytes = head.head_len + body.wire_len,
++        .body_bytes = body.len,
+         // The exchange's verdict rather than the head's: a close-delimited
+         // body forces the connection shut whatever the headers claimed.
+         .keep_alive = body.keep_alive,
+@@ -428,6 +431,7 @@ pub fn parseResponseCapturing(
+     return .{
+         .status = head.status,
+         .bytes = head.head_len + body.wire_len,
++        .body_bytes = body.len,
+         .keep_alive = body.keep_alive,
+     };
+ }
+diff --git a/src/main.zig b/src/main.zig
+index affdaa1..3c1657f 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -174,6 +174,7 @@ pub fn main(init: std.process.Init) !void {
+         .end_window_s = result.end_window_s,
+         .end_window_at_s = result.end_window_at_s,
+         .workload = result.workload,
++        .closed_window = result.closed_window,
+     };
+ 
+     if (json) {
+@@ -576,6 +577,7 @@ fn printUsageError(io: Io, err: cli.ParseError) !void {
+         error.ZeroRefresh => "zrk: --refresh must be greater than 0\n\n",
+         error.ClosedWithRamp => "zrk: --closed is incompatible with a ramp (-R A:B)\n\n",
+         error.ClosedWithDeadline => "zrk: --closed is incompatible with --deadline\n\n",
++        error.InvalidClosedWindow => "zrk: --closed-window requires --closed, plaintext HTTP/1.1, --format json and a positive duration\n\n",
+         error.KeepaliveWithHttp2 => "zrk: --disable-keepalive is incompatible with --http2 and --http3\n\n",
+         error.ZeroStreams => "zrk: streams (-s) must be greater than 0\n\n",
+         error.StreamsWithoutHttp2 => "zrk: streams (-s) requires --http2 or --http3; HTTP/1.1 has no second stream to open\n\n",
+diff --git a/src/report.zig b/src/report.zig
+index 0478f03..e248c6e 100644
+--- a/src/report.zig
++++ b/src/report.zig
+@@ -11,6 +11,7 @@ const stats = @import("stats.zig");
+ const hdr = @import("hdr.zig");
+ const connection = @import("connection.zig");
+ const workload = @import("workload.zig");
++const window = @import("window.zig");
+ 
+ /// Fraction of outcomes that were failures: non-2xx/3xx responses, socket
+ /// errors (connect/read/write/timeout), and `--deadline` misses, over all
+@@ -91,6 +92,7 @@ pub const Run = struct {
+     /// What a workload's calls cost — a `--script`'s, for one — when the run
+     /// had one; see `workload.Timing`.
+     workload: ?workload.TimingSummary = null,
++    closed_window: ?window.Report = null,
+ };
+ 
+ /// The share of the client's thread time a workload's calls took: their total
+@@ -272,6 +274,12 @@ pub fn writeJson(
+         try w.writeAll("  },\n");
+     }
+ 
++    if (run.closed_window) |closed_window| {
++        try w.writeAll("  \"closed_window\": ");
++        try std.json.Stringify.value(closed_window, .{}, w);
++        try w.writeAll(",\n");
++    }
++
+     // Full distribution, losslessly re-decodable by any HdrHistogram library.
+     const b64 = try h.encodeBase64(gpa);
+     defer gpa.free(b64);
+@@ -941,3 +949,33 @@ test "writeJson reports a workload's cost only for a run that had one" {
+     try testing.expectApproxEqAbs(@as(f64, 9000), next.get("p99_us").?.float, 1e-9);
+     try testing.expectEqual(@as(i64, 0), w.get("response").?.object.get("calls").?.integer);
+ }
++
++test "closed window emits its versioned counts independently of tool totals" {
++    var snap: stats.Snapshot = .{ .hist = try stats.newHistogram(testing.allocator), .counters = .{} };
++    defer snap.deinit();
++    snap.counters.completed = 3;
++    var out = Io.Writer.Allocating.init(testing.allocator);
++    defer out.deinit();
++    const cfg = testConfig();
++    try writeJson(testing.allocator, &out.writer, &cfg, &snap, .{ .elapsed_s = 2, .launched = 1 });
++    try testing.expect(std.mem.indexOf(u8, out.written(), "\"closed_window\"") == null);
++    out.clearRetainingCapacity();
++
++    const bounds = window.Bounds.init(10, std.time.ns_per_s);
++    var counts: window.Connection = .{ .bounds = bounds };
++    try testing.expect(counts.admit(bounds.start_ns));
++    _ = counts.record(bounds.cutoff_ns, .responses);
++    try writeJson(testing.allocator, &out.writer, &cfg, &snap, .{
++        .elapsed_s = 2,
++        .launched = 1,
++        .closed_window = window.Report.merge(bounds, &.{counts}, true),
++    });
++    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
++    defer parsed.deinit();
++    try testing.expectEqual(@as(i64, 3), parsed.value.object.get("requests").?.integer);
++    const metrics = parsed.value.object.get("closed_window").?.object;
++    try testing.expectEqual(@as(i64, 1), metrics.get("issued").?.integer);
++    try testing.expectEqual(@as(i64, 1), metrics.get("outstanding_at_cutoff").?.integer);
++    try testing.expectEqual(@as(i64, 1), metrics.get("drain").?.object.get("responses").?.integer);
++    try testing.expectEqual(@as(i64, 0), metrics.get("unresolved_after_drain").?.integer);
++}
+diff --git a/src/runner.zig b/src/runner.zig
+index 15e4a8e..1b4b329 100644
+--- a/src/runner.zig
++++ b/src/runner.zig
+@@ -16,6 +16,7 @@ const pace = @import("pace.zig");
+ const stats = @import("stats.zig");
+ const tlsmod = @import("tls.zig");
+ const workload = @import("workload.zig");
++const window = @import("window.zig");
+ 
+ /// The outcome of one complete load test. `snapshot.hist` is the
+ /// coordinated-omission-corrected latency histogram; both live in the
+@@ -54,6 +55,7 @@ pub const Report = struct {
+     /// What the workload's calls cost, when the run had a workload. See
+     /// `workload.Timing`.
+     workload: ?workload.TimingSummary = null,
++    closed_window: ?window.Report = null,
+ };
+ 
+ /// One published counter reading at a progress-row boundary. Kept so `run` can
+@@ -105,6 +107,7 @@ pub fn run(
+     /// `run`: cancellation discards the measurement, this keeps it.
+     interrupt: ?*const std.atomic.Value(bool),
+ ) !Report {
++    try cli.validateClosedWindow(cfg);
+     const request = try httpmod.buildRequest(arena, cfg);
+     // Built once for the whole run and shared by every connection, which is
+     // what `Encoder.Mode.static_only` guarantees is legal: the block depends on
+@@ -193,7 +196,11 @@ pub fn run(
+     else
+         pace.Schedule.constantTotal(cfg.rate, cfg.connections);
+ 
+-    const start = Io.Timestamp.now(io, .awake);
++    const window_connections = if (cfg.closed_window) try arena.alloc(window.Connection, cfg.connections) else null;
++    defer if (window_connections) |connections| arena.free(connections);
++    const cpu_start = if (cfg.closed_window) window.CpuSample.now(io) else null;
++    const start = if (cpu_start) |sample| Io.Timestamp{ .nanoseconds = sample.monotonic_ns } else Io.Timestamp.now(io, .awake);
++    var cpu_cutoff: ?window.CpuSample = null;
+     const end = start.addDuration(Io.Duration.fromNanoseconds(@intCast(cfg.duration_ns)));
+ 
+     const params = fleet.buildParams(.{
+@@ -226,6 +233,20 @@ pub fn run(
+         .counters = undefined,
+     });
+ 
++    const bounds = window.Bounds.init(start.nanoseconds, cfg.duration_ns);
++    if (dynamic_ptr) |dynamic_workload| {
++        const active_workload = dynamic_workload.workload;
++        if (active_workload.vtable.set_window) |set_window| {
++            set_window(active_workload.ptr, if (cfg.closed_window) bounds else null);
++        }
++    }
++    if (window_connections) |connections| {
++        for (params, connections) |*p, *accounting| {
++            accounting.* = .{ .bounds = bounds };
++            p.closed_window = accounting;
++        }
++    }
++
+     // Launch each connection as a zio coroutine. `concurrent` (unlike
+     // `async`) guarantees real parallelism across executor threads.
+     var group: Io.Group = .init;
+@@ -299,6 +320,7 @@ pub fn run(
+         // The wake at `end` flushes both consumers so the last partial window
+         // is never dropped.
+         const at_end = t.nanoseconds >= end.nanoseconds;
++        if (at_end and cfg.closed_window) cpu_cutoff = window.CpuSample.now(io);
+         // A raised interrupt ends the run here rather than at the top of the
+         // next pass, so it takes the same last-frame flush as `at_end` does.
+         // Stopping is not instant — the fleet still has to be joined — and
+@@ -333,6 +355,26 @@ pub fn run(
+         if (at_end or interrupted) break;
+     }
+ 
++    if (cfg.closed_window and cpu_cutoff == null) cpu_cutoff = window.CpuSample.now(io);
++
++    var drain_complete = false;
++    if (cfg.closed_window and !interrupted) {
++        while (!stop.load(.monotonic)) {
++            if (interrupt) |flag| {
++                if (flag.load(.monotonic)) {
++                    interrupted = true;
++                    break;
++                }
++            }
++            const remaining_ns = bounds.drain_end_ns - Io.Timestamp.now(io, .awake).nanoseconds;
++            if (remaining_ns <= 0) {
++                drain_complete = true;
++                break;
++            }
++            try io.sleep(Io.Duration.fromNanoseconds(@intCast(@min(remaining_ns, interrupt_poll_ns))), .awake);
++        }
++    }
++
+     // Signal stop, then cancel: connections idling between paced sends
+     // observe `stop`, while any blocked on a stalled server read are
+     // interrupted by the cancellation so shutdown never hangs.
+@@ -352,6 +394,18 @@ pub fn run(
+     const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s;
+     fleet.readFinal(&snap);
+ 
++    const closed_report = if (window_connections) |connections| blk: {
++        var summary = window.Report.merge(bounds, connections, drain_complete);
++        const issued_by_connection = try arena.alloc(u64, connections.len);
++        for (connections, issued_by_connection) |accounting, *issued| {
++            issued.* = accounting.issued;
++        }
++        summary.issued_by_connection = issued_by_connection;
++        summary.cpu_start = cpu_start;
++        summary.cpu_cutoff = cpu_cutoff;
++        if (workload_timing) |timing_result| summary.measured_max_lua_worker_ns = timing_result.measured_max_worker_ns;
++        break :blk summary;
++    } else null;
+     const tail = tailWindow(rows[0..], row_count, cfg.interval_ns);
+     return .{
+         .snapshot = snap,
+@@ -366,6 +420,7 @@ pub fn run(
+         else
+             elapsed_s,
+         .workload = workload_timing,
++        .closed_window = closed_report,
+     };
+ }
+ 
+@@ -822,3 +877,190 @@ test "a self-timed workload's report covers only the run it ends" {
+     try testing.expectEqual(@as(u32, 2), stale.reports);
+     try testing.expectEqual(@as(u64, 1), result.workload.?.next.calls);
+ }
++
++const ClosedFixture = struct {
++    io: Io,
++    cutoff: Io.Event = .unset,
++    first: ?u64 = null,
++    second: ?u64 = null,
++    extra_request: bool = false,
++    failure: ?anyerror = null,
++
++    fn markCutoff(
++        context: ?*anyopaque,
++        _: *const stats.Snapshot,
++        _: i128,
++        _: f64,
++        _: f64,
++        tick: Tick,
++    ) void {
++        const fixture: *ClosedFixture = @ptrCast(@alignCast(context.?));
++        if (tick.row) fixture.cutoff.set(fixture.io);
++    }
++
++    fn requestSequence(r: *Io.Reader) !u64 {
++        const line = try r.takeDelimiterInclusive('\n');
++        var parts = std.mem.splitScalar(u8, line, ' ');
++        _ = parts.next();
++        const path = parts.next() orelse return error.MissingPath;
++        if (!std.mem.startsWith(u8, path, "/n/")) return error.InvalidPath;
++        const seq = try std.fmt.parseInt(u64, path[3..], 10);
++        try discardRequestHead(r);
++        return seq;
++    }
++
++    fn serve(fixture: *ClosedFixture, server: *net.Server) void {
++        fixture.respond(server) catch |err| {
++            fixture.failure = err;
++        };
++    }
++
++    fn respond(fixture: *ClosedFixture, server: *net.Server) !void {
++        const io = fixture.io;
++        var rbuf: [4096]u8 = undefined;
++        {
++            var stream = try server.accept(io);
++            defer stream.close(io);
++            var reader = stream.reader(io, &rbuf);
++            fixture.first = try requestSequence(&reader.interface);
++            // Close without replying so the worker must reconnect.
++        }
++        var stream = try server.accept(io);
++        defer stream.close(io);
++        var reader = stream.reader(io, &rbuf);
++        fixture.second = try requestSequence(&reader.interface);
++        try fixture.cutoff.wait(io);
++        var wbuf: [4096]u8 = undefined;
++        var writer = stream.writer(io, &wbuf);
++        try writer.interface.writeAll(
++            "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n" ++
++                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
++        );
++        try writer.interface.flush();
++        _ = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
++            error.EndOfStream => return,
++            else => return err,
++        };
++        fixture.extra_request = true;
++    }
++};
++
++test "closed window reconnects before cutoff and keeps the final drain response" {
++    const Script = @import("script.zig").Script;
++    var rt = try zio.Runtime.init(testing.allocator, .{});
++    defer rt.deinit();
++    const io = rt.io();
++    const bind_addr = try net.IpAddress.parse("127.0.0.1", 0);
++    var server = try bind_addr.listen(io, .{ .reuse_address = true });
++    defer server.deinit(io);
++    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
++    var cfg: cli.Config = .{
++        .connections = 1,
++        .threads = 1,
++        .closed = true,
++        .closed_window = true,
++        .format = .json,
++        .duration_ns = std.time.ns_per_s,
++        .interval_ns = 2 * std.time.ns_per_s,
++        .url = try cli.parseUrl(url),
++    };
++    var diagnostic: @import("script.zig").Diagnostic = .{};
++    const script = try Script.load(arena, io, &cfg, "closed.lua",
++        \\function request(connection, seq)
++        \\    assert(connection == 0 and seq < 2)
++        \\    return wrk.format("GET", "/n/" .. seq)
++        \\end
++        \\function response(status, headers, body, connection, seq, phase)
++        \\    assert(status == 200 and body == "ok" and connection == 0 and seq == 1 and phase == "drain")
++        \\end
++        \\function window_failure(connection, seq, phase, outcome)
++        \\    assert(connection == 0 and seq == 0 and phase == "measured" and outcome == "read_errors")
++        \\    lost_first = true
++        \\end
++        \\function window_done() assert(lost_first) end
++    , &.{url}, &diagnostic);
++    defer script.deinit();
++    cfg.workload = script.workload();
++    var fixture: ClosedFixture = .{ .io = io };
++    var group: Io.Group = .init;
++    defer group.cancel(io);
++    try group.concurrent(io, ClosedFixture.serve, .{ &fixture, &server });
++
++    const result = try run(arena, io, &cfg, 0, &fixture, ClosedFixture.markCutoff, null);
++    const report = result.closed_window.?;
++    try script.done(&.{
++        .duration_us = 0,
++        .requests = 0,
++        .bytes = 0,
++        .errors = .{ .connect = 0, .write = 0, .read = 0, .status = 0, .timeout = 0, .deadline = 0 },
++        .latency = &result.snapshot.hist,
++        .rates = &.{},
++    });
++    try testing.expect(report.drain_complete);
++    try testing.expectEqual(@as(u64, 2), report.issued);
++    try testing.expectEqualSlices(u64, &.{2}, report.issued_by_connection);
++    try testing.expectEqual(report.start_ns, @as(i128, report.cpu_start.?.monotonic_ns));
++    try testing.expect(report.cpu_cutoff.?.monotonic_ns >= report.cutoff_ns);
++    try testing.expect(report.cpu_cutoff.?.process_ns > report.cpu_start.?.process_ns);
++    try testing.expect(report.measured_max_lua_worker_ns > 0);
++    try testing.expect(report.measured_max_lua_worker_ns <= result.workload.?.next.total_ns + result.workload.?.response.total_ns);
++
++    try testing.expectEqual(@as(u64, 1), report.measured.read_errors);
++    try testing.expectEqual(@as(u64, 1), report.drain.responses);
++    try testing.expectEqual(@as(u64, 0), report.measured_response_body_bytes);
++    try testing.expectEqual(@as(u64, 2), report.drain_response_body_bytes);
++    try testing.expectEqual(@as(u64, 0), report.unresolved_after_drain);
++    try group.await(io);
++    try testing.expectEqual(@as(?anyerror, null), fixture.failure);
++    try testing.expectEqual(@as(?u64, 0), fixture.first);
++    try testing.expectEqual(@as(?u64, 1), fixture.second);
++    try testing.expect(!fixture.extra_request);
++}
++
++fn holdClosedRequest(io: Io, server: *net.Server) void {
++    var stream = server.accept(io) catch return;
++    defer stream.close(io);
++    var buffer: [4096]u8 = undefined;
++    var reader = stream.reader(io, &buffer);
++    discardRequestHead(&reader.interface) catch return;
++    // The test runner closes the socket at the end of the drain.
++    _ = reader.interface.takeByte() catch return;
++}
++
++test "closed window drain cancels pending I/O without inventing a read failure" {
++    var rt = try zio.Runtime.init(testing.allocator, .{});
++    defer rt.deinit();
++    const io = rt.io();
++    const bind_addr = try net.IpAddress.parse("127.0.0.1", 0);
++    var server = try bind_addr.listen(io, .{ .reuse_address = true });
++    defer server.deinit(io);
++    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
++    const cfg: cli.Config = .{
++        .connections = 1,
++        .closed = true,
++        .closed_window = true,
++        .format = .json,
++        .timeout_ns = 0,
++        .duration_ns = 250 * std.time.ns_per_ms,
++        .url = try cli.parseUrl(url),
++    };
++    var group: Io.Group = .init;
++    defer group.cancel(io);
++    try group.concurrent(io, holdClosedRequest, .{ io, &server });
++
++    const result = try run(arena, io, &cfg, 0, null, null, null);
++    const report = result.closed_window.?;
++    try testing.expect(report.drain_complete);
++    try testing.expectEqual(@as(u64, 1), report.issued);
++    try testing.expectEqual(@as(u64, 1), report.outstanding_at_cutoff);
++    try testing.expectEqual(@as(u64, 1), report.unresolved_after_drain);
++    try testing.expectEqual(@as(u64, 1), report.cancellations);
++    try testing.expectEqual(@as(u64, 0), report.drain.read_errors);
++    try group.await(io);
++}
+diff --git a/src/script.zig b/src/script.zig
+index 5d10b67..5255411 100644
+--- a/src/script.zig
++++ b/src/script.zig
+@@ -62,6 +62,7 @@ const Io = std.Io;
+ 
+ const cli = @import("cli.zig");
+ const lua = @import("lua.zig");
++const window = @import("window.zig");
+ const wl = @import("workload.zig");
+ const hdr = @import("hdr.zig");
+ 
+@@ -142,6 +143,7 @@ pub const Script = struct {
+     /// parsing of what it returned. A state runs one call at a time, so the
+     /// time it records cannot exceed the run's.
+     timing: ?wl.Timing = null,
++    window_bounds: ?window.Bounds = null,
+ 
+     /// Which of wrk's hooks the script defines.
+     const Hooks = struct {
+@@ -174,6 +176,7 @@ pub const Script = struct {
+         /// Its position in the pool, and so its `timing` shard.
+         index: u32 = 0,
+         mutex: Io.Mutex = .init,
++        measured_ns: u64 = 0,
+         /// What this thread sends when the script has no `request()`: its
+         /// `wrk.format()` after `setup` and `init`, which can differ between
+         /// threads. Owned text, read without the lock, since it never changes.
+@@ -315,25 +318,38 @@ pub const Script = struct {
+         };
+     }
+ 
+-    const vtable: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .timing = reportTiming };
+-    const vtable_responding: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .response = respond, .timing = reportTiming };
++    const vtable: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .timing = reportTiming, .set_window = setWindow };
++    const vtable_responding: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .response = respond, .timing = reportTiming, .set_window = setWindow, .failure = failed };
+ 
+     /// This run's calls, and a clean slate for the next: a library caller
+     /// may run one script many times, and each report divides by its own
+     /// run's length.
++    fn setWindow(ptr: *anyopaque, bounds: ?window.Bounds) void {
++        const script: *Script = @ptrCast(@alignCast(ptr));
++        script.window_bounds = bounds;
++    }
++
+     fn reportTiming(ptr: *anyopaque, gpa: Allocator) anyerror!wl.TimingSummary {
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const timing = if (script.timing) |*t| t else return .{};
+-        const summary = try timing.summarize(gpa);
++        var summary = try timing.summarize(gpa);
++        for (script.pool) |*shared| {
++            summary.measured_max_worker_ns = @max(summary.measured_max_worker_ns, shared.measured_ns);
++            shared.measured_ns = 0;
++        }
+         timing.reset();
+         return summary;
+     }
+ 
+     /// The clock around one Lua call, recorded into the state's shard.
+     /// Called with the state's lock held.
+-    fn timeCall(script: *Script, shared: *const Shared, kind: wl.Timing.Kind, started: Io.Timestamp) void {
+-        const elapsed = started.durationTo(Io.Timestamp.now(script.io, .awake));
++    fn timeCall(script: *Script, shared: *Shared, kind: wl.Timing.Kind, started: Io.Timestamp) void {
++        const finished = Io.Timestamp.now(script.io, .awake);
++        const elapsed = started.durationTo(finished);
+         script.timing.?.record(shared.index, kind, @intCast(@max(elapsed.nanoseconds, 0)));
++        if (script.window_bounds) |bounds| {
++            shared.measured_ns += bounds.measuredOverlap(started.nanoseconds, finished.nanoseconds);
++        }
+     }
+ 
+     /// What a finished run hands `done(summary, latency, requests)`.
+@@ -361,6 +377,17 @@ pub const Script = struct {
+     /// Run `done(summary, latency, requests)` in the main state, when the
+     /// script defines it. After the run, with every connection joined.
+     pub fn done(script: *Script, summary: *const Summary) !void {
++        if (script.cfg.closed_window) {
++            for (script.pool) |*shared| {
++                const L = shared.L;
++                const top = lua.lua_gettop(L);
++                defer lua.lua_settop(L, top);
++                if (isFunction(L, "window_done")) {
++                    lua.getGlobal(L, "window_done");
++                    try script.call(L, 0, "window_done()");
++                }
++            }
++        }
+         if (!script.hooks.done) return;
+         const L = script.main;
+         const top = lua.lua_gettop(L);
+@@ -395,6 +422,7 @@ pub const Script = struct {
+     /// collected the moment the lock is let go.
+     const Connection = struct {
+         shared: *Shared,
++        index: u32,
+         raw: std.ArrayList(u8) = .empty,
+         headers: std.ArrayList(wl.Header) = .empty,
+     };
+@@ -402,12 +430,11 @@ pub const Script = struct {
+     fn open(ptr: *anyopaque, index: u32) anyerror!*anyopaque {
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const conn = try script.gpa.create(Connection);
+-        conn.* = .{ .shared = &script.pool[index % script.pool.len] };
++        conn.* = .{ .shared = &script.pool[index % script.pool.len], .index = index };
+         return conn;
+     }
+ 
+     fn next(ptr: *anyopaque, state: *anyopaque, seq: u64) anyerror!wl.Request {
+-        _ = seq;
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const conn: *Connection = @ptrCast(@alignCast(state));
+         if (conn.shared.fixed) |request| return request;
+@@ -419,8 +446,14 @@ pub const Script = struct {
+             defer lua.lua_settop(L, 0);
+             const started = Io.Timestamp.now(script.io, .awake);
+             lua.getGlobal(L, "request");
+-            try script.call(L, 0, "request()");
++            const nargs: c_int = if (script.cfg.closed_window) blk: {
++                lua.lua_pushinteger(L, conn.index);
++                lua.lua_pushinteger(L, @intCast(seq));
++                break :blk 2;
++            } else 0;
++            try script.call(L, nargs, "request()");
+             script.timeCall(shared, .next, started);
++            if (script.cfg.closed_window and lua.lua_type(L, -1) == .nil) return error.ClosedWindowInputExhausted;
+             const raw = lua.toString(L, -1) orelse {
+                 script.diagnostic.set("{s}: request() returned {s}, not a string", .{ script.fileName(), typeName(lua.lua_type(L, -1)) });
+                 return error.ScriptFailed;
+@@ -435,7 +468,6 @@ pub const Script = struct {
+     /// Touches only the shared state, under its lock — never `conn.raw`,
+     /// which the sender may be filling at the same moment.
+     fn respond(ptr: *anyopaque, state: *anyopaque, seq: u64, response: *const wl.Response) anyerror!void {
+-        _ = seq;
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const conn: *Connection = @ptrCast(@alignCast(state));
+         const shared = conn.shared;
+@@ -456,10 +488,56 @@ pub const Script = struct {
+         // From here: the headers table above is the script's input, built by
+         // zrk, the same as the request text `next` parses after its call.
+         const started = Io.Timestamp.now(script.io, .awake);
+-        try script.call(L, 3, "response()");
++        const nargs: c_int = if (response.closed_window) |context| blk: {
++            lua.lua_pushinteger(L, conn.index);
++            lua.lua_pushinteger(L, @intCast(seq));
++            lua.pushString(L, @tagName(context.phase));
++            // LuaJIT numbers are doubles. Relative nanoseconds preserve integer
++            // precision even on a machine with a large monotonic clock reading.
++            lua.lua_pushinteger(L, @intCast(context.completed_ns - context.admitted_ns));
++            lua.lua_pushboolean(L, @intFromBool(repeatedContractHeader(response.headers)));
++            break :blk 8;
++        } else 3;
++        try script.call(L, nargs, "response()");
++        script.timeCall(shared, .response, started);
++    }
++
++    fn failed(ptr: *anyopaque, state: *anyopaque, seq: u64, terminal: window.Terminal) anyerror!void {
++        const script: *Script = @ptrCast(@alignCast(ptr));
++        const conn: *Connection = @ptrCast(@alignCast(state));
++        const shared = conn.shared;
++        shared.lock(script.io);
++        defer shared.mutex.unlock(script.io);
++        const L = shared.L;
++        if (!isFunction(L, "window_failure")) return;
++        defer lua.lua_settop(L, 0);
++        const started = Io.Timestamp.now(script.io, .awake);
++        lua.getGlobal(L, "window_failure");
++        lua.lua_pushinteger(L, conn.index);
++        lua.lua_pushinteger(L, @intCast(seq));
++        lua.pushString(L, @tagName(terminal.phase));
++        lua.pushString(L, @tagName(terminal.outcome));
++        try script.call(L, 4, "window_failure()");
+         script.timeCall(shared, .response, started);
+     }
+ 
++    fn repeatedContractHeader(headers: []const wl.Header) bool {
++        const protected = [_][]const u8{
++            "content-type", "cache-control", "content-length", "content-encoding", "transfer-encoding",
++        };
++        var seen: u8 = 0;
++        for (headers) |header| {
++            for (protected, 0..) |name, index| {
++                if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
++                const bit = @as(u8, 1) << @as(u3, @intCast(index));
++                if (seen & bit != 0) return true;
++                seen |= bit;
++                break;
++            }
++        }
++        return false;
++    }
++
+     fn close(ptr: *anyopaque, state: *anyopaque) void {
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const conn: *Connection = @ptrCast(@alignCast(state));
+@@ -1219,3 +1297,62 @@ test "a script reports its own Lua time, and only calls that ran Lua" {
+     const second = try g.vtable.timing.?(g.ptr, testing.allocator);
+     try testing.expectEqual(@as(u64, 1), second.next.calls);
+ }
++
++test "closed window passes connection, sequence and response phase to Lua" {
++    var cfg = testConfig();
++    cfg.closed_window = true;
++    var diag: Diagnostic = .{};
++    const script = try Script.load(testing.allocator, testing.io, &cfg, "window.lua",
++        \\function request(connection, sequence)
++        \\    assert(connection == 5 and sequence == 17)
++        \\    return wrk.format("GET", "/fixture-" .. sequence)
++        \\end
++        \\function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
++        \\    assert(status == 200 and body == "ok")
++        \\    assert(connection == 5 and sequence == 17 and phase == "drain" and latency_ns == 40 and duplicates)
++        \\end
++    , &.{test_url}, &diag);
++    defer script.deinit();
++    var dynamic: wl.Dynamic = .{ .workload = script.workload(), .cfg = &cfg, .allocator = testing.allocator };
++    var generator = try wl.Generator.open(&dynamic, .http1, 5);
++    defer generator.close();
++    try testing.expect(std.mem.startsWith(u8, (try generator.at(17)).http1, "GET /fixture-17 HTTP/1.1\r\n"));
++    var capture: wl.Capture = .{ .status = 200 };
++    defer capture.deinit(testing.allocator);
++    capture.field(testing.allocator, "Content-Type", "application/json");
++    capture.field(testing.allocator, "content-type", "application/json");
++    capture.bodyBytes(testing.allocator, "ok");
++    try generator.respondWithContext(17, &capture, .{ .phase = .drain, .admitted_ns = 100, .completed_ns = 140 });
++}
++
++test "closed window saves worker evidence and allows finite fixture depletion" {
++    var cfg = testConfig();
++    cfg.closed_window = true;
++    cfg.threads = 2;
++    var diag: Diagnostic = .{};
++    const script = try Script.load(testing.allocator, testing.io, &cfg, "evidence.lua",
++        \\local workers = {}
++        \\function setup(thread) table.insert(workers, thread) end
++        \\function request() return nil end
++        \\function window_done() flushed = true end
++        \\function done()
++        \\    assert(#workers == 2)
++        \\    for _, thread in ipairs(workers) do assert(thread:get("flushed")) end
++        \\end
++    , &.{test_url}, &diag);
++    defer script.deinit();
++    const w = script.workload();
++    const conn = try w.open(1);
++    defer w.close(conn);
++    try testing.expectError(error.ClosedWindowInputExhausted, w.next(conn, 0));
++    var hist = try hdr.Histogram.init(testing.allocator, 1, 3_600_000_000, 3);
++    defer hist.deinit();
++    try script.done(&.{
++        .duration_us = 1,
++        .requests = 0,
++        .bytes = 0,
++        .errors = .{ .connect = 0, .read = 0, .write = 0, .status = 0, .timeout = 0, .deadline = 0 },
++        .latency = &hist,
++        .rates = &.{},
++    });
++}
+diff --git a/src/window.zig b/src/window.zig
+new file mode 100644
+index 0000000..66cf591
+--- /dev/null
++++ b/src/window.zig
+@@ -0,0 +1,191 @@
++//! Transport accounting for serial plaintext HTTP/1.1 closed-loop runs.
++const std = @import("std");
++
++pub const Phase = enum { measured, drain };
++pub const Outcome = enum { responses, write_errors, read_errors, timeouts, capture_errors };
++
++pub const Terminal = struct { phase: Phase, outcome: Outcome };
++
++pub const Bounds = struct {
++    start_ns: i128,
++    cutoff_ns: i128,
++    drain_end_ns: i128,
++
++    pub fn init(start_ns: i128, duration_ns: u64) Bounds {
++        const cutoff_ns = start_ns + duration_ns;
++        return .{
++            .start_ns = start_ns,
++            .cutoff_ns = cutoff_ns,
++            .drain_end_ns = cutoff_ns + std.time.ns_per_s,
++        };
++    }
++
++    pub fn phase(bounds: Bounds, observed_ns: i128) ?Phase {
++        if (observed_ns < bounds.start_ns or observed_ns >= bounds.drain_end_ns) return null;
++        return if (observed_ns < bounds.cutoff_ns) .measured else .drain;
++    }
++
++    pub fn measuredOverlap(bounds: Bounds, start_ns: i128, end_ns: i128) u64 {
++        return @intCast(@max(0, @min(end_ns, bounds.cutoff_ns) - @max(start_ns, bounds.start_ns)));
++    }
++};
++
++pub const CpuSample = struct {
++    monotonic_ns: i96,
++    process_ns: i96,
++
++    pub fn now(io: std.Io) CpuSample {
++        return .{
++            .monotonic_ns = std.Io.Timestamp.now(io, .awake).nanoseconds,
++            .process_ns = std.Io.Timestamp.now(io, .cpu_process).nanoseconds,
++        };
++    }
++};
++
++pub const ResponseContext = struct {
++    phase: Phase,
++    admitted_ns: i128,
++    completed_ns: i128,
++};
++
++const Terminals = struct {
++    responses: u64 = 0,
++    write_errors: u64 = 0,
++    read_errors: u64 = 0,
++    timeouts: u64 = 0,
++    capture_errors: u64 = 0,
++
++    fn increment(counts: *Terminals, outcome: Outcome) void {
++        switch (outcome) {
++            inline else => |kind| @field(counts, @tagName(kind)) += 1,
++        }
++    }
++
++    fn total(counts: Terminals) u64 {
++        return counts.responses + counts.write_errors + counts.read_errors + counts.timeouts + counts.capture_errors;
++    }
++
++    fn add(counts: *Terminals, other: Terminals) void {
++        inline for (comptime std.meta.fieldNames(Terminals)) |name| {
++            @field(counts, name) += @field(other, name);
++        }
++    }
++};
++
++/// One owner until the runner joins the connection group. An unresolved
++/// admission stays in the denominator even if group cancellation returns
++/// an I/O failure to its worker.
++pub const Connection = struct {
++    bounds: Bounds,
++    issued: u64 = 0,
++    measured: Terminals = .{},
++    drain: Terminals = .{},
++    cancellations: u64 = 0,
++    after_drain: u64 = 0,
++    watchdog_unavailable: u64 = 0,
++    input_exhausted: bool = false,
++    response_body_bytes: [2]u64 = .{ 0, 0 },
++
++    pub fn admit(connection: *Connection, at_ns: i128) bool {
++        if (connection.bounds.phase(at_ns) != .measured) return false;
++        connection.issued += 1;
++        return true;
++    }
++
++    pub fn record(connection: *Connection, at_ns: i128, outcome: Outcome) ?Phase {
++        const phase = connection.bounds.phase(at_ns) orelse {
++            connection.after_drain += 1;
++            return null;
++        };
++        switch (phase) {
++            .measured => connection.measured.increment(outcome),
++            .drain => connection.drain.increment(outcome),
++        }
++        return phase;
++    }
++};
++
++pub const Report = struct {
++    schema: u8 = 2,
++    start_ns: i128,
++    cutoff_ns: i128,
++    drain_end_ns: i128,
++    drain_complete: bool,
++    issued: u64 = 0,
++    measured: Terminals = .{},
++    drain: Terminals = .{},
++    outstanding_at_cutoff: u64 = 0,
++    unresolved_after_drain: u64 = 0,
++    cancellations: u64 = 0,
++    after_drain: u64 = 0,
++    watchdog_unavailable: u64 = 0,
++    input_exhausted_connections: u64 = 0,
++    issued_by_connection: []const u64 = &.{},
++    cpu_start: ?CpuSample = null,
++    cpu_cutoff: ?CpuSample = null,
++    measured_max_lua_worker_ns: u64 = 0,
++    measured_response_body_bytes: u64 = 0,
++    drain_response_body_bytes: u64 = 0,
++
++    pub fn merge(bounds: Bounds, connections: []const Connection, drain_complete: bool) Report {
++        var report: Report = .{
++            .start_ns = bounds.start_ns,
++            .cutoff_ns = bounds.cutoff_ns,
++            .drain_end_ns = bounds.drain_end_ns,
++            .drain_complete = drain_complete,
++        };
++        for (connections) |connection| {
++            report.issued += connection.issued;
++            report.measured.add(connection.measured);
++            report.drain.add(connection.drain);
++            report.measured_response_body_bytes += connection.response_body_bytes[@backingInt(Phase.measured)];
++            report.drain_response_body_bytes += connection.response_body_bytes[@backingInt(Phase.drain)];
++            report.cancellations += connection.cancellations;
++            report.after_drain += connection.after_drain;
++            report.watchdog_unavailable += connection.watchdog_unavailable;
++            if (connection.input_exhausted) report.input_exhausted_connections += 1;
++        }
++        report.outstanding_at_cutoff = report.issued - report.measured.total();
++        report.unresolved_after_drain = report.outstanding_at_cutoff - report.drain.total();
++        return report;
++    }
++};
++
++test "closed window reconciles the half-open boundaries and unknown work" {
++    const bounds = Bounds.init(10, 100);
++    var first: Connection = .{ .bounds = bounds };
++    var second: Connection = .{ .bounds = bounds };
++    try std.testing.expect(!first.admit(9));
++    try std.testing.expect(first.admit(10));
++    try std.testing.expectEqual(Phase.measured, first.record(109, .responses).?);
++    try std.testing.expect(first.admit(109));
++    try std.testing.expectEqual(Phase.drain, first.record(110, .responses).?);
++    try std.testing.expect(!first.admit(110));
++
++    try std.testing.expect(second.admit(11));
++    try std.testing.expectEqual(Phase.measured, second.record(12, .write_errors).?);
++    try std.testing.expect(second.admit(13));
++    try std.testing.expectEqual(Phase.drain, second.record(bounds.drain_end_ns - 1, .timeouts).?);
++    try std.testing.expect(second.admit(14));
++    try std.testing.expectEqual(@as(?Phase, null), second.record(bounds.drain_end_ns, .read_errors));
++    try std.testing.expect(second.admit(15));
++    second.cancellations += 1;
++
++    const report = Report.merge(bounds, &.{ first, second }, true);
++    try std.testing.expectEqual(@as(u64, 6), report.issued);
++    try std.testing.expectEqual(@as(u64, 2), report.measured.total());
++    try std.testing.expectEqual(@as(u64, 1), report.measured.write_errors);
++    try std.testing.expectEqual(@as(u64, 1), report.drain.timeouts);
++    try std.testing.expectEqual(@as(u64, 4), report.outstanding_at_cutoff);
++    try std.testing.expectEqual(@as(u64, 2), report.unresolved_after_drain);
++    try std.testing.expectEqual(@as(u64, 1), report.cancellations);
++    try std.testing.expectEqual(@as(u64, 1), report.after_drain);
++}
++
++test "closed window callback time is clipped to the measurement interval" {
++    const bounds = Bounds.init(10, 100);
++    try std.testing.expectEqual(@as(u64, 0), bounds.measuredOverlap(110, 125));
++    try std.testing.expectEqual(@as(u64, 0), bounds.measuredOverlap(3, 10));
++    try std.testing.expectEqual(@as(u64, 2), bounds.measuredOverlap(108, 120));
++    try std.testing.expectEqual(@as(u64, 5), bounds.measuredOverlap(8, 15));
++}
+diff --git a/src/workload.zig b/src/workload.zig
+index cb3c08d..3d0e081 100644
+--- a/src/workload.zig
++++ b/src/workload.zig
+@@ -17,6 +17,7 @@
+ //! and validated exactly like a `-H`/`-b` one.
+ 
+ const std = @import("std");
++const window = @import("window.zig");
+ const Allocator = std.mem.Allocator;
+ 
+ const cli = @import("cli.zig");
+@@ -107,6 +108,10 @@ pub const Workload = struct {
+         /// — a script, for its thread's Lua state — measures inside that wait
+         /// and reports here, and zrk then times nothing itself.
+         timing: ?*const fn (ptr: *anyopaque, gpa: Allocator) anyerror!TimingSummary = null,
++        /// Optional measurement bounds provided before the closed-window fleet starts.
++        set_window: ?*const fn (ptr: *anyopaque, bounds: ?window.Bounds) void = null,
++        /// Optional notification of a measured or drain transport failure.
++        failure: ?*const fn (ptr: *anyopaque, state: *anyopaque, seq: u64, terminal: window.Terminal) anyerror!void = null,
+     };
+ 
+     pub fn open(w: Workload, connection: u32) anyerror!*anyopaque {
+@@ -128,6 +133,7 @@ pub const Response = struct {
+     status: u16,
+     headers: []const Header,
+     body: []const u8,
++    closed_window: ?window.ResponseContext = null,
+ };
+ 
+ /// One response being collected for `Workload.VTable.response`, reused from
+@@ -393,6 +399,7 @@ pub const CallStats = struct {
+ };
+ 
+ pub const TimingSummary = struct {
++    measured_max_worker_ns: u64 = 0,
+     next: CallStats = .{},
+     response: CallStats = .{},
+ };
+@@ -507,13 +514,23 @@ pub const Generator = struct {
+     /// requests this generator holds, so a multiplexed connection's receiver
+     /// may call it while its sender is in `at`.
+     pub fn respond(g: *const Generator, seq: u64, capture: *Capture) anyerror!void {
++        return g.respondWithContext(seq, capture, null);
++    }
++
++    pub fn respondWithContext(g: *const Generator, seq: u64, capture: *Capture, context: ?window.ResponseContext) anyerror!void {
+         const respond_fn = g.dynamic.workload.vtable.response orelse return;
+-        const response = try capture.view(g.dynamic.allocator);
++        var response = try capture.view(g.dynamic.allocator);
++        response.closed_window = context;
+         const started = g.startTimer();
+         defer g.stopTimer(started, .response);
+         try respond_fn(g.dynamic.workload.ptr, g.state, seq, &response);
+     }
+ 
++    pub fn recordFailure(g: *const Generator, seq: u64, terminal: window.Terminal) anyerror!void {
++        const active = g.dynamic.workload;
++        if (active.vtable.failure) |failure| try failure(active.ptr, g.state, seq, terminal);
++    }
++
+     pub fn close(g: *Generator) void {
+         g.dynamic.workload.close(g.state);
+         g.ahead.deinit(g.dynamic.allocator);

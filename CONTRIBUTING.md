@@ -82,6 +82,7 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 ### WebSocket rooms (`GET /ws`)
 
 - Upgrade with `101` without negotiating a subprotocol or compression. Handle complete text messages, binary data, and close events through the native callbacks.
+- Accept payloads of up to 16,384 decoded printable ASCII characters from U+0020 through U+007E. The shared payload-limits check verifies exact delivery at that length, rejects a payload one character longer, and rejects DEL (U+007F) at the valid length.
 - Acknowledge one room membership per subscriber. For an unsubscribed publisher, take a snapshot of the selected room, send one message with the publish ID and payload to each member, and acknowledge the recipient count.
 - Use actual write completion to count outstanding messages. Include the in-progress write in the 64-message limit per subscriber. Close a subscriber with `1013` when its queue cannot accept another message and continue serving the other members.
 

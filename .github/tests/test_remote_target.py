@@ -1,0 +1,325 @@
+"""Exercise the split target protocol without a timed run or an external machine."""
+
+import io
+import json
+import shlex
+import signal
+import sys
+import tarfile
+from types import SimpleNamespace
+
+import pytest
+
+from harness import lifecycle, remote_target, target_worker
+from harness.__main__ import arguments
+from harness.http import Response
+from harness.remote_target import RemoteTargetSession, TargetProfile
+from harness.runtime import Adapter, write_json
+
+PROFILE = {
+    "ssh_destination": "benchmark-target",
+    "checkout": "/opt/fair benchmarks",
+    "python": "/opt/python/bin/python",
+    "workspace_dir": "/var/tmp/fair-benchmarks",
+    "revision": "a" * 40,
+    "backend_port": 8080,
+    "benchmark_endpoint": "http://load.example:9090",
+    "traffic_path": "fixture TCP forward",
+    "lease_seconds": 900,
+}
+
+
+def test_target_profile_separates_ssh_from_benchmark_traffic(tmp_path):
+    path = tmp_path / "target.json"
+    write_json(path, PROFILE)
+    profile = TargetProfile.read(path)
+    args = arguments(
+        [
+            "run",
+            "--adapter",
+            "aiohttp",
+            "--scenario",
+            "health",
+            "--concurrency",
+            "8",
+            "--target-profile",
+            str(path),
+            "--load-cpus",
+            "0,2",
+        ]
+    )
+    assert args.target_profile == path
+    assert args.target_cpus is None
+    assert args.load_cpus == (0, 2)
+    command = profile.command()
+    assert command[-2] == "benchmark-target"
+    assert "StrictHostKeyChecking=yes" in command
+    assert "ClearAllForwardings=yes" in command
+    assert shlex.split(command[-1]) == [
+        "cd",
+        PROFILE["checkout"],
+        "&&",
+        "exec",
+        PROFILE["python"],
+        "-B",
+        "-m",
+        "harness.target_worker",
+    ]
+    assert "load.example" not in command[-1]
+
+
+def test_profile_machine_metadata_allows_only_public_fields(tmp_path):
+    path = tmp_path / "target.json"
+    write_json(path, {**PROFILE, "machine": {"provider": "example", "allocation": "dedicated-a"}})
+    assert TargetProfile.read(path).machine["allocation"] == "dedicated-a"
+    write_json(path, {**PROFILE, "machine": {"private_key": "sensitive"}})
+    with pytest.raises(ValueError, match="machine metadata"):
+        TargetProfile.read(path)
+
+
+@pytest.mark.parametrize("endpoint", ("https://load.example", "http://load.example/path", 8080))
+def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
+    path = tmp_path / "target.json"
+    write_json(path, {**PROFILE, "benchmark_endpoint": endpoint})
+    with pytest.raises(ValueError, match="benchmark_endpoint"):
+        TargetProfile.read(path)
+
+
+@pytest.mark.parametrize(
+    "outcome", ("success", "corrupt", "disconnect", "startup_failure", "expired", "late_sample")
+)
+def test_remote_session_sends_checks_and_retains_target_archive(tmp_path, monkeypatch, outcome):
+    path = tmp_path / "target.json"
+    write_json(path, {**PROFILE, "machine": {"provider": "fixture", "zone": "zone-a"}})
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    worker = """
+import hashlib, io, json, os, re, sys, tarfile
+
+def receive(command, **fields):
+    message = json.loads(sys.stdin.buffer.readline())
+    assert message['command'] == command
+    for key, value in fields.items():
+        assert message[key] == value, message
+    return message
+
+outcome = sys.argv[1]
+scenario = 'websocket' if outcome == 'startup_failure' else 'upload'
+start = receive('start', language='python', adapter='aiohttp', scenario=scenario,
+                seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=900)
+assert re.fullmatch('[a-f0-9]{32}', start['run_id'])
+assert 'target_cpus' not in start and 'load_cpus' not in start
+assert start['machine'] == {'provider': 'fixture', 'zone': 'zone-a'}
+assert start['traffic_path'] == 'fixture TCP forward'
+buffer = io.BytesIO()
+with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+    for name, result in (
+        ('host.json', {'role': 'target', 'schema': 1}),
+        ('target-resources.ndjson', {'phase': 'measurement-start', 'schema': 1}),
+    ):
+        payload = json.dumps(result).encode()
+        member = tarfile.TarInfo('evidence/target/' + name)
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+data = buffer.getvalue()
+if outcome == 'disconnect':
+    sys.exit(1)
+if outcome == 'startup_failure':
+    print(json.dumps({'error': 'target port already in use'}), flush=True)
+    sys.exit(0)
+if outcome == 'expired':
+    os.close(sys.stdin.fileno())
+print(json.dumps({'ready': True}), flush=True)
+if outcome == 'expired':
+    result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
+    sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
+    sys.stdout.buffer.flush()
+    sys.exit(0)
+receive('sample', phase='measurement-start')
+print(json.dumps({'result': {'cpu_seconds': 1.5, 'cpus': [0, 1, 2, 3]}}), flush=True)
+if outcome != 'late_sample':
+    receive('verify_uploads', receipts=[['up-test', 3, 'c' * 64]])
+    print(json.dumps({'result': {}}), flush=True)
+receive('stop')
+digest = hashlib.sha256(data).hexdigest() if outcome in {'success', 'late_sample'} else '0' * 64
+print(json.dumps({'archive': {'bytes': len(data), 'sha256': digest}}), flush=True)
+sys.stdout.buffer.write(data)
+sys.stdout.buffer.flush()
+"""
+    monkeypatch.setattr(
+        TargetProfile, "command", lambda _: [sys.executable, "-B", "-c", worker, outcome]
+    )
+    monkeypatch.setattr(
+        remote_target, "check_cpu_cores", lambda cpus: {cpu: {"core_id": cpu} for cpu in cpus}
+    )
+
+    def exchange(connection, method, uri):
+        assert (connection.host, connection.port) == ("load.example", 9090)
+        assert (method, uri) == ("GET", "/health")
+        return Response(
+            200,
+            (("Content-Type", "text/plain; charset=utf-8"), ("Cache-Control", "no-store")),
+            b"ok\n",
+        )
+
+    monkeypatch.setattr(remote_target, "exchange", exchange)
+    if outcome == "late_sample":
+        original_reply = remote_target.ControlChannel.reply
+        reads = 0
+
+        def delayed_sample(channel):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise TimeoutError("fixture sample lost its initial wait")
+            return original_reply(channel)
+
+        monkeypatch.setattr(remote_target.ControlChannel, "reply", delayed_sample)
+    adapter = SimpleNamespace(language="python", name="aiohttp")
+    session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2))
+
+    scenario = "websocket" if outcome == "startup_failure" else "upload"
+
+    def run():
+        with session.running(scenario, seed="b" * 32) as endpoint:
+            assert endpoint == PROFILE["benchmark_endpoint"]
+            session.ready()
+            assert session.sample("measurement-start") == {"cpu_seconds": 1.5, "cpus": [0, 1, 2, 3]}
+            assert session.verify_uploads([("up-test", 3, "c" * 64)]) == {}
+
+    archive = evidence / "remote-target.tar.gz"
+    if outcome == "success":
+        run()
+        with tarfile.open(archive) as packed:
+            assert (
+                json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                == "target"
+            )
+            assert (
+                json.loads(packed.extractfile("evidence/target/target-resources.ndjson").read())[
+                    "phase"
+                ]
+                == "measurement-start"
+            )
+    elif outcome == "late_sample":
+        with pytest.raises(TimeoutError, match="fixture sample lost its initial wait"):
+            run()
+        assert reads == 4
+        with tarfile.open(archive) as packed:
+            assert (
+                json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                == "target"
+            )
+    else:
+        expected = {
+            "corrupt": "checksum",
+            "disconnect": "connection ended",
+            "startup_failure": "port already in use",
+            "expired": "target lease expired",
+        }
+        with pytest.raises(ValueError, match=expected[outcome]):
+            run()
+        if outcome == "expired":
+            with tarfile.open(archive) as packed:
+                assert (
+                    json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                    == "target"
+                )
+        else:
+            assert not archive.exists()
+    record = json.loads((evidence / "remote-target.json").read_bytes())
+    assert record["target_allocation"] == "inherited-whole-machine"
+    assert record["traffic_path"] == "fixture TCP forward"
+    assert record["control_transport"] == "OpenSSH"
+    assert record["traffic_protocol"] == (
+        "WebSocket via HTTP/1.1 upgrade" if scenario == "websocket" else "HTTP/1.1"
+    )
+    assert record["benchmark_port"] == 9090
+    assert "ssh_destination" not in record
+    assert "benchmark_endpoint" not in record
+    assert record["declared_machine"] == {
+        "provider": "fixture",
+        "zone": "zone-a",
+        "plan": None,
+        "allocation": None,
+    }
+    assert set(record["generator_cpu_topology"]) == {"0", "2"}
+
+
+def test_worker_samples_known_resource_phases():
+    seen = []
+
+    def sample(phase):
+        seen.append(phase)
+        return {"monotonic_ns": 10, "monotonic_after_ns": 11, "utc_ns": 12}
+
+    requests = io.BytesIO(
+        b'{"command":"sample","phase":"measurement-end"}\n'
+        b'{"command":"sample","phase":"unrecognized"}\n'
+        b'{"command":"stop"}\n'
+    )
+    output = io.BytesIO()
+    session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
+    target_worker.serve_target(session, requests, output)
+    ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
+    assert ready == {"ready": True}
+    assert snapshot["result"]["monotonic_after_ns"] == 11
+    assert failure == {"error": "Invalid resource sampling phase"}
+    assert seen == ["measurement-end"]
+
+
+def test_lease_interrupt_is_not_a_recoverable_target_command_error():
+    def interrupt():
+        raise target_worker.TargetInterrupted("lease expired")
+
+    session = SimpleNamespace(sample=interrupt, warm_download_cache=lambda: None)
+    request = io.BytesIO(b'{"command":"sample"}\n')
+    output = io.BytesIO()
+    with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
+        target_worker.serve_target(session, request, output)
+    assert output.getvalue() == b'{"ready": true}\n'
+
+
+@pytest.mark.parametrize("transition", ["launch", "restart"])
+def test_worker_lease_preserves_process_ownership(tmp_path, monkeypatch, transition):
+    runtime = SimpleNamespace(
+        adapter=Adapter("python", "aiohttp"), launch_command=lambda *args, **kwargs: ["adapter"]
+    )
+    fixtures = tmp_path / "fixtures"
+    lifecycle.prepare_fixtures(fixtures)
+    target = lifecycle.Target(runtime, tmp_path, fixtures)
+    child = SimpleNamespace(pid=1234, returncode=None)
+    child.poll = lambda: child.returncode
+    child.wait = lambda timeout=None: child.returncode
+    observed = []
+
+    def interrupted(signum, _):
+        raise target_worker.TargetInterrupted(signal.Signals(signum).name)
+
+    def launch(*args, **kwargs):
+        signal.raise_signal(signal.SIGALRM)
+        return child
+
+    def stop(pid, signum):
+        assert pid == child.pid
+        assert signum == signal.SIGTERM
+        assert target.process is child
+        if transition == "restart":
+            signal.raise_signal(signal.SIGALRM)
+        observed.append("stopped")
+        child.returncode = 0
+
+    monkeypatch.setattr(lifecycle.subprocess, "Popen", launch)
+    monkeypatch.setattr(lifecycle.os, "killpg", stop)
+    monkeypatch.setattr(lifecycle, "check_process", lambda _: None)
+    if transition == "restart":
+        target.process = child
+    prior = signal.signal(signal.SIGALRM, interrupted)
+    try:
+        with pytest.raises(target_worker.TargetInterrupted, match="SIGALRM"):
+            getattr(target, transition)()
+        assert target.process is None
+        assert observed == ["stopped"]
+        assert signal.getsignal(signal.SIGALRM) is interrupted
+    finally:
+        signal.signal(signal.SIGALRM, prior)

@@ -22,22 +22,26 @@ def scheduling(thread):
     )
 
 
-def check_session(pid):
-    others = []
+def session_members(session):
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal() or int(entry.name) == pid:
-            continue
-        try:
-            if os.getsid(int(entry.name)) == pid:
-                others.append(entry.name)
-        except ProcessLookupError:
-            continue
+        if entry.name.isdecimal():
+            try:
+                pid = int(entry.name)
+                if os.getsid(pid) == session:
+                    yield pid
+            except ProcessLookupError:
+                continue
+
+
+def check_session(pid):
+    others = [str(member) for member in session_members(pid) if member != pid]
     if others:
         raise ValueError(f"Adapter session {pid} contains other processes: {', '.join(others)}")
 
 
-def check_threads(process):
-    expected = scheduling(0)
+def check_threads(process, cpus):
+    scheduler, affinity, nice = scheduling(0)
+    expected = scheduler, cpus or affinity, nice
     for task in (process / "task").iterdir():
         try:
             settings = scheduling(int(task.name))
@@ -106,7 +110,7 @@ def check_process(target):
     if target.process.poll() is not None:
         raise ValueError(f"Adapter stopped early with exit code {target.process.returncode}")
     check_session(target.pid)
-    check_threads(process)
+    check_threads(process, target.cpus)
     check_native_mappings(process, target)
     check_writers(process, (target.home, target.spool, target.uploads))
 

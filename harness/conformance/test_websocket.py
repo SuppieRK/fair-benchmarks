@@ -3,6 +3,7 @@
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 from secrets import token_hex
 
@@ -42,8 +43,11 @@ class RoomSession:
     def quiet(self):
         quiet(1, *self.peers)
 
-    def close(self, peer):
-        peer.close()
+    def close(self, peer, *, graceful):
+        if graceful:
+            peer.close_normally()
+        else:
+            peer.close()
         self.peers.remove(peer)
 
 
@@ -100,13 +104,13 @@ def join_snapshot(session):
     session.quiet()
 
 
-def disconnect(session):
+def disconnect(session, *, graceful):
     a, b = session.connect(session.alpha), session.connect(session.alpha)
     c = session.connect(session.beta)
     session.connect()
     publisher = session.connect()
     publish(publisher, session.alpha, "before-close", "both members", a, b)
-    session.close(b)
+    session.close(b, graceful=graceful)
     deadline = time.monotonic() + 5
     for attempt in range(50):
         assert time.monotonic() < deadline, "Disconnected peer remained in the room"
@@ -142,9 +146,11 @@ def invalid_json(session):
 
 def payload_limits(session):
     subscriber, publisher = session.connect(session.alpha), session.connect()
-    payload = " " * 16384
+    printable_ascii = "".join(chr(codepoint) for codepoint in range(0x20, 0x7F))
+    payload = printable_ascii.rjust(16384)
     publish(publisher, session.alpha, "max-payload", payload, subscriber)
     assert push(publisher, session.alpha, "bad-size", payload + " ") == INVALID
+    assert push(publisher, session.alpha, "bad-character", payload[:-1] + "\x7f") == INVALID
     session.quiet()
 
 
@@ -191,7 +197,8 @@ def sessions(target):
     checks = {
         "fan-out": fanout,
         "join snapshot": join_snapshot,
-        "disconnect": disconnect,
+        "normal close": partial(disconnect, graceful=True),
+        "TCP disconnect": partial(disconnect, graceful=False),
         "invalid JSON": invalid_json,
         "payload limits": payload_limits,
         "empty room": empty_room,

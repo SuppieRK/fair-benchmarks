@@ -11,7 +11,7 @@ import signal
 import subprocess
 import tarfile
 from collections import Counter
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from importlib.metadata import version
 from math import ceil
@@ -33,6 +33,7 @@ from harness.corpus import (
     write_rows,
 )
 from harness.events import event, event_receipt, wire
+from harness.host_inventory import system_memory
 from harness.http import assert_json
 from harness.lifecycle import Target, prepare_fixtures, process_fields, process_status, uptime
 from harness.probes import complete_routes
@@ -43,10 +44,11 @@ from harness.runtime import (
     read_json,
     sha256_file,
     source_hashes,
+    write_hash_manifest,
     write_json,
 )
 from harness.trace import download_trace
-from harness.verify import prepare_download_paths, run_checks
+from harness.verify import conformance, prepare_download_paths
 
 LOAD = {
     "health": ("health", 100, 4),
@@ -59,18 +61,10 @@ LOAD = {
 }
 CATALOG_FILE = "catalog.json"
 RESPONSES_FILE = "responses.bin"
+ZRK_VERSION = "3.0.5"
 ZRK_REPORT = "zrk.json"
 ZRK_LOG = "zrk.log"
 GATLING_REPORT = "gatling.json"
-
-
-def system_memory():
-    return {
-        key: value
-        for key, _, value in (
-            line.partition(":") for line in Path("/proc/meminfo").read_text().splitlines()
-        )
-    }
 
 
 def resource_sample(pid):
@@ -227,20 +221,12 @@ def prepare_load(scenario, window, fixtures, seed, rate):
     return (), ()
 
 
-def conformance(target, scenario, *, measurement=False):
-    log = target.context / "test.log"
-    with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
-        result = run_checks(
-            (scenario,),
-            target=target,
-            measurement=measurement,
-        )
-    if result:
-        raise AssertionError(f"{scenario} conformance failed:\n{log.read_text()[-8000:]}")
-
-
 def checked_count(log, marker):
-    line = next(line for line in log.read_text().splitlines() if line.startswith(marker + " "))
+    line = next(
+        (line for line in log.read_text().splitlines() if line.startswith(marker + " ")), None
+    )
+    if line is None:
+        raise ValueError(f"Missing {marker} in {log}")
     return tuple(map(int, line.split()[1:]))
 
 
@@ -253,8 +239,8 @@ def warm_files(target, observation, source, phase):
 def zrk_load(scenario, target, observation, url, rate, connections, inputs):
     executable = os.environ.get("PILOT_ZRK", "zrk")
     generator = subprocess.check_output([executable, "--version"], text=True).strip()
-    if "3.0.5" not in generator:
-        raise ValueError(f"Expected zrk 3.0.5, found {generator}")
+    if ZRK_VERSION not in generator:
+        raise ValueError(f"Expected zrk {ZRK_VERSION}, found {generator}")
     window = target.context
     script = ("--script", ROOT / "harness/workloads" / f"{scenario}.lua")
     args = (executable, "--plain", "-t1", f"-c{connections}", f"-R{rate}")
@@ -313,23 +299,30 @@ def verify_catalog(directory, count):
         assert_json(response, json.loads(body))
 
 
-def assert_closed_upload_writers(target, saved):
-    identities = {(path.stat().st_dev, path.stat().st_ino) for path in saved}
+def open_upload_writers(target, saved):
+    identities = {(stat.st_dev, stat.st_ino): path for path in saved for stat in (path.stat(),)}
     proc = Path(f"/proc/{target.pid}")
+    open_writers = {}
     for descriptor in (proc / "fd").iterdir():
         try:
             stat = descriptor.stat()
-            if (stat.st_dev, stat.st_ino) in identities:
+            path = identities.get((stat.st_dev, stat.st_ino))
+            if path is not None:
                 flags = next(
                     line.split()[1]
                     for line in (proc / "fdinfo" / descriptor.name).read_text().splitlines()
                     if line.startswith("flags:")
                 )
-                assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (
-                    f"Upload writer still open: fd {descriptor.name}"
-                )
+                if int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
+                    open_writers[path] = f"Upload writer still open: fd {descriptor.name}"
         except FileNotFoundError:
             continue
+    return open_writers
+
+
+def assert_closed_upload_writers(target, saved):
+    open_writers = open_upload_writers(target, saved)
+    assert not open_writers, next(iter(open_writers.values()), "")
 
 
 def verify_upload(target, directory, count):
@@ -454,20 +447,24 @@ def webhook_result(directory, count):
     return result
 
 
-def gatling_load(adapter, scenario, target, observation, rate, workspace):
-    build = workspace / "build"
-    java_home = adapter.environment.get("PILOT_JAVA_HOME") or adapter.environment.get("JAVA_HOME")
+def generator_java(environment):
+    java_home = environment.get("PILOT_JAVA_HOME") or environment.get("JAVA_HOME")
     if not java_home:
         raise ValueError(f"Set JAVA_HOME to Linux Temurin {JAVA_VERSION}")
     java = Path(java_home) / "bin/java"
     found = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
     if JAVA_VERSION not in found:
-        raise ValueError(f"Gatling requires Temurin {JAVA_VERSION}. Got {found.strip()}")
-    window = target.context
+        raise ValueError(f"The generator requires Temurin {JAVA_VERSION}. Got {found.strip()}")
+    return java, found
+
+
+def build_gatling(environment, workspace, window):
+    build = workspace / "build"
+    java, found = generator_java(environment)
     (window / "gatling-java-version.txt").write_text(found)
     runner = build / "gatling"
     classpath = build / "gatling-classpath"
-    maven_env = {**adapter.environment, "JAVA_HOME": java_home}
+    maven_env = {**environment, "JAVA_HOME": str(java.parent.parent)}
     logged_run(
         [
             "mvn",
@@ -487,31 +484,63 @@ def gatling_load(adapter, scenario, target, observation, rate, workspace):
     (window / "gatling-runtime-artifacts.txt").write_text(
         "".join(f"{sha256_file(Path(jar))}  {jar}\n" for jar in jars)
     )
-    is_webhook = scenario == "webhook"
-    name, simulation, protocol = (
-        ("webhooks", "WebhookSimulation", "http")
-        if is_webhook
-        else ("websocket", "RoomFanoutSimulation", "ws")
+    classes = runner / "classes"
+    write_hash_manifest(
+        window / "gatling-build.sha256",
+        runner,
+        (file for file in classes.rglob("*") if file.is_file()),
     )
+    return (
+        java,
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "-cp",
+        os.pathsep.join((str(classes), *jars)),
+    )
+
+
+def websocket_endpoint(http_origin):
+    # The benchmark contract specifies plaintext HTTP/1.1 upgrade and synthetic data.
+    return http_origin.replace("http://", "ws://", 1)  # NOSONAR(S5332)
+
+
+def gatling_command(prefix, scenario, endpoint, path, rate, *, seconds=0, concurrency=None):
+    is_webhook = scenario == "webhook"
+    name, simulation = (
+        ("webhooks", "WebhookSimulation") if is_webhook else ("websocket", "RoomFanoutSimulation")
+    )
+    url = endpoint if is_webhook else websocket_endpoint(endpoint)
+    return [
+        *prefix,
+        f"-Dbench.{name}.directory={path}",
+        f"-Dbench.{name}.target={url}",
+        f"-Dbench.{name}.rate={rate}",
+        f"-Dbench.{name}.peakSeconds={seconds}",
+        *(
+            (
+                f"-Dbench.{name}.concurrency={concurrency}",
+                f"-Dbench.{name}.fixtures={rate * seconds}",
+            )
+            if concurrency
+            else ()
+        ),
+        "io.gatling.app.Gatling",
+        "-s",
+        f"bench.runner.{simulation}",
+        "-rf",
+        path / "gatling",
+        "-nr",
+    ]
+
+
+def gatling_load(adapter, scenario, target, observation, rate, workspace):
+    window = target.context
+    prefix = build_gatling(adapter.environment, workspace, window)
+    is_webhook = scenario == "webhook"
     observation.phase("mixed-load" if is_webhook else "room-load")
+    endpoint = f"http://127.0.0.1:{target.port}"
     observation.generate(
-        [
-            java,
-            "--add-opens=java.base/java.lang=ALL-UNNAMED",
-            "--enable-native-access=ALL-UNNAMED",
-            "-cp",
-            os.pathsep.join((str(runner / "classes"), *jars)),
-            f"-Dbench.{name}.directory={window}",
-            f"-Dbench.{name}.target={protocol}://127.0.0.1:{target.port}",
-            f"-Dbench.{name}.rate={rate}",
-            "io.gatling.app.Gatling",
-            "-s",
-            f"bench.runner.{simulation}",
-            "-rf",
-            window / "gatling",
-            "-nr",
-        ],
-        window / "gatling.log",
+        gatling_command(prefix, scenario, endpoint, window, rate), window / "gatling.log"
     )
     observation.phase("drained")
     if not any((window / "gatling").glob("*/simulation.log")):
@@ -643,7 +672,7 @@ def manifest(
     )
 
 
-def bundle(workspace, evidence):
+def bundle(workspace, evidence, *, compresslevel=9):
     (evidence / "SHA256SUMS").write_text(
         "".join(
             f"{sha256_file(path)}  ./{path.relative_to(evidence).as_posix()}\n"
@@ -652,7 +681,7 @@ def bundle(workspace, evidence):
         )
     )
     archive = workspace / "evidence.tar.gz"
-    with tarfile.open(archive, "w:gz") as packed:
+    with tarfile.open(archive, "w:gz", compresslevel=compresslevel) as packed:
         packed.add(evidence, arcname="evidence")
     (workspace / "evidence.tar.gz.sha256").write_text(f"{sha256_file(archive)}  {archive.name}\n")
     return archive

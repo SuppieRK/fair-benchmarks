@@ -52,11 +52,16 @@ def source_hashes(adapter, output):
             if file.is_file()
             and not {"target", "__pycache__", "build"}.intersection(file.parts[len(ROOT.parts) :])
         )
+    write_hash_manifest(output, ROOT, sources)
+
+
+def write_hash_manifest(output, root, files):
     output.write_text(
         "".join(
-            f"{sha256_file(file)}  {file.relative_to(ROOT).as_posix()}\n"
-            for file in sorted(set(sources))
-        )
+            f"{sha256_file(file)}  {file.relative_to(root).as_posix()}\n"
+            for file in sorted(set(files))
+        ),
+        encoding="utf-8",
     )
 
 
@@ -169,13 +174,19 @@ def prepare_java(adapter, workspace, dependencies_only):
     pins = runtime_policy["artifacts"]
     inventory = java_inventory(classpath_file, graph_file, policy, pins)
     (evidence / "runtime-artifacts.txt").write_text(inventory, encoding="utf-8")
+    classes = build / "classes"
     if not dependencies_only:
         logged_run([*maven, "compile"], evidence / "build.log", env=environment)
-        check_compiled_classes(build / "classes")
+        check_compiled_classes(classes)
         if java_inventory(classpath_file, graph_file, policy, pins) != inventory:
             raise ValueError("Runtime classpath inventory changed during the build")
+        write_hash_manifest(
+            evidence / "application-build.sha256",
+            build,
+            (file for file in classes.rglob("*") if file.is_file()),
+        )
     flag = "-XX:+UseG1GC"
-    classpath = os.pathsep.join((str(build / "classes"), classpath_file.read_text().strip()))
+    classpath = os.pathsep.join((str(classes), classpath_file.read_text().strip()))
     write_json(
         evidence / "runtime-profile.json",
         {
@@ -319,6 +330,7 @@ def prepare_python(adapter, workspace, dependencies_only):
         logged_run(
             [interpreter, "-Im", "py_compile", entry], evidence / "build.log", env=environment
         )
+        write_hash_manifest(evidence / "application-build.sha256", build, (entry,))
     write_json(
         evidence / "runtime-profile.json",
         {"language": "python", "version": f"Python {PYTHON_VERSION}", "flags": ["-I"]},

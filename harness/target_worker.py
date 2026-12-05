@@ -1,0 +1,200 @@
+"""Serve the benchmark target session on the dedicated Linux machine."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+from harness.host_inventory import external_deployment
+from harness.measure import bundle
+from harness.resource_timeline import WINDOW_BOUNDARIES
+from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
+from harness.target_session import LocalTargetSession
+from harness.verify import SCENARIOS
+
+FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+# A shared path keeps different checkout and workspace configurations mutually exclusive.
+# The opened inode is validated before use and is never read, written, or removed.
+TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")  # NOSONAR(S5443)
+
+
+class TargetInterrupted(Exception):
+    pass
+
+
+def send(output, response):
+    output.write((json.dumps(response) + "\n").encode())
+    output.flush()
+
+
+def upload_receipts(request):
+    receipts = []
+    for name, length, digest in request["receipts"]:
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-z0-9-]{1,64}", name)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not 0 <= int(length) <= 16 * 1024 * 1024
+        ):
+            raise ValueError("Invalid upload receipt")
+        receipts.append((name, int(length), digest))
+    return receipts
+
+
+def execute_target_operation(session, command, request):
+    if command == "verify_uploads":
+        return session.verify_uploads(upload_receipts(request))
+    if command == "sample":
+        if "phase" not in request:
+            return session.sample()
+        phase = request["phase"]
+        if not isinstance(phase, str) or phase not in WINDOW_BOUNDARIES:
+            raise ValueError("Invalid resource sampling phase")
+        return session.sample(phase)
+    if command == "warm_download_cache":
+        return session.warm_download_cache()
+    raise ValueError(f"Unknown target operation: {command}")
+
+
+def serve_target(session, reader, output):
+    send(output, {"ready": True})
+    for line in reader:
+        request = json.loads(line)
+        command = request["command"]
+        if command == "stop":
+            return
+        try:
+            result = execute_target_operation(session, command, request)
+        except FAILURES as error:
+            send(output, {"error": str(error) or type(error).__name__})
+        else:
+            send(output, {"result": result})
+    raise ValueError("Target control connection disconnected before shutdown")
+
+
+@contextmanager
+def target_lock():
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
+        info = os.fstat(lock.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(
+                "The benchmark target lock must be a private regular file owned by the target account"
+            )
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another run is using the target machine") from error
+        yield
+
+
+def target_archive(request, reader, output):
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
+        raise ValueError(f"Use a clean checkout of {request['revision']} on the target machine")
+    scenario = request["scenario"]
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown benchmark scenario {scenario}")
+    port = request["backend_port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid backend loopback port")
+    lease = request["lease_seconds"]
+    if type(lease) is not int or not 1 <= lease <= 86400:
+        raise ValueError("Invalid target session lifetime")
+    run_id = request["run_id"]
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Invalid target run ID")
+    base = Path(request["workspace_dir"])
+    if not base.is_absolute():
+        raise ValueError("The target workspace must be an absolute path")
+    base.mkdir(parents=True, exist_ok=True)
+    record = base / run_id
+    error_message = None
+    with target_lock():
+        record.mkdir()
+        with tempfile.TemporaryDirectory(dir=base, prefix="benchmark-target.") as temporary:
+            workspace = Path(temporary)
+            evidence = workspace / "evidence"
+            evidence.mkdir()
+            signal.alarm(lease)
+            try:
+                write_json(
+                    evidence / "target-deployment.json",
+                    external_deployment(
+                        scenario, request.get("machine"), request.get("traffic_path")
+                    ),
+                )
+                adapter = Adapter(request["language"], request["adapter"])
+                session = LocalTargetSession(adapter, workspace, (), load_cpus=(), bind_port=port)
+                with session.running(scenario, seed=request["seed"]):
+                    try:
+                        serve_target(session, reader, output)
+                    finally:
+                        protect_cleanup()
+            except (*FAILURES, KeyboardInterrupt, TargetInterrupted) as error:
+                error_message = str(error) or type(error).__name__
+                failure_path = evidence / "target-failure.txt"
+                failure_path.write_text(error_message + "\n")
+            finally:
+                protect_cleanup()
+            archive = bundle(workspace, evidence, compresslevel=1)
+            archive.rename(record / archive.name)
+            archive.with_suffix(".gz.sha256").rename(
+                record / archive.with_suffix(".gz.sha256").name
+            )
+    return record / "evidence.tar.gz", error_message
+
+
+def protect_cleanup():
+    signal.alarm(0)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
+def stop_worker(signum, _frame):
+    protect_cleanup()
+    raise TargetInterrupted(f"Target control worker interrupted by {signal.Signals(signum).name}")
+
+
+def main(reader, output):
+    try:
+        require_python()
+        if Path.cwd().resolve() != ROOT:
+            raise ValueError("Start the target worker from the configured checkout")
+        request = json.loads(reader.readline())
+        if request["command"] != "start":
+            raise ValueError("The target worker requires a start request")
+        archive, error = target_archive(request, reader, output)
+        reply = {"archive": {"bytes": archive.stat().st_size, "sha256": sha256_file(archive)}}
+        if error is not None:
+            reply["error"] = error
+        send(output, reply)
+        with archive.open("rb") as file:
+            shutil.copyfileobj(file, output)
+        output.flush()
+    except (*FAILURES, TargetInterrupted) as error:
+        send(output, {"error": str(error) or type(error).__name__})
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, stop_worker)
+    signal.signal(signal.SIGTERM, stop_worker)
+    signal.signal(signal.SIGALRM, stop_worker)
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as protocol:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        main(sys.stdin.buffer, protocol)

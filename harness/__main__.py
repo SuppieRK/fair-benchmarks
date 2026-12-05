@@ -15,7 +15,8 @@ def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="mode", required=True)
     for mode in ("verify", "dependencies", "run"):
-        command = commands.add_parser(mode)
+        command = commands.add_parser(mode, aliases=["peak"] if mode == "run" else [])
+        command.set_defaults(mode=mode)
         command.add_argument("--language", choices=("java", "python"), default="java")
         command.add_argument("--adapter", required=True)
         command.add_argument("--out", type=Path, default=ROOT / "benchmark-results")
@@ -26,7 +27,9 @@ def arguments(argv):
             checks.add_argument("--startup", action="store_true")
             checks.add_argument("--scenario", choices=SCENARIOS)
         elif mode == "run":
-            command.add_argument("--scenario", choices=SCENARIOS, required=True)
+            from harness.peak import add_arguments
+
+            add_arguments(command)
     return parser.parse_args(argv)
 
 
@@ -42,10 +45,10 @@ def execute(config):
         print(f"Dependency policy passed for {adapter.language}/{adapter.name}")
         return 0
     if config.mode == "run":
-        from harness.measure import measure
+        from harness.peak import benchmark_interrupts, measure_peak
 
-        measure(adapter, config.scenario, workspace)
-        return 0
+        with benchmark_interrupts():
+            return measure_peak(adapter, config, workspace)
     if config.all or config.ci:
         checks = ("startup", *SCENARIOS)
     elif config.startup:

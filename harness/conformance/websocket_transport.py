@@ -96,7 +96,7 @@ class WireSocket:
             result.extend(part)
         return bytes(result)
 
-    def receive_json(self):
+    def receive_json(self, *, reply_to_close=True):
         parts = []
         while True:
             first, second = self.read_exact(2)
@@ -110,8 +110,11 @@ class WireSocket:
             require(size <= 32768, "Oversized response frame")
             payload = self.read_exact(size)
             if opcode == 8:
+                require(first & 128 and size <= 125 and size != 1, "Invalid WebSocket close frame")
                 code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
-                self.send_frame(8, payload)
+                payload[2:].decode("utf-8")
+                if reply_to_close:
+                    self.send_frame(8, payload)
                 raise WebSocketClosed(code)
             if opcode == 9:
                 self.send_frame(10, payload)
@@ -127,6 +130,18 @@ class WireSocket:
         require(
             acknowledgment == {"type": "subscribed", "room": room},
             f"Incorrect subscription acknowledgment: {str(acknowledgment)[:256]}",
+        )
+
+    def close_normally(self):
+        self.send_frame(8, struct.pack("!H", 1000))
+        try:
+            response = self.receive_json(reply_to_close=False)
+        except WebSocketClosed as closed:
+            require(closed.code in (None, 1000), f"Unexpected close reply {closed.code}")
+        else:
+            raise AssertionError(f"Expected a WebSocket close reply, got {response!r}")
+        require(
+            self.socket.recv(1) == b"", "Expected server to close TCP after WebSocket close reply"
         )
 
     def close(self):

@@ -2,9 +2,11 @@
 
 import json
 import re
+import socket
 from contextlib import closing
 from dataclasses import dataclass
 from http.client import HTTPConnection
+from time import monotonic_ns
 
 
 @dataclass(frozen=True)
@@ -68,9 +70,40 @@ def exchange(connection, method, path, body=None, headers=(), *, chunked=False):
         return Response(response.status, tuple(response.getheaders()), response.read())
 
 
-def request(port, method, path, body=None, headers=(), *, chunked=False, timeout=5):
+class _DeadlineSocket(socket.socket):
+    """Apply one deadline across the socket reads used by HTTPResponse."""
+
+    def __init__(self, deadline_ns, timeout):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline_ns = deadline_ns
+        self.timeout_cap = timeout
+
+    def limit_timeout(self):
+        remaining = self.deadline_ns - monotonic_ns()
+        if remaining <= 0:
+            raise TimeoutError("Startup HTTP deadline expired")
+        self.settimeout(min(remaining / 1e9, self.timeout_cap))
+
+    def recv_into(self, *args):
+        self.limit_timeout()
+        return super().recv_into(*args)
+
+    def sendall(self, *args):
+        self.limit_timeout()
+        return super().sendall(*args)
+
+
+def request(
+    port, method, path, body=None, headers=(), *, chunked=False, timeout=5, deadline_ns=None
+):
     with closing(HTTPConnection("127.0.0.1", port, timeout=timeout)) as connection:
         try:
+            if deadline_ns is not None:
+                transport = _DeadlineSocket(deadline_ns, timeout)
+                connection.sock = transport
+                transport.limit_timeout()
+                transport.connect((connection.host, port))
+                transport.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             return exchange(connection, method, path, body, headers, chunked=chunked)
         except (OSError, EOFError) as error:
             raise AssertionError(f"{method} {path}: {error}") from error

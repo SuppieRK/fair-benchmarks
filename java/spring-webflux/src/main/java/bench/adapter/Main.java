@@ -12,6 +12,7 @@ import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
+import org.springframework.core.io.buffer.DataBuffers;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -134,7 +135,7 @@ public class Main {
         Workloads.requireUploadSize(request.getHeaders().getContentLength());
         return limitMultipartBody(request.getBody())
                 .publish(body -> parseAndStoreUpload(request, body), 1)
-                .doOnDiscard(DataBuffer.class, DataBufferUtils::release)
+                .doOnDiscard(DataBuffer.class, DataBuffers::release)
                 .single()
                 .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, BODY_TOO_LARGE))
                 .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, "invalid_upload"))
@@ -146,7 +147,7 @@ public class Main {
         var bytes = new AtomicLong();
         return body.handle((buffer, sink) -> {
             if (bytes.addAndGet(buffer.readableByteCount()) > Workloads.MAX_MULTIPART_BYTES) {
-                DataBufferUtils.release(buffer);
+                DataBuffers.release(buffer);
                 sink.error(new Workloads.Rejection(413, BODY_TOO_LARGE));
             } else {
                 sink.next(buffer);
@@ -163,7 +164,7 @@ public class Main {
         };
         // Spring finishes parsing at the MIME delimiter. Consume the epilogue before storing the file.
         return Mono.usingWhen(multipart.readMono(FORM_TYPE, bounded, Map.of()),
-                parts -> body.doOnNext(DataBufferUtils::release).then(Mono.defer(() -> storeUpload(parts))),
+                parts -> body.doOnNext(DataBuffers::release).then(Mono.defer(() -> storeUpload(parts))),
                 Main::deleteParts);
     }
 
@@ -217,7 +218,7 @@ public class Main {
             buffer.read(bytes);
             return bytes;
         } finally {
-            DataBufferUtils.release(buffer);
+            DataBuffers.release(buffer);
         }
     }
 
