@@ -44,7 +44,8 @@ export function frameworkProfile(run, id) {
   return {
     language,
     name,
-    frameworkVersion: profiles.find((runtime) => runtime?.framework_version)?.framework_version,
+    frameworkVersion: run.server?.id === id ? run.server.version
+      : profiles.find((runtime) => runtime?.framework_version)?.framework_version,
     runtimeVersion: profiles.find((runtime) => runtime?.version)?.version.split("\n")[0],
   };
 }

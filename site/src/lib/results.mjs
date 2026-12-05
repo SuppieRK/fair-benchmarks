@@ -82,7 +82,7 @@ function validateScores(run) {
 export function validateSnapshot(run) {
   const ids = Object.keys(scenarios);
   if (
-    !object(run) || run.schema !== 1 || !Number.isSafeInteger(run.run_id) || run.run_id < 1 ||
+    !object(run) || ![1, 2].includes(run.schema) || !Number.isSafeInteger(run.run_id) || run.run_id < 1 ||
     !Number.isSafeInteger(run.attempt) || run.attempt < 1 ||
     !/^[0-9a-f]{40}$/.test(run.revision) || !Number.isFinite(Date.parse(run.started_at)) ||
     !object(run.scenarios) || Object.keys(run.scenarios).length !== ids.length ||
@@ -92,6 +92,20 @@ export function validateSnapshot(run) {
     if (scenario === null) continue;
     if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
     for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
+  }
+  if (run.schema === 2) {
+    const digest = /^[a-f0-9]{64}$/;
+    const server = run.server;
+    if (
+      !Number.isSafeInteger(run.main_sequence) || run.main_sequence < 1 ||
+      !digest.test(run.harness_revision) ||
+      (run.comparison_id !== null && !digest.test(run.comparison_id)) ||
+      !object(server) || typeof server.version !== "string" || !server.version.trim() ||
+      !digest.test(server.build_sha256) || !digest.test(server.dependencies_sha256) ||
+      !Array.isArray(run.server_roster) || !run.server_roster.includes(server.id) ||
+      new Set(run.server_roster).size !== run.server_roster.length ||
+      adaptersFor(run).length !== 1 || adaptersFor(run)[0] !== server.id
+    ) throw new Error("Invalid benchmark server release identity");
   }
   validateScores(run);
   return run;
@@ -109,6 +123,43 @@ export function complete(run) {
       (scenario) => run.scenarios[scenario]?.adapters[adapter]?.status === "measured",
     ),
   ) && adaptersFor(run).length > 0;
+}
+
+export function latestServerRuns(runs) {
+  const versions = runs.filter((run) => run.schema === 2 && complete(run)).toSorted(
+    (a, b) => b.main_sequence - a.main_sequence || b.run_id - a.run_id || b.attempt - a.attempt,
+  );
+  const latest = new Map();
+  for (const run of versions) {
+    if (!latest.has(run.server.id)) latest.set(run.server.id, run);
+  }
+  return [...latest.values()];
+}
+
+export function qualifiedBoards(runs) {
+  const groups = Map.groupBy(
+    runs.filter((run) => run.schema === 2 && run.comparison_id && complete(run)),
+    (run) => run.comparison_id,
+  );
+  const boards = [];
+  for (const [id, group] of groups) {
+    const candidates = latestServerRuns(group);
+    const first = candidates[0];
+    const versions = candidates.filter((run) =>
+      run.harness_revision === first.harness_revision && first.server_roster.includes(run.server.id),
+    );
+    const origins = new Map(versions.map((run) => [run.server.id, run]));
+    const allScenarios = Object.fromEntries(Object.keys(scenarios).map((scenario) => [
+      scenario,
+      { adapters: Object.fromEntries(versions.map((run) => [
+        run.server.id, run.scenarios[scenario].adapters[run.server.id],
+      ])) },
+    ]));
+    const scores = Object.assign({}, ...versions.map((run) => run.scores));
+    if (!Object.keys(scores).length) continue;
+    boards.push({ id, origins, run: { ...first, scenarios: allScenarios, scores } });
+  }
+  return boards.sort((a, b) => b.run.main_sequence - a.run.main_sequence || b.run.run_id - a.run.run_id);
 }
 
 export function startupFor(result) {

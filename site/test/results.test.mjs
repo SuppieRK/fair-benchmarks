@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { collectReleases, fetchCatalog } from "../scripts/fetch-results.mjs";
 import { frameworkProfile, leaderboard, scoreBreakdown, workloadRanking } from "../src/lib/presentation.mjs";
 import {
-  adaptersFor, complete, format, keyFor, mib, percentage, rankings, readSnapshots, scenarios,
+  adaptersFor, complete, format, keyFor, latestServerRuns, mib, percentage, qualifiedBoards, rankings, readSnapshots, scenarios,
   passingStats, scoreFor, startupFor, validateSnapshot,
 } from "../src/lib/results.mjs";
 
@@ -54,6 +54,39 @@ function snapshot() {
     }])),
   };
 }
+
+function serverSnapshot(id, version, sequence, comparison = digest, harness = digest) {
+  const run = snapshot();
+  for (const scenario of Object.values(run.scenarios)) {
+    scenario.adapters = { [id]: scenario.adapters[id] };
+  }
+  return {
+    ...run, schema: 2, run_id: 128 + sequence, main_sequence: sequence, harness_revision: harness,
+    server: { id, version, build_sha256: digest, dependencies_sha256: digest },
+    server_roster: ["java/javalin", "python/aiohttp"],
+    comparison_id: comparison, scores: { [id]: run.scores[id] },
+  };
+}
+
+test("ranks the first qualified server and keeps separate ranks for each harness", () => {
+  const javalin = serverSnapshot("java/javalin", "7.0.0", 3);
+  const aiohttp = serverSnapshot("python/aiohttp", "4.0", 4);
+  const outdatedRerun = { ...serverSnapshot("java/javalin", "6.0.0", 2), run_id: 999 };
+  const partial = { ...serverSnapshot("java/javalin", "8.0.0", 5), conclusion: "cancelled" };
+  const newer = serverSnapshot("java/javalin", "8.0.0", 6, "a".repeat(64), "b".repeat(64));
+  assert.deepEqual(rankings(qualifiedBoards([javalin])[0].run).map(({ rank }) => rank), [1]);
+  const boards = qualifiedBoards([javalin, aiohttp, outdatedRerun, partial, newer]);
+  assert.equal(boards.length, 2);
+  assert.equal(boards[0].origins.get("java/javalin").server.version, "8.0.0");
+  assert.deepEqual([...boards[0].origins.keys()], ["java/javalin"]);
+  assert.equal(boards[1].origins.get("java/javalin").server.version, "7.0.0");
+  assert.equal(boards[1].origins.get("python/aiohttp"), aiohttp);
+  const newcomer = serverSnapshot("python/aiohttp", "4.0", 5);
+  const oldRoster = { ...javalin, server_roster: ["java/javalin"] };
+  assert.deepEqual([...qualifiedBoards([oldRoster, newcomer])[0].origins.keys()],
+    ["python/aiohttp", "java/javalin"]);
+
+});
 
 test("scores a complete eligible cohort with frozen references and displayed ties", () => {
   const run = snapshot();
@@ -171,6 +204,18 @@ test("reads only published benchmark releases and verifies every referenced dige
   await assert.rejects(fetchCatalog("org/repo", "", "", () => new Response(null, { status: 403 })), /HTTP 403/);
 });
 
+test("starts with an empty release catalog and detects a missing index after publication", async () => {
+  function request(releases) {
+    return (url) => new URL(url).pathname.includes("/contents/")
+      ? new Response(null, { status: 404 }) : Response.json(releases);
+  }
+  assert.deepEqual(await fetchCatalog("org/repo", "", "", request([])), []);
+  await assert.rejects(fetchCatalog("org/repo", "", "benchmark-128-2", request([])), /index/);
+  await assert.rejects(fetchCatalog("org/repo", "", "", request([
+    { tag_name: "benchmark-128-2", draft: false },
+  ])), /index/);
+});
+
 test("builds empty Pages and populated, revision-linked comparison and detail routes", () => {
   const site = fileURLToPath(new URL("../", import.meta.url));
   const testResults = join(site, "test-results");
@@ -191,6 +236,11 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(html("methodology"), /verified subscriber deliveries per second/);
     const run = snapshot();
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
+    if (external) {
+      const fixture = readSnapshots(external).find(({ schema }) => schema === 2);
+      assert.equal(fixture.server.version, "7.0.0");
+      assert.deepEqual(latestServerRuns([fixture]), []);
+    }
     const later = external
       ? { ...readSnapshots(external)[0], run_id: 129 }
       : { ...snapshot(), run_id: 129, conclusion: "failure" };
@@ -221,6 +271,38 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(runDetail, /id="run-machines"/);
     assert.match(runDetail, /benchmark-128-2\/snapshot\.json/);
     assert.match(runDetail, /blob\/a{40}\/site\/METHODOLOGY\.md/);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+
+test("renders the first server publication and picks up a second release on rebuild", () => {
+  const site = fileURLToPath(new URL("../", import.meta.url));
+  const testResults = join(site, "test-results");
+  mkdirSync(testResults, { recursive: true });
+  const work = mkdtempSync(join(testResults, "publication-"));
+  const input = join(work, "snapshot.json");
+  const out = join(work, "dist");
+  function build(runs) {
+    writeFileSync(input, JSON.stringify(runs));
+    execFileSync(process.execPath, ["node_modules/astro/bin/astro.mjs", "build", "--outDir", out], {
+      cwd: site,
+      env: { ...process.env, BENCHMARK_SNAPSHOTS: input, ASTRO_TELEMETRY_DISABLED: "1", NODE_V8_COVERAGE: "" },
+    });
+    return readFileSync(join(out, "index.html"), "utf8");
+  }
+  try {
+    const first = serverSnapshot("java/javalin", "7.0.0", 3);
+    const second = serverSnapshot("python/aiohttp", "4.0", 4);
+    let page = build([first]);
+    assert.match(page, /java · 7\.0\.0/);
+    assert.match(page, /<span class="sr-only">Rank <\/span>1/);
+    assert.doesNotMatch(page, /python · 4\.0/);
+    page = build([first, second]);
+    assert.match(page, /java · 7\.0\.0/);
+    assert.match(page, /python · 4\.0/);
+    assert.match(page, /href="\/fair-benchmarks\/runs\/132-2\/python\/aiohttp\/"/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

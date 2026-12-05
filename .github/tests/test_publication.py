@@ -49,6 +49,7 @@ def test_snapshot_keeps_attempts_and_missing_adapters_separate(tmp_path, evidenc
             "target.json",
             "generator.json",
             "startup.json",
+            "telemetry.json",
             "runtime.json",
             "deployment.json",
             "launches.json",
@@ -212,6 +213,16 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
             return b'{"enabled":true}'
         if args[:2] == ("api", f"repos/org/project/commits/{tag}"):
             return REVISION.encode()
+        if args[:2] == ("api", "repos/org/project/git/matching-refs/heads/benchmark-release-index"):
+            return b"[]" if draft is None else b'[{"ref":"refs/heads/benchmark-release-index"}]'
+        if args[:3] == ("api", "--method", "POST"):
+            assert args[3:] == (
+                "repos/org/project/git/refs",
+                "-f",
+                "ref=refs/heads/benchmark-release-index",
+                "-f",
+                "sha=" + "b" * 40,
+            )
         if args[:2] == ("api", f"repos/org/project/git/matching-refs/tags/{tag}"):
             return b"[]"
         if args[:2] == (

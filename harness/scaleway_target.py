@@ -14,8 +14,8 @@ from time import monotonic, sleep
 from urllib.parse import urlencode
 from uuid import UUID
 
-from harness.benchmark_actions import CONNECTION_FILE, ssh_config
 from harness.benchmark_handoff import handoff_key
+from harness.benchmark_hosting import CONNECTION_FILE, ssh_config
 from harness.benchmark_run import completed_attempt
 from harness.remote_target import worker_command
 from harness.runtime import ROOT, read_json, require_python, write_json

@@ -44,15 +44,19 @@ export async function collectReleases(releases, download, requiredTag, index = n
 export async function fetchCatalog(repository, token, requiredTag, request = fetch) {
   const root = `https://api.github.com/repos/${repository}`;
   const endpoint = `${root}/releases`;
-  async function get(url, accept) {
+  async function get(url, accept, allowMissing = false) {
     const headers = { Accept: accept };
     if (token) headers.Authorization = `Bearer ${token}`;
     const response = await request(url, { headers });
+    if (allowMissing && response.status === 404) return null;
     if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`);
     return response;
   }
-  const index = await get(`${root}/contents/benchmark-releases.json?ref=benchmark-release-index`, "application/vnd.github.raw+json");
-  const expectedTags = await index.json();
+  const index = await get(
+    `${root}/contents/benchmark-releases.json?ref=benchmark-release-index`,
+    "application/vnd.github.raw+json", true,
+  );
+  const expectedTags = index ? await index.json() : [];
   if (!Array.isArray(expectedTags) || expectedTags.some((record) => (
     !releaseTag.test(record?.tag) || !/^[0-9a-f]{40}$/.test(record?.revision) ||
     !/^sha256:[0-9a-f]{64}$/.test(record?.digest)
@@ -65,6 +69,9 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
     const items = await response.json();
     releases.push(...items);
     if (items.length < 100) break;
+  }
+  if (!index && (requiredTag || releases.some((release) => !release.draft && releaseTag.test(release.tag_name)))) {
+    throw new Error("The published benchmark release index is missing");
   }
   return collectReleases(releases, async (id) => {
     const response = await get(`${endpoint}/assets/${id}`, "application/octet-stream");

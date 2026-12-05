@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from harness.benchmark_actions import CONNECTION_FILE
+from harness.benchmark_hosting import CONNECTION_FILE
 from harness.runtime import require_python
 
 

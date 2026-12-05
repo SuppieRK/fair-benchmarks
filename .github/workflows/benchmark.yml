@@ -3,6 +3,10 @@ name: Benchmark
 on:
   workflow_dispatch:
     inputs:
+      server:
+        description: Server to measure (language/adapter)
+        required: true
+        type: string
       java_reviewed:
         description: I have reviewed the Java code at this revision and authorize timed benchmarks.
         required: true
@@ -17,7 +21,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  selection:
+    name: Validate the selected server
+    if: inputs.java_reviewed && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - env:
+          BENCHMARK_SERVER: ${{ inputs.server }}
+        run: python -B -c 'import os; from harness.benchmark_actions import select_server; select_server(os.environ["BENCHMARK_SERVER"])'
+
   allocate:
+    needs: selection
     name: Allocate a disposable Scaleway target
     if: inputs.java_reviewed && github.ref == 'refs/heads/main' && vars.BENCHMARK_SCALEWAY_PROJECT_ID != ''
     runs-on: ubuntu-24.04
@@ -62,9 +83,9 @@ jobs:
 
   benchmark:
     name: Benchmark ${{ matrix.scenario }}
-    needs: allocate
+    needs: [selection, allocate]
     if: >-
-      !cancelled() && inputs.java_reviewed && github.ref == 'refs/heads/main' &&
+      !cancelled() && needs.selection.result == 'success' && inputs.java_reviewed && github.ref == 'refs/heads/main' &&
       (needs.allocate.result == 'success' ||
        (vars.BENCHMARK_SCALEWAY_PROJECT_ID == '' && needs.allocate.result == 'skipped'))
     runs-on: ubuntu-24.04
@@ -82,6 +103,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: site/.node-version
+          cache: npm
+          cache-dependency-path: .github/benchmark-artifacts/package-lock.json
       - name: Download this attempt's encrypted connection
         if: needs.allocate.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -101,6 +127,7 @@ jobs:
           ssh-private-key: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
           ssh-host-keys: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         env:
+          BENCHMARK_SERVER: ${{ inputs.server }}
           BENCHMARK_RUNNER_LABEL: ubuntu-24.04
           BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}

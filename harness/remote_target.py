@@ -20,7 +20,9 @@ from harness.host_inventory import check_cpu_cores, external_deployment, machine
 from harness.http import exchange
 from harness.lifecycle import expect_health
 from harness.process_control import CHILD_SIGNALS, process_transition
+from harness.reference_path import sample_reference
 from harness.runtime import read_json, write_json
+from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract
 
 CONTROL_SECONDS = 180
 
@@ -104,8 +106,8 @@ class TargetProfile:
         validate_http_origin(profile.benchmark_endpoint)
         return profile
 
-    def command(self):
-        ssh_config = os.environ.get("BENCHMARK_SSH_CONFIG")
+    def command(self, ssh_config=None):
+        ssh_config = ssh_config or os.environ.get("BENCHMARK_SSH_CONFIG")
         command = ["ssh", "-T"]
         if ssh_config:
             command.extend(("-F", ssh_config))
@@ -179,20 +181,51 @@ class ControlChannel:
         digest = hashlib.sha256()
         temporary = path.with_suffix(".gz.partial")
         deadline = monotonic() + CONTROL_SECONDS
-        with temporary.open("wb") as archive:
-            while remaining:
-                if not self.pending:
-                    self.read_chunk(deadline)
-                count = min(remaining, len(self.pending))
-                chunk = self.pending[:count]
-                del self.pending[:count]
-                archive.write(chunk)
-                digest.update(chunk)
-                remaining -= count
-        if digest.hexdigest() != expected:
-            raise ValueError("Target evidence checksum did not match")
-        temporary.rename(path)
+        try:
+            with temporary.open("wb") as archive:
+                while remaining:
+                    if not self.pending:
+                        self.read_chunk(deadline)
+                    count = min(remaining, len(self.pending))
+                    chunk = self.pending[:count]
+                    del self.pending[:count]
+                    archive.write(chunk)
+                    digest.update(chunk)
+                    remaining -= count
+            if digest.hexdigest() != expected:
+                raise ValueError("Target evidence checksum did not match")
+            temporary.rename(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         path.with_suffix(".gz.sha256").write_text(f"{expected}  {path.name}\n")
+
+
+def check_reference_path(profile, *, environment):
+    with subprocess.Popen(
+        profile.command(environment.get("BENCHMARK_SSH_CONFIG")),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        channel = ControlChannel(process)
+        try:
+            channel.send(
+                "reference",
+                contract_version=TARGET_CONTRACT_VERSION,
+                backend_port=profile.backend_port,
+                revision=profile.revision,
+            )
+            reply = channel.reply()
+            if reply.get("ready") is not True:
+                raise ValueError("External benchmark reference endpoint did not become ready")
+            check_contract(reply)
+            samples = sample_reference(profile.benchmark_endpoint)
+            channel.send("stop")
+            if process.wait(timeout=15):
+                raise ValueError("External benchmark reference endpoint failed to stop")
+            return samples
+        finally:
+            if process.poll() is None:
+                process.kill()
 
 
 class RemoteTargetSession:
@@ -233,6 +266,7 @@ class RemoteTargetSession:
             try:
                 ready = self.request(
                     "start",
+                    contract_version=TARGET_CONTRACT_VERSION,
                     language=self.adapter.language,
                     adapter=self.adapter.name,
                     scenario=scenario,
@@ -248,6 +282,7 @@ class RemoteTargetSession:
                 if not ready.get("ready"):
                     self.collect(ready)
                     raise ValueError("Target did not report readiness")
+                check_contract(ready)
                 try:
                     yield profile.benchmark_endpoint
                 except BaseException:

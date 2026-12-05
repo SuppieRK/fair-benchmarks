@@ -9,7 +9,10 @@ from urllib.parse import urlsplit
 
 
 def secret_markers(environment):
-    endpoint = urlsplit(environment["BENCHMARK_ENDPOINT"])
+    try:
+        endpoint = urlsplit(environment["BENCHMARK_ENDPOINT"])
+    except ValueError:
+        raise ValueError("Invalid benchmark endpoint for the evidence audit") from None
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
     values = {endpoint.hostname, destination, destination.rsplit("@", 1)[-1]}
@@ -34,7 +37,7 @@ def audit_stream(stream, markers):
 
 
 def archive_name(name):
-    return name.endswith((".tar", ".tar.gz", ".tgz"))
+    return name.removesuffix(".partial").endswith((".tar", ".tar.gz", ".tgz"))
 
 
 def audit_archive(stream, markers):
@@ -57,8 +60,9 @@ def audit_archive(stream, markers):
 
 
 def audit_evidence(root, markers):
-    for path in root.rglob("*"):
-        check_bytes(path.relative_to(root).as_posix().encode(), markers)
+    paths = (root,) if root.is_file() else root.rglob("*")
+    for path in paths:
+        check_bytes(path.relative_to(root.parent).as_posix().encode(), markers)
         if path.is_symlink():
             raise ValueError("Benchmark artifacts must not contain filesystem symlinks")
         if path.is_file():

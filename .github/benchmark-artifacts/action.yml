@@ -1,0 +1,5 @@
+name: Run and checkpoint measured launches
+description: Run the benchmark controller with access to GitHub's artifact service.
+runs:
+  using: node24
+  main: run.cjs

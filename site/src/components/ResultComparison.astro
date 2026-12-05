@@ -1,0 +1,207 @@
+---
+import Site from "../layouts/Site.astro";
+import ResultBar from "./ResultBar.astro";
+import { frameworkProfile, intervalText, workloadRanking } from "../lib/presentation.mjs";
+import {
+  adaptersFor, format, keyFor, mib, passingStats, percentage, formatDate, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
+} from "../lib/results.mjs";
+
+const { run, board } = Astro.props;
+const adapters = adaptersFor(run);
+const workloads = Object.entries(scenarios);
+const windowKey = (window, index) => `${window.launch ?? 1}:${window.repetition ?? index + 1}`;
+const observation = (key) => {
+  const [launch, window] = key.split(":");
+  return `Launch ${launch}, window ${window}`;
+};
+---
+<Site title={board ? "Compare qualified frameworks" : `Compare frameworks · Run ${keyFor(run)}`}>
+  <p class="crumbs"><a href={route()}>Results</a> / {board ? <a href={route(`leaderboards/${board.id}/`)}>Leaderboard</a> : <a href={route(runPath(run))}>Run {keyFor(run)}</a>}</p>
+  <header class="page-intro">
+    <h1>Compare frameworks</h1>
+  </header>
+  <form class="selectors compare-controls" data-compare-controls hidden>
+    <label>Workload
+      <select name="scenario">{workloads.map(([id, info]) => <option value={id}>{info.name}</option>)}</select>
+    </label>
+    <label>Framework 1
+      <select name="first"><option value="">All</option>{adapters.map((id) => <option>{id}</option>)}</select>
+    </label>
+    <label>Framework 2
+      <select name="second"><option value="">Any</option>{adapters.map((id) => <option>{id}</option>)}</select>
+    </label>
+  </form>
+  {workloads.map(([scenario, info]) => {
+    const results = run.scenarios[scenario]?.adapters;
+    const windows = [...new Set(adapters.flatMap((id) => (results?.[id]?.windows ?? []).map(windowKey)))]
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    const ordered = workloadRanking(run, scenario);
+    return (
+      <section class="compare-scene" data-compare-scene={scenario} aria-labelledby={`compare-${scenario}`}>
+        <h2 class="compare-workload" id={`compare-${scenario}`}>{info.name}</h2>
+        <div class="comparison-results">
+          <table class="comparison-table">
+            <caption class="sr-only">Passing windows (median)</caption>
+            <thead><tr>
+              <th scope="col">Framework</th>
+              <th scope="col">
+                <div class="comparison-median">
+                  <span>Median <small class="metric-note">{info.unit}</small></span><span class="comparison-bar-heading">Share of best</span>
+                </div>
+              </th>
+              <th scope="col">Passing range and status</th>
+            </tr></thead>
+            <tbody>
+              {ordered.map(({ id, result, share, status }) => {
+                const stats = passingStats(result);
+                const source = board?.origins.get(id) ?? run;
+                const { language, name, frameworkVersion } = frameworkProfile(source, id);
+                return (
+                  <tr data-compare-adapter={id}>
+                    <th scope="row"><a href={route(`${runPath(source)}${id}/#${scenario}`)}>{name}</a><small class="metric-note">{language}{frameworkVersion && ` · ${frameworkVersion}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small></th>
+                    <td>
+                      <div class="comparison-median">
+                        <strong class="metric-number">{format(stats.goodput)}</strong>
+                        <ResultBar value={share} caption />
+                      </div>
+                    </td>
+                    <td>
+                      <span class="metric-number comparison-range">{stats.min == null ? "—" : `${format(stats.min)}–${format(stats.max)}`}</span>
+                      <small class="metric-note">{status}</small>
+                      {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
+                      {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
+                      {stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <details open data-collapsed class="disclosure">
+          <summary>Latency, completion and startup</summary>
+          {scenario === "websocket" && <p class="status">{websocketMetrics}</p>}
+          <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} latency, completion and startup`}>
+            <table>
+              <thead><tr><th scope="col">Framework</th><th scope="col" class="number">Launch median 95% CI</th><th scope="col" class="number">Completion share</th><th scope="col" class="number">Median observed p95 (ms)</th><th scope="col" class="number">Median readiness (ms)</th><th scope="col" class="number">Median startup CPU (s)</th><th scope="col" class="number">Median startup peak RSS (MiB)</th><th scope="col" class="number">Median startup peak accounted RAM (MiB)</th></tr></thead>
+              <tbody>
+                {ordered.map(({ id, result }) => {
+                  const stats = passingStats(result);
+                  const startup = startupFor(result);
+                  const interval = result?.launch_interval;
+                  return (
+                    <tr data-compare-adapter={id}>
+                      <th scope="row">{id}</th>
+                      <td class="number">{intervalText(interval && [interval.low, interval.high])}</td>
+                      <td class="number">{percentage(stats.correct_completion_share)}</td>
+                      <td class="number">{format(stats.p95_ms)}</td>
+                      <td class="number">{scaled(startup?.readiness_elapsed_ns, 1e6)}</td>
+                      <td class="number">{format(startup?.cpu_seconds)}</td>
+                      <td class="number">{scaled(startup?.peak_rss_kib, 1024)}</td>
+                      <td class="number">{mib(startup?.peak_memory_bytes)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        {windows.length > 0 && (
+          <details open class="disclosure" data-window-details>
+            <summary>Individual measurement windows <small>{windows.length} observations</small></summary>
+            <div class="selectors" data-compare-window hidden>
+              <label>Measurement
+                <select>{windows.map((key) => <option value={key}>{observation(key)}</option>)}</select>
+              </label>
+            </div>
+            {windows.map((key) => (
+              <div data-compare-section={key}>
+                <h3 class="observation-title">{observation(key)}</h3>
+                <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} ${observation(key)} comparison`}>
+                  <table>
+                    <thead><tr><th scope="col">Framework</th><th scope="col">Verdict</th><th scope="col" class="number">{info.unit}</th><th scope="col" class="number">Completion share</th><th scope="col" class="number">Observed closed-loop p95 (ms)</th></tr></thead>
+                    <tbody>
+                      {ordered.map(({ id }) => {
+                        const window = results?.[id]?.windows?.find((candidate, index) => windowKey(candidate, index) === key);
+                        return (
+                          <tr data-compare-adapter={id}>
+                            <th scope="row">{id}</th>
+                            <td>{(window?.verdict ?? "missing").replaceAll("_", " ")}{window?.generator_limit_reasons?.length > 0 && <small class="metric-note">{window.generator_limit_reasons.join(", ").replaceAll("_", " ")}</small>}</td>
+                            <td class="number">{format(window?.goodput)}</td>
+                            <td class="number">{percentage(window?.correct_completion_share)}</td>
+                            <td class="number">{format(window?.p95_ms)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ))}
+          </details>
+        )}
+      </section>
+    );
+  })}
+</Site>
+<script>
+  const form = document.querySelector<HTMLFormElement>("[data-compare-controls]");
+  const scenes = document.querySelectorAll<HTMLElement>("[data-compare-scene]");
+  if (form) {
+    function showComparison(controls: HTMLFormElement) {
+      const { scenario, first, second } = Object.fromEntries(new FormData(controls));
+      for (const section of scenes) {
+        section.hidden = section.dataset.compareScene !== scenario;
+        const filter = section.querySelector<HTMLElement>("[data-compare-window]");
+        const chosen = filter?.querySelector("select")?.value;
+        for (const table of section.querySelectorAll<HTMLElement>("[data-compare-section]")) {
+          table.hidden = table.dataset.compareSection !== chosen;
+        }
+        for (const row of section.querySelectorAll<HTMLElement>("[data-compare-adapter]")) {
+          row.hidden = Boolean((first || second) && row.dataset.compareAdapter !== first && row.dataset.compareAdapter !== second);
+        }
+      }
+    }
+    form.hidden = false;
+    const url = new URL(location.href);
+    for (const select of form.querySelectorAll("select")) {
+      const requested = url.searchParams.get(select.name);
+      if (requested && [...select.options].some((option) => option.value === requested)) select.value = requested;
+    }
+    const updateURL = () => {
+      const data = new FormData(form);
+      for (const name of ["scenario", "first", "second"]) {
+        const value = data.get(name);
+        if (typeof value === "string" && value) url.searchParams.set(name, value);
+        else url.searchParams.delete(name);
+      }
+      const selected = [...scenes].find((section) => section.dataset.compareScene === data.get("scenario"));
+      const details = selected?.querySelector<HTMLDetailsElement>("[data-window-details]");
+      const chosen = selected?.querySelector<HTMLSelectElement>("[data-compare-window] select")?.value;
+      if (details?.open && chosen) url.searchParams.set("window", chosen);
+      else url.searchParams.delete("window");
+      history.replaceState(null, "", url);
+      showComparison(form);
+    };
+    form.addEventListener("change", updateURL);
+    const requestedWindow = url.searchParams.get("window");
+    for (const details of document.querySelectorAll<HTMLDetailsElement>("[data-window-details]")) {
+      const filter = details.querySelector<HTMLElement>("[data-compare-window]");
+      const select = filter?.querySelector("select");
+      if (!filter || !select) continue;
+      filter.hidden = false;
+      const selectedScene = details.closest<HTMLElement>("[data-compare-scene]")?.dataset.compareScene;
+      const active = selectedScene === new FormData(form).get("scenario");
+      details.open = Boolean(active && requestedWindow && [...select.options].some((option) => option.value === requestedWindow));
+      if (details.open && requestedWindow) {
+        select.value = requestedWindow;
+      }
+      filter.addEventListener("change", updateURL);
+      details.addEventListener("toggle", () => {
+        if (selectedScene === new FormData(form).get("scenario")) updateURL();
+      });
+    }
+    showComparison(form);
+  }
+</script>

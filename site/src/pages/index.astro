@@ -1,17 +1,41 @@
 ---
 import Site from "../layouts/Site.astro";
 import RunOverview from "../components/RunOverview.astro";
-import { complete, formatDate, keyFor, readSnapshots, route, runPath } from "../lib/results.mjs";
+import { complete, format, formatDate, keyFor, latestServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
 const runs = readSnapshots();
-const latest = runs.find(complete) ?? runs[0];
-const otherRuns = runs.filter((run) => run !== latest);
+const boards = qualifiedBoards(runs);
+const board = boards[0];
+const versioned = runs.some((run) => run.schema === 2);
+const latest = runs.filter((run) => run.schema === 1).find(complete) ?? runs.find((run) => run.schema === 1);
+const otherRuns = runs.filter((run) => run.schema === 1 && run !== latest);
+const previews = latestServerRuns(runs);
 ---
 <Site title="HTTP framework results">
   <div class="page-intro">
     <h1>HTTP framework results</h1>
     <p class="page-description"><a href={route("methodology/#workloads")}>Seven workloads</a> on the same machine.</p>
   </div>
-  {latest ? (
+  {board ? (
+    <RunOverview run={board.run} board={board} showRunId={false} />
+  ) : versioned ? (
+    <section class="panel notice" aria-labelledby="latest-releases">
+      <h2 id="latest-releases">Latest measured versions</h2>
+      <p>Ranks appear when measurements qualify for comparison.</p>
+      {previews.length ? <ul>
+        {previews.map((run) => (
+          <li><a href={route(`${runPath(run)}${run.server.id}/`)}>{run.server.id} {run.server.version}</a>
+            <small class="metric-note">{formatDate(run.started_at)} UTC</small>
+            <dl>
+              {Object.entries(scenarios).map(([id, info]) => {
+                const value = run.scenarios[id]?.adapters[run.server.id]?.median_goodput;
+                return <div><dt>{info.name}</dt><dd>{format(value)} {info.unit}</dd></div>;
+              })}
+            </dl>
+          </li>
+        ))}
+      </ul> : <p>Complete measurements are pending.</p>}
+    </section>
+  ) : latest ? (
     <>
       <RunOverview run={latest} hasNewerRuns={latest !== runs[0]} />
       <p class="run-details-link">
@@ -24,7 +48,17 @@ const otherRuns = runs.filter((run) => run !== latest);
       <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>
     </section>
   )}
-  {otherRuns.length > 0 && (
+  {boards.length > 1 && (
+    <details class="disclosure">
+      <summary>Earlier qualified leaderboards</summary>
+      <ul class="disclosure-body">
+        {boards.slice(1).map(({ id, run }) => (
+          <li><a href={route(`leaderboards/${id}/`)}>Harness {run.harness_revision.slice(0, 12)} · {formatDate(run.started_at)} UTC</a></li>
+        ))}
+      </ul>
+    </details>
+  )}
+  {!versioned && otherRuns.length > 0 && (
     <details open data-collapsed class="disclosure">
       <summary>{latest === runs[0] ? "Earlier runs" : "Other runs"} <small>{otherRuns.length}</small></summary>
       <ul class="cards disclosure-body">

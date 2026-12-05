@@ -37,7 +37,7 @@ def packed(entries):
     return buffer.getvalue()
 
 
-def evidence_tree(tmp_path):
+def evidence_tree(tmp_path, *, versioned=False):
     directory = tmp_path / "benchmark-health-2"
     workspace = directory / "launch-1" / "20261205T100000Z-javalin.fixture"
     workspace.mkdir(parents=True)
@@ -64,6 +64,13 @@ def evidence_tree(tmp_path):
         "order_seed": "test-order",
         "outcomes": [{**ADAPTER, "launch": 1, "exit_code": 0}],
     }
+    if versioned:
+        cohort.update(
+            adapters=[ADAPTER],
+            rounds=[[ADAPTER], [ADAPTER]],
+            harness_revision="b" * 64,
+            server_roster=["java/javalin", "python/aiohttp"],
+        )
     host = {
         "architecture": "x86_64",
         "kernel": "Linux",
@@ -112,7 +119,12 @@ def evidence_tree(tmp_path):
                 "generator-host.json": host,
                 "remote-target.tar.gz": packed(
                     {
-                        "runtime-profile.json": {"version": "27.0.1.1"},
+                        "runtime-profile.json": {
+                            "version": "27.0.1.1",
+                            "framework_version": "7.0.0",
+                        },
+                        "application-build.sha256": b"synthetic build checksum",
+                        "runtime-artifacts.txt": b"synthetic resolved artifacts",
                         "target/host.json": host,
                         "target/startup.ndjson": {
                             "status": "ready",
@@ -135,4 +147,13 @@ if __name__ == "__main__":
         root = Path(temporary)
         evidence_tree(root)
         build_snapshot(root, root / "release", RUN)
-        write_json(Path(sys.argv[1]), [read_json(root / "release/snapshot.json")])
+        versioned = root / "versioned"
+        evidence_tree(versioned, versioned=True)
+        build_snapshot(versioned, root / "release-v2", {**RUN, "id": 128}, main_sequence=5)
+        write_json(
+            Path(sys.argv[1]),
+            [
+                read_json(root / "release/snapshot.json"),
+                read_json(root / "release-v2/snapshot.json"),
+            ],
+        )

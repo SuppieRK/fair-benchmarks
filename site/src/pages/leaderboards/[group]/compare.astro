@@ -1,0 +1,10 @@
+---
+import ResultComparison from "../../../components/ResultComparison.astro";
+import { qualifiedBoards, readSnapshots } from "../../../lib/results.mjs";
+
+export function getStaticPaths() {
+  return qualifiedBoards(readSnapshots()).map((board) => ({ params: { group: board.id }, props: { board } }));
+}
+const { board } = Astro.props;
+---
+<ResultComparison run={board.run} board={board} />

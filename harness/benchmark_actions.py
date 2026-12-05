@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,13 @@ from argparse import Namespace
 from pathlib import Path
 
 from harness.automation import adapter_matrix, install_java
+from harness.benchmark_hosting import (
+    CONNECTION_FILE,
+    connection_secret,
+    ssh_config,
+    target_settings,
+)
+from harness.benchmark_identity import measurement_revision
 from harness.corpus import fixed_seed
 from harness.evidence_audit import audit_evidence, secret_markers
 from harness.host_inventory import (
@@ -19,16 +27,15 @@ from harness.host_inventory import (
     select_guest_cpus,
 )
 from harness.peak import validate_profile
-from harness.remote_target import TargetProfile
+from harness.remote_target import TargetProfile, check_reference_path
 from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
-DEFAULT_LAUNCHES = 6
+DEFAULT_LAUNCHES = 9
 METHODOLOGY_VERSION = 1
-CONNECTION_FILE = "benchmark-connection.json"
 
 
 def load_cpu_ids(profile, scenario):
@@ -84,43 +91,12 @@ def install_generator(scenario, directory):
     return {"PILOT_ZRK": str(build_zrk(directory / "zrk-build"))}
 
 
-def ssh_config(directory, key, host_keys):
-    identity = directory / "target.key"
-    identity.touch(mode=0o600, exist_ok=False)
-    identity.write_text(key.rstrip() + "\n", encoding="utf-8")
-    known_hosts = directory / "known_hosts"
-    known_hosts.write_text(host_keys.rstrip() + "\n", encoding="utf-8")
-    path = directory / "ssh_config"
-    path.write_text(
-        f"Host *\n"
-        f"    IdentityFile {json.dumps(str(identity))}\n"
-        f"    UserKnownHostsFile {json.dumps(str(known_hosts))}\n"
-        "    IdentitiesOnly yes\n"
-        "    GlobalKnownHostsFile none\n",
-        encoding="utf-8",
-    )
-    return path
-
-
-def connection_secret(environment, name):
-    value = environment.pop(name, "")
-    if not value.strip():
-        raise ValueError(f"Configure {name} in the benchmark-handoff environment")
-    return value
-
-
-def target_settings(environment):
-    try:
-        settings = json.loads(environment.pop("BENCHMARK_TARGET_PROFILE", ""))
-    except json.JSONDecodeError:
-        settings = None
-    if not isinstance(settings, dict):
-        raise ValueError("Set the BENCHMARK_TARGET_PROFILE repository variable to a JSON object")
-    return {
-        **settings,
-        "ssh_destination": connection_secret(environment, "BENCHMARK_SSH_DESTINATION").strip(),
-        "benchmark_endpoint": connection_secret(environment, "BENCHMARK_ENDPOINT").strip(),
-    }
+def select_server(selected):
+    adapters = adapter_matrix(ROOT)["include"]
+    for adapter in adapters:
+        if f"{adapter['language']}/{adapter['adapter']}" == selected:
+            return adapter
+    raise ValueError(f"Unknown benchmark server {selected!r}")
 
 
 def launch_schedule(adapters, launches, seed):
@@ -139,6 +115,29 @@ def launch_schedule(adapters, launches, seed):
     ]
 
 
+def checkpoint_launch(results, output, cohort, markers):
+    files = [results / "cohort.json", results / "generator-host.json"]
+    files.extend(sorted(output.glob("*.log")))
+    for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
+        files.extend(sorted(output.glob(f"*/{name}")))
+    audit_evidence(output, markers)
+    audit_evidence(results / "cohort.json", markers)
+    audit_evidence(results / "generator-host.json", markers)
+    artifact = f"benchmark-{cohort['scenario']}-{cohort['github_run_attempt']}-{output.name}"
+    subprocess.run(
+        [
+            "node",
+            ROOT / ".github/benchmark-artifacts/upload.mjs",
+            artifact,
+            results,
+            *files,
+        ],
+        check=True,
+        timeout=240,
+    )
+    shutil.rmtree(output)
+
+
 def run_cohort(environment, *, results=None):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
@@ -151,6 +150,7 @@ def run_cohort(environment, *, results=None):
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
     profile, arguments = profile_arguments(scenario, environment.pop("BENCHMARK_LOAD_PROFILES"))
+    connection_environment = dict(environment)
     target = target_settings(environment)
     key = connection_secret(environment, "BENCHMARK_SSH_PRIVATE_KEY")
     host_keys = connection_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
@@ -161,9 +161,8 @@ def run_cohort(environment, *, results=None):
     results.mkdir(parents=True, exist_ok=True)
     seed_key = f"BENCH_{scenario.upper()}_SEED"
     seed = fixed_seed(scenario)
-    adapters = adapter_matrix(ROOT)["include"]
-    if not adapters:
-        raise ValueError("No benchmark adapters are available")
+    adapters = [select_server(environment.get("BENCHMARK_SERVER"))]
+    harness_revision = measurement_revision(revision)
     order_seed = (
         f"{revision}:{environment['GITHUB_RUN_ID']}:{environment['GITHUB_RUN_ATTEMPT']}:{scenario}"
     )
@@ -171,6 +170,10 @@ def run_cohort(environment, *, results=None):
     cohort = {
         "scenario": scenario,
         "revision": revision,
+        "harness_revision": harness_revision,
+        "server_roster": sorted(
+            f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
+        ),
         "github_run_id": environment["GITHUB_RUN_ID"],
         "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
         "runner": environment.get("RUNNER_NAME"),
@@ -195,15 +198,31 @@ def run_cohort(environment, *, results=None):
         target_file = directory / "target.json"
         target_file.touch(mode=0o600, exist_ok=False)
         write_json(target_file, target)
-        if TargetProfile.read(target_file).revision != revision:
+        target_profile = TargetProfile.read(target_file)
+        if target_profile.revision != revision:
             raise ValueError("Benchmark target revision must match the reviewed Actions revision")
+        window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
+        if window_budget + 120 >= target_profile.lease_seconds:
+            raise ValueError(
+                "Leave at least two minutes of the target lease for setup and evidence"
+            )
+        if profile["launches"] * window_budget + 300 >= 180 * 60:
+            raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
         generator = install_generator(scenario, directory)
         child_environment = {
-            **environment,
+            **{
+                name: value
+                for name, value in environment.items()
+                if not name.startswith("ACTIONS_")
+            },
             **generator,
             "BENCHMARK_SSH_CONFIG": str(ssh_config(directory, key, host_keys)),
             seed_key: seed,
         }
+        cohort["reference_path"] = {
+            "before": check_reference_path(target_profile, environment=child_environment),
+        }
+        write_json(manifest, cohort)
         for number, order in enumerate(rounds, start=1):
             output = results / f"launch-{number}"
             output.mkdir()
@@ -239,6 +258,12 @@ def run_cohort(environment, *, results=None):
                     {**adapter, "launch": number, "exit_code": result.returncode}
                 )
                 write_json(manifest, cohort)
+            if environment.get("ACTIONS_RUNTIME_TOKEN"):
+                checkpoint_launch(results, output, cohort, secret_markers(connection_environment))
+        cohort["reference_path"]["after"] = check_reference_path(
+            target_profile, environment=child_environment
+        )
+        write_json(manifest, cohort)
     return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
 
 

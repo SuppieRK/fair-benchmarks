@@ -15,8 +15,10 @@ from pathlib import Path
 
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
+from harness.reference_path import reference_server
 from harness.resource_timeline import WINDOW_BOUNDARIES
 from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
+from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract
 from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
 
@@ -66,7 +68,7 @@ def execute_target_operation(session, command, request):
 
 
 def serve_target(session, reader, output):
-    send(output, {"ready": True})
+    send(output, {"ready": True, "contract_version": TARGET_CONTRACT_VERSION})
     for line in reader:
         request = json.loads(line)
         command = request["command"]
@@ -102,16 +104,25 @@ def target_lock():
         yield
 
 
-def target_archive(request, reader, output):
+def check_revision(request):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
         raise ValueError(f"Use a clean checkout of {request['revision']} on the target machine")
-    scenario = request["scenario"]
-    if scenario not in SCENARIOS:
-        raise ValueError(f"Unknown benchmark scenario {scenario}")
+
+
+def check_port(request):
     port = request["backend_port"]
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("Invalid backend loopback port")
+    return port
+
+
+def target_archive(request, reader, output):
+    check_revision(request)
+    scenario = request["scenario"]
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown benchmark scenario {scenario}")
+    port = check_port(request)
     lease = request["lease_seconds"]
     if type(lease) is not int or not 1 <= lease <= 86400:
         raise ValueError("Invalid target session lifetime")
@@ -177,6 +188,14 @@ def main(reader, output):
         if Path.cwd().resolve() != ROOT:
             raise ValueError("Start the target worker from the configured checkout")
         request = json.loads(reader.readline())
+        check_contract(request)
+        if request["command"] == "reference":
+            check_revision(request)
+            with target_lock(), reference_server(check_port(request)):
+                send(output, {"ready": True, "contract_version": TARGET_CONTRACT_VERSION})
+                if json.loads(reader.readline()) != {"command": "stop"}:
+                    raise ValueError("Expected the reference session to stop")
+            return
         if request["command"] != "start":
             raise ValueError("The target worker requires a start request")
         archive, error = target_archive(request, reader, output)

@@ -4,7 +4,7 @@ import ScoreBreakdown from "./ScoreBreakdown.astro";
 import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
 import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
 
-const { run, showRunId = true, hasNewerRuns = false } = Astro.props;
+const { run, showRunId = true, hasNewerRuns = false, board } = Astro.props;
 const { overall, workloads, defaultMetric } = leaderboard(run);
 const qualified = overall.some((entry) => entry.score);
 const runStatus = complete(run) ? "Complete" : "Incomplete";
@@ -15,9 +15,9 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
 <section class="rankings" aria-label="Framework rankings" data-rankings>
   <div class="ranking-context">
     {showRunId && <h2><a href={route(runPath(run))}>Run {keyFor(run)}</a></h2>}
-    <a class="ranking-compare" href={route(`${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
+    <a class="ranking-compare" href={route(board ? `leaderboards/${board.id}/compare/` : `${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
     <p class="status">
-      {formatDate(run.started_at)} UTC · {hasNewerRuns ? "Latest complete run" : runStatus}
+      {board ? `Measurement harness ${run.harness_revision.slice(0, 12)} · ${board.origins.size} published of ${run.server_roster.length} servers` : `${formatDate(run.started_at)} UTC · ${hasNewerRuns ? "Latest complete run" : runStatus}`}
       {!qualified && " · Overall ranking pending"}
     </p>
   </div>
@@ -39,8 +39,9 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
   </div>
   <ol id="framework-rankings" class="ranking-list" role="list" data-ranking-list>
     {visibleOrder.map(({ id }) => {
-      const { name, language, frameworkVersion } = frameworkProfile(run, id);
-      const frameworkURL = route(`${runPath(run)}${id}/`);
+      const source = board?.origins.get(id) ?? run;
+      const { name, language, frameworkVersion } = frameworkProfile(source, id);
+      const frameworkURL = route(`${runPath(source)}${id}/`);
       const scoreOrder = overall.findIndex((entry) => entry.id === id);
       const { score, rank } = overall[scoreOrder];
       return (
@@ -48,7 +49,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
           <div class="ranking-row ranking-grid">
             <div class="framework-name">
               <a href={frameworkURL}>{name}</a>
-              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}</small>
+              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small>
             </div>
             <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
               <span class="rank-number"><span class="sr-only">Rank </span>{rank ?? "—"}</span>

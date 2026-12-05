@@ -34,6 +34,7 @@ def runner(tmp_path, monkeypatch):
         "GITHUB_RUN_ID": "10",
         "GITHUB_RUN_ATTEMPT": "2",
         "BENCHMARK_SCENARIO": "health",
+        "BENCHMARK_SERVER": "java/javalin",
         "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
         "BENCHMARK_TARGET_PROFILE": json.dumps(
             {
@@ -53,6 +54,12 @@ def runner(tmp_path, monkeypatch):
         "BENCHMARK_SSH_PRIVATE_KEY": "test-private-key",
         "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
     }
+    monkeypatch.setattr(benchmark_actions, "measurement_revision", lambda revision: "f" * 64)
+    monkeypatch.setattr(
+        benchmark_actions,
+        "check_reference_path",
+        lambda *_args, **_kwargs: {"small": [1] * 5, "bulk": [2] * 5},
+    )
     monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
     monkeypatch.setattr(
         benchmark_actions, "host_inventory", lambda _path, cpus, **kwargs: {"cpu_ids": cpus}
@@ -61,7 +68,7 @@ def runner(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("nested_results", (False, True))
-def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_environment(
+def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_environment(
     runner, tmp_path, monkeypatch, nested_results
 ):
     calls = []
@@ -102,10 +109,11 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
     assert cohort["revision"] == "a" * 40
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
-    assert len(calls) == 2 * len(cohort["adapters"]) == 12
-    assert cohort["rounds"][0] != cohort["rounds"][1]
-    assert all(first != second for first, second in zip(*cohort["rounds"], strict=True))
-    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1] + [0] * 11
+    assert len(calls) == 2
+    assert cohort["adapters"] == [{"language": "java", "adapter": "javalin"}]
+    assert cohort["rounds"] == [cohort["adapters"]] * 2
+    assert cohort["harness_revision"] == "f" * 64
+    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0]
     for (command, env), outcome in zip(calls, cohort["outcomes"], strict=True):
         assert command[2:5] == ["-m", "harness", "run"]
         assert command[command.index("--adapter") + 1] == outcome["adapter"]
@@ -249,3 +257,14 @@ def test_runner_inventory_survives_generator_setup_failure(runner, tmp_path, mon
     with pytest.raises(ValueError, match="fixture build failure"):
         benchmark_actions.run_cohort(runner)
     assert (tmp_path / "benchmark-evidence/generator-host.json").is_file()
+
+
+def test_rejects_profiles_that_cannot_finish_before_target_lease(runner, monkeypatch):
+    runner["BENCHMARK_LOAD_PROFILES"] = json.dumps(
+        {scenario: {**PROFILE, "repeat": 80} for scenario in SCENARIOS}
+    )
+    monkeypatch.setattr(
+        benchmark_actions, "install_generator", lambda *_: pytest.fail("Started tool setup")
+    )
+    with pytest.raises(ValueError, match="target lease"):
+        benchmark_actions.run_cohort(runner)

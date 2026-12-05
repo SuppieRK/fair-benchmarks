@@ -4,6 +4,9 @@ import base64
 import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -56,12 +59,11 @@ def verify_published(repository, release, run):
         "Accept: application/octet-stream",
     )
     snapshot = json.loads(contents)
-    if (
-        snapshot["schema"],
+    if snapshot.get("schema") not in {1, 2} or (
         snapshot["run_id"],
         snapshot["attempt"],
         snapshot["revision"],
-    ) != (1, run["id"], run["run_attempt"], run["head_sha"]):
+    ) != (run["id"], run["run_attempt"], run["head_sha"]):
         raise ValueError("The published snapshot does not match the benchmark run")
     expected = {
         result["asset"]: f"sha256:{result['sha256']}"
@@ -73,6 +75,22 @@ def verify_published(repository, release, run):
     expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
     if published_assets(release) != expected:
         raise ValueError("The published release does not match its evidence digests")
+
+
+def ensure_release_index(repository, revision):
+    ref = f"refs/heads/{INDEX_BRANCH}"
+    refs = json.loads(github("api", f"repos/{repository}/git/matching-refs/heads/{INDEX_BRANCH}"))
+    if not any(item["ref"] == ref for item in refs):
+        github(
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repository}/git/refs",
+            "-f",
+            f"ref={ref}",
+            "-f",
+            f"sha={revision}",
+        )
 
 
 def record_release(repository, tag, run, release):
@@ -116,10 +134,43 @@ def verify_tag_if_present(repository, tag, revision):
             raise ValueError("The existing release tag points to another revision")
 
 
+def restore_checkpoints(artifacts, attempt):
+    for scenario in SCENARIOS:
+        name = f"benchmark-{scenario}-{attempt}"
+        destination = artifacts / name
+        checkpoints = sorted(
+            (
+                path
+                for path in artifacts.glob(f"{name}-launch-*")
+                if re.fullmatch(rf"{name}-launch-[1-9]\d*", path.name)
+            ),
+            key=lambda path: int(path.name.rsplit("-", 1)[-1]),
+        )
+        if not checkpoints:
+            continue
+        destination.mkdir(exist_ok=True)
+        for file in ("cohort.json", "generator-host.json"):
+            if not (destination / file).exists():
+                shutil.copyfile(checkpoints[-1] / file, destination / file)
+        for checkpoint in checkpoints:
+            launch = checkpoint.name.removeprefix(f"{name}-")
+            shutil.move(checkpoint / launch, destination / launch)
+
+
+def main_sequence(revision):
+    history = subprocess.check_output(
+        ["git", "rev-list", "--first-parent", "origin/main"], text=True
+    ).splitlines()
+    if revision not in history:
+        raise ValueError("Measured revision is outside the first-parent history of main")
+    return len(history) - history.index(revision)
+
+
 def publish(repository, run_id, attempt, policy_file, revision):
     run = run_attempt(repository, run_id, attempt)
     tag = f"benchmark-{run_id}-{attempt}"
     existing = find_release(repository, tag)
+    ensure_release_index(repository, revision)
     if existing is not None and not existing["draft"]:
         verify_published(repository, existing, run)
         record_release(repository, tag, run, existing)
@@ -136,11 +187,12 @@ def publish(repository, run_id, attempt, policy_file, revision):
         "--jq",
         ".artifacts[] | {name, expired} | @json",
     )
-    evidence_names = {f"benchmark-{scenario}-{attempt}" for scenario in SCENARIOS}
+    names = "|".join(SCENARIOS)
+    evidence_name = re.compile(rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*)?")
     matching = [
         asset
         for line in artifact_lines.splitlines()
-        if (asset := json.loads(line)) and asset["name"] in evidence_names
+        if (asset := json.loads(line)) and evidence_name.fullmatch(asset["name"])
     ]
     if not matching or any(asset["expired"] for asset in matching):
         raise ValueError(
@@ -160,7 +212,20 @@ def publish(repository, run_id, attempt, policy_file, revision):
             str(artifacts),
             *(option for asset in matching for option in ("--pattern", asset["name"])),
         )
-        build_snapshot(artifacts, release, run, scoring, publication_revision=revision)
+        restore_checkpoints(artifacts, attempt)
+        build_snapshot(
+            artifacts,
+            release,
+            run,
+            scoring,
+            publication_revision=revision,
+            main_sequence=main_sequence(run["head_sha"])
+            if any(
+                read_json(manifest).get("harness_revision")
+                for manifest in artifacts.glob("benchmark-*/cohort.json")
+            )
+            else None,
+        )
         if existing is None:
             github(
                 "release",

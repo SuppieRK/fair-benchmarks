@@ -1,5 +1,7 @@
 """Freeze qualified scores and their inputs when a snapshot is published."""
 
+import hashlib
+import json
 import math
 from statistics import median
 
@@ -132,6 +134,64 @@ def qualified_score(results, policy):
     }
 
 
+def qualified_environment(snapshot, qualification):
+    if snapshot.get("schema", 1) == 1:
+        return qualification["methodology_sha256"] == snapshot["methodology_sha256"]
+    if (
+        qualification.get("harness_revision") != snapshot["harness_revision"]
+        or type(qualification.get("minimum_launches")) is not int
+        or qualification["minimum_launches"] < 9
+    ):
+        return False
+    expected_runner = qualification.get("runner_profiles", {})
+    expected_profiles = qualification.get("load_profiles", {})
+    bounds = qualification.get("reference_duration_ns", {})
+    if not isinstance(bounds, dict) or set(bounds) != {"small", "bulk"}:
+        return False
+    for workload, scenario in snapshot["scenarios"].items():
+        if not scenario:
+            return False
+        profile = dict(scenario["load_profile"])
+        profile["load_cores"] = len(profile.pop("load_cpus"))
+        if profile != expected_profiles.get(workload):
+            return False
+        if scenario.get("generator_host") != expected_runner.get(workload):
+            return False
+        checks = scenario.get("reference_path")
+        if not isinstance(checks, dict) or set(checks) != {"before", "after"}:
+            return False
+        for readings in checks.values():
+            if not isinstance(readings, dict) or set(readings) != set(bounds):
+                return False
+            for name, durations in readings.items():
+                limits = bounds[name]
+                if (
+                    not isinstance(limits, list)
+                    or len(limits) != 2
+                    or not all(nonnegative(limit) for limit in limits)
+                    or limits[0] > limits[1]
+                    or not isinstance(durations, list)
+                    or len(durations) != 5
+                    or not all(nonnegative(d) and limits[0] <= d <= limits[1] for d in durations)
+                ):
+                    return False
+    return True
+
+
+def comparison_identity(snapshot, policy):
+    if (
+        not isinstance(policy, dict)
+        or not policy.get("qualification")
+        or not snapshot["target_fingerprint"]
+        or policy["methodology_version"] != snapshot["methodology_version"]
+        or policy["qualification"]["target_fingerprint"] != snapshot["target_fingerprint"]
+        or not qualified_environment(snapshot, policy["qualification"])
+    ):
+        return None
+    content = json.dumps(policy, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(content.encode()).hexdigest()
+
+
 def snapshot_scores(snapshot):
     policy = snapshot["scoring"]
     if policy is None:
@@ -143,9 +203,10 @@ def snapshot_scores(snapshot):
         not qualification
         or not snapshot["target_fingerprint"]
         or policy["methodology_version"] != snapshot["methodology_version"]
-        or qualification["methodology_sha256"] != snapshot["methodology_sha256"]
+        or not qualified_environment(snapshot, qualification)
         or qualification["target_fingerprint"] != snapshot["target_fingerprint"]
-        or any(
+        or snapshot.get("schema", 1) == 1
+        and any(
             not scenario or scenario["load_profile"] != qualification["load_profiles"].get(key)
             for key, scenario in scenarios.items()
         )

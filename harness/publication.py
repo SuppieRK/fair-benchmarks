@@ -1,5 +1,6 @@
 """Build a public snapshot from the evidence of one Actions run attempt."""
 
+import hashlib
 import io
 import json
 import math
@@ -10,13 +11,23 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.runtime import read_json, sha256_file, write_json
-from harness.scoring import median_interval, snapshot_scores
+from harness.scoring import comparison_identity, median_interval, snapshot_scores
 from harness.verify import SCENARIOS
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
+SAMPLE = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/generator-resources\.ndjson")
+REPLAY = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/corpus-replay\.json")
+TARGET_TIMELINE = "target/target-resources.ndjson"
 TARGET_HOST = "target/host.json"
-TARGET_DOCUMENTS = {TARGET_HOST, "runtime-profile.json", "target/startup.ndjson"}
+TARGET_DOCUMENTS = {
+    TARGET_HOST,
+    "runtime-profile.json",
+    "target/startup.ndjson",
+    TARGET_TIMELINE,
+    "application-build.sha256",
+    "runtime-artifacts.txt",
+}
 GENERATOR_HOST = "generator-host.json"
 PROFILE_DOCUMENT = "profile.json"
 CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, "remote-target.json", "result.json", GENERATOR_HOST}
@@ -124,6 +135,35 @@ def startup_attempts(documents):
     ]
 
 
+def public_timeline(data):
+    fields = ("cpu_seconds", "rss_kib", "peak_rss_kib")
+    points = []
+    for line in data.splitlines():
+        record = json.loads(line)
+        values = record.get("values", {})
+        process = take(values.get("workload_process", {}), fields)
+        points.append(
+            {
+                **take(record, ("kind", "phase", "sample_finished_monotonic_ns")),
+                "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
+                "process": process,
+                "resources": take(
+                    values,
+                    (
+                        "host_cpu_ticks",
+                        "host_memory_bytes",
+                        "guest_oom_kill_count",
+                        "cgroup_memory.current",
+                        "cgroup_memory.peak",
+                        "tcp_counters",
+                        "tcp_extended_counters",
+                    ),
+                ),
+            }
+        )
+    return points
+
+
 def target_details(spool):
     if spool.tell() == 0:
         return {}
@@ -131,13 +171,18 @@ def target_details(spool):
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
         documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
     host = document(documents, TARGET_HOST)
+    build = documents.get("application-build.sha256")
+    dependencies = documents.get("runtime-artifacts.txt")
     return {
+        "build_sha256": hashlib.sha256(build).hexdigest() if build else None,
+        "dependencies_sha256": hashlib.sha256(dependencies).hexdigest() if dependencies else None,
         "target": public_host(host),
         "target_boot_sha256": host.get("boot_id_sha256"),
         "runtime": take(
             document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
         ),
         "startup": startup_attempts(documents),
+        "target_timeline": public_timeline(documents.get(TARGET_TIMELINE, b"")),
     }
 
 
@@ -196,7 +241,13 @@ def sample_window(documents, sample):
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
     summary = take(window, WINDOW_FIELDS)
-    summary["latency_ms"] = latency_groups(window.get("groups", {}))
+    groups = window.get("groups", {})
+    summary["latency_ms"] = latency_groups(groups)
+    summary["latency_histograms"] = {
+        group: take(values, ("latency_histogram_us", "histogram_ms"))
+        for group, values in groups.items()
+        if "latency_histogram_us" in values or "histogram_ms" in values
+    }
     summary["delivery"] = take(
         window.get("groups", {}).get("deliveries", {}),
         (
@@ -256,6 +307,8 @@ def public_bundle(path, result, cohort):
                 "warmups",
                 "generator",
                 "source_sha256",
+                "build_sha256",
+                "dependencies_sha256",
             ),
         ),
         PROFILE_DOCUMENT: take(cohort, ("scenario", "revision", "load_profile", "seed")),
@@ -263,6 +316,7 @@ def public_bundle(path, result, cohort):
         "target.json": result.get("target", {}),
         "generator.json": result["generator_host"],
         "startup.json": result.get("startup", []),
+        "telemetry.json": result["telemetry"],
         "runtime.json": result.get("runtime", {}),
         "deployment.json": result["deployment"],
         "launches.json": [
@@ -285,7 +339,14 @@ def read_evidence(path, cohort):
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(
-            archive, lambda name: name in CONTROLLER_DOCUMENTS or WINDOW.fullmatch(name), spool
+            archive,
+            lambda name: (
+                name in CONTROLLER_DOCUMENTS
+                or WINDOW.fullmatch(name)
+                or SAMPLE.fullmatch(name)
+                or REPLAY.fullmatch(name)
+            ),
+            spool,
         )
         profile = document(documents, PROFILE_DOCUMENT)
         deployment = document(documents, "remote-target.json")
@@ -317,9 +378,19 @@ def read_evidence(path, cohort):
             "windows": windows,
             "warmups": [sample["verdict"] for sample in result["warmups"]],
             "generator": profile.get("generator"),
-            "deployment": take(deployment, ("declared_machine", "traffic_protocol")),
+            "deployment": take(
+                deployment, ("declared_machine", "traffic_protocol", "traffic_path")
+            ),
             "generator_host": public_host(document(documents, GENERATOR_HOST)),
             "source_sha256": checksum[0],
+            "runner_timelines": {
+                name: public_timeline(data)
+                for name, data in documents.items()
+                if SAMPLE.fullmatch(name)
+            },
+            "replay": {
+                name: json.loads(data) for name, data in documents.items() if REPLAY.fullmatch(name)
+            },
             **target_details(spool),
         }
 
@@ -372,6 +443,9 @@ def combine_launches(launches, codes, expected_launches):
                     "target",
                     "target_boot_sha256",
                     "deployment",
+                    "build_sha256",
+                    "dependencies_sha256",
+                    "runtime",
                 ),
             )
             for launch in launches
@@ -449,7 +523,14 @@ def collect_scenario(directory, scenario, identity, release):
         if launches:
             result = combine_launches(launches, codes, expected_launches)
             asset = f"{scenario}--{adapter.replace('/', '--')}.tar.gz"
+            result["telemetry"] = [
+                take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
+                for record in launches
+            ]
+            for name in ("target_timeline", "runner_timelines", "replay"):
+                result.pop(name, None)
             checksum = public_bundle(release / asset, result, cohort)
+            del result["telemetry"]
             published[adapter] = {**result, "asset": asset, "sha256": checksum}
         else:
             published[adapter] = {
@@ -464,6 +545,9 @@ def collect_scenario(directory, scenario, identity, release):
         else {},
         "order_seed": cohort["order_seed"],
         "rounds": rounds,
+        "harness_revision": cohort.get("harness_revision"),
+        "server_roster": cohort.get("server_roster"),
+        "reference_path": cohort.get("reference_path"),
         "methodology_version": cohort["methodology_version"],
         "methodology_sha256": cohort["methodology_sha256"],
         "adapters": published,
@@ -515,12 +599,43 @@ def target_fingerprint(result):
             target.get("architecture"),
             target.get("filesystem"),
             result["deployment"].get("declared_machine"),
+            result["deployment"].get("traffic_path"),
         ),
         sort_keys=True,
     )
 
 
-def build_snapshot(artifacts, release, run, scoring=None, *, publication_revision=None):
+def verified_server_release(scenarios, roster):
+    if len(roster) != 1:
+        raise ValueError("A versioned attempt must measure exactly one server")
+    server = next(iter(roster))
+    identities = set()
+    for scenario in scenarios.values():
+        if not scenario:
+            continue
+        result = scenario["adapters"][server]
+        for launch in result.get("launches", []):
+            version = launch.get("runtime", {}).get("framework_version")
+            build = launch.get("build_sha256")
+            dependencies = launch.get("dependencies_sha256")
+            if version and build and dependencies:
+                identities.add((version, build, dependencies))
+            elif launch["status"] == "measured":
+                raise ValueError("Measured launch has no verified version or build identity")
+    if len(identities) != 1:
+        raise ValueError("The attempt must identify exactly one measured server build")
+    version, build, dependencies = identities.pop()
+    return {
+        "id": server,
+        "version": version,
+        "build_sha256": build,
+        "dependencies_sha256": dependencies,
+    }
+
+
+def build_snapshot(
+    artifacts, release, run, scoring=None, *, publication_revision=None, main_sequence=None
+):
     identity = {
         "revision": run["head_sha"],
         "github_run_id": str(run["id"]),
@@ -562,5 +677,37 @@ def build_snapshot(artifacts, release, run, scoring=None, *, publication_revisio
         "methodology_sha256": methodology_sha256,
         "scenarios": scenarios,
     }
+    harness_revisions = {
+        scenario["harness_revision"] for scenario in scenarios.values() if scenario
+    }
+    if harness_revisions != {None}:
+        if len(harness_revisions) != 1:
+            raise ValueError("Cohorts used different measurement harness revisions")
+        harness_revision = harness_revisions.pop()
+        if not isinstance(harness_revision, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", harness_revision
+        ):
+            raise ValueError("Invalid measurement harness revision")
+        required_rosters = {
+            tuple(scenario.get("server_roster") or ())
+            for scenario in scenarios.values()
+            if scenario
+        }
+        if len(required_rosters) != 1:
+            raise ValueError("Cohorts used different server rosters")
+        required = list(required_rosters.pop())
+        if len(set(required)) != len(required) or not rosters.issubset(
+            {frozenset({server}) for server in required}
+        ):
+            raise ValueError("Invalid server roster in measurement evidence")
+        snapshot.update(
+            schema=2,
+            server=verified_server_release(scenarios, rosters.pop()),
+            harness_revision=harness_revision,
+            main_sequence=main_sequence,
+            server_roster=required,
+        )
     snapshot["scores"] = snapshot_scores(snapshot)
+    if snapshot["schema"] == 2:
+        snapshot["comparison_id"] = comparison_identity(snapshot, scoring)
     write_json(release / SNAPSHOT, snapshot)

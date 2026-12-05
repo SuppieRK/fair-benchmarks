@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import shutil
 import signal
 import subprocess
 from contextlib import contextmanager, suppress
@@ -34,7 +35,8 @@ from harness.peak_http import HttpFixtures, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
-from harness.runtime import ROOT, read_json, write_json
+from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
+from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
 from harness.zrk_build import checked_zrk
 
@@ -159,7 +161,7 @@ def target_clock_bounds(start, end, snapshot):
     return bounds
 
 
-def run_generator(session, command, log, timeout, cpus):
+def run_generator(session: TargetSession, command, log, timeout, cpus):
     session.ready()
     phase = "warmup" if log.parent.name.startswith("warmup") else "measurement"
     target_clock = {}
@@ -380,6 +382,7 @@ class ZrkWindows:
     def __init__(self, config, workspace):
         check_cpu_cores(config.load_cpus)
         self.config = config
+        self.workspace = workspace
         self.connections = config.concurrency
         self.threads = min(self.connections, len(config.load_cpus), 64)
         self.cpu_limits = resource_limits(config.load_cpus)
@@ -407,9 +410,17 @@ class ZrkWindows:
         fixture_count = fixture_rate(config) * seconds
         args = ()
         if config.scenario == "json":
-            corpus = path / "corpus"
+            corpus = self.workspace / "json-input" / path.name
+            corpus.parent.mkdir(exist_ok=True)
             sizes = shard_sizes(fixture_count, self.connections, threads)
+            required_bytes = sum(sizes) * (max(EVENTS) + 1024)
+            if shutil.disk_usage(corpus.parent).free < required_bytes:
+                raise ValueError(
+                    f"Insufficient runner disk space to prepare {sum(sizes)} JSON fixtures"
+                )
             sharded_events(corpus, seed, sizes)
+            write_json(path / "corpus-replay.json", {"seed": seed, "shard_sizes": sizes})
+            write_hash_manifest(path / "corpus.sha256", corpus, corpus.iterdir())
             args = (corpus, "sharded")
         elif self.fixtures:
             args = self.fixtures.arguments(path, seed, fixture_count, self.connections, threads)
@@ -502,13 +513,17 @@ class ZrkWindows:
             ]
             return finish_window(summary, path)
         finally:
+            if config.scenario == "json":
+                shutil.rmtree(self.workspace / "json-input" / path.name, ignore_errors=True)
             if self.fixtures:
                 self.fixtures.release_inputs(path)
 
     def record_offered_inputs(self, path, details):
         issued = details["issued_by_connection"]
         if self.config.scenario == "json":
-            details["input"] = offered_json(path / "corpus", issued, self.threads)
+            details["input"] = offered_json(
+                self.workspace / "json-input" / path.name, issued, self.threads
+            )
             for group in details["groups"].values():
                 group["verified_events"] = group["correct"] * details["input"]["events_per_batch"]
         elif self.fixtures:
