@@ -257,7 +257,8 @@ def finish_window(summary, path):
         )
     summary["target_busy"] = target_busy
     summary["target_sample_seconds"] = target_elapsed
-    summary["goodput"] = summary.get("verified_deliveries_per_second", summary["correct"] / seconds)
+    goodput_count = summary.setdefault("goodput_count", summary["correct"])
+    summary["goodput"] = goodput_count / seconds
     summary["verdict"] = classify_capacity(summary)
     write_json(path / "window.json", summary)
     target_usage = f"{target_busy:.0%}" if target_busy is not None else "unavailable"
@@ -520,7 +521,7 @@ def classify_capacity(window):
         return "failed"
     if window.get("incomplete_workload_mix"):
         return "incomplete_workload_mix"
-    if window.get("verified_deliveries_per_second", window["correct"]) == 0:
+    if window.get("goodput_count", window["correct"]) == 0:
         return "no_completions"
     return "pass"
 
@@ -634,6 +635,7 @@ def run_peak(adapter, config, workspace, session_factory):
     warmup_seconds = config.warmup_seconds or (12 if config.scenario == "json" else 3)
     external = getattr(config, "target_profile", None) is not None
     profile = {
+        "schema": 1,
         "scenario": config.scenario,
         "adapter": f"{adapter.language}/{adapter.name}",
         "mode": "closed-loop",

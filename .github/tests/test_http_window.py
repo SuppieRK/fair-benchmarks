@@ -152,6 +152,11 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
     result = peak.record_window(driver, SimpleNamespace(verify_uploads=verify_uploads), prepared)
 
     assert (result["issued"], result["correct"], result["correct_completion_share"]) == (2, 1, 0.5)
+    assert (result["goodput_count"], result["goodput"], result["goodput_unit"]) == (
+        1,
+        0.25,
+        "verified_files/s",
+    )
     assert result["errors"]["read_errors"] == 1
     assert (
         sum(

@@ -359,6 +359,7 @@ def closed_room_report(path, seconds, rooms, expected):
         "measured_seconds": duration,
         "window": {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain_end},
         "groups": groups,
+        "goodput_count": delivered["correct"],
         "goodput_unit": "verified_subscriber_deliveries/s",
         "verified_deliveries_per_second": delivered["correct"] / duration,
         "local_send_outcomes": {
@@ -481,6 +482,7 @@ def room_report(path, seconds, *, closed=False):
         len(expected),
         seconds,
         extra=(
+            ("goodput_count", len(received)),
             ("verified_deliveries_per_second", len(received) / seconds),
             ("dispatch_lag_ms", latency(dispatch_lag) if dispatch_lag else {}),
             ("peer_close_codes", peer_closes),

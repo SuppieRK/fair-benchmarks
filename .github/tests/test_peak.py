@@ -221,6 +221,7 @@ def test_run_warms_and_measures_one_profile(
         assert outcome["failure"]["message"] == "postflight failed"
     assert (report_path.parent.parent / "evidence.tar.gz").is_file()
     profile = json.loads(report_path.with_name("profile.json").read_bytes())
+    assert profile["schema"] == 1
     assert (profile["mode"], profile["concurrency"], profile["repetitions"]) == (
         "closed-loop",
         16,
@@ -489,7 +490,7 @@ def test_room_reconciliation_requires_each_recipient_and_catches_leaks(tmp_path)
         },
         tmp_path,
     )
-    assert summary["goodput"] == 1  # Two deliveries in two seconds from one publish.
+    assert (summary["goodput_count"], summary["goodput"]) == (2, 1)
 
 
 def test_json_shards_have_disjoint_receipts_and_the_same_mean_payload(tmp_path):
@@ -559,7 +560,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     receipts = [
         ack("boundary", 1, cutoff - 2),
         ack("partial", 2, cutoff - 2),
-        ack("empty", 0, cutoff - 1),
+        ack("empty", 0, cutoff),
         ack("timed-out", 1, cutoff + 1),
         delivery("boundary", "c", cutoff),
         delivery("partial", "a", cutoff - 1),
@@ -568,17 +569,30 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     write_rows(tmp_path / "received.tsv", receipts)
     report = room_report(tmp_path, 2, closed=True)
     assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain_end}
-    assert (report["issued"], report["correct"], report["late_correct"]) == (5, 1, 2)
-    assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (4, 2)
-    assert report["correct_completion_share"] == 0.2
+    assert (report["issued"], report["correct"], report["late_correct"]) == (5, 0, 3)
+    assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (5, 2)
+    assert report["correct_completion_share"] == 0
     assert report["target_overload"]
-    assert report["groups"]["acknowledgments"]["correct"] == 3
+    assert report["groups"]["acknowledgments"]["correct"] == 2
     deliveries = report["groups"]["deliveries"]
     assert (deliveries["expected"], deliveries["correct"], deliveries["late_correct"]) == (5, 1, 2)
     assert (deliveries["outstanding_at_cutoff"], deliveries["missing_after_drain"]) == (4, 2)
     assert deliveries["correct_completion_share"] == 0.2
     assert report["verified_deliveries_per_second"] == 0.5
     assert report["goodput_unit"] == "verified_subscriber_deliveries/s"
+    peak.finish_window(
+        {
+            **report,
+            "concurrency": 1,
+            "generator_busy": 0.1,
+            "target_before": {"cpu_seconds": 1, "monotonic_ns": start},
+            "target_after": {"cpu_seconds": 2, "cpu_capacity": 1, "monotonic_ns": drain_end},
+        },
+        tmp_path,
+    )
+    summary = json.loads((tmp_path / "window.json").read_bytes())
+    assert (summary["correct"], summary["goodput_count"], summary["goodput"]) == (0, 1, 0.5)
+    assert summary["verdict"] == "failed"
     assert report["local_send_outcomes"] == {
         "sent": 3,
         "failed": 1,
@@ -644,10 +658,8 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
 
 def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
     window = {"generator_busy": 0.1, "wrong": 0, "correct": 0, "reported_completions": 0}
-    assert classify_capacity({**window, "verified_deliveries_per_second": 2.5}) == "pass"
+    assert classify_capacity({**window, "goodput_count": 5}) == "pass"
     assert (
-        classify_capacity(
-            {**window, "correct": 1, "reported_completions": 1, "verified_deliveries_per_second": 0}
-        )
+        classify_capacity({**window, "correct": 1, "reported_completions": 1, "goodput_count": 0})
         == "no_completions"
     )

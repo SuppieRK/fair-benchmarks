@@ -115,7 +115,7 @@ Set these variables and secrets in the GitHub Actions `benchmark` environment.
 | `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
 | `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
 
-The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The fixed-profile runner currently marks its results ineligible for ranking while exact measurement accounting is being implemented.
+The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The runner records `rank_eligible: false` for prequalification runs. Qualify the shared profiles, run-validity rules, sample sizes, and scoring references on the dedicated machine before publishing rankings.
 
 ### Shoostr dependency
 
@@ -135,6 +135,16 @@ tar -xzf evidence.tar.gz
 ```
 
 In the extracted `evidence` directory, run `sha256sum -c SHA256SUMS` to verify its contents. Read `profile.json` for the configured measurements and generator version and `result.json` for window outcomes.
+
+### Reproduce scoring inputs
+
+Use the archived `profile.json` (schema 1) to identify the adapter, scenario, shared settings, and generator. Compare profiles and both host inventories before combining results. For an Actions run, keep the cohort manifest with the framework archives. It identifies the revision, scenario profile, seed, and Actions run.
+
+- Follow `result.json` to the measured `window.json` files. When a window has reconciled counts and boundaries, divide its `goodput_count` by `(window.cutoff_ns - window.start_ns) / 1e9` to reproduce `goodput` in the recorded `goodput_unit`. For WebSocket, the numerator counts verified subscriber deliveries. The `correct` field counts publishes whose acknowledgment and full fan-out were verified before cutoff. A window that failed before reconciliation can contain only its failure and verdict.
+- Use only measured windows with verdict `pass` to reproduce `median_goodput`. Keep every other outcome in the evidence. A reported median also remains descriptive when the run failed or lacks qualification.
+- Read `target/startup.ndjson` in the run evidence for a local target. For an external target, verify `remote-target.tar.gz` against its checksum and extract it in a separate directory. Read `evidence/target/startup.ndjson` there. For each schema 2 record with `status: ready` and `readiness_probe: events`, the startup inputs are `readiness_elapsed_ns / 1e9` in seconds, `resources.cpu_seconds` in CPU-seconds, and `resources.peak_rss_kib` in KiB. Retain the resource scope and attempt identifier with each sample. These records include upload preflight restarts. During qualification, agree which fresh launches are comparable, then set the startup procedure, repetitions, and repeatability checks.
+
+After qualification, each workload score is `1 + 99 × g / (g + R)`, with qualified median goodput `g` and the frozen positive reference `R` in the same unit. The weights within the workload score are 5% health, 20% typed JSON, 20% catalog, 15% upload, 15% webhook, 15% WebSocket, and 10% download. Each startup metric uses `1 + 99 × R / (x + R)`, with qualified measurement `x` and its own positive reference `R`. Within startup, use 50% readiness time, 25% CPU time, and 25% peak memory. The overall score gives 90% to workloads and 10% to startup. A ranked submission needs valid results for all seven workloads and qualified startup evidence. Use the same scoring version, qualified profiles, and references across ranked submissions.
 
 ## Repository layout
 
