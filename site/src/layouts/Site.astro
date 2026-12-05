@@ -37,5 +37,10 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
       <a class="brand" href={route()}>Fair Benchmarks</a>
       <div><a href={route("methodology/")}>Methodology</a><a href={repository}>Source on GitHub ↗</a></div>
     </footer>
+    <script>
+      for (const panel of document.querySelectorAll<HTMLDetailsElement>("[data-collapsed]")) {
+        panel.open = false;
+      }
+    </script>
   </body>
 </html>

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { collectReleases, fetchCatalog } from "../scripts/fetch-results.mjs";
+import { frameworkProfile, leaderboard, scoreBreakdown, workloadRanking } from "../src/lib/presentation.mjs";
 import {
   adaptersFor, complete, format, keyFor, mib, percentage, rankings, readSnapshots, scenarios,
   passingStats, scoreFor, startupFor, validateSnapshot,
@@ -20,12 +21,16 @@ function snapshot() {
     schema: 1, run_id: 128, attempt: 2, revision, started_at: "2026-12-05T10:00:00Z",
     conclusion: "success",
     scoring: {
-      version: "v1", revision, precision: 1, startup_minimum: 5,
-      goodput: Object.fromEntries(ids.map((id) => [id, 100])),
-      startup: { readiness_elapsed_ns: 150_000_000, cpu_seconds: 0.1, peak_memory_bytes: 4096 },
+      version: "fixture-v1", precision: 1,
+      formula: { floor: 1, span: 99 },
+      shares: { workloads: 0.9, startup: 0.1 },
+      workloads: { health: 0.05, json: 0.2 },
+      startup: { readiness_elapsed_ns: 0.5, cpu_seconds: 0.25, peak_memory_bytes: 0.25 },
     },
     scores: Object.fromEntries(["java/javalin", "python/aiohttp"].map((id) => [id, {
-      displayed: 50.5, precision: 1, bounds: [49, 52], workload: [], startup: [],
+      displayed: 50.5, precision: 1, bounds: [49, 52],
+      workload: [{ id: "json", measurement: 100, contribution: 9.09, bounds: [8.8, 9.4] }],
+      startup: [{ id: "readiness_elapsed_ns", measurement: 150_000_000, contribution: 2.525 }],
     }])),
     scenarios: Object.fromEntries(ids.map((id) => [id, {
       load_profile: { seconds: 2, warmup_seconds: 3, concurrency: 32 },
@@ -40,7 +45,7 @@ function snapshot() {
           architecture: "aarch64", cpu_models: { 0: { "model name": "Fixture CPU" } },
           cpu_capacity: 2, machine_memory_bytes: 4 * 2 ** 30, memory_limit_bytes: 4 * 2 ** 30,
         },
-        runtime: { version: "Fixture runtime" }, generator: "Fixture generator",
+        runtime: { version: "Fixture runtime\nBuild 2", framework_version: "1.2.3" }, generator: "Fixture generator",
         windows: [
           { verdict: "pass", issued: 202, correct: 160, goodput: 80, p95_ms: 2, correct_completion_share: 0.79 },
           { verdict: "pass", issued: 245, correct: 240, goodput: 120, p95_ms: 3, correct_completion_share: 0.98 },
@@ -78,6 +83,29 @@ test("keeps unavailable workloads and unqualified inputs out of the leaderboard"
   assert.deepEqual(adaptersFor(run), [adapter, "python/aiohttp"]);
   assert.equal(scoreFor(run, adapter), null);
   assert.equal(passingStats(run.scenarios.catalog).goodput, null);
+});
+
+test("uses each run's points policy and ranks workloads against eligible results in the whole run", () => {
+  const run = snapshot();
+  const id = "java/javalin";
+  assert.equal(leaderboard(run).defaultMetric, "overall");
+  assert.equal(frameworkProfile(run, id).runtimeVersion, "Fixture runtime");
+  const json = (snapshot) => scoreBreakdown(snapshot, id).workload.find((part) => part.label === "JSON ingestion");
+  assert.equal(json(run).points, 9.09);
+  assert.equal(format(json(run).maximum, 2), "18");
+  assert.deepEqual(json(run).bounds, [8.8, 9.4]);
+  const next = structuredClone(run);
+  next.scoring.workloads.json = 0.1;
+  assert.equal(format(json(next).maximum, 2), "9");
+  assert.equal(format(json(run).maximum, 2), "18");
+  next.scores = {};
+  next.scenarios.health.adapters[id].median_goodput = 50;
+  assert.equal(leaderboard(next).defaultMetric, "health");
+  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share }) => [rank, share]), [[1, 1], [2, 0.5]]);
+  next.scoring.exclusions = { health: ["python/aiohttp"] };
+  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, 1, "Measured"], [null, null, "Excluded"]]);
+  next.scenarios.health.adapters[id].status = "incomplete_launches";
+  assert.equal(workloadRanking(next, "health").find((entry) => entry.id === id).status, "Incomplete");
 });
 
 test("validates source identities and evidence paths", () => {
@@ -169,10 +197,16 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     build(input);
     assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/compare\/"/);
     assert.match(html(), /Run 129-2/);
+    assert.match(html(), /<details open[^>]+data-score-details/);
+    assert.match(html(), /9\.09<small> of 18<\/small>/);
     assert.match(html("runs", "128-2", "compare"), /startup peak RSS/);
     assert.match(html("runs", "128-2", "compare"), /Passing windows \(median\)/);
     assert.match(html("runs", "128-2", "compare"), /80–120/);
-    assert.match(html("runs", "128-2", "java", "javalin"), /benchmark-128-2\/health--java--javalin\.tar\.gz/);
+    const detail = html("runs", "128-2", "java", "javalin");
+    assert.match(detail, /benchmark-128-2\/health--java--javalin\.tar\.gz/);
+    assert.match(detail, /9\.09<small> of 18<\/small>/);
+    assert.match(detail, /8\.8–9\.4/);
+    assert.match(detail, /<details id="health" open/);
     assert.match(html("runs", "129-2", "java", "javalin"), /no published evidence/);
     assert.match(html("runs", "128-2"), /blob|commit\/a{40}/);
   } finally {

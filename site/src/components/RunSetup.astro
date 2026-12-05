@@ -1,0 +1,45 @@
+---
+import Hardware from "./Hardware.astro";
+import {
+  assetURL, duration, formatDate, keyFor, methodologyURL, releaseURL, repository, runURL, scenarios,
+} from "../lib/results.mjs";
+const { run } = Astro.props;
+const cohorts = Object.entries(run.scenarios).filter(([, cohort]) => cohort);
+const target = cohorts.flatMap(([, cohort]) => Object.values(cohort.adapters)).find((result) => result.target?.architecture);
+---
+<details open data-collapsed class="disclosure">
+  <summary>Run setup, machines and evidence <small>For benchmark developers</small></summary>
+  <div class="disclosure-body">
+    <dl class="fact-grid">
+      <div><dt>Snapshot</dt><dd class="mono">{keyFor(run)}</dd></div>
+      <div><dt>Started</dt><dd>{formatDate(run.started_at)} UTC</dd></div>
+      <div><dt>Run duration</dt><dd>{duration(run)}</dd></div>
+      <div><dt>Measured revision</dt><dd><a href={`${repository}/commit/${run.revision}`} class="mono">{run.revision.slice(0, 12)}</a></dd></div>
+      {run.scoring?.version && <div><dt>Scoring policy</dt><dd>{run.scoring.version}</dd></div>}
+    </dl>
+    <p class="actions">
+      <a href={runURL(run)}>GitHub Actions run</a>
+      <a href={releaseURL(run)}>Evidence release</a>
+      <a href={assetURL(run, "snapshot.json")}>Download snapshot JSON</a>
+      <a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision</a>
+    </p>
+    <div class="machine-grid">
+      <Hardware title="Benchmark target" host={target?.target} />
+      {cohorts.map(([id, cohort]) => (
+        <Hardware title={`${scenarios[id].name} generator`} host={cohort.generator_host} />
+      ))}
+    </div>
+    {cohorts.length > 0 && (
+      <div class="scroll-table" tabindex="0" role="region" aria-label="Load profiles">
+        <table>
+          <thead><tr><th scope="col">Workload</th><th scope="col">Concurrency</th><th scope="col">Warm-up</th><th scope="col">Measurement</th><th scope="col">Launches</th><th scope="col">Windows per launch</th></tr></thead>
+          <tbody>
+            {cohorts.map(([id, { load_profile: profile }]) => (
+              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency}</td><td>{profile.warmup_seconds} s</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </div>
+</details>

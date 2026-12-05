@@ -1,143 +1,144 @@
 ---
-import {
-  assetURL, complete, duration, format, formatDate, keyFor, methodologyURL, mib, percentage, rankings, releaseURL, repository, route, runPath, runURL, scenarios,
-} from "../lib/results.mjs";
+import ResultBar from "./ResultBar.astro";
+import RunSetup from "./RunSetup.astro";
+import ScoreBreakdown from "./ScoreBreakdown.astro";
+import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
+import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
+
 const { run } = Astro.props;
-const rows = rankings(run);
-const labels = new Map(rows.map(({ id }) => {
-  const runtime = Object.values(run.scenarios).find((scenario) => scenario?.adapters[id]?.runtime?.version)?.adapters[id].runtime;
-  return [id, {
-    runtime: runtime?.version?.split("\n")[0] ?? "Unavailable",
-    version: runtime?.framework_version,
-  }];
-}));
-const qualified = rows.some((row) => row.score);
-const languages = [...new Set(rows.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
-const runtimes = [...new Set([...labels.values()].map(({ runtime }) => runtime))].sort((a, b) => a.localeCompare(b, "en"));
-const targets = Object.values(run.scenarios).flatMap(
-  (scenario) => Object.values(scenario?.adapters ?? {}).filter((result) => result.target?.architecture),
-);
-const target = targets[0]?.target;
-const cpu = target && Object.values(target.cpu_models ?? {})[0]?.["model name"];
-const machine = targets[0]?.deployment?.declared_machine;
-const workloads = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
-const best = Object.fromEntries(workloads.map(([id]) => [
-  id, Math.max(0, ...rows.map((entry) => run.scenarios[id].adapters[entry.id]?.median_goodput ?? 0)),
-]));
+const { overall, workloads, defaultMetric } = leaderboard(run);
+const qualified = overall.some((entry) => entry.score);
+const languages = [...new Set(overall.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
+const work = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
+const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMetric];
 ---
-<section class="section" aria-labelledby="run">
+<section class="section rankings" aria-labelledby="run" data-rankings>
   <div class="section-heading">
-    <h2 id="run">Benchmark results</h2>
+    <div>
+      <h2 id="run">Run {keyFor(run)}</h2>
+      <p class="status">{formatDate(run.started_at)} UTC · {complete(run) ? "Complete" : "Incomplete"}{!qualified && " · Overall ranking pending"}</p>
+    </div>
     <a class="button" href={route(`${runPath(run)}compare/`)}>Compare frameworks</a>
   </div>
-  <div class="panel">
-    <dl class="fact-grid">
-      <div><dt>Run started (UTC)</dt><dd>{formatDate(run.started_at)}</dd></div>
-      <div><dt>Run duration</dt><dd>{duration(run)}</dd></div>
-      <div><dt>Snapshot</dt><dd><a href={route(runPath(run))} class="mono">{keyFor(run)}</a></dd></div>
-      <div><dt>Source revision</dt><dd><a href={`${repository}/commit/${run.revision}`} class="mono">{run.revision.slice(0, 12)}</a></dd></div>
-      <div><dt>Status</dt><dd>{complete(run) ? "Complete" : "Incomplete"} · {qualified ? "Ranked" : "Unranked"}</dd></div>
-      <div><dt>Target CPU</dt><dd>{cpu ?? target?.architecture ?? "Unavailable"}</dd></div>
-      <div><dt>Target memory</dt><dd>{target?.machine_memory_bytes ? `${mib(target.machine_memory_bytes)} MiB` : "Unavailable"}</dd></div>
-      {machine?.plan && <div><dt>Target plan</dt><dd>{machine.plan}</dd></div>}
-    </dl>
-    <div class="actions">
-      <a href={runURL(run)}>GitHub Actions run ↗</a>
-      <a href={releaseURL(run)}>Evidence release ↗</a>
-      <a href={assetURL(run, "snapshot.json")}>Download snapshot JSON ↗</a>
-      <a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision ↗</a>
-    </div>
+
+  <div class="ranking-controls" data-ranking-controls hidden>
+    <label>Language <select name="language"><option value="">All languages</option>{languages.map((language) => <option>{language}</option>)}</select></label>
+    <label>Rank by
+      <select name="scenario">
+        <option value="overall" selected={defaultMetric === "overall"}>Overall score</option>
+        {work.map(([id, info]) => <option value={id} selected={defaultMetric === id}>{info.name}</option>)}
+      </select>
+    </label>
+    <button class="text-button" type="button" data-expand-scores>Show all score details</button>
   </div>
-  <div class="selectors" data-filter-toolbar hidden>
-    <label>Language
-      <select data-language><option value="">All languages</option>{languages.map((language) => <option>{language}</option>)}</select>
-    </label>
-    <label>Runtime
-      <select data-runtime><option value="">All runtimes</option>{runtimes.map((runtime) => <option>{runtime}</option>)}</select>
-    </label>
-    <label>Group by
-      <select data-group><option value="rank">Overall rank</option><option value="language">Language</option><option value="runtime">Runtime</option></select>
-    </label>
-    <label>Goodput
-      <select data-scenario><option value="">All scenarios</option>{workloads.map(([id, info]) => <option value={id}>{info.name}</option>)}</select>
-    </label>
-  </div>
-  <p class="status" data-result-count aria-live="polite"></p>
-  <div class="scroll-table" tabindex="0" role="region" aria-label="Framework results">
-    <table>
-      <thead><tr><th scope="col">Rank</th><th scope="col">Framework</th><th scope="col">Language</th><th scope="col">Overall score</th><th scope="col">Measured scenarios</th>{workloads.map(([id, info]) => <th scope="col" data-goodput={id}>{info.name}<br /><small>{info.unit}</small></th>)}</tr></thead>
-      <tbody data-ranked-table>
-        {rows.map(({ id, rank, score }, index) => {
-          const [language, name] = id.split("/");
-          const measured = Object.values(run.scenarios).filter(
-            (scenario) => scenario?.adapters[id]?.status === "measured",
-          ).length;
-          return (
-            <tr data-language-row={language} data-runtime-row={labels.get(id).runtime} data-row-order={index}>
-              <td class="number">{rank ?? "—"}</td>
-              <th scope="row"><a href={route(`${runPath(run)}${id}/`)}>{name}</a>{labels.get(id).version && <small> · {labels.get(id).version}</small>}</th>
-              <td>{language}</td>
-              <td class="number">{score ? score.displayed.toFixed(score.precision) : "—"}</td>
-              <td class="number">{measured} / 7</td>
-              {workloads.map(([id]) => {
-                const value = run.scenarios[id].adapters[rows[index].id]?.median_goodput;
-                const share = best[id] > 0 && value != null ? value / best[id] : null;
-                return <td data-goodput={id} class="number">{format(value)}{share != null && <><br /><small>{percentage(share)} of best</small><meter class="goodput-meter" aria-label="Share of best measured goodput" min="0" max="1" value={share}></meter></>}</td>;
-              })}
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
-  </div>
-  {!qualified && <p class="status">Ranking begins once the workload and startup measurements are qualified.</p>}
+  <p class="sr-only" aria-live="polite" data-rank-count></p>
+
+  <ol class="ranking-list" data-ranking-list>
+    {visibleOrder.map(({ id }) => {
+      const { name, language, frameworkVersion } = frameworkProfile(run, id);
+      const frameworkURL = route(`${runPath(run)}${id}/`);
+      const scoreOrder = overall.findIndex((entry) => entry.id === id);
+      const { score, rank } = overall[scoreOrder];
+      return (
+        <li class="ranking-entry" data-framework-row data-language={language}>
+          <div class="ranking-row">
+            <div class="framework-name">
+              <a href={frameworkURL}>{name}</a>
+              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}</small>
+            </div>
+            <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
+              <span class="rank-number"><span class="sr-only">Rank </span>{rank ?? "—"}</span>
+              <span class="rank-meter"><ResultBar value={score?.displayed} scale={100} /></span>
+              <span class="rank-value">{score ? <><strong>{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small><small class="metric-note">95% interval {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
+            </div>
+            {work.map(([key, info]) => {
+              const order = workloads[key].findIndex((entry) => entry.id === id);
+              const entry = workloads[key][order];
+              return (
+                <div class="ranking-metric" data-metric={key} data-order={order} hidden={defaultMetric !== key}>
+                  <span class="rank-number"><span class="sr-only">Rank </span>{entry.rank ?? "—"}</span>
+                  <span class="rank-meter"><ResultBar value={entry.share} caption /></span>
+                  <span class="rank-value">{entry.value !== null ? <><strong>{format(entry.value)}</strong> <small>{info.unit}</small>
+                    {entry.status !== "Measured" && <small class="metric-note">{entry.status}</small>}
+                  </> : <small>{entry.status}</small>}</span>
+                </div>
+              );
+            })}
+          </div>
+          <details open data-collapsed data-score-details class="ranking-details">
+            <summary>Score details<span class="sr-only"> for {name}</span></summary>
+            <div class="ranking-detail-body">
+              <ScoreBreakdown run={run} id={id} />
+              <a href={frameworkURL}>Measurements and evidence for {name}</a>
+            </div>
+          </details>
+        </li>
+      );
+    })}
+  </ol>
+  <RunSetup run={run} />
 </section>
 <script>
-  const toolbar = document.querySelector<HTMLElement>("[data-filter-toolbar]");
-  const table = document.querySelector<HTMLTableSectionElement>("[data-ranked-table]");
-  if (toolbar && table) {
-    const language = toolbar.querySelector<HTMLSelectElement>("[data-language]");
-    const runtime = toolbar.querySelector<HTMLSelectElement>("[data-runtime]");
-    const group = toolbar.querySelector<HTMLSelectElement>("[data-group]");
-    const scenario = toolbar.querySelector<HTMLSelectElement>("[data-scenario]");
-    const count = document.querySelector<HTMLElement>("[data-result-count]");
-    const rows = [...table.rows];
-    const url = new URL(location.href);
-    const filters = { language, runtime, group, scenario };
-    for (const [name, select] of Object.entries(filters)) {
-      const requested = url.searchParams.get(name);
-      if (select && requested && [...select.options].some((option) => option.value === requested)) select.value = requested;
-    }
-    toolbar.hidden = false;
-    function updateOverview() {
-      rows.sort((a, b) => {
-        const byLanguage = a.dataset.languageRow?.localeCompare(b.dataset.languageRow ?? "") ?? 0;
-        const byRuntime = a.dataset.runtimeRow?.localeCompare(b.dataset.runtimeRow ?? "") ?? 0;
-        const byRank = Number(a.dataset.rowOrder) - Number(b.dataset.rowOrder);
-        if (group?.value === "language") return byLanguage || byRank;
-        if (group?.value === "runtime") return byRuntime || byRank;
-        return byRank;
-      });
-      for (const row of rows) {
-        row.hidden = Boolean(
-          (language?.value && row.dataset.languageRow !== language.value) ||
-          (runtime?.value && row.dataset.runtimeRow !== runtime.value),
-        );
-        table.append(row);
+  for (const root of document.querySelectorAll<HTMLElement>("[data-rankings]")) {
+    const controls = root.querySelector<HTMLElement>("[data-ranking-controls]");
+    const list = root.querySelector<HTMLOListElement>("[data-ranking-list]");
+    if (!controls || !list) continue;
+
+    const language = controls.querySelector<HTMLSelectElement>('[name="language"]');
+    const metric = controls.querySelector<HTMLSelectElement>('[name="scenario"]');
+    const expand = controls.querySelector<HTMLButtonElement>("[data-expand-scores]");
+    const count = root.querySelector<HTMLElement>("[data-rank-count]");
+    if (!language || !metric || !expand) continue;
+    const entries = Array.from(list.querySelectorAll<HTMLLIElement>("[data-framework-row]"));
+    const details = Array.from(list.querySelectorAll<HTMLDetailsElement>("[data-score-details]"));
+
+    const visibleDetails = () => details.filter((detail) => !detail.closest("[hidden]"));
+    const updateExpand = () => {
+      const visible = visibleDetails();
+      expand.disabled = visible.length === 0;
+      expand.textContent = visible.length && visible.every((detail) => detail.open)
+        ? "Hide all score details" : "Show all score details";
+    };
+    const updateRows = () => {
+      const positions = new Map<HTMLLIElement, number>();
+      for (const entry of entries) {
+        entry.hidden = Boolean(language.value && entry.dataset.language !== language.value);
+        for (const view of entry.querySelectorAll<HTMLElement>("[data-metric]")) {
+          view.hidden = view.dataset.metric !== metric.value;
+          if (!view.hidden) positions.set(entry, Number(view.dataset.order));
+        }
       }
-      for (const cell of document.querySelectorAll<HTMLElement>("[data-goodput]")) {
-        cell.hidden = Boolean(scenario?.value && cell.dataset.goodput !== scenario.value);
+      const ordered = entries.toSorted((a, b) => (positions.get(a) ?? 0) - (positions.get(b) ?? 0));
+      for (const entry of ordered) list.append(entry);
+      if (count) count.textContent = `${entries.filter((entry) => !entry.hidden).length} of ${entries.length} frameworks`;
+      updateExpand();
+    };
+
+    const restore = () => {
+      const url = new URL(location.href);
+      for (const select of [language, metric]) {
+        const value = url.searchParams.get(select.name) ?? "";
+        const fallback = Array.from(select.options).find((option) => option.defaultSelected)?.value ?? "";
+        select.value = Array.from(select.options).some((option) => option.value === value) ? value : fallback;
       }
-      if (count) count.textContent = `${rows.filter((row) => !row.hidden).length} of ${rows.length} frameworks`;
-    }
-    toolbar.addEventListener("change", () => {
-      for (const [name, select] of Object.entries(filters)) {
-        if (select?.value) url.searchParams.set(name, select.value);
-        else url.searchParams.delete(name);
-      }
+      updateRows();
+    };
+    controls.addEventListener("change", () => {
+      const url = new URL(location.href);
+      if (language.value) url.searchParams.set(language.name, language.value);
+      else url.searchParams.delete(language.name);
+      url.searchParams.set(metric.name, metric.value);
       history.replaceState(null, "", url);
-      updateOverview();
+      updateRows();
     });
-    updateOverview();
+    expand.addEventListener("click", () => {
+      const visible = visibleDetails();
+      const open = visible.some((detail) => !detail.open);
+      for (const detail of visible) detail.open = open;
+      updateExpand();
+    });
+    for (const detail of details) detail.addEventListener("toggle", updateExpand);
+    controls.hidden = false;
+    restore();
   }
 </script>

@@ -1,0 +1,38 @@
+---
+import ResultBar from "./ResultBar.astro";
+import { format } from "../lib/results.mjs";
+import { intervalText, scoreBreakdown } from "../lib/presentation.mjs";
+const { run, id, intervals = false } = Astro.props;
+const { score, maximum, workload, startup } = scoreBreakdown(run, id);
+const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", rows: startup }];
+---
+<div class="score-breakdown">
+  {headings.map(({ title, rows }) => (
+    <section class="breakdown-group" aria-label={title}>
+      <h3>{title}{title === "Startup" && <small>Lower is better</small>}</h3>
+      <dl class:list={["breakdown-list", intervals && "has-intervals"]}>
+        {rows.map((row) => (
+          <div class="breakdown-row">
+            <dt>{row.label}</dt>
+            <dd class="breakdown-result number">
+              {row.result === null ? row.status ?? "—" : <>{row.result} <small>{row.unit}</small>
+                {row.status === "Excluded" || row.status === "Incomplete" ? <small class="metric-note">{row.status}</small> : null}
+              </>}
+            </dd>
+            <dd class="breakdown-bar"><ResultBar value={row.share} caption /></dd>
+            <dd class="breakdown-points number">
+              <span class="sr-only">Points earned </span>
+              {row.points == null ? "—" : <>{format(row.points)}{row.maximum != null && <small> of {format(row.maximum)}</small>}</>}
+            </dd>
+            {intervals && <dd class="breakdown-interval number"><small>Interval </small>{intervalText(row.bounds)}</dd>}
+          </div>
+        ))}
+      </dl>
+    </section>
+  ))}
+  <p class="breakdown-total">
+    <strong>Overall score</strong>
+    {score ? <span class="number">{score.displayed.toFixed(score.precision)}{maximum != null && <small> of {format(maximum)}</small>}</span> : <span class="status">Unranked</span>}
+    {score && intervals && <small>95% interval {intervalText(score.bounds)}</small>}
+  </p>
+</div>

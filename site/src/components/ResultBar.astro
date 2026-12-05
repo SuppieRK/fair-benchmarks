@@ -1,0 +1,10 @@
+---
+import { percentage } from "../lib/results.mjs";
+const { value, scale = 1, caption = false } = Astro.props;
+---
+{Number.isFinite(value) && (
+  <span class="result-bar">
+    <meter min="0" max={scale} value={value} aria-label={caption ? "Share of best measured result" : "Score scale"}></meter>
+    {caption && <small>{value === scale ? "Best" : `${percentage(value / scale)} of best`}</small>}
+  </span>
+)}

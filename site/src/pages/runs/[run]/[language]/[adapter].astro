@@ -1,10 +1,9 @@
 ---
 import Site from "../../../../layouts/Site.astro";
-import Hardware from "../../../../components/Hardware.astro";
-import {
-  adaptersFor, assetURL, format, keyFor, mib, percentage, readSnapshots, repository, route,
-  runPath, scaled, scenarios, scoreFor, websocketMetrics,
-} from "../../../../lib/results.mjs";
+import ScoreBreakdown from "../../../../components/ScoreBreakdown.astro";
+import WorkloadEvidence from "../../../../components/WorkloadEvidence.astro";
+import { adaptersFor, format, keyFor, methodologyURL, rankings, readSnapshots, repository, route, runPath, scenarios } from "../../../../lib/results.mjs";
+import { frameworkProfile, intervalText, workloadStatus } from "../../../../lib/presentation.mjs";
 
 export function getStaticPaths() {
   return readSnapshots().flatMap((run) => adaptersFor(run).map((id) => {
@@ -13,138 +12,130 @@ export function getStaticPaths() {
   }));
 }
 const { run, id } = Astro.props;
-const [language, name] = id.split("/");
-const score = scoreFor(run, id);
+const { name, language, frameworkVersion, runtimeVersion } = frameworkProfile(run, id);
+const { score, rank } = rankings(run).find((row) => row.id === id);
+const workloads = Object.entries(scenarios);
 ---
 <Site title={`${name} · Run ${keyFor(run)}`}>
-  <p class="crumbs"><a href={route(runPath(run))}>Run {keyFor(run)}</a> / {name}</p>
-  <div class="hero">
-    <h1>{name}</h1>
-    <p class="lead">{language} · {score ? `Overall score ${score.displayed.toFixed(score.precision)}` : "Unranked"}</p>
-    <div class="actions">
-      <a class="button" href={route(`${runPath(run)}compare/`)}>Compare frameworks</a>
-      <a href={`${repository}/tree/${run.revision}/${id}`}>Adapter source ↗</a>
+  <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a> / {name}</p>
+  <div class="page-intro framework-intro">
+    <div>
+      <h1>{name}</h1>
+      <p class="lead">{language}{frameworkVersion && ` · ${frameworkVersion}`}{runtimeVersion && ` · ${runtimeVersion}`}</p>
+    </div>
+    <div class="framework-score">
+      {score ? <>
+        <strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
+        <p>Rank {rank}</p>
+      </> : <strong>Unranked</strong>}
     </div>
   </div>
-  {score && (
-    <details class="panel">
-      <summary>Overall score breakdown · {run.scoring.version}</summary>
-      <ul>
-        {score.workload.map((part) => <li>{scenarios[part.id].name} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
-        {score.startup.map((part) => <li>{part.id} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
-      </ul>
-    </details>
-  )}
-  <nav class="actions" aria-label="Scenarios">
-    {Object.entries(scenarios).map(([scenario, info]) => <a href={`#${scenario}`}>{info.name}</a>)}
-  </nav>
-  {Object.entries(scenarios).map(([scenario, info]) => {
-    const cohort = run.scenarios[scenario];
-    const result = cohort?.adapters[id];
-    return (
-      <section id={scenario} class="section" aria-labelledby={`${scenario}-title`}>
-        <div class="section-heading">
-          <h2 id={`${scenario}-title`}>{info.name}</h2>
-          <span class="status">{result?.status?.replaceAll("_", " ") ?? "Missing evidence"}</span>
-        </div>
-        {result?.asset ? (
-          <>
-            <div class="panel">
-              <dl class="fact-grid">
-                <div><dt>Median valid goodput</dt><dd>{format(result.median_goodput)} {info.unit}</dd></div>
-                <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>
-                <div><dt>Warm-up</dt><dd>{cohort.load_profile.warmup_seconds} s</dd></div>
-                <div><dt>Measurement window</dt><dd>{cohort.load_profile.seconds} s</dd></div>
-                <div><dt>Runtime</dt><dd>{result.runtime?.version ?? "Unavailable"}</dd></div>
-                <div><dt>Framework version</dt><dd>{result.runtime?.framework_version ?? "Unavailable"}</dd></div>
-                <div><dt>Load generator</dt><dd>{result.generator ?? "Unavailable"}</dd></div>
-              </dl>
-              <p class="actions"><a href={assetURL(run, result.asset)}>Download scenario evidence ↗</a></p>
-              <small>SHA-256 <code class="checksum">{result.sha256}</code></small>
-            </div>
-            {result.windows?.length ? (
-              <>
-                <div class="selectors" data-measure-filter hidden>
-                  <label>Measurement
-                    <select><option value="">All windows</option>{result.windows.map((_window, i) => <option value={i + 1}>Window {i + 1}</option>)}</select>
-                  </label>
-                </div>
-                <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} measurement results`}>
-                  <table>
-                    <thead><tr><th scope="col">Window</th><th scope="col">Verdict</th><th scope="col">Issued</th><th scope="col">Correct</th><th scope="col">Completion share</th><th scope="col">{info.unit}</th><th scope="col">p95 (ms)</th><th scope="col">Outstanding at cutoff</th></tr></thead>
-                    <tbody>
-                      {result.windows.map((window, i) => (
-                        <tr data-window={i + 1}>
-                          <th scope="row">{i + 1}{window.launch && <small> · launch {window.launch}</small>}</th><td>{window.verdict.replaceAll("_", " ")}{window.target_busy != null && window.target_busy < 0.5 && <small> · target CPU below 50%</small>}</td>
-                          <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
-                          <td class="number">{percentage(window.correct_completion_share)}</td>
-                          <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
-                          <td class="number">{format(window.outstanding_at_cutoff)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </>
-            ) : <p class="status">No measurement windows were recorded.</p>}
-            {scenario === "websocket" && <p class="status">{websocketMetrics}</p>}
-            <details class="panel section">
-              <summary>Startup and machine details</summary>
-              {result.startup?.length ? (
-                <ul>
-                  {result.startup.map((entry) => (
-                    <li>Attempt {entry.attempt} · {entry.status} · {scaled(entry.readiness_elapsed_ns, 1e6)} ms to readiness · {format(entry.cpu_seconds)} CPU seconds · {scaled(entry.peak_rss_kib, 1024)} MiB peak process RSS · {mib(entry.peak_memory_bytes)} MiB peak accounted RAM</li>
-                  ))}
-                </ul>
-              ) : <p class="status">No startup attempts were recorded.</p>}
-              <div class="cards">
-                <Hardware title="Benchmark target" host={result.target} />
-                <Hardware title="GitHub Actions generator" host={result.generator_host?.architecture ? result.generator_host : cohort.generator_host} />
-              </div>
-            </details>
-            {result.windows?.length > 0 && (
-              <details class="panel section">
-                <summary>Measurement diagnostics</summary>
-                <ul>
-                  {result.windows.map((window, index) => (
-                    <li>
-                      <strong>Window {index + 1}</strong>
-                      <dl class="fact-grid">
-                        <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>
-                        <div><dt>Target peak RSS at end</dt><dd>{scaled(window.target_after?.peak_rss_kib, 1024)} MiB</dd></div>
-                        <div><dt>Generator CPU time</dt><dd>{format(window.generator_cpu_seconds)} s</dd></div>
-                        <div><dt>Generator peak RSS</dt><dd>{scaled(window.generator_peak_rss_kib, 1024)} MiB</dd></div>
-                        <div><dt>Incorrect outcomes</dt><dd>{format(window.wrong)}</dd></div>
-                        <div><dt>Correct after cutoff</dt><dd>{format(window.late_correct)}</dd></div>
-                        <div><dt>Unresolved after drain</dt><dd>{format(window.unresolved_after_drain ?? window.missing_after_drain)}</dd></div>
-                        {scenario === "websocket" && <div><dt>Verified deliveries</dt><dd>{format(window.delivery?.correct)} / {format(window.delivery?.expected)}</dd></div>}
-                      </dl>
-                      {window.generator_limit_reasons?.length > 0 && <p class="status">Generator limits · {window.generator_limit_reasons.join(", ").replaceAll("_", " ")}</p>}
-                      {Object.entries(window.latency_ms ?? {}).map(([scope, summary]) => (
-                        <p class="status">{scope} · observed closed-loop latency · {Object.entries(summary).map(([label, value]) => `${label} ${format(value)} ms`).join(" · ")}</p>
-                      ))}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-          </>
-        ) : <><p class="panel notice">This snapshot has no published evidence for this scenario.{Number.isInteger(result?.exit_code) && ` Adapter exit code ${result.exit_code}.`}</p>
-        {cohort?.generator_host?.architecture && <Hardware title="GitHub Actions generator" host={cohort.generator_host} />}
-        </>}
-        {result?.failure?.type && <p class="status">Failure type <code>{result.failure.type}</code>{result.failure.stage && ` · ${result.failure.stage}`}</p>}
-      </section>
-    );
-  })}
+  <section class="section" aria-labelledby="score-heading">
+    <div class="section-heading">
+      <h2 id="score-heading">How the score is made</h2>
+      <a href={route(`${runPath(run)}compare/`)}>Compare with other frameworks</a>
+    </div>
+    <p class="status">
+      {score ? `Overall 95% interval ${intervalText(score.bounds)}. Frameworks whose intervals overlap share a rank.`
+        : "Measured results appear below. An overall score requires qualification and eligible results for every workload."}
+      {" "}<a href={methodologyURL(run)}>Scoring method at this revision</a>
+    </p>
+    <ScoreBreakdown run={run} id={id} intervals />
+  </section>
+  <section class="section workload-section" aria-labelledby="evidence-heading" data-workload-switcher>
+    <div class="section-heading">
+      <h2 id="evidence-heading">Measurements and evidence</h2>
+      <a href={`${repository}/tree/${run.revision}/${id}`}>Adapter source</a>
+    </div>
+    <div class="workload-tabs" role="tablist" aria-label="Workloads" data-workload-tabs hidden>
+      {workloads.map(([key, info]) => (
+        <button id={`tab-${key}`} type="button" role="tab" data-workload-tab={key} aria-controls={`evidence-${key}`} aria-selected="false" tabindex="-1">{info.name}</button>
+      ))}
+    </div>
+    {workloads.map(([key, info]) => {
+      const result = run.scenarios[key]?.adapters[id];
+      const status = workloadStatus(run, key, id, result);
+      const headline = status === "Measured" && Number.isFinite(result?.median_goodput)
+        ? `${format(result.median_goodput)} ${info.unit}` : status;
+      return (
+        <details id={key} open class="disclosure workload-disclosure" data-workload={key}>
+          <summary><span>{info.name}</span><small>{headline}</small></summary>
+          <div id={`evidence-${key}`} class="workload-panel">
+            <WorkloadEvidence run={run} id={id} workload={key} />
+          </div>
+        </details>
+      );
+    })}
+  </section>
 </Site>
 <script>
-  for (const filter of document.querySelectorAll<HTMLElement>("[data-measure-filter]")) {
-    const select = filter.querySelector("select");
-    const rows = filter.parentElement?.querySelectorAll<HTMLTableRowElement>("[data-window]");
-    if (!select || !rows) continue;
-    filter.hidden = false;
-    select.addEventListener("change", () => {
-      for (const row of rows) row.hidden = Boolean(select.value && row.dataset.window !== select.value);
+  const root = document.querySelector<HTMLElement>("[data-workload-switcher]");
+  const tablist = root?.querySelector<HTMLElement>("[data-workload-tabs]");
+  if (root && tablist) {
+    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>("[data-workload-tab]"));
+    const panels = Array.from(root.querySelectorAll<HTMLDetailsElement>("[data-workload]"));
+    const desktop = matchMedia("(min-width: 52rem)");
+    const fromHash = () => panels.find((panel) => `#${panel.id}` === location.hash)?.id;
+    let active = fromHash() ?? panels[0].id;
+
+    function renderTabs() {
+      tablist.hidden = !desktop.matches;
+      root.classList.toggle("uses-tabs", desktop.matches);
+      for (const [index, panel] of panels.entries()) {
+        const selected = panel.id === active;
+        const content = panel.querySelector<HTMLElement>(".workload-panel");
+        panel.hidden = desktop.matches && !selected;
+        panel.open = selected;
+        tabs[index].setAttribute("aria-selected", String(selected));
+        tabs[index].tabIndex = selected ? 0 : -1;
+        if (desktop.matches) {
+          content?.setAttribute("role", "tabpanel");
+          content?.setAttribute("aria-labelledby", tabs[index].id);
+          if (content) content.tabIndex = 0;
+        } else {
+          content?.removeAttribute("role");
+          content?.removeAttribute("aria-labelledby");
+          content?.removeAttribute("tabindex");
+        }
+      }
+    }
+
+    function select(id: string) {
+      active = id;
+      const url = new URL(location.href);
+      url.hash = id;
+      history.replaceState(null, "", url);
+      renderTabs();
+    }
+
+    for (const [index, tab] of tabs.entries()) {
+      tab.addEventListener("click", () => select(panels[index].id));
+      tab.addEventListener("keydown", (event) => {
+        const destinations = {
+          ArrowRight: (index + 1) % tabs.length,
+          ArrowLeft: (index + tabs.length - 1) % tabs.length,
+          Home: 0,
+          End: tabs.length - 1,
+        };
+        if (!(event.key in destinations)) return;
+        event.preventDefault();
+        const next = destinations[event.key as keyof typeof destinations];
+        select(panels[next].id);
+        tabs[next].focus();
+      });
+    }
+    for (const panel of panels) {
+      panel.querySelector("summary")?.addEventListener("click", (event) => {
+        if (desktop.matches || panel.open) return;
+        event.preventDefault();
+        select(panel.id);
+      });
+    }
+    desktop.addEventListener("change", renderTabs);
+    addEventListener("hashchange", () => {
+      active = fromHash() ?? panels[0].id;
+      renderTabs();
     });
+    renderTabs();
   }
 </script>
