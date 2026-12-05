@@ -23,7 +23,9 @@ class Instance:
         try:
             identity = str(UUID(instance_id))
         except ValueError:
-            raise ValueError("Set BENCHMARK_SCALEWAY_INSTANCE_ID to the target instance UUID") from None
+            raise ValueError(
+                "Set BENCHMARK_SCALEWAY_INSTANCE_ID to the target instance UUID"
+            ) from None
         if not token.strip():
             raise ValueError("Set the BENCHMARK_SCALEWAY_SECRET_KEY secret")
         self.path = f"/instance/v1/zones/{zone}/servers/{identity}"
@@ -33,7 +35,9 @@ class Instance:
         connection = HTTPSConnection("api.scaleway.com", timeout=10)
         try:
             connection.request(
-                method, self.path + suffix, body=json.dumps(payload) if payload else None,
+                method,
+                self.path + suffix,
+                body=json.dumps(payload) if payload else None,
                 headers={"X-Auth-Token": self.token, "Content-Type": "application/json"},
             )
             response = connection.getresponse()
@@ -41,7 +45,9 @@ class Instance:
             if response.status in {409, 429} or response.status >= 500:
                 raise OSError(f"Temporary Scaleway HTTP {response.status}")
             if not 200 <= response.status < 300:
-                raise ValueError(f"Scaleway rejected the {method} request with HTTP {response.status}")
+                raise ValueError(
+                    f"Scaleway rejected the {method} request with HTTP {response.status}"
+                )
             return json.loads(body) if body else {}
         finally:
             connection.close()
@@ -78,7 +84,9 @@ def set_power(instance, *, running):
         elif state not in eligible | {"starting", "stopping"}:
             raise ValueError(f"Scaleway instance is in unexpected state {state!r}")
         sleep(5)
-    raise TimeoutError(f"Scaleway instance did not complete {action} within {DEADLINE_SECONDS} seconds")
+    raise TimeoutError(
+        f"Scaleway instance did not complete {action} within {DEADLINE_SECONDS} seconds"
+    )
 
 
 def wait_for_ssh(destination):
@@ -93,12 +101,15 @@ def wait_for_ssh(destination):
         except OSError:
             pass
         sleep(5)
-    raise TimeoutError("The benchmark target did not present an SSH banner within 90 seconds of boot")
+    raise TimeoutError(
+        "The benchmark target did not present an SSH banner within 90 seconds of boot"
+    )
 
 
 def run(action, environment):
     if (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF")) != (
-        "workflow_dispatch", "refs/heads/main",
+        "workflow_dispatch",
+        "refs/heads/main",
     ):
         raise ValueError("Scaleway power control requires a manual workflow from main")
     zone = environment.get("BENCHMARK_SCALEWAY_ZONE", "")
@@ -106,14 +117,18 @@ def run(action, environment):
     instance = Instance(zone, instance_id, environment.get("BENCHMARK_SCALEWAY_SECRET_KEY", ""))
     if action == "start":
         ssh_destination = environment.get("BENCHMARK_SSH_DESTINATION", "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9_.-]*", ssh_destination):
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9_.-]*", ssh_destination
+        ):
             raise ValueError("Set BENCHMARK_SSH_DESTINATION in user@host form for a managed target")
         profile = json.loads(environment.get("BENCHMARK_TARGET_PROFILE", "{}"))
         if not isinstance(profile, dict) or profile.get("revision") != environment["GITHUB_SHA"]:
             raise ValueError("The benchmark target profile must use the exact main revision")
         # Record ownership before the API request in case the response or readiness check fails.
         with Path(environment["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-            output.write(f"zone={zone}\ninstance_id={instance_id}\nattempt={environment['GITHUB_RUN_ATTEMPT']}\n")
+            output.write(
+                f"zone={zone}\ninstance_id={instance_id}\nattempt={environment['GITHUB_RUN_ATTEMPT']}\n"
+            )
     set_power(instance, running=action == "start")
     if action == "start":
         wait_for_ssh(ssh_destination)

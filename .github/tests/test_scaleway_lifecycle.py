@@ -5,12 +5,17 @@ import pytest
 from harness import scaleway_lifecycle as lifecycle
 
 
-@pytest.mark.parametrize(("running", "states", "action"), [
-    (True, ["stopped", "stopped", "starting", "running"], "poweron"),
-    (False, ["starting", "running", "stopping", "stopped"], "poweroff"),
-    (False, ["stopped in place", "stopped"], "poweroff"),
-])
-def test_power_waits_for_the_requested_state_without_repeating_the_action(monkeypatch, running, states, action):
+@pytest.mark.parametrize(
+    ("running", "states", "action"),
+    [
+        (True, ["stopped", "stopped", "starting", "running"], "poweron"),
+        (False, ["starting", "running", "stopping", "stopped"], "poweroff"),
+        (False, ["stopped in place", "stopped"], "poweroff"),
+    ],
+)
+def test_power_waits_for_the_requested_state_without_repeating_the_action(
+    monkeypatch, running, states, action
+):
     monkeypatch.setattr(lifecycle, "sleep", lambda _: None)
     instance = Mock()
     instance.state.side_effect = states
@@ -82,7 +87,10 @@ def test_scaleway_power_requests_use_only_the_configured_instance(monkeypatch):
     instance = lifecycle.Instance("nl-ams-1", instance_id, "fixture")
 
     assert instance.state() == "running"
-    assert connection.request.call_args.args == ("GET", f"/instance/v1/zones/nl-ams-1/servers/{instance_id}")
+    assert connection.request.call_args.args == (
+        "GET",
+        f"/instance/v1/zones/nl-ams-1/servers/{instance_id}",
+    )
     response.status = 202
     response.read.return_value = b""
     instance.action("poweroff")
