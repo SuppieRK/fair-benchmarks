@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from harness.publication import build_snapshot
+from harness.publication import SNAPSHOT, build_snapshot
 from harness.runtime import read_json, sha256_file
 
 INDEX_BRANCH = "benchmark-release-index"
@@ -64,9 +64,7 @@ def verify_published(repository, release, run):
     revision = github("api", f"repos/{repository}/commits/{release['tag_name']}", "--jq", ".sha")
     if revision.strip().decode("ascii") != run["head_sha"]:
         raise ValueError("The release tag does not point to the measured revision")
-    manifest = next(
-        (asset for asset in release["assets"] if asset["name"] == "snapshot.json"), None
-    )
+    manifest = next((asset for asset in release["assets"] if asset["name"] == SNAPSHOT), None)
     if manifest is None:
         raise ValueError("The published release has no snapshot")
     contents = github(
@@ -90,7 +88,7 @@ def verify_published(repository, release, run):
         for result in scenario["adapters"].values()
         if "asset" in result
     }
-    expected["snapshot.json"] = "sha256:" + hashlib.sha256(contents).hexdigest()
+    expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
     if published_assets(release) != expected:
         raise ValueError("The published release does not match its evidence digests")
 
@@ -102,7 +100,7 @@ def record_release(repository, tag, run, release):
     entry = {
         "tag": tag,
         "revision": run["head_sha"],
-        "digest": published_assets(release)["snapshot.json"],
+        "digest": published_assets(release)[SNAPSHOT],
     }
     indexed = next((item for item in tags if item["tag"] == tag), None)
     if indexed is not None:

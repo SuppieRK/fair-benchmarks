@@ -15,11 +15,13 @@ from harness.verify import SCENARIOS
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
-TARGET_DOCUMENTS = {"target/host.json", "runtime-profile.json", "target/startup.ndjson"}
+TARGET_HOST = "target/host.json"
+TARGET_DOCUMENTS = {TARGET_HOST, "runtime-profile.json", "target/startup.ndjson"}
 GENERATOR_HOST = "generator-host.json"
 PROFILE_DOCUMENT = "profile.json"
 CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, "remote-target.json", "result.json", GENERATOR_HOST}
 TARGET_ARCHIVE = "remote-target.tar.gz"
+SNAPSHOT = "snapshot.json"
 LOAD_FIELDS = ("concurrency", "seconds", "warmup_seconds", "load_cpus")
 PUBLISH_MINIMUM = {"warmup_seconds": 15, "seconds": 10}
 WINDOW_FIELDS = (
@@ -128,9 +130,10 @@ def target_details(spool):
     spool.seek(0)
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
         documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
+    host = document(documents, TARGET_HOST)
     return {
-        "target": public_host(document(documents, "target/host.json")),
-        "target_boot_sha256": document(documents, "target/host.json").get("boot_id_sha256"),
+        "target": public_host(host),
+        "target_boot_sha256": host.get("boot_id_sha256"),
         "runtime": take(
             document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
         ),
@@ -408,8 +411,8 @@ def check_cohort(cohort, scenario, identity):
         or expected_launches < 2
         or any(set(order) != roster or len(order) != len(roster) for order in rounds)
         or any(
-            adapter not in roster or not 1 <= launch <= expected_launches
-            for adapter, launch in exit_codes
+            adapter not in roster or not 1 <= launch <= expected_launches or type(code) is not int
+            for (adapter, launch), code in exit_codes.items()
         )
     ):
         raise ValueError(f"Invalid adapter roster for {scenario}")
@@ -470,23 +473,23 @@ def collect_scenario(directory, scenario, identity, release):
 def check_target_consistency(scenarios):
     fingerprints = set()
     boots = set()
-    results = (
-        result
+    launches = (
+        (result, launch)
         for scenario in scenarios.values()
         if scenario
         for result in scenario["adapters"].values()
+        for launch in result.get("launches", [])
     )
-    for result in results:
-        for launch in result.get("launches", []):
-            fingerprint = target_fingerprint(launch)
-            boot = launch.pop("target_boot_sha256", None)
-            if fingerprint is not None:
-                fingerprints.add(fingerprint)
-            if boot:
-                boots.add(boot)
-            if launch["status"] == "measured" and (fingerprint is None or not boot):
-                result["eligible_windows"] = False
-                result["target_identity_missing"] = True
+    for result, launch in launches:
+        fingerprint = target_fingerprint(launch)
+        boot = launch.pop("target_boot_sha256", None)
+        if fingerprint is not None:
+            fingerprints.add(fingerprint)
+        if boot:
+            boots.add(boot)
+        if launch["status"] == "measured" and (fingerprint is None or not boot):
+            result["eligible_windows"] = False
+            result["target_identity_missing"] = True
     if len(fingerprints) > 1 or len(boots) > 1:
         raise ValueError("Benchmark results report different target machines or resource limits")
     return next(iter(fingerprints), None)
@@ -560,4 +563,4 @@ def build_snapshot(artifacts, release, run, scoring=None, *, publication_revisio
         "scenarios": scenarios,
     }
     snapshot["scores"] = snapshot_scores(snapshot)
-    write_json(release / "snapshot.json", snapshot)
+    write_json(release / SNAPSHOT, snapshot)
