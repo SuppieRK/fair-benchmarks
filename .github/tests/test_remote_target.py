@@ -86,7 +86,7 @@ def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
 
 
 @pytest.mark.parametrize(
-    "outcome", ("success", "corrupt", "disconnect", "startup_failure", "expired")
+    "outcome", ("success", "corrupt", "disconnect", "startup_failure", "expired", "late_sample")
 )
 def test_remote_session_sends_checks_and_retains_target_archive(tmp_path, monkeypatch, outcome):
     path = tmp_path / "target.json"
@@ -113,10 +113,14 @@ assert start['machine'] == {'provider': 'fixture', 'zone': 'zone-a'}
 assert start['traffic_path'] == 'fixture TCP forward'
 buffer = io.BytesIO()
 with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
-    payload = json.dumps({'role': 'target', 'schema': 1}).encode()
-    member = tarfile.TarInfo('evidence/target/host.json')
-    member.size = len(payload)
-    archive.addfile(member, io.BytesIO(payload))
+    for name, result in (
+        ('host.json', {'role': 'target', 'schema': 1}),
+        ('target-resources.ndjson', {'phase': 'measurement-start', 'schema': 1}),
+    ):
+        payload = json.dumps(result).encode()
+        member = tarfile.TarInfo('evidence/target/' + name)
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
 data = buffer.getvalue()
 if outcome == 'disconnect':
     sys.exit(1)
@@ -131,12 +135,13 @@ if outcome == 'expired':
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
     sys.stdout.buffer.flush()
     sys.exit(0)
-receive('sample')
+receive('sample', phase='measurement-start')
 print(json.dumps({'result': {'cpu_seconds': 1.5, 'cpus': [0, 1, 2, 3]}}), flush=True)
-receive('verify_uploads', receipts=[['up-test', 3, 'c' * 64]])
-print(json.dumps({'result': {}}), flush=True)
+if outcome != 'late_sample':
+    receive('verify_uploads', receipts=[['up-test', 3, 'c' * 64]])
+    print(json.dumps({'result': {}}), flush=True)
 receive('stop')
-digest = hashlib.sha256(data).hexdigest() if outcome == 'success' else '0' * 64
+digest = hashlib.sha256(data).hexdigest() if outcome in {'success', 'late_sample'} else '0' * 64
 print(json.dumps({'archive': {'bytes': len(data), 'sha256': digest}}), flush=True)
 sys.stdout.buffer.write(data)
 sys.stdout.buffer.flush()
@@ -158,6 +163,18 @@ sys.stdout.buffer.flush()
         )
 
     monkeypatch.setattr(remote_target, "exchange", exchange)
+    if outcome == "late_sample":
+        original_reply = remote_target.ControlChannel.reply
+        reads = 0
+
+        def delayed_sample(channel):
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                raise TimeoutError("fixture sample lost its initial wait")
+            return original_reply(channel)
+
+        monkeypatch.setattr(remote_target.ControlChannel, "reply", delayed_sample)
     adapter = SimpleNamespace(language="python", name="aiohttp")
     session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2))
 
@@ -167,12 +184,27 @@ sys.stdout.buffer.flush()
         with session.running(scenario, seed="b" * 32) as endpoint:
             assert endpoint == PROFILE["benchmark_endpoint"]
             session.ready()
-            assert session.sample() == {"cpu_seconds": 1.5, "cpus": [0, 1, 2, 3]}
+            assert session.sample("measurement-start") == {"cpu_seconds": 1.5, "cpus": [0, 1, 2, 3]}
             assert session.verify_uploads([("up-test", 3, "c" * 64)]) == {}
 
     archive = evidence / "remote-target.tar.gz"
     if outcome == "success":
         run()
+        with tarfile.open(archive) as packed:
+            assert (
+                json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                == "target"
+            )
+            assert (
+                json.loads(packed.extractfile("evidence/target/target-resources.ndjson").read())[
+                    "phase"
+                ]
+                == "measurement-start"
+            )
+    elif outcome == "late_sample":
+        with pytest.raises(TimeoutError, match="fixture sample lost its initial wait"):
+            run()
+        assert reads == 4
         with tarfile.open(archive) as packed:
             assert (
                 json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
@@ -211,6 +243,28 @@ sys.stdout.buffer.flush()
         "allocation": None,
     }
     assert set(record["generator_cpu_topology"]) == {"0", "2"}
+
+
+def test_worker_samples_known_resource_phases():
+    seen = []
+
+    def sample(phase):
+        seen.append(phase)
+        return {"monotonic_ns": 10, "monotonic_after_ns": 11, "utc_ns": 12}
+
+    requests = io.BytesIO(
+        b'{"command":"sample","phase":"measurement-end"}\n'
+        b'{"command":"sample","phase":"unrecognized"}\n'
+        b'{"command":"stop"}\n'
+    )
+    output = io.BytesIO()
+    session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
+    target_worker.serve_target(session, requests, output)
+    ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
+    assert ready == {"ready": True}
+    assert snapshot["result"]["monotonic_after_ns"] == 11
+    assert failure == {"error": "Invalid resource sampling phase"}
+    assert seen == ["measurement-end"]
 
 
 def test_lease_interrupt_is_not_a_recoverable_target_command_error():

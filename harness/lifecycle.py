@@ -5,13 +5,13 @@ import os
 import signal
 import socket
 import subprocess
-import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from harness.http import request
+from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.process_policy import check_process, check_stopped_files, snapshot_fixtures
 
 CATALOG = [
@@ -53,6 +53,24 @@ def process_status(pid):
     }
 
 
+def process_resources(pid):
+    fields = process_fields(pid)
+    status = process_status(pid)
+    try:
+        if fields[0] == "Z":
+            raise ProcessLookupError(f"Workload process {pid} has exited")
+        return {
+            "pid": pid,
+            "state": fields[0],
+            "start_time_ticks": int(fields[19]),
+            "cpu_seconds": (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
+            "rss_kib": int(status["VmRSS"].split()[0]),
+            "peak_rss_kib": int(status["VmHWM"].split()[0]),
+        }
+    except (IndexError, KeyError) as error:
+        raise ProcessLookupError(f"Workload process {pid} has no live resource readings") from error
+
+
 @dataclass(frozen=True)
 class Startup:
     pid: int
@@ -78,32 +96,6 @@ def expect_health(response):
     response.expect(200)
     response.expect_content(r"text/plain\s*;\s*charset=utf-8")
     assert response.body == b"ok\n", f"GET /health returned {response.body[:256]!r}"
-
-
-@contextmanager
-def process_transition(signums=(signal.SIGALRM, signal.SIGHUP, signal.SIGTERM)):
-    """Defer control handlers while recording process ownership or evidence."""
-    if threading.current_thread() is not threading.main_thread():
-        yield
-        return
-    handlers = {}
-    pending = {}
-
-    def defer(signum, frame):
-        pending.setdefault(signum, frame)
-
-    try:
-        for signum in signums:
-            handler = signal.getsignal(signum)
-            if callable(handler):
-                signal.signal(signum, defer)
-                handlers[signum] = handler
-        yield
-    finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
-        for signum, frame in pending.items():
-            handlers[signum](signum, frame)
 
 
 class Target:
@@ -133,6 +125,7 @@ class Target:
         self.port = None
         self.process = None
         self.fixture_snapshot = None
+        self.resource_timeline = None
 
     @property
     def pid(self):
@@ -171,11 +164,13 @@ class Target:
             command.insert(1, f"-Djava.io.tmpdir={self.spool}")
         if self.cpus:
             command[:0] = ["taskset", "-c", ",".join(map(str, sorted(self.cpus)))]
+        if self.resource_timeline:
+            self.resource_timeline.mark("startup", sample=False)
         launched = uptime()
         try:
-            with process_transition():
+            with process_transition(CHILD_SIGNALS):
                 with (self.context / "adapter.log").open("ab") as log:
-                    self.process = subprocess.Popen(
+                    process = subprocess.Popen(
                         [*self.trace, *command],
                         env=environment,
                         stdin=subprocess.DEVNULL,
@@ -183,6 +178,18 @@ class Target:
                         stderr=subprocess.STDOUT,
                         start_new_session=True,
                     )
+                    self.process = (
+                        ObservedChild(
+                            process,
+                            lambda details: self.resource_timeline.mark(
+                                "target-exit", details=details
+                            ),
+                        )
+                        if self.resource_timeline
+                        else process
+                    )
+                    if self.resource_timeline:
+                        self.resource_timeline.mark("target-launch", pid=self.pid, sample=False)
             self.wait_for_health()
             health = uptime()
             if events is not None:
@@ -191,18 +198,19 @@ class Target:
                     "POST", "/events", payload, (("Content-Type", "application/json"),)
                 ).expect_json(200, receipt)
             ready = uptime()
-            fields = process_fields(self.pid)
-            rss = process_status(self.pid).get("VmHWM", "0").split()[0]
+            resources = process_resources(self.pid)
             startup = Startup(
                 self.pid,
                 launched,
                 health,
                 ready,
                 "events" if events else "health",
-                (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
-                int(rss),
+                resources["cpu_seconds"],
+                resources["peak_rss_kib"],
             )
             startup.record(self.context / "startup.ndjson")
+            if self.resource_timeline:
+                self.resource_timeline.mark("readiness", pid=self.pid)
             return startup
         except BaseException:
             self.stop()
@@ -228,23 +236,22 @@ class Target:
         )
 
     def stop(self):
-        with process_transition():
+        with process_transition(CHILD_SIGNALS):
             process = self.process
             if process is None:
                 return
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired as error:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    raise RuntimeError("Adapter did not stop after SIGTERM") from error
-                finally:
-                    if process.returncode is not None:
-                        self.process = None
-            else:
-                self.process = None
+            try:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=15)
+                    except subprocess.TimeoutExpired as error:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+                        raise RuntimeError("Adapter did not stop after SIGTERM") from error
+            finally:
+                if process.returncode is not None:
+                    self.process = None
 
     def restart(self):
         check_process(self)

@@ -11,12 +11,12 @@ from harness.lifecycle import (
     Target,
     expect_health,
     prepare_fixtures,
-    process_fields,
-    process_status,
+    process_resources,
 )
 from harness.measure import open_upload_writers
 from harness.peak_messages import signing_key
 from harness.probes import complete_routes
+from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import sha256_file, source_hashes, write_json
 from harness.verify import conformance, prepare_download_paths, verification_target
 
@@ -59,10 +59,16 @@ class LocalTargetSession:
                     conformance(audit, "download")
         if scenario == "webhook":
             (fixtures / "signing-key").write_bytes(signing_key(seed))
-        with self.target.running():
-            conformance(self.target, scenario, measurement=scenario != "upload")
-            yield f"http://127.0.0.1:{self.target.port}"
-            complete_routes(self.target)
+        path = self.target.context / "target-resources.ndjson"
+        with ResourceTimeline(path).recording() as timeline:
+            self.target.resource_timeline = timeline
+            try:
+                with self.target.running():
+                    conformance(self.target, scenario, measurement=scenario != "upload")
+                    yield f"http://127.0.0.1:{self.target.port}"
+                    complete_routes(self.target)
+            finally:
+                self.target.resource_timeline = None
 
     def ready(self):
         expect_health(self.target.request("GET", "/health"))
@@ -110,14 +116,28 @@ class LocalTargetSession:
             path.unlink()
         return failures
 
-    def sample(self):
-        fields = process_fields(self.target.pid)
-        status = process_status(self.target.pid)
+    def sample(self, phase=None):
+        process = self.target.process
+        if process is None:
+            raise ValueError("Adapter is stopped during resource sampling")
+        if process.poll() is not None:
+            raise ValueError(
+                f"Adapter exited before resource sampling with code {process.returncode}"
+            )
+        pid = process.pid
+        if phase and self.target.resource_timeline:
+            self.target.resource_timeline.mark(phase, pid=pid)
+        before = monotonic_ns()
+        try:
+            resources = process_resources(pid)
+            cpus = sorted(os.sched_getaffinity(pid))
+        except OSError:
+            process.poll()
+            raise
         return {
-            "cpu_seconds": (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK"),
-            "rss_kib": int(status["VmRSS"].split()[0]),
-            "peak_rss_kib": int(status["VmHWM"].split()[0]),
-            "cpus": sorted(os.sched_getaffinity(self.target.pid)),
+            **resources,
+            "cpus": cpus,
             "cpu_capacity": self.limits["cpu_capacity"],
-            "monotonic_ns": monotonic_ns(),
+            "resource_read_started_ns": before,
+            **clock_anchor(),
         }

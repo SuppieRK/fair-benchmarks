@@ -4,13 +4,12 @@ import hashlib
 import os
 import signal
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
 from statistics import median
 from threading import current_thread, main_thread
-from time import monotonic_ns, time_ns
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
 from harness.events import wire
@@ -21,7 +20,6 @@ from harness.host_inventory import (
     workload_protocol,
 )
 from harness.http_window import FILE_BOUNDS, file_admissions, reconcile_http_window
-from harness.lifecycle import process_transition
 from harness.measure import (
     LOAD,
     ZRK_LOG,
@@ -32,6 +30,8 @@ from harness.measure import (
 )
 from harness.peak_http import HttpFixtures, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
+from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
+from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_json
 from harness.target_session import LocalTargetSession
 from harness.zrk_build import checked_zrk
@@ -100,42 +100,148 @@ def sharded_events(directory, seed, sizes):
                     file.write(body + b"\t" + wire(receipt) + b"\n")
 
 
-def child_cpu_seconds():
-    import resource
-
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_stime + usage.ru_utime
+def launch_generator(command, log, timeout, timeline, phase):
+    with log.open("wb") as file:
+        process = None
+        try:
+            with process_transition(CHILD_SIGNALS):
+                child = subprocess.Popen(
+                    command, stdout=file, stderr=subprocess.STDOUT, start_new_session=True
+                )
+                process = ObservedChild(child, lambda usage: timeline.mark("exit", details=usage))
+                timeline.mark(phase, pid=process.pid, sample=False)
+            timeline.capture_boundary()
+            process.wait(timeout)
+            return process.exit_usage
+        finally:
+            if process is not None and process.returncode is None:
+                with process_transition(CHILD_SIGNALS):
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
 
 
 def timestamp():
-    return {"monotonic_ns": monotonic_ns(), "utc_ns": time_ns()}
+    return clock_anchor()
 
 
 def run_generator(session, command, log, timeout, cpus):
     session.ready()
-    before = session.sample()
-    generator_start = child_cpu_seconds()
-    with log.open("wb") as file:
-        started = timestamp()
-        finished = None
+    phase = "warmup" if log.parent.name.startswith("warmup") else "measurement"
+    target_clock = {}
+
+    def sample_target(boundary):
+        start = timestamp()
         try:
-            result = subprocess.run(command, stdout=file, stderr=subprocess.STDOUT, timeout=timeout)
-            finished = timestamp()
-            generator_cpu = child_cpu_seconds() - generator_start
-            after = session.sample()
-        finally:
+            snapshot = session.sample(f"{phase}-{boundary}")
+        except (*RUN_FAILURES, KeyboardInterrupt) as error:
+            target_clock[boundary] = {
+                "controller_before": start,
+                "controller_after": timestamp(),
+                "unavailable": failure_details(error),
+            }
+            raise
+        end = timestamp()
+        target_clock[boundary] = {
+            "controller_before": start,
+            "controller_after": end,
+            "target_monotonic_ns": snapshot["monotonic_ns"]
+            if "monotonic_after_ns" in snapshot
+            else None,
+            "target_monotonic_after_ns": snapshot.get("monotonic_after_ns"),
+            "target_utc_ns": snapshot.get("utc_ns"),
+        }
+        if "monotonic_after_ns" in snapshot:
+            target_clock[boundary]["target_minus_controller_monotonic_bounds_ns"] = (
+                snapshot["monotonic_after_ns"] - end["monotonic_ns"],
+                snapshot["monotonic_ns"] - start["monotonic_ns"],
+            )
+        remote_utc = snapshot.get("utc_ns")
+        if remote_utc is not None and "monotonic_after_ns" in snapshot:
+            uncertainty = sum(
+                anchor["monotonic_after_ns"] - anchor["monotonic_ns"]
+                for anchor in (start, end, snapshot)
+            )
+            target_clock[boundary]["target_minus_controller_utc_bounds_ns"] = (
+                remote_utc - end["utc_ns"] - uncertainty,
+                remote_utc - start["utc_ns"] + uncertainty,
+            )
+            target_clock[boundary]["clock_alignment_assumption"] = (
+                "Clock rates and wall offsets were stable during this control exchange"
+            )
+        return snapshot
+
+    started = timestamp()
+    finished = None
+    start_sampled = False
+    timeline = ResourceTimeline(log.parent / "generator-resources.ndjson")
+    try:
+        before = sample_target("start")
+        start_sampled = True
+        with timeline.recording():
+            started = timestamp()
+            result = launch_generator(command, log, timeout, timeline, phase)
+            finished = result["observed_exit"]
+        after = sample_target("end")
+    except (KeyboardInterrupt, *RUN_FAILURES):
+        if start_sampled and "end" not in target_clock:
+            with suppress(*RUN_FAILURES, KeyboardInterrupt):
+                sample_target("end")
+        raise
+    finally:
+        if finished is None and timeline.workload_exit:
+            finished = timeline.workload_exit["observed_exit"]
+        with process_transition(CHILD_SIGNALS):
             write_json(
                 log.parent / "generator-invocation.json",
-                {"start": started, "end": finished or timestamp()},
+                {
+                    "start": started,
+                    "end": finished or timestamp(),
+                    "target_roundtrips": target_clock,
+                },
             )
     elapsed = (finished["monotonic_ns"] - started["monotonic_ns"]) / 1e9
     return {
-        "exit_code": result.returncode,
-        "generator_busy": generator_cpu / (elapsed * len(cpus)),
+        "exit_code": result["exit_code"],
+        "generator_cpu_seconds": result["cpu_seconds"],
+        "generator_peak_rss_kib": result["peak_rss_kib"],
+        "generator_resource_scope": result["scope"],
+        "generator_busy": result["cpu_seconds"] / (elapsed * len(cpus)),
         "generator_wall_seconds": elapsed,
         "target_before": before,
         "target_after": after,
     }
+
+
+def record_native_phase_markers(path, window):
+    invocation_path = path / "generator-invocation.json"
+    keys = ("start_ns", "cutoff_ns", "drain_end_ns")
+    if (
+        not isinstance(window, dict)
+        or any(type(window.get(key)) is not int for key in keys)
+        or not invocation_path.is_file()
+    ):
+        return
+    invocation = read_json(invocation_path)
+    boundaries_within_invocation = (
+        invocation["start"]["monotonic_ns"]
+        <= window["start_ns"]
+        <= window["cutoff_ns"]
+        <= window["drain_end_ns"]
+        <= invocation["end"]["monotonic_ns"]
+    )
+    write_json(
+        path / "native-phases.json",
+        {
+            "source": "load generator window",
+            "boundaries_within_controller_invocation": boundaries_within_invocation,
+            "workload_start_ns": window["start_ns"],
+            "drain_start_ns": window["cutoff_ns"],
+            "drain_end_ns": window["drain_end_ns"],
+            "clock_basis": "Expected Linux CLOCK_MONOTONIC for the pinned tools, subject to host qualification",
+            "alignment": "Controller to target clock bounds are in generator-invocation.json",
+        },
+    )
 
 
 def finish_window(summary, path):
@@ -243,6 +349,7 @@ class MessageWindows:
             if config.scenario == "webhook"
             else room_report(path, seconds, closed=True)
         )
+        record_native_phase_markers(path, report.get("window"))
         summary = {
             "concurrency": config.concurrency,
             **observed,
@@ -332,6 +439,8 @@ class ZrkWindows:
             if observed["exit_code"] and not report_path.is_file():
                 raise RuntimeError(f"zrk failed with exit {observed['exit_code']}. See {log}")
             report = read_json(report_path)
+            if isinstance(report, dict):
+                record_native_phase_markers(path, report.get("closed_window"))
 
             def verify(receipts):
                 return self.fixtures.verify(path, session, receipts, self.connections, self.threads)

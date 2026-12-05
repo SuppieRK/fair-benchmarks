@@ -19,6 +19,7 @@ from uuid import uuid4
 from harness.host_inventory import check_cpu_cores, external_deployment, machine_labels
 from harness.http import exchange
 from harness.lifecycle import expect_health
+from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.runtime import read_json, write_json
 
 CONTROL_SECONDS = 180
@@ -119,8 +120,13 @@ class ControlChannel:
     def __init__(self, process):
         self.process = process
         self.pending = bytearray()
+        self.awaiting_reply = False
+        self.archive_reply = None
 
     def send(self, command, **arguments):
+        if self.awaiting_reply:
+            raise ValueError("A previous target control reply is still pending")
+        self.awaiting_reply = True
         self.process.stdin.write((json.dumps({"command": command, **arguments}) + "\n").encode())
         self.process.stdin.flush()
 
@@ -129,10 +135,13 @@ class ControlChannel:
         readable, _, _ = select.select([self.process.stdout], [], [], timeout)
         if not readable:
             raise TimeoutError("Target control connection timed out")
-        chunk = os.read(self.process.stdout.fileno(), 65536)
-        if not chunk:
-            raise ValueError("Target control connection ended before sending the expected response")
-        self.pending.extend(chunk)
+        with process_transition(CHILD_SIGNALS):
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                raise ValueError(
+                    "Target control connection ended before sending the expected response"
+                )
+            self.pending.extend(chunk)
 
     def reply(self):
         deadline = monotonic() + CONTROL_SECONDS
@@ -140,10 +149,14 @@ class ControlChannel:
             if len(self.pending) > 65536:
                 raise ValueError("Target sent an oversized control response")
             self.read_chunk(deadline)
-        payload = json.loads(self.pending[:end])
-        del self.pending[: end + 1]
-        if not isinstance(payload, dict):
-            raise ValueError("Target sent an invalid control response")
+        with process_transition(CHILD_SIGNALS):
+            payload = json.loads(self.pending[:end])
+            del self.pending[: end + 1]
+            self.awaiting_reply = False
+            if not isinstance(payload, dict):
+                raise ValueError("Target sent an invalid control response")
+            if "archive" in payload:
+                self.archive_reply = payload
         return payload
 
     def fetch(self, metadata, path):
@@ -224,17 +237,31 @@ class RemoteTargetSession:
                     raise ValueError("Target did not report readiness")
                 try:
                     yield profile.benchmark_endpoint
-                finally:
-                    if not self.control_finished:
-                        reply = self.request("stop")
-                        if not self.control_finished:
-                            self.collect(reply)
+                except BaseException:
+                    with suppress(OSError, ValueError):
+                        self.stop()
+                    raise
+                else:
+                    self.stop()
                 if process.wait(timeout=15):
                     raise ValueError("Target control process failed after returning evidence")
             finally:
                 self.channel = None
                 if process.poll() is None:
                     process.terminate()
+
+    def stop(self):
+        if self.control_finished:
+            return
+        if self.channel.awaiting_reply:
+            self.channel.reply()
+        if self.channel.archive_reply is not None:
+            self.control_finished = True
+            self.collect(self.channel.archive_reply)
+        else:
+            reply = self.request("stop")
+            if not self.control_finished:
+                self.collect(reply)
 
     def request(self, operation, **arguments):
         try:
@@ -278,8 +305,8 @@ class RemoteTargetSession:
         with closing(HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)) as connection:
             expect_health(exchange(connection, "GET", "/health"))
 
-    def sample(self):
-        return self.call("sample")
+    def sample(self, phase=None):
+        return self.call("sample", phase=phase) if phase else self.call("sample")
 
     def warm_download_cache(self):
         return self.call("warm_download_cache")

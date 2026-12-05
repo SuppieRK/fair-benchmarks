@@ -13,6 +13,7 @@ from pathlib import Path
 
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
+from harness.resource_timeline import WINDOW_BOUNDARIES
 from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
 from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
@@ -59,6 +60,11 @@ def serve_target(session, reader, output):
         try:
             if command == "verify_uploads":
                 result = session.verify_uploads(upload_receipts(request))
+            elif command == "sample" and "phase" in request:
+                phase = request["phase"]
+                if not isinstance(phase, str) or phase not in WINDOW_BOUNDARIES:
+                    raise ValueError("Invalid resource sampling phase")
+                result = session.sample(phase)
             elif command in operations:
                 result = operations[command]()
             else:

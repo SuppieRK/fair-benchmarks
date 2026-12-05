@@ -22,16 +22,19 @@ def scheduling(thread):
     )
 
 
-def check_session(pid):
-    others = []
+def session_members(session):
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdecimal() or int(entry.name) == pid:
-            continue
-        try:
-            if os.getsid(int(entry.name)) == pid:
-                others.append(entry.name)
-        except ProcessLookupError:
-            continue
+        if entry.name.isdecimal():
+            try:
+                pid = int(entry.name)
+                if os.getsid(pid) == session:
+                    yield pid
+            except ProcessLookupError:
+                continue
+
+
+def check_session(pid):
+    others = [str(member) for member in session_members(pid) if member != pid]
     if others:
         raise ValueError(f"Adapter session {pid} contains other processes: {', '.join(others)}")
 

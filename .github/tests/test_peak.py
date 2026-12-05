@@ -231,16 +231,22 @@ def test_run_warms_and_measures_one_profile(
 def test_target_snapshot_precedes_generator_evidence_write(tmp_path, monkeypatch):
     calls = []
 
-    def sample():
+    def sample(_phase):
         assert not (tmp_path / "generator-invocation.json").exists()
         calls.append("snapshot")
         return {"cpu_seconds": len(calls)}
 
-    def run(*_args, **_kwargs):
+    def use_generator(*_args, **_kwargs):
         calls.append("generator")
-        return SimpleNamespace(returncode=0)
+        return {
+            "exit_code": 0,
+            "cpu_seconds": 0.1,
+            "peak_rss_kib": 1024,
+            "scope": "fixture",
+            "observed_exit": peak.timestamp(),
+        }
 
-    monkeypatch.setattr(peak.subprocess, "run", run)
+    monkeypatch.setattr(peak, "launch_generator", use_generator)
     session = SimpleNamespace(ready=lambda: None, sample=sample)
     result = peak.run_generator(session, ["generator"], tmp_path / "generator.log", 1, (0,))
     assert calls == ["snapshot", "generator", "snapshot"]
