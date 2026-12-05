@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PYTHON_VERSION = (ROOT / ".python-version").read_text().strip()
 JAVA_VERSION = "27.0.1.1+4"
 MANIFESTS = {"java": "pom.xml", "python": "requirements.txt"}
+SHARED_JAVA_MODULE = ("java", "common")
 PYTHON_ENTRY = "app.py"
 
 
@@ -83,7 +84,11 @@ class Adapter:
     name: str
 
     def __post_init__(self):
-        if self.language not in MANIFESTS or not re.fullmatch(r"[a-z][a-z0-9-]*", self.name):
+        if (
+            self.language not in MANIFESTS
+            or not re.fullmatch(r"[a-z][a-z0-9-]*", self.name)
+            or (self.language, self.name) == SHARED_JAVA_MODULE
+        ):
             raise ValueError(f"Unknown adapter {self.language}/{self.name}")
 
     @property

@@ -18,7 +18,15 @@ from pathlib import Path
 from urllib.request import urlopen
 from xml.etree import ElementTree
 
-from harness.runtime import JAVA_VERSION, MANIFESTS, ROOT, logged_run, require_python, sha256_file
+from harness.runtime import (
+    JAVA_VERSION,
+    MANIFESTS,
+    ROOT,
+    SHARED_JAVA_MODULE,
+    logged_run,
+    require_python,
+    sha256_file,
+)
 
 TEMURIN = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/"
 JDK = {
@@ -325,7 +333,7 @@ def adapter_matrix(root, changed=None):
         (language, path.parent.name)
         for language, manifest in MANIFESTS.items()
         for path in (root / language).glob(f"*/{manifest}")
-        if path.is_file()
+        if path.is_file() and (language, path.parent.name) != SHARED_JAVA_MODULE
     }
     selected = set()
     for path in changed or ():
