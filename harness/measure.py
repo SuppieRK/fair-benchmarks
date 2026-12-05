@@ -59,6 +59,7 @@ LOAD = {
 }
 CATALOG_FILE = "catalog.json"
 RESPONSES_FILE = "responses.bin"
+ZRK_VERSION = "3.0.5"
 ZRK_REPORT = "zrk.json"
 ZRK_LOG = "zrk.log"
 GATLING_REPORT = "gatling.json"
@@ -228,7 +229,11 @@ def prepare_load(scenario, window, fixtures, seed, rate):
 
 
 def checked_count(log, marker):
-    line = next(line for line in log.read_text().splitlines() if line.startswith(marker + " "))
+    line = next(
+        (line for line in log.read_text().splitlines() if line.startswith(marker + " ")), None
+    )
+    if line is None:
+        raise ValueError(f"Missing {marker} in {log}")
     return tuple(map(int, line.split()[1:]))
 
 
@@ -241,8 +246,8 @@ def warm_files(target, observation, source, phase):
 def zrk_load(scenario, target, observation, url, rate, connections, inputs):
     executable = os.environ.get("PILOT_ZRK", "zrk")
     generator = subprocess.check_output([executable, "--version"], text=True).strip()
-    if "3.0.5" not in generator:
-        raise ValueError(f"Expected zrk 3.0.5, found {generator}")
+    if ZRK_VERSION not in generator:
+        raise ValueError(f"Expected zrk {ZRK_VERSION}, found {generator}")
     window = target.context
     script = ("--script", ROOT / "harness/workloads" / f"{scenario}.lua")
     args = (executable, "--plain", "-t1", f"-c{connections}", f"-R{rate}")
@@ -442,20 +447,24 @@ def webhook_result(directory, count):
     return result
 
 
-def gatling_load(adapter, scenario, target, observation, rate, workspace):
-    build = workspace / "build"
-    java_home = adapter.environment.get("PILOT_JAVA_HOME") or adapter.environment.get("JAVA_HOME")
+def generator_java(environment):
+    java_home = environment.get("PILOT_JAVA_HOME") or environment.get("JAVA_HOME")
     if not java_home:
         raise ValueError(f"Set JAVA_HOME to Linux Temurin {JAVA_VERSION}")
     java = Path(java_home) / "bin/java"
     found = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
     if JAVA_VERSION not in found:
-        raise ValueError(f"Gatling requires Temurin {JAVA_VERSION}. Got {found.strip()}")
-    window = target.context
+        raise ValueError(f"The generator requires Temurin {JAVA_VERSION}. Got {found.strip()}")
+    return java, found
+
+
+def build_gatling(environment, workspace, window):
+    build = workspace / "build"
+    java, found = generator_java(environment)
     (window / "gatling-java-version.txt").write_text(found)
     runner = build / "gatling"
     classpath = build / "gatling-classpath"
-    maven_env = {**adapter.environment, "JAVA_HOME": java_home}
+    maven_env = {**environment, "JAVA_HOME": str(java.parent.parent)}
     logged_run(
         [
             "mvn",
@@ -475,31 +484,52 @@ def gatling_load(adapter, scenario, target, observation, rate, workspace):
     (window / "gatling-runtime-artifacts.txt").write_text(
         "".join(f"{sha256_file(Path(jar))}  {jar}\n" for jar in jars)
     )
-    is_webhook = scenario == "webhook"
-    name, simulation, protocol = (
-        ("webhooks", "WebhookSimulation", "http")
-        if is_webhook
-        else ("websocket", "RoomFanoutSimulation", "ws")
+    return (
+        java,
+        "--add-opens=java.base/java.lang=ALL-UNNAMED",
+        "--enable-native-access=ALL-UNNAMED",
+        "-cp",
+        os.pathsep.join((str(runner / "classes"), *jars)),
     )
+
+
+def gatling_command(prefix, scenario, endpoint, path, rate, *, seconds=0, concurrency=None):
+    is_webhook = scenario == "webhook"
+    name, simulation = (
+        ("webhooks", "WebhookSimulation") if is_webhook else ("websocket", "RoomFanoutSimulation")
+    )
+    url = endpoint if is_webhook else endpoint.replace("http://", "ws://", 1)
+    return [
+        *prefix,
+        f"-Dbench.{name}.directory={path}",
+        f"-Dbench.{name}.target={url}",
+        f"-Dbench.{name}.rate={rate}",
+        f"-Dbench.{name}.peakSeconds={seconds}",
+        *(
+            (
+                f"-Dbench.{name}.concurrency={concurrency}",
+                f"-Dbench.{name}.fixtures={rate * seconds}",
+            )
+            if concurrency
+            else ()
+        ),
+        "io.gatling.app.Gatling",
+        "-s",
+        f"bench.runner.{simulation}",
+        "-rf",
+        path / "gatling",
+        "-nr",
+    ]
+
+
+def gatling_load(adapter, scenario, target, observation, rate, workspace):
+    window = target.context
+    prefix = build_gatling(adapter.environment, workspace, window)
+    is_webhook = scenario == "webhook"
     observation.phase("mixed-load" if is_webhook else "room-load")
+    endpoint = f"http://127.0.0.1:{target.port}"
     observation.generate(
-        [
-            java,
-            "--add-opens=java.base/java.lang=ALL-UNNAMED",
-            "--enable-native-access=ALL-UNNAMED",
-            "-cp",
-            os.pathsep.join((str(runner / "classes"), *jars)),
-            f"-Dbench.{name}.directory={window}",
-            f"-Dbench.{name}.target={protocol}://127.0.0.1:{target.port}",
-            f"-Dbench.{name}.rate={rate}",
-            "io.gatling.app.Gatling",
-            "-s",
-            f"bench.runner.{simulation}",
-            "-rf",
-            window / "gatling",
-            "-nr",
-        ],
-        window / "gatling.log",
+        gatling_command(prefix, scenario, endpoint, window, rate), window / "gatling.log"
     )
     observation.phase("drained")
     if not any((window / "gatling").glob("*/simulation.log")):

@@ -2,12 +2,18 @@ local workers = {}
 
 function setup(thread)
     table.insert(workers, thread)
+    thread:set("workerId", #workers)
 end
 
 function init(args)
     local manifest = assert(args[1], "pass the upload corpus path after the URL")
+    local responsePath = assert(args[2], "pass the response evidence path")
+    if args[3] == "sharded" then
+        manifest = manifest .. "/" .. workerId .. "/corpus.tsv"
+        responsePath = responsePath .. "/" .. workerId .. ".responses"
+    end
     local directory = assert(manifest:match("^(.*)/[^/]+$"))
-    responses = assert(io.open(assert(args[2], "pass the response evidence path"), "ab"))
+    responses = assert(io.open(responsePath, "ab"))
     requests = {}
     for line in io.lines(manifest) do
         local name, contentType = line:match("^([^\t]+)\t([^\t]+)\t")
@@ -51,9 +57,12 @@ end
 
 function done()
     local acknowledged, wrong = 0, 0
+    local counts = {}
     for _, thread in ipairs(workers) do
         acknowledged = acknowledged + thread:get("correct")
         wrong = wrong + thread:get("incorrect")
+        counts[#counts + 1] = thread:get("correct")
     end
     print(string.format("BENCH_VERIFY %d %d", acknowledged, wrong))
+    print("BENCH_WORKERS " .. table.concat(counts, " "))
 end

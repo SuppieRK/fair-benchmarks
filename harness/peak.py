@@ -1,20 +1,33 @@
-"""Find a confirmed load boundary while preserving each attempted window."""
+"""Warm up the target and measure verified throughput under one closed-loop profile."""
 
 import hashlib
 import os
 import subprocess
-from math import ceil, isfinite
+from dataclasses import dataclass
+from math import ceil, gcd, isfinite
+from pathlib import Path
 from statistics import median
-from time import monotonic
+from time import monotonic_ns, time_ns
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
 from harness.events import wire
-from harness.measure import LOAD, ZRK_LOG, ZRK_REPORT, bundle, checked_count
-from harness.runtime import ROOT, read_json, write_json
+from harness.measure import (
+    LOAD,
+    ZRK_LOG,
+    ZRK_REPORT,
+    ZRK_VERSION,
+    build_gatling,
+    bundle,
+    checked_count,
+    gatling_command,
+    generator_java,
+)
+from harness.peak_http import HttpFixtures
+from harness.peak_messages import prepare_messages, room_report, webhook_report
+from harness.runtime import ROOT, logged_run, read_json, write_json
 from harness.target_session import LocalTargetSession, check_cpu_cores
 
-COMPLETION_FLOOR = 0.999
-REPETITIONS = 3
+RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 
 
 def integer_list(text):
@@ -25,27 +38,33 @@ def integer_list(text):
 
 
 def add_arguments(command):
-    command.add_argument("--scenario", choices=("health", "json"), required=True)
-    command.add_argument("--rates", type=integer_list, required=True)
-    command.add_argument("--target-cpus", type=integer_list, required=True)
+    command.add_argument("--scenario", choices=tuple(LOAD), required=True)
+    command.add_argument(
+        "--concurrency", type=int, required=True, help="Connections or outstanding publishes"
+    )
+    target = command.add_mutually_exclusive_group(required=True)
+    target.add_argument("--target-cpus", type=integer_list)
+    target.add_argument(
+        "--target-profile", type=Path, help="External target machine and traffic endpoint"
+    )
     command.add_argument("--load-cpus", type=integer_list, required=True)
-    command.add_argument("--connections", type=int)
     command.add_argument("--seconds", type=int, default=4)
-    command.add_argument("--p95-ms", type=float, default=10)
+    command.add_argument("--warmup-seconds", type=int)
+    command.add_argument("--repeat", type=int, default=1)
+    command.add_argument(
+        "--fixture-rate", type=int, help="Capacity to prepare unique input fixtures for, per second"
+    )
 
 
 def validate_profile(config):
-    if min(config.rates) == 0 or tuple(sorted(config.rates)) != config.rates:
-        raise ValueError("Set --rates to a strictly increasing list of positive offered rates")
-    if config.seconds < 2 or config.p95_ms <= 0 or not isfinite(config.p95_ms):
-        raise ValueError("Use a window of at least two seconds and a positive latency limit")
-    threads = len(config.load_cpus)
-    connections = config.connections if config.connections is not None else threads
-    if connections < 1:
-        raise ValueError("Use at least one connection")
-    if config.scenario == "health" and connections % threads:
-        raise ValueError("Distribute health connections evenly across generator workers")
-    return connections
+    if config.concurrency < 1 or config.repeat < 1:
+        raise ValueError("Use positive concurrency and repetition counts")
+    if config.seconds < 2:
+        raise ValueError("Use a measurement window of at least two seconds")
+    if config.warmup_seconds is not None and config.warmup_seconds < 1:
+        raise ValueError("Use a positive warm-up duration")
+    if config.fixture_rate is not None and config.fixture_rate < 1:
+        raise ValueError("Use a positive --fixture-rate")
 
 
 def sharded_events(directory, seed, rows_per_worker, workers):
@@ -86,39 +105,210 @@ def child_cpu_seconds():
     return usage.ru_stime + usage.ru_utime
 
 
-class ZrkWindows:
-    def __init__(self, config, connections):
+def timestamp():
+    return {"monotonic_ns": monotonic_ns(), "utc_ns": time_ns()}
+
+
+def run_generator(session, command, log, timeout, cpus):
+    session.ready()
+    before = session.sample()
+    generator_start = child_cpu_seconds()
+    with log.open("wb") as file:
+        started = timestamp()
+        finished = None
+        try:
+            result = subprocess.run(command, stdout=file, stderr=subprocess.STDOUT, timeout=timeout)
+            finished = timestamp()
+            generator_cpu = child_cpu_seconds() - generator_start
+            after = session.sample()
+        finally:
+            write_json(
+                log.parent / "generator-invocation.json",
+                {"start": started, "end": finished or timestamp()},
+            )
+    elapsed = (finished["monotonic_ns"] - started["monotonic_ns"]) / 1e9
+    return {
+        "exit_code": result.returncode,
+        "generator_busy": generator_cpu / (elapsed * len(cpus)),
+        "generator_wall_seconds": elapsed,
+        "target_before": before,
+        "target_after": after,
+    }
+
+
+def finish_window(summary, path):
+    before, after = summary["target_before"], summary["target_after"]
+    seconds = summary["measured_seconds"]
+    target_elapsed = (after["monotonic_ns"] - before["monotonic_ns"]) / 1e9
+    if target_elapsed <= 0:
+        raise ValueError("The target resource samples are out of order")
+    target_busy = None
+    if after["cpu_capacity"] is not None:
+        target_busy = (after["cpu_seconds"] - before["cpu_seconds"]) / (
+            target_elapsed * after["cpu_capacity"]
+        )
+    summary["target_busy"] = target_busy
+    summary["target_sample_seconds"] = target_elapsed
+    summary["goodput"] = summary.get("verified_deliveries_per_second", summary["correct"] / seconds)
+    summary["verdict"] = classify_capacity(summary)
+    write_json(path / "window.json", summary)
+    target_usage = f"{target_busy:.0%}" if target_busy is not None else "unavailable"
+    print(
+        f"{path.name}: concurrency {summary['concurrency']}, {summary['goodput']:,.2f}/s verified, "
+        f"p95 {summary['p95_ms']} ms, target {target_usage}, "
+        f"generator {summary['generator_busy']:.0%}, {summary['verdict']}",
+        flush=True,
+    )
+    return summary
+
+
+def window_seed(seed, path):
+    return hashlib.sha256(f"{seed}:{path.name}".encode()).hexdigest()[:32]
+
+
+def fixture_rate(config):
+    return config.fixture_rate or {
+        "upload": 5500,
+        "webhook": 36000,
+        "websocket": 40000,
+        "json": 22000,
+    }.get(config.scenario, 1)
+
+
+class MessageWindows:
+    def __init__(self, config, workspace):
         check_cpu_cores(config.load_cpus)
         self.config = config
-        self.connections = connections
-        self.threads = connections if config.scenario == "json" else len(config.load_cpus)
+        self.threads = None
+        self.connections = 5 if config.scenario == "websocket" else None
+        self.seed = fixed_seed(
+            config.scenario, os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
+        )
+        affinity = ("taskset", "-c", ",".join(map(str, config.load_cpus)))
+        evidence = workspace / "evidence"
+        if config.scenario == "webhook":
+            self.version = "Gatling 3.16.1"
+            self.prefix = (*affinity, *build_gatling(os.environ, workspace, evidence))
+        else:
+            java, found = generator_java(os.environ)
+            self.version = "JDK WebSocket client"
+            (evidence / "websocket-java-version.txt").write_text(found)
+            classes = workspace / "websocket-classes"
+            logged_run(
+                [
+                    java.with_name("javac"),
+                    "-d",
+                    classes,
+                    ROOT / "harness/gatling/src/main/java/bench/runner/RoomPeak.java",
+                ],
+                evidence / "websocket-build.log",
+            )
+            self.prefix = (*affinity, java, "-cp", classes, "bench.runner.RoomPeak")
+
+    def prepare(self, endpoint, path, seconds):
+        config = self.config
+        path.mkdir()
+        seed = window_seed(self.seed, path)
+        group_size = 8 if config.scenario == "websocket" else 5
+        input_rate = ceil(fixture_rate(config) / group_size) * group_size
+        prepare_messages(
+            config.scenario, path, seed, run_seed=self.seed, rate=input_rate, seconds=seconds
+        )
+        if config.scenario == "webhook":
+            command = gatling_command(
+                self.prefix,
+                config.scenario,
+                endpoint,
+                path,
+                input_rate,
+                seconds=seconds,
+                concurrency=config.concurrency,
+            )
+        else:
+            command = [
+                *self.prefix,
+                path,
+                endpoint.replace("http://", "ws://", 1) + "/ws",
+                str(input_rate),
+                str(seconds),
+                str(config.concurrency),
+            ]
+        write_json(path / "input.json", {"command": list(map(str, command)), "seed": seed})
+        return command
+
+    def run(self, session, command, path, seconds):
+        config = self.config
+        log = path / "generator.log"
+        observed = run_generator(session, command, log, seconds + 35, config.load_cpus)
+        webhook_evidence = (
+            config.scenario == "webhook"
+            and (path / "measurement/received.tsv").is_file()
+            and any((path / "gatling").glob("*/simulation.log"))
+        )
+        if observed["exit_code"] and not webhook_evidence:
+            name = "Gatling" if config.scenario == "webhook" else "WebSocket client"
+            raise RuntimeError(f"{name} exited {observed['exit_code']}. See {log}")
+        if config.scenario == "webhook" and not webhook_evidence:
+            raise RuntimeError(
+                f"Gatling did not write its simulation log and response evidence. See {log}"
+            )
+        report = (
+            webhook_report(path, seconds, closed=True)
+            if config.scenario == "webhook"
+            else room_report(path, seconds, closed=True)
+        )
+        summary = {
+            "concurrency": config.concurrency,
+            **observed,
+            **report,
+        }
+        return finish_window(summary, path)
+
+
+class ZrkWindows:
+    def __init__(self, config, workspace):
+        check_cpu_cores(config.load_cpus)
+        self.config = config
+        self.connections = config.concurrency
+        self.threads = (
+            gcd(self.connections, len(config.load_cpus))
+            if config.scenario == "health"
+            else self.connections
+        )
         self.seed = fixed_seed(
             config.scenario, os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
         )
         executable = os.environ.get("PILOT_ZRK", "zrk")
         self.version = subprocess.check_output([executable, "--version"], text=True).strip()
-        if self.version.split()[-1] != "3.0.5":
-            raise ValueError(f"Expected zrk 3.0.5, found {self.version}")
+        if not self.version.split() or self.version.split()[-1] != ZRK_VERSION:
+            raise ValueError(f"Expected zrk {ZRK_VERSION}, found {self.version}")
         self.prefix = ("taskset", "-c", ",".join(map(str, config.load_cpus)), executable)
+        self.fixtures = (
+            HttpFixtures(config.scenario, workspace, self.seed)
+            if config.scenario in {"upload", "download", "catalog"}
+            else None
+        )
 
-    def run(self, session, endpoint, path, rate, seconds):
+    def prepare(self, endpoint, path, seconds):
         config = self.config
         path.mkdir()
-        seed = hashlib.sha256(f"{self.seed}:{path.name}".encode()).hexdigest()[:32]
+        seed = window_seed(self.seed, path)
+        threads = self.threads
+        fixture_count = fixture_rate(config) * seconds
         args = ()
         if config.scenario == "json":
             corpus = path / "corpus"
-            sharded_events(
-                corpus, seed, ceil(rate * seconds * 1.15 / self.threads) + 32, self.threads
-            )
+            sharded_events(corpus, seed, ceil(fixture_count * 1.15 / threads) + 32, threads)
             args = (corpus, "sharded")
+        elif self.fixtures:
+            args = self.fixtures.arguments(path, seed, fixture_count, threads)
         url = f"{endpoint}/{LOAD[config.scenario][0]}"
         command = [
             *self.prefix,
             "--plain",
-            f"-t{self.threads}",
+            f"-t{threads}",
             f"-c{self.connections}",
-            f"-R{rate}",
+            "--closed",
             f"-d{seconds}s",
             "--timeout",
             "1s",
@@ -138,131 +328,216 @@ class ZrkWindows:
             *args,
         ]
         write_json(path / "input.json", {"command": list(map(str, command)), "seed": seed})
-        session.ready()
-        before = session.sample()
-        generator_start = child_cpu_seconds()
-        started = monotonic()
-        with (path / ZRK_LOG).open("wb") as log:
-            result = subprocess.run(
-                command, stdout=log, stderr=subprocess.STDOUT, timeout=seconds + 20
+        return command
+
+    def run(self, session, command, path, seconds):
+        config = self.config
+        threads = self.threads
+        observed = run_generator(session, command, path / ZRK_LOG, seconds + 20, config.load_cpus)
+        if observed["exit_code"]:
+            raise RuntimeError(
+                f"zrk failed with exit {observed['exit_code']}. See {path / ZRK_LOG}"
             )
-        elapsed = monotonic() - started
-        generator_cpu = child_cpu_seconds() - generator_start
-        after = session.sample()
-        if result.returncode:
-            raise RuntimeError(f"zrk failed with exit {result.returncode}. See {path / ZRK_LOG}")
         report = read_json(path / ZRK_REPORT)
+        if not isinstance(report, dict):
+            raise ValueError(f"Expected a zrk report object in {path / ZRK_REPORT}")
+        completions, duration, errors = (
+            report.get(key) for key in ("requests", "duration_s", "errors")
+        )
+        if (
+            type(completions) is not int
+            or completions < 0
+            or type(duration) not in (int, float)
+            or not isfinite(duration)
+            or duration <= 0
+            or not isinstance(errors, dict)
+        ):
+            raise ValueError(
+                f"Invalid request count, duration, or error totals in {path / ZRK_REPORT}"
+            )
         correct, wrong = checked_count(path / ZRK_LOG, "BENCH_VERIFY")
+        details = {}
+        if self.fixtures and not wrong:
+            try:
+                details = self.fixtures.verify(path, session, correct, path / ZRK_LOG, threads)
+            except (AssertionError, ValueError) as error:
+                wrong = 1
+                details = {"verification_error": str(error)}
+        if self.fixtures:
+            self.fixtures.release_inputs(path)
         summary = {
-            "offered_rate": rate,
-            "planned": rate * seconds,
-            "reported_completions": report["requests"],
+            "concurrency": self.connections,
+            "workers": threads,
+            "reported_completions": completions,
             "correct": correct,
             "wrong": wrong,
-            "errors": report["errors"],
+            "errors": errors,
             "p95_ms": p95_ms(path / "latency.hgrm"),
-            "goodput": correct / report["duration_s"],
-            # The target is idle while zrk loads its scripts and corpus.
-            "target_busy": (after["cpu_seconds"] - before["cpu_seconds"])
-            / (report["duration_s"] * len(after["cpus"])),
-            "generator_busy": generator_cpu / (elapsed * len(config.load_cpus)),
-            "generator_wall_seconds": elapsed,
-            "measured_seconds": report["duration_s"],
+            "measured_seconds": duration,
             "verification_thread_share": report.get("workload", {}).get("thread_share", 0),
-            "target_before": before,
-            "target_after": after,
+            **observed,
+            **details,
         }
-        summary["verdict"] = classify(summary, config.p95_ms)
-        write_json(path / "window.json", summary)
-        print(
-            f"{path.name}: {rate:,}/s offered, {correct:,}/{rate * seconds:,} correct, "
-            f"p95 {summary['p95_ms']} ms, target {summary['target_busy']:.0%}, "
-            f"generator {summary['generator_busy']:.0%}, {summary['verdict']}",
-            flush=True,
-        )
-        return summary
+        return finish_window(summary, path)
 
 
-def classify(window, latency_limit):
+def classify_capacity(window):
     if window["wrong"] or window["correct"] != window["reported_completions"]:
         return "verification_failed"
-    if max(window["generator_busy"], window["verification_thread_share"]) >= 0.9:
-        return "generator_limited"
     if (
-        window["p95_ms"] is not None
-        and window["p95_ms"] <= latency_limit
-        and window["correct"] >= ceil(window["planned"] * COMPLETION_FLOOR)
+        window.get("corpus_exhausted")
+        or max(window["generator_busy"], window.get("verification_thread_share", 0)) >= 0.9
     ):
-        return "pass"
-    return "target_limit" if window["target_busy"] >= 0.85 else "unattributed_miss"
+        return "generator_limited"
+    if window.get("exit_code"):
+        return "execution_failed"
+    if window.get("target_overload") or any(window.get("errors", {}).values()):
+        return "failed"
+    if window.get("incomplete_workload_mix"):
+        return "incomplete_workload_mix"
+    if window["correct"] == 0:
+        return "no_completions"
+    return "pass"
 
 
-def search(rates, measure):
-    highest, failure = None, None
-    for rate in rates:
-        windows = [measure(rate, attempt) for attempt in range(1, REPETITIONS + 1)]
-        if any(window["verdict"] == "verification_failed" for window in windows):
-            return {"status": "inconclusive", "highest_passing": highest, "inconclusive_rate": rate}
-        passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
-        if len(passing) >= 2:
-            highest = {"offered_rate": rate, "goodput": median(passing)}
-        elif sum(window["verdict"] == "target_limit" for window in windows) >= 2:
-            failure = rate
-            break
-        else:
-            return {"status": "inconclusive", "highest_passing": highest, "inconclusive_rate": rate}
-    status = "confirmed" if highest and failure else ("tested_ceiling" if highest else "below_grid")
-    return {"status": status, "highest_passing": highest, "next_failing_rate": failure}
+def failure_details(error):
+    return {"type": type(error).__name__, "message": str(error)}
+
+
+@dataclass(frozen=True)
+class PreparedWindow:
+    path: Path
+    seconds: int
+    command: list
+
+
+def prepare_window(driver, endpoint, path, seconds):
+    started = timestamp()
+    try:
+        return PreparedWindow(path, seconds, driver.prepare(endpoint, path, seconds))
+    finally:
+        path.mkdir(exist_ok=True)
+        write_json(path / "preparation.json", {"start": started, "end": timestamp()})
+
+
+def record_window(driver, session, window):
+    path = window.path
+    started = timestamp()
+    try:
+        return driver.run(session, window.command, path, window.seconds)
+    except RUN_FAILURES as error:
+        path.mkdir(exist_ok=True)
+        failed = {"verdict": "execution_failed", "goodput": None, "failure": failure_details(error)}
+        write_json(path / "window.json", failed)
+        return failed
+    finally:
+        write_json(path / "phase.json", {"start": started, "end": timestamp()})
+
+
+def record_download_cache(session, path):
+    started = timestamp()
+    details = {}
+    try:
+        details = session.warm_download_cache()
+    except RUN_FAILURES as error:
+        details = {"failure": failure_details(error)}
+        raise
+    finally:
+        write_json(path / "download-cache.json", {**details, "start": started, "end": timestamp()})
 
 
 def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSession):
-    """Use a session that yields an endpoint and supplies readiness and resource samples."""
-    connections = validate_profile(config)
-    driver = ZrkWindows(config, connections)
+    """Run a warmed, fixed profile through the target session and record every window."""
+    validate_profile(config)
     evidence = workspace / "evidence"
     windows = evidence / "windows"
     windows.mkdir(parents=True)
-    session = session_factory(adapter, workspace, config.target_cpus, load_cpus=config.load_cpus)
-    warmup_seconds = 12 if config.scenario == "json" else 3
-    warmup_rate = max(1, config.rates[0] // 2)
-    if config.scenario == "json":
-        warmup_rate = min(3000, warmup_rate)
-    write_json(
-        evidence / "profile.json",
-        {
-            "scenario": config.scenario,
-            "adapter": f"{adapter.language}/{adapter.name}",
-            "zrk": driver.version,
-            "seed": driver.seed,
-            "rates": config.rates,
-            "seconds": config.seconds,
-            "completion_floor": COMPLETION_FLOOR,
-            "p95_ms": config.p95_ms,
-            "repetitions": REPETITIONS,
-            "target_cpus": config.target_cpus,
-            "load_cpus": config.load_cpus,
-            "connections": connections,
-            "workers": driver.threads,
-            "warmup_seconds": warmup_seconds,
-            "warmup_rate": warmup_rate,
-            "rank_eligible": False,
-        },
-    )
-    with session.running(config.scenario) as endpoint:
-        warmup = driver.run(session, endpoint, windows / "warmup", warmup_rate, warmup_seconds)
-        if warmup["verdict"] == "verification_failed":
-            raise ValueError(f"Warm-up response verification failed. See {windows / 'warmup'}")
-        outcome = search(
-            config.rates,
-            lambda rate, attempt: driver.run(
-                session,
-                endpoint,
-                windows / f"{rate}-{attempt}",
-                rate,
-                config.seconds,
-            ),
+    generator = MessageWindows if config.scenario in {"webhook", "websocket"} else ZrkWindows
+    warmup_seconds = config.warmup_seconds or (12 if config.scenario == "json" else 3)
+    profile = {
+        "scenario": config.scenario,
+        "adapter": f"{adapter.language}/{adapter.name}",
+        "mode": "closed-loop",
+        "concurrency": config.concurrency,
+        "fixture_rate": fixture_rate(config),
+        "seconds": config.seconds,
+        "repetitions": config.repeat,
+        "target_cpus": config.target_cpus,
+        "load_cpus": config.load_cpus,
+        "warmup_seconds": warmup_seconds,
+        "rank_eligible": False,
+    }
+    profile_path = evidence / "profile.json"
+    write_json(profile_path, profile)
+    measurements, warmups = [], []
+    failure = None
+    try:
+        driver = generator(config, workspace)
+        profile.update(
+            generator=driver.version,
+            seed=driver.seed,
+            connections=driver.connections,
+            workers=driver.threads,
         )
-        write_json(evidence / "boundary.json", outcome)
+        write_json(profile_path, profile)
+        if getattr(config, "target_profile", None) is None:
+            session = session_factory(
+                adapter, workspace, config.target_cpus, load_cpus=config.load_cpus
+            )
+        else:
+            from harness.remote_target import RemoteTargetSession
+
+            session = RemoteTargetSession(
+                adapter, workspace, config.target_profile, load_cpus=config.load_cpus
+            )
+        with session.running(config.scenario, seed=driver.seed) as endpoint:
+            for attempt in range(1, config.repeat + 1):
+                path = windows / f"measurement-{attempt}"
+                warmup_path = windows / f"warmup-{attempt}"
+                measurement = prepare_window(driver, endpoint, path, config.seconds)
+                prepared_warmup = prepare_window(driver, endpoint, warmup_path, warmup_seconds)
+                if config.scenario == "download":
+                    record_download_cache(session, warmup_path)
+                warmup = record_window(driver, session, prepared_warmup)
+                warmups.append(
+                    {
+                        "evidence": f"windows/{warmup_path.name}/window.json",
+                        "verdict": warmup["verdict"],
+                    }
+                )
+                if warmup["verdict"] != "pass":
+                    break
+                window = record_window(driver, session, measurement)
+                measurements.append(
+                    {
+                        "evidence": f"windows/{path.name}/window.json",
+                        "verdict": window["verdict"],
+                        "goodput": window["goodput"],
+                    }
+                )
+                if window["verdict"] == "execution_failed":
+                    break
+    except RUN_FAILURES as error:
+        failure = failure_details(error)
+
+    verdicts = {window["verdict"] for window in measurements}
+    valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
+    if failure is not None or "execution_failed" in verdicts:
+        status = "execution_failed"
+    elif any(warmup["verdict"] != "pass" for warmup in warmups):
+        status = "warmup_failed"
+    elif "verification_failed" in verdicts:
+        status = "verification_failed"
+    else:
+        status = "measured" if valid else "inconclusive"
+    outcome = {
+        "status": status,
+        "warmups": warmups,
+        "windows": measurements,
+        "median_goodput": median(valid) if valid else None,
+        "failure": failure,
+    }
+    write_json(evidence / "result.json", outcome)
     archive = bundle(workspace, evidence, compresslevel=1)
     print(f"{outcome}. Evidence {archive}", flush=True)
-    return 0 if outcome["status"] == "confirmed" else 1
+    return 0 if status == "measured" else 1

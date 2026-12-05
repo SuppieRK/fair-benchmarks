@@ -1,0 +1,112 @@
+"""Verify the Actions cohort plumbing without launching a benchmark."""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from harness import benchmark_actions
+from harness.remote_target import TargetProfile
+from harness.runtime import read_json
+from harness.verify import SCENARIOS
+
+PROFILE = {
+    "load_cpus": [0, 2],
+    "seconds": 8,
+    "warmup_seconds": 4,
+    "concurrency": 32,
+    "repeat": 2,
+    "fixture_rate": 2500,
+}
+
+
+@pytest.fixture
+def runner(tmp_path, monkeypatch):
+    values = {
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_SHA": "a" * 40,
+        "GITHUB_RUN_ID": "10",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "BENCHMARK_SCENARIO": "health",
+        "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
+        "BENCHMARK_TARGET_PROFILE": json.dumps(
+            {
+                "ssh_destination": "user@target",
+                "checkout": "/checkout",
+                "python": "/bench/bin/python",
+                "workspace_dir": "/runs",
+                "revision": "a" * 40,
+                "backend_port": 8080,
+                "benchmark_endpoint": "http://target:8080",
+                "traffic_path": "test TCP forwarding",
+                "lease_seconds": 900,
+            }
+        ),
+        "BENCHMARK_SSH_PRIVATE_KEY": "test-private-key",
+        "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
+    }
+    monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
+    return values
+
+
+def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_environment(
+    runner, tmp_path, monkeypatch
+):
+    calls = []
+
+    def benchmark(command, *, env, stdout, stderr, check):
+        calls.append((command, env))
+        assert not check and stderr == benchmark_actions.subprocess.STDOUT
+        stdout.write(b"synthetic benchmark log\n")
+        assert {
+            "BENCHMARK_TARGET_PROFILE",
+            "BENCHMARK_SSH_PRIVATE_KEY",
+            "BENCHMARK_SSH_HOST_KEYS",
+        }.isdisjoint(env)
+        config = Path(env["BENCHMARK_SSH_CONFIG"])
+        assert (config.parent / "target.key").stat().st_mode & 0o777 == 0o600
+        assert (config.parent / "known_hosts").read_text() == "known-host-key\n"
+        assert not config.is_relative_to(tmp_path / "benchmark-evidence")
+        target = TargetProfile.read(Path(command[command.index("--target-profile") + 1]))
+        monkeypatch.setenv("BENCHMARK_SSH_CONFIG", str(config))
+        assert target.command()[2:4] == ["-F", str(config)]
+        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)
+
+    monkeypatch.setattr(benchmark_actions.subprocess, "run", benchmark)
+    monkeypatch.setattr(benchmark_actions, "install_generator", lambda *_: {"PILOT_ZRK": "/zrk"})
+    assert benchmark_actions.run_cohort(runner) == 1
+    cohort = read_json(tmp_path / "benchmark-evidence/cohort.json")
+    assert cohort["revision"] == "a" * 40
+    assert cohort["load_profile"] == PROFILE
+    assert len(calls) == len(cohort["adapters"]) == 6
+    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0, 0, 0, 0, 0]
+    for (command, env), adapter in zip(calls, cohort["adapters"], strict=True):
+        assert command[2:5] == ["-m", "harness", "run"]
+        assert command[command.index("--adapter") + 1] == adapter["adapter"]
+        assert command[command.index("--load-cpus") + 1] == "0,2"
+        assert env["BENCH_HEALTH_SEED"] == cohort["seed"]
+        assert not Path(env["BENCHMARK_SSH_CONFIG"]).exists()
+        log = tmp_path / "benchmark-evidence" / f"{adapter['language']}-{adapter['adapter']}.log"
+        assert log.read_text() == "synthetic benchmark log\n"
+
+
+def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("A mismatched revision started setup")
+
+    runner["GITHUB_SHA"] = "b" * 40
+    monkeypatch.setattr(benchmark_actions, "install_generator", unexpected)
+    with pytest.raises(ValueError, match="target revision must match"):
+        benchmark_actions.run_cohort(runner)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"), [("load_cpus", [0, 0]), ("concurrency", True), ("seconds", 1)]
+)
+def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
+    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
+    profiles["health"][setting] = value
+    with pytest.raises(ValueError):
+        benchmark_actions.profile_arguments("health", json.dumps(profiles))

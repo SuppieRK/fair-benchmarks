@@ -8,7 +8,8 @@ Feature: WebSocket room fan-out
       | session        |
       | fan-out        |
       | join snapshot  |
-      | disconnect     |
+      | normal close   |
+      | TCP disconnect |
       | invalid JSON   |
       | payload limits |
       | empty room     |

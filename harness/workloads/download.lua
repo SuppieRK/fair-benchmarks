@@ -2,10 +2,12 @@ local workers = {}
 
 function setup(thread)
     table.insert(workers, thread)
+    thread:set("workerId", #workers)
 end
 
 function init(args)
     local manifest = assert(args[1], "pass the download corpus path after the URL")
+    sharded = args[3] == "sharded"
     local directory = assert(manifest:match("^(.*)/[^/]+$"))
     corpus = {}
     for line in io.lines(manifest) do
@@ -19,19 +21,23 @@ function init(args)
             body = body
         }
     end
-    nextRequest, nextResponse, correct, incorrect, fileBytes = 1, 1, 0, 0, 0
+    if sharded then
+        corpus[#corpus] = nil -- The fixed-run manifest ends with one reserve row.
+    end
+    nextRequest = sharded and ((workerId - 1) * 8) % #corpus + 1 or 1
+    nextResponse, correct, incorrect, fileBytes = nextRequest, 0, 0, 0
 end
 
 function request()
     local fixture = assert(corpus[nextRequest], "download corpus exhausted before the window ended")
-    nextRequest = nextRequest + 1
+    nextRequest = sharded and nextRequest % #corpus + 1 or nextRequest + 1
     return fixture.request
 end
 
 function response(status, headers, body)
     -- One HTTP/1.1 connection preserves the order of completed responses.
     local fixture = corpus[nextResponse]
-    nextResponse = nextResponse + 1
+    nextResponse = sharded and nextResponse % #corpus + 1 or nextResponse + 1
     local contentType, contentLength, cacheControl, encoding, transferEncoding
     for name, value in pairs(headers) do
         name = name:lower()

@@ -123,12 +123,12 @@ def read_rows(path):
     return [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def file_corpus(directory, seed, count, planned, offset, *, served=None):
+def file_corpus(directory, seed, count, planned, offset, *, served=None, payload_bytes=aes_bytes):
     directory.mkdir(parents=True, exist_ok=True)
     records, sizes = [], []
     for row in plan(seed, count, planned, offset, FILES, 64):
         name_hash = hashlib.sha256(f"{seed}:{row.slot}".encode()).hexdigest()
-        payload = aes_bytes(seed, row.slot, row.size)
+        payload = payload_bytes(seed, row.slot, row.size)
         digest = hashlib.sha256(payload).hexdigest()
         if served is not None:
             name = f"dl-{name_hash[:20]}.bin"
@@ -216,13 +216,34 @@ def catalog_corpus(directory, seed, records):
         write_rows(path / "expected.ndjson", ((expected,) for _, expected, _ in subset))
 
 
-def webhook_corpus(directory, seed, count, offset, key):
+def bounded_rows(seed, count, centers):
+    """Keep the per-band spread bounded when high rates require large corpora."""
+    for start in range(0, count, 128):
+        stream = hashlib.sha256(f"{seed}:{start}".encode()).hexdigest()[:32]
+        size = min(128, count - start)
+        padded = (size + 7) // 8 * 8
+        yield from list(plan(stream, padded, padded, 0, centers, 2))[:size]
+
+
+def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
     requests = directory / "requests"
-    requests.mkdir(parents=True)
-    rows = [row for row in plan(seed, count, count, offset, WEBHOOK, 2) if row.slot < 1000000]
-    rejected = {row.slot for row in sorted(rows, key=lambda row: row.random[29])[: count // 5]}
+    directory.mkdir(parents=True, exist_ok=True)
+    if not inline:
+        requests.mkdir()
+    rows = (
+        list(bounded_rows(seed, count, WEBHOOK))
+        if inline
+        else list(plan(seed, count, count, offset, WEBHOOK, 2))[:count]
+    )
+    if inline:
+        rejected = {
+            min(range(start, start + 5), key=lambda index: rows[index].random[29])
+            for start in range(0, count - 4, 5)
+        }
+    else:
+        rejected = set(sorted(range(count), key=lambda index: rows[index].random[29])[: count // 5])
     records = []
-    for row in rows:
+    for index, row in enumerate(rows):
         r = row.random
         event_id = f"wh-{r[0]}-{r[1]}-{r[2]}"
         event = {
@@ -236,25 +257,34 @@ def webhook_corpus(directory, seed, count, offset, key):
         if r[9] % 2 == 0:
             event = dict(reversed(list(event.items())))
         body = wire(event).ljust(row.size, b" ")
-        (requests / f"{event_id}.json").write_bytes(body)
+        if not inline:
+            (requests / f"{event_id}.json").write_bytes(body)
         digest = signature(key, body)
         status, expected = 200, {"accepted": True, "eventId": event_id}
-        if row.slot in rejected:
+        if index in rejected:
             index = 7 + r[10] % 64
             digit = (int(digest[index], 16) + r[11] % 15 + 1) % 16
             digest = digest[:index] + f"{digit:x}" + digest[index + 1 :]
             status, expected = 403, {"error": "invalid_signature"}
-        records.append((event_id, status, digest, wire(expected).decode()))
+        record = (event_id, status, digest, wire(expected).decode())
+        records.append((*record, body.decode()) if inline else record)
     write_rows(directory / CORPUS_FILE, records)
 
 
-def websocket_corpus(directory, seed, rate):
+def websocket_corpus(directory, seed, rate, *, warmup=2, seconds=8):
     names_hash = hashlib.sha256(f"reliable-benchmarks:rooms:{seed}".encode()).hexdigest()
     alpha, beta, empty = tuple(f"room-{names_hash[index : index + 20]}" for index in (0, 20, 40))
     write_rows(directory / "rooms.tsv", [(alpha, beta, empty)])
     records = []
-    for phase, count, offset in (("warmup", rate * 2, 0), ("measured", rate * 8, rate // 4)):
-        rows = [row for row in plan(seed, count, count, offset, ROOMS, 2) if row.slot < 1000000]
+    for phase, count, offset in (
+        ("warmup", rate * warmup, 0),
+        ("measured", rate * seconds, rate * warmup // 8),
+    ):
+        rows = (
+            list(bounded_rows(seed, count, ROOMS))
+            if not warmup
+            else list(plan(seed, count, count, offset, ROOMS, 2))[:count]
+        )
         for start in range(0, count, 8):
             ranked = sorted(rows[start : start + 8], key=lambda row: row.random[24])
             assigned = zip(

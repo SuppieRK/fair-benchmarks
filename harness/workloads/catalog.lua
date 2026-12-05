@@ -2,21 +2,28 @@ local workers = {}
 
 function setup(thread)
     table.insert(workers, thread)
+    thread:set("workerId", #workers)
 end
 
 function init(args)
     local paths = assert(args[1], "pass the catalog request paths after the URL")
-    responses = assert(io.open(assert(args[2], "pass the catalog response evidence path"), "ab"))
+    local responsePath = assert(args[2], "pass the catalog response evidence path")
+    sharded = args[3] == "sharded"
+    if sharded then
+        responsePath = responsePath .. "/" .. workerId .. ".responses"
+    end
+    responses = assert(io.open(responsePath, "ab"))
     requests = {}
     for path in io.lines(paths) do
         requests[#requests + 1] = wrk.format("GET", path, {["Accept-Encoding"] = "identity"})
     end
-    nextRequest, correct, incorrect = 1, 0, 0
+    nextRequest = sharded and ((workerId - 1) * 8) % #requests + 1 or 1
+    correct, incorrect = 0, 0
 end
 
 function request()
     local payload = assert(requests[nextRequest], "catalog corpus exhausted before the window ended")
-    nextRequest = nextRequest + 1
+    nextRequest = sharded and nextRequest % #requests + 1 or nextRequest + 1
     return payload
 end
 
@@ -44,9 +51,12 @@ end
 
 function done()
     local captured, wrong = 0, 0
+    local counts = {}
     for _, thread in ipairs(workers) do
         captured = captured + thread:get("correct")
         wrong = wrong + thread:get("incorrect")
+        counts[#counts + 1] = thread:get("correct")
     end
     print(string.format("BENCH_VERIFY %d %d", captured, wrong))
+    print("BENCH_WORKERS " .. table.concat(counts, " "))
 end

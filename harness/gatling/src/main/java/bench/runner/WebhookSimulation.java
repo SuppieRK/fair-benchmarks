@@ -1,5 +1,6 @@
 package bench.runner;
 
+import io.gatling.javaapi.core.ChainBuilder;
 import io.gatling.javaapi.core.ScenarioBuilder;
 import io.gatling.javaapi.core.Session;
 import io.gatling.javaapi.core.Simulation;
@@ -13,6 +14,8 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.gatling.javaapi.core.CoreDsl.*;
 import static io.gatling.javaapi.http.HttpDsl.*;
@@ -22,20 +25,44 @@ public final class WebhookSimulation extends Simulation {
     private static final String ACTUAL_STATUS = "actualStatus";
     private static final String ACTUAL_BODY = "actualBody";
     private static final String LATENCY_MILLIS = "latencyMillis";
+    private static final String ADMITTED_AT = "admittedAt";
+    private static final String LEGACY_DISPATCH = "dispatchTime";
+    private static final long NOT_STARTED = Long.MIN_VALUE;
 
     private final PrintWriter warmupResponses;
     private final PrintWriter measuredResponses;
+    private final PrintWriter admissions;
+    private final PrintWriter window;
+    private final long durationNanos;
+    private final AtomicLong startNanos = new AtomicLong(NOT_STARTED);
 
     public WebhookSimulation() throws IOException {
         var run = Path.of(System.getProperty("bench.webhooks.directory"));
         var target = System.getProperty("bench.webhooks.target");
         var rate = Integer.getInteger("bench.webhooks.rate");
-        warmupResponses = new PrintWriter(Files.newBufferedWriter(run.resolve("warmup/received.tsv"), UTF_8));
+        var peakSeconds = Integer.getInteger("bench.webhooks.peakSeconds", 0);
+        durationNanos = Duration.ofSeconds(peakSeconds).toNanos();
+        warmupResponses = peakSeconds == 0
+                ? new PrintWriter(Files.newBufferedWriter(run.resolve("warmup/received.tsv"), UTF_8))
+                : null;
         measuredResponses = new PrintWriter(Files.newBufferedWriter(run.resolve("measurement/received.tsv"), UTF_8));
-        var warmup = requests(run.resolve("warmup"), "warmup", rate * 2, warmupResponses);
-        var measured = requests(run.resolve("measurement"), "measured", rate * 8, measuredResponses);
-        setUp(warmup.injectOpen(rampUsers(rate * 2).during(Duration.ofSeconds(2)))
-                .andThen(measured.injectOpen(rampUsers(rate * 8).during(Duration.ofSeconds(8)))))
+        var duration = peakSeconds == 0 ? 8 : peakSeconds;
+        var concurrency = Integer.getInteger("bench.webhooks.concurrency", 0);
+        var count = Integer.getInteger("bench.webhooks.fixtures", rate * duration);
+        var measuredDirectory = run.resolve("measurement");
+        admissions = peakSeconds == 0
+                ? null : new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("admitted.tsv"), UTF_8));
+        window = peakSeconds == 0
+                ? null : new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("window.tsv"), UTF_8));
+        var request = requests(measuredDirectory, "measured", count, measuredResponses);
+        var measured = peakSeconds == 0
+                ? request.injectOpen(rampUsers(rate * duration).during(Duration.ofSeconds(duration)))
+                : request.injectOpen(atOnceUsers(concurrency));
+        var load = peakSeconds == 0
+                ? requests(run.resolve("warmup"), "warmup", rate * 2, warmupResponses)
+                    .injectOpen(rampUsers(rate * 2).during(Duration.ofSeconds(2))).andThen(measured)
+                : measured;
+        setUp(load)
                 .protocols(http.baseUrl(target).acceptEncodingHeader("identity").disableWarmUp()
                         .disableFollowRedirect().disableCaching().shareConnections())
                 .assertions(global().failedRequests().count().is(0L));
@@ -43,36 +70,85 @@ public final class WebhookSimulation extends Simulation {
 
     @Override
     public void after() {
-        warmupResponses.close();
-        measuredResponses.close();
-        if (warmupResponses.checkError() || measuredResponses.checkError()) {
-            throw new IllegalStateException("Unable to write webhook response evidence");
+        if (window != null && startNanos.get() != NOT_STARTED) {
+            var start = startNanos.get();
+            window.println(start + "\t" + (start + durationNanos) + "\t" + System.nanoTime());
+        }
+        var failed = false;
+        for (var writer : new PrintWriter[]{warmupResponses, measuredResponses, admissions, window}) {
+            if (writer != null) {
+                writer.close();
+                failed |= writer.checkError();
+            }
+        }
+        if (failed) {
+            throw new IllegalStateException("Unable to write webhook evidence");
         }
     }
 
-    private ScenarioBuilder requests(Path window, String phase, int count, PrintWriter responses) throws IOException {
-        var fixtures = readFixtures(window, phase, count);
-        return scenario(phase).feed(fixtures.iterator())
-                .exec(session -> session.set("dispatchMillis", monotonicMillis()))
-                .exec(http("#{requestName}").post("/webhooks")
-                        .header("X-Benchmark-Signature", "#{signature}")
-                        .body(StringBody(session -> session.getString("rawBody"))).asJson()
-                        .requestTimeout(Duration.ofSeconds(3))
-                        .check(status().saveAs(ACTUAL_STATUS),
-                                status().is(session -> session.getInt("expectedStatus")),
-                                header("Cache-Control").is("no-store"), header("Content-Encoding").notExists(),
-                                headerRegex("Content-Type", "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$").exists(),
-                                bodyBytes().saveAs(ACTUAL_BODY), responseTimeInMillis().saveAs(LATENCY_MILLIS)))
+    private ScenarioBuilder requests(Path directory, String phase, int count, PrintWriter responses)
+            throws IOException {
+        var fixtures = readFixtures(directory, phase, count);
+        var send = sendWebhook(responses);
+        if (admissions == null) {
+            return scenario(phase).feed(fixtures.iterator())
+                    .exec(session -> session.set(LEGACY_DISPATCH, monotonicMillis())).exec(send);
+        }
+        var nextFixture = new AtomicInteger();
+        return scenario(phase).asLongAs(session -> withinWindow(), false).on(
+                exec(session -> admit(session, fixtures, nextFixture))
+                        .doIfOrElse(session -> session.contains(ADMITTED_AT))
+                        .then(send)
+                        .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))));
+    }
+
+    private boolean withinWindow() {
+        if (startNanos.get() == NOT_STARTED) {
+            startNanos.compareAndSet(NOT_STARTED, System.nanoTime());
+        }
+        return remainingNanos() > 0;
+    }
+
+    private long remainingNanos() {
+        return durationNanos - (System.nanoTime() - startNanos.get());
+    }
+
+    private Session admit(Session session, List<Map<String, Object>> fixtures, AtomicInteger nextFixture) {
+        var clean = session.removeAll(ADMITTED_AT, ACTUAL_BODY, ACTUAL_STATUS, LATENCY_MILLIS).markAsSucceeded();
+        var index = nextFixture.getAndIncrement();
+        if (index >= fixtures.size()) {
+            return clean;
+        }
+        var now = System.nanoTime();
+        if (now - startNanos.get() >= durationNanos) {
+            return clean;
+        }
+        var fixture = fixtures.get(index);
+        admissions.println(fixture.get("requestId") + "\t" + now);
+        return clean.setAll(fixture).set(ADMITTED_AT, now);
+    }
+
+    private ChainBuilder sendWebhook(PrintWriter responses) {
+        return exec(http("#{requestName}").post("/webhooks")
+                .header("X-Benchmark-Signature", "#{signature}")
+                .body(StringBody(session -> session.getString("rawBody"))).asJson()
+                .requestTimeout(Duration.ofSeconds(3))
+                .check(status().saveAs(ACTUAL_STATUS), bodyBytes().saveAs(ACTUAL_BODY),
+                        responseTimeInMillis().saveAs(LATENCY_MILLIS),
+                        status().is(session -> session.getInt("expectedStatus")),
+                        header("Cache-Control").is("no-store"), header("Content-Encoding").notExists(),
+                        headerRegex("Content-Type", "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$").exists()))
                 .exec(session -> recordResponse(session, responses));
     }
 
     private static List<Map<String, Object>> readFixtures(Path window, String phase, int count) throws IOException {
         var fixtures = new ArrayList<Map<String, Object>>();
         for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
-            var fields = line.split("\t", 4);
+            var fields = line.split("\t", 5);
             var status = Integer.parseInt(fields[1]);
             fixtures.add(Map.of("requestId", fields[0], "expectedStatus", status, "signature", fields[2],
-                    "rawBody", Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
+                    "rawBody", fields.length == 5 ? fields[4]
+                        : Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
                     "requestName", phase + (status == 200 ? "_valid" : "_invalid")));
         }
         if (fixtures.size() != count) {
@@ -81,13 +157,20 @@ public final class WebhookSimulation extends Simulation {
         return fixtures;
     }
 
-    private static Session recordResponse(Session session, PrintWriter responses) {
+    private Session recordResponse(Session session, PrintWriter responses) {
+        var recordedAt = admissions == null ? monotonicMillis() : System.nanoTime();
+        var issuedAt = session.getLong(admissions == null ? LEGACY_DISPATCH : ADMITTED_AT);
         if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
+            if (admissions != null) {
+                responses.println(session.getString("requestId") + "\t-\t\t"
+                        + issuedAt + "\t" + recordedAt + "\t0\tfalse");
+            }
             return session.markAsFailed();
         }
         var body = Base64.getEncoder().encodeToString(session.get(ACTUAL_BODY));
         responses.println(session.getString("requestId") + "\t" + session.getInt(ACTUAL_STATUS) + "\t" + body
-                + "\t" + session.getLong("dispatchMillis") + "\t" + monotonicMillis() + "\t" + session.getInt(LATENCY_MILLIS));
+                + "\t" + issuedAt + "\t" + recordedAt + "\t" + session.getInt(LATENCY_MILLIS)
+                + (admissions == null ? "" : "\t" + !session.isFailed()));
         return session;
     }
 

@@ -1,0 +1,164 @@
+"""Serve the benchmark target session on the dedicated Linux machine."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from harness.measure import bundle
+from harness.runtime import ROOT, Adapter, require_python, sha256_file
+from harness.target_session import LocalTargetSession
+from harness.verify import SCENARIOS
+
+FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+class TargetInterrupted(KeyboardInterrupt):
+    pass
+
+
+def send(output, response):
+    output.write((json.dumps(response) + "\n").encode())
+    output.flush()
+
+
+def upload_receipts(request):
+    receipts = []
+    for name, length, digest in request["receipts"]:
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[a-z0-9-]{1,64}", name)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not 0 <= int(length) <= 16 * 1024 * 1024
+        ):
+            raise ValueError("Invalid upload receipt")
+        receipts.append((name, int(length), digest))
+    return receipts
+
+
+def serve_target(session, reader, output):
+    operations = {
+        "sample": session.sample,
+        "warm_download_cache": session.warm_download_cache,
+    }
+    send(output, {"ready": True})
+    for line in reader:
+        request = json.loads(line)
+        command = request["command"]
+        if command == "stop":
+            return
+        try:
+            if command == "verify_uploads":
+                result = session.verify_uploads(upload_receipts(request))
+            elif command in operations:
+                result = operations[command]()
+            else:
+                raise ValueError(f"Unknown target operation: {command}")
+        except FAILURES as error:
+            send(output, {"error": str(error) or type(error).__name__})
+        else:
+            send(output, {"result": result})
+    raise ValueError("Target control connection disconnected before shutdown")
+
+
+def target_archive(request, reader, output):
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
+        raise ValueError(f"Use a clean checkout of {request['revision']} on the target machine")
+    scenario = request["scenario"]
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown benchmark scenario {scenario}")
+    port = request["backend_port"]
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid backend loopback port")
+    lease = request["lease_seconds"]
+    if type(lease) is not int or not 1 <= lease <= 86400:
+        raise ValueError("Invalid target session lifetime")
+    run_id = request["run_id"]
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        raise ValueError("Invalid target run ID")
+    base = Path(request["workspace_dir"])
+    if not base.is_absolute():
+        raise ValueError("The target workspace must be an absolute path")
+    base.mkdir(parents=True, exist_ok=True)
+    record = base / run_id
+    error_message = None
+    lock_path = Path("/tmp/fair-benchmarks-target.lock")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    with os.fdopen(os.open(lock_path, flags, 0o600), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("Another run is using the target machine") from error
+        record.mkdir()
+        with tempfile.TemporaryDirectory(dir=base, prefix="benchmark-target.") as temporary:
+            workspace = Path(temporary)
+            evidence = workspace / "evidence"
+            evidence.mkdir()
+            signal.alarm(lease)
+            try:
+                adapter = Adapter(request["language"], request["adapter"])
+                session = LocalTargetSession(adapter, workspace, (), load_cpus=(), bind_port=port)
+                with session.running(scenario, seed=request["seed"]):
+                    try:
+                        serve_target(session, reader, output)
+                    finally:
+                        protect_cleanup()
+            except (*FAILURES, TargetInterrupted) as error:
+                error_message = str(error) or type(error).__name__
+                (evidence / "target-failure.txt").write_text(error_message + "\n")
+            finally:
+                protect_cleanup()
+            archive = bundle(workspace, evidence, compresslevel=1)
+            archive.rename(record / archive.name)
+            archive.with_suffix(".gz.sha256").rename(
+                record / archive.with_suffix(".gz.sha256").name
+            )
+    return record / "evidence.tar.gz", error_message
+
+
+def protect_cleanup():
+    signal.alarm(0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+
+def stop_worker(signum, _frame):
+    protect_cleanup()
+    raise TargetInterrupted(f"Target control worker interrupted by {signal.Signals(signum).name}")
+
+
+def main(reader, output):
+    try:
+        require_python()
+        if Path.cwd().resolve() != ROOT:
+            raise ValueError("Start the target worker from the configured checkout")
+        request = json.loads(reader.readline())
+        if request["command"] != "start":
+            raise ValueError("The target worker requires a start request")
+        archive, error = target_archive(request, reader, output)
+        reply = {"archive": {"bytes": archive.stat().st_size, "sha256": sha256_file(archive)}}
+        if error is not None:
+            reply["error"] = error
+        send(output, reply)
+        with archive.open("rb") as file:
+            shutil.copyfileobj(file, output)
+        output.flush()
+    except (*FAILURES, TargetInterrupted) as error:
+        send(output, {"error": str(error) or type(error).__name__})
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGHUP, stop_worker)
+    signal.signal(signal.SIGTERM, stop_worker)
+    signal.signal(signal.SIGALRM, stop_worker)
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as protocol:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        main(sys.stdin.buffer, protocol)

@@ -9,7 +9,7 @@ Fair Benchmarks compares how HTTP frameworks handle the same work on a small Lin
 | `health` | Route `GET /health` and return the fixed text response. |
 | `json` | Decode a complete batch of eight events into typed records, validate them, and return the computed receipt. |
 | `upload` | Parse a multipart request, write and hash the whole file, and return its ID, byte count, and SHA-256. |
-| `download` | Serve the current fixture through the native file API. The harness warms the filesystem cache before each load phase and verifies every response byte. |
+| `download` | Serve the current fixture through the native file API. The harness warms the filesystem cache before each warm-up and measurement pair and verifies every response byte. |
 | `catalog` | Look up a category in a 16,389-row catalog indexed at startup, then select and serialize the requested page. |
 | `webhook` | Verify HMAC-SHA-256 over the raw body. Decode and acknowledge valid events and reject invalid signatures. The mix is 80% valid and 20% invalid. |
 | `websocket` | Publish through a room membership map. The five-connection test expects 240 deliveries from 160 publishes across two subscribed rooms and an empty room. |
@@ -30,30 +30,79 @@ Use the submission's language and adapter directory names and one of the workloa
 
 ```text
 python -m harness dependencies --language java --adapter javalin
-python -m harness run --language java --adapter javalin --scenario health
+python -m harness verify --language java --adapter javalin --scenario health
 ```
 
 The dependency check resolves the runtime graph without building or launching the adapter. A measurement writes to `benchmark-results/` unless you pass `--out DIRECTORY`.
 
 - Put zrk 3.0.5 on `PATH` for measurements other than webhooks and WebSockets. [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
-- Webhook and WebSocket measurements use Gatling 3.16.1. Install Maven and set `JAVA_HOME` to the pinned JDK for these measurements in every language.
-- Install OpenSSL for seeded fixture generation and jq for timed WebSocket evidence. The Docker verifier images include `strace` for local download auditing.
+- Webhook measurements use Gatling 3.16.1. WebSocket measurements use the JDK WebSocket client. Set `JAVA_HOME` to the pinned JDK for both, and install Maven for Gatling.
+- Install OpenSSL for seeded fixture generation. The Docker verifier images include `strace` for local download auditing.
 
 For a matched comparison, use the same seed across adapters for each workload. Set `BENCH_JSON_SEED`, `BENCH_UPLOAD_SEED`, `BENCH_DOWNLOAD_SEED`, `BENCH_CATALOG_SEED`, `BENCH_WEBHOOK_SEED`, or `BENCH_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
 
 ### Find the local peak load
 
-The `peak` command runs a series of short, fixed offered-rate windows on Linux or WSL2. It currently supports health and typed JSON. Pick CPU IDs on distinct cores from `lscpu -p=CPU,CORE,SOCKET` and keep the target and generator sets separate. Use an output directory on the Linux filesystem.
+The `run` command measures verified throughput for all seven workloads on Linux or WSL2. Use the same concurrency, CPU allocations, scenario settings, and seed across frameworks for a comparison. Pick CPU IDs on distinct cores from `lscpu -p=CPU,CORE,SOCKET` and keep the target and generator sets separate. Use an output directory on the Linux filesystem. The `peak` alias accepts the same arguments.
 
 ```sh
-python -m harness peak --language python --adapter aiohttp --scenario health \
-  --target-cpus 6 --load-cpus 8,10,12,14 --connections 16 \
-  --rates 10000,12000,12800,13600 --out "$HOME/fair-benchmarks-peak"
+python -m harness run --language python --adapter aiohttp --scenario health \
+  --target-cpus 6 --load-cpus 8,10,12,14 \
+  --concurrency 16 --warmup-seconds 3 --seconds 4 --out "$HOME/fair-benchmarks-peak"
 ```
 
-The default window is four seconds, with a 10 ms p95 limit and a 99.9% correct-completion floor. Work still outstanding at the window cutoff counts toward the shortfall. The runner tries each rate three times. It confirms a passing rate with two passes and confirms an overloaded rate with two misses attributable to the target. An ambiguous step yields an inconclusive result, and reaching the top of the grid records the tested ceiling. The file `evidence/boundary.json` reports the result. The bundle preserves every window, including misses, for local analysis.
+The runner stages the input pair and warms up the target at the configured concurrency before each measurement. Clients issue new work as responses complete. The default window is four seconds. Use `--repeat N` to measure the same profile N times and report the median verified throughput of valid windows. Latency and errors stay in the evidence. WebSocket concurrency is the number of publishes awaiting acknowledgment on a single publisher.
 
-For health, divide connections evenly across generator CPUs. For typed JSON, use `--seconds 12` for the local rehearsal. zrk uses one worker per connection, with fresh bodies drawn from the same size distribution and replies verified in connection order. Typed JSON warms up for 12 seconds. Set `BENCH_JSON_SEED` to reuse the same inputs with a matched profile.
+Each run writes `evidence/profile.json`, `evidence/result.json`, and the warm-up and measurement evidence under `evidence/windows/`. Window evidence includes timestamps for input preparation, the phase, and the generator invocation. The generator's reported measurement duration supplies the goodput denominator. For workloads with unique payloads, `--fixture-rate` controls the supply of pregenerated inputs without pacing requests.
+
+| Workload | Load and verification |
+| --- | --- |
+| Health | zrk verifies each response. Divide connections evenly across the generator CPUs. |
+| Typed JSON | zrk uses one worker per connection and verifies replies against fresh bodies. Use `--seconds 12` for the local rehearsal. |
+| Upload | zrk uses one worker per connection. The target session checks the stored size and SHA-256 for each verified receipt. |
+| Download | zrk uses one worker per connection and checks every byte against the shared, warm file set. |
+| Catalog | zrk uses one worker per connection and checks each page against the generated catalog. |
+| Signed webhook | Gatling keeps the configured number of virtual users busy and checks each signature class against the 80/20 input mix. |
+| WebSocket | The JDK WebSocket client records acknowledgments and checks every delivery against room membership. The runner reports complete publishes and verified deliveries per second. |
+
+Set the corresponding `BENCH_*_SEED` to reuse the same inputs with a matched profile. The WebSocket profile keeps one publisher, three subscribers, and one outside observer.
+
+### Use an external benchmark target
+
+For actual comparisons, run the load generator in GitHub Actions and give the framework the entire allocated Linux target machine. Install the pinned tools on the target and use a clean checkout of the reviewed revision. Configure an OpenSSH destination and verified host key on the generator side. Provision a benchmark traffic endpoint that forwards TCP to the selected loopback port on the target. Qualify that path and runner together before scoring.
+
+Pass the same target profile for every framework under comparison. SSH carries target commands and evidence. The generator sends HTTP and WebSocket traffic to `benchmark_endpoint`.
+
+```json
+{
+  "ssh_destination": "benchmark-target",
+  "checkout": "/opt/fair-benchmarks",
+  "python": "/opt/benchmark-venv/bin/python",
+  "workspace_dir": "/var/tmp/fair-benchmarks",
+  "revision": "<full reviewed Git commit ID>",
+  "backend_port": 8080,
+  "benchmark_endpoint": "http://benchmark.example:8080",
+  "traffic_path": "qualified TCP forward to target loopback port 8080",
+  "lease_seconds": 900
+}
+```
+
+Use `--target-profile` with the run command in place of `--target-cpus`. `--load-cpus` selects CPUs on the Actions runner only. Targets inherit the machine's full available CPU set. Run one comparison at a time per machine. Before scoring, verify that the effective CPU and memory limits are visible and qualify the routing and hosted runner headroom. When replacing the target, update its profile and repeat those checks. The target retains a checksummed archive under its `workspace_dir` and run ID for recovery after a failed transfer.
+
+### Run a benchmark cohort in GitHub Actions
+
+After the maintainer has reviewed the Java code and authorized timed execution at the selected revision, dispatch the [Benchmark workflow](.github/workflows/benchmark.yml) from `main` and confirm the Java review input. The workflow runs one scenario at a time. Every framework in a scenario shares the same GitHub-hosted runner, workload profile, and generated seed. Each framework uses the dedicated target's entire allocation during its run.
+
+Set these variables and secrets in the GitHub Actions `benchmark` environment.
+
+| Setting | Value |
+| --- | --- |
+| `BENCHMARK_TARGET_PROFILE` variable | The JSON target profile above. For this workflow, use `user@host` for `ssh_destination` and set `revision` to the full commit ID being dispatched. |
+| `BENCHMARK_LOAD_PROFILES` variable | A JSON object keyed by `health`, `json`, `download`, `catalog`, `webhook`, `websocket`, and `upload`. Each entry specifies `load_cpus` as a list and `concurrency`, `seconds`, `warmup_seconds`, and `repeat` as integers. Use the optional `fixture_rate` to size the prepared corpus. |
+| `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
+| `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
+
+The workflow uploads the cohort manifest, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The fixed-profile runner currently marks its results ineligible for ranking while exact measurement accounting is being implemented.
 
 ### Shoostr dependency
 
@@ -61,9 +110,9 @@ Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses t
 
 ## Run evidence
 
-A successful measurement writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records the CPU, memory, kernel, and architecture of the Linux host, the resolved runtime and artifact hashes, the source hashes, and the pytest results. It also records startup readiness time and process resource use, sampled CPU and RAM during the run, and the generator results and latency histogram.
+A run writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records CPU allocation and topology, kernel and architecture, resolved runtime and artifact hashes, source hashes, and conformance results. It includes startup readiness samples, target CPU and RAM samples around each window, generator CPU use, latency, and recorded failure outcomes.
 
-The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, pytest checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks keep signed inputs, responses, and per-class latencies. WebSocket runs reconcile the acknowledgments and exact messages on each socket, including a final drain for late duplicates and cross-room delivery.
+The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, pytest checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks retain signed inputs, admissions, terminal responses, and latency by signature class. The webhook measurement clock starts when the first client enters the request loop. Each client admits one operation at a time until cutoff. Latency spans logical admission to receipt at the verifier. Native HTTP timing is in the Gatling log. WebSocket runs reconcile the acknowledgments and exact messages on each socket, including a final drain for late duplicates and cross-room delivery.
 
 Verify the archive from its run directory.
 
@@ -72,7 +121,7 @@ sha256sum -c evidence.tar.gz.sha256
 tar -xzf evidence.tar.gz
 ```
 
-In the extracted `evidence` directory, run `sha256sum -c SHA256SUMS` to verify its contents. Read `manifest.json` for the measurement and tool versions.
+In the extracted `evidence` directory, run `sha256sum -c SHA256SUMS` to verify its contents. Read `profile.json` for the configured measurements and generator version and `result.json` for window outcomes.
 
 ## Repository layout
 

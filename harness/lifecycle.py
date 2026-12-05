@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import subprocess
+import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -79,9 +80,44 @@ def expect_health(response):
     assert response.body == b"ok\n", f"GET /health returned {response.body[:256]!r}"
 
 
+@contextmanager
+def process_transition():
+    """Defer custom control handlers until the child process has a known owner."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    handlers = {}
+    pending = {}
+
+    def defer(signum, frame):
+        pending.setdefault(signum, frame)
+
+    try:
+        for signum in (signal.SIGALRM, signal.SIGHUP, signal.SIGTERM):
+            handler = signal.getsignal(signum)
+            if callable(handler):
+                signal.signal(signum, defer)
+                handlers[signum] = handler
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        for signum, frame in pending.items():
+            handlers[signum](signum, frame)
+
+
 class Target:
     def __init__(
-        self, adapter, context, fixtures, *, coverage=False, trace=(), download_paths=(), cpus=()
+        self,
+        adapter,
+        context,
+        fixtures,
+        *,
+        coverage=False,
+        trace=(),
+        download_paths=(),
+        cpus=(),
+        bind_port=0,
     ):
         self.adapter = adapter
         self.context = context
@@ -90,6 +126,7 @@ class Target:
         self.trace = trace
         self.download_paths = download_paths
         self.cpus = frozenset(cpus)
+        self.bind_port = bind_port
         self.home = context / "home"
         self.uploads = context / "uploads"
         self.spool = context / "spool"
@@ -112,7 +149,9 @@ class Target:
         self.home.mkdir(exist_ok=True)
         self.fixture_snapshot = snapshot_fixtures(self.fixtures)
         with closing(socket.socket()) as listener:
-            listener.bind(("127.0.0.1", 0))
+            if self.bind_port:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", self.bind_port))
             self.port = listener.getsockname()[1]
         environment = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -133,16 +172,17 @@ class Target:
         if self.cpus:
             command[:0] = ["taskset", "-c", ",".join(map(str, sorted(self.cpus)))]
         launched = uptime()
-        with (self.context / "adapter.log").open("ab") as log:
-            self.process = subprocess.Popen(
-                [*self.trace, *command],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
         try:
+            with process_transition():
+                with (self.context / "adapter.log").open("ab") as log:
+                    self.process = subprocess.Popen(
+                        [*self.trace, *command],
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
             self.wait_for_health()
             health = uptime()
             if events is not None:
@@ -188,18 +228,23 @@ class Target:
         )
 
     def stop(self):
-        if self.process is None:
-            return
-        process, self.process = self.process, None
-        if process.poll() is not None:
-            return
-        os.killpg(process.pid, signal.SIGTERM)
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired as error:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            raise RuntimeError("Adapter did not stop after SIGTERM") from error
+        with process_transition():
+            process = self.process
+            if process is None:
+                return
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired as error:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    raise RuntimeError("Adapter did not stop after SIGTERM") from error
+                finally:
+                    if process.returncode is not None:
+                        self.process = None
+            else:
+                self.process = None
 
     def restart(self):
         check_process(self)
@@ -213,9 +258,9 @@ class Target:
 
     @contextmanager
     def running(self, *, events=None):
-        self.launch(events=events)
         completed = False
         try:
+            self.launch(events=events)
             yield self
             check_process(self)
             completed = True
