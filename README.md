@@ -100,7 +100,7 @@ Pass the same target profile for every framework under comparison. SSH carries t
 }
 ```
 
-Use `--target-profile` with the run command in place of `--target-cpus`. `--load-cpus` selects CPUs on the Actions runner only. Targets inherit the machine's full available CPU set. Run one comparison at a time per machine. Before scoring, verify that the effective CPU and memory limits are visible and qualify the routing and hosted runner headroom. When replacing the target, update its profile and repeat those checks. The target retains a checksummed archive under its `workspace_dir` and run ID for recovery after a failed transfer.
+Optional `machine` fields identify the declared provider, plan, zone, or allocation label in evidence. Use `--target-profile` with the run command in place of `--target-cpus`. `--load-cpus` selects CPUs on the Actions runner only. Targets inherit the machine's full available CPU set. Run one comparison at a time per machine. Before scoring, verify that the effective CPU and memory limits are visible and qualify the routing and hosted runner headroom. When replacing the target, update its profile and repeat those checks. The target retains a checksummed archive under its `workspace_dir` and run ID for recovery after a failed transfer.
 
 ### Run a benchmark cohort in GitHub Actions
 
@@ -115,7 +115,7 @@ Set these variables and secrets in the GitHub Actions `benchmark` environment.
 | `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
 | `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
 
-The workflow uploads the cohort manifest, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The fixed-profile runner currently marks its results ineligible for ranking while exact measurement accounting is being implemented.
+The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The fixed-profile runner currently marks its results ineligible for ranking while exact measurement accounting is being implemented.
 
 ### Shoostr dependency
 
@@ -123,7 +123,7 @@ Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses t
 
 ## Run evidence
 
-A run writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records CPU allocation and topology, kernel and architecture, resolved runtime and artifact hashes, source hashes, and conformance results. It includes startup readiness samples, target CPU and RAM samples around each window, generator CPU use, latency, and recorded failure outcomes.
+A run writes `evidence.tar.gz` and its SHA-256 checksum. The bundle records separate target and generator host inventories along with resolved runtime and artifact hashes, source hashes, and conformance results. The inventories include CPU models and allocation, guest topology, Linux version, workspace filesystem capacity, visible network interfaces, and the inherited CPU and memory ceilings. A subtree with hidden cgroup ancestors records its visible limits and the missing scope. It includes startup readiness samples, target CPU and RAM samples around each window, generator CPU use, latency, and recorded failure outcomes.
 
 The workload evidence shows what was checked. JSON includes the generated requests and expected receipts. For uploads, pytest checks that the exact bytes survive an application restart, and the timed verifier checks the size and SHA-256 of every acknowledged file on disk. Downloads record the corpus and verified byte counts. Catalog runs keep query sequences and expected and actual pages. Webhooks retain signed inputs, admissions, terminal responses, and latency by signature class. The webhook measurement clock starts when the first client enters the request loop. Each client admits one operation at a time until cutoff. Latency spans logical admission to receipt at the verifier. Native HTTP timing is in the Gatling log. WebSocket runs retain every publish admission, local send outcome, publisher acknowledgment, and subscriber receipt. An acknowledgment returns a slot only when it matches the pending publish and its expected recipient count. The one-second drain starts at cutoff. The report credits each verified subscriber delivery before cutoff and retains late, duplicate, cross-room, and missing receipts. Outstanding work describes receipts still unverified at cutoff. Local send failures are counted separately because the service may already have processed the publish.
 

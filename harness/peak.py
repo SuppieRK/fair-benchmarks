@@ -2,16 +2,26 @@
 
 import hashlib
 import os
+import signal
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
 from statistics import median
+from threading import current_thread, main_thread
 from time import monotonic_ns, time_ns
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
 from harness.events import wire
+from harness.host_inventory import (
+    check_cpu_cores,
+    host_inventory,
+    resource_limits,
+    workload_protocol,
+)
 from harness.http_window import FILE_BOUNDS, file_admissions, reconcile_http_window
+from harness.lifecycle import process_transition
 from harness.measure import (
     LOAD,
     ZRK_LOG,
@@ -23,7 +33,7 @@ from harness.measure import (
 from harness.peak_http import HttpFixtures, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.runtime import ROOT, read_json, write_json
-from harness.target_session import LocalTargetSession, check_cpu_cores, resource_limits
+from harness.target_session import LocalTargetSession
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
@@ -452,7 +462,60 @@ def record_download_cache(session, path):
         write_json(path / "download-cache.json", {**details, "start": started, "end": timestamp()})
 
 
+class BenchmarkInterrupted(KeyboardInterrupt):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__(f"Benchmark interrupted by {signal.Signals(signum).name}")
+
+
+@contextmanager
+def benchmark_interrupts():
+    """Let ordinary controller termination unwind the target and write its evidence."""
+    if current_thread() is not main_thread():
+        yield
+        return
+
+    def interrupt(signum, _frame):
+        raise BenchmarkInterrupted(signum)
+
+    signums = (signal.SIGTERM, signal.SIGHUP)
+    previous = {signum: signal.signal(signum, interrupt) for signum in signums}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def interruption_outcome(error):
+    return (
+        128 + getattr(error, "signum", signal.SIGINT),
+        {"type": type(error).__name__, "message": str(error) or "Benchmark interrupted"},
+    )
+
+
 def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSession):
+    """Run the benchmark and retain run evidence through controller interruption."""
+    try:
+        return run_peak(adapter, config, workspace, session_factory)
+    except KeyboardInterrupt as error:
+        exit_code, failure = interruption_outcome(error)
+        evidence = workspace / "evidence"
+        if evidence.is_dir() and not (workspace / "evidence.tar.gz.sha256").is_file():
+            with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+                result_path = evidence / "result.json"
+                outcome = (
+                    read_json(result_path)
+                    if result_path.exists()
+                    else {"warmups": [], "windows": [], "median_goodput": None}
+                )
+                outcome.update(status="interrupted", failure=failure)
+                write_json(result_path, outcome)
+                bundle(workspace, evidence, compresslevel=1)
+        return exit_code
+
+
+def run_peak(adapter, config, workspace, session_factory):
     """Run a warmed, fixed profile through the target session and record every window."""
     validate_profile(config)
     evidence = workspace / "evidence"
@@ -460,6 +523,7 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
     windows.mkdir(parents=True)
     generator = MessageWindows if config.scenario in {"webhook", "websocket"} else ZrkWindows
     warmup_seconds = config.warmup_seconds or (12 if config.scenario == "json" else 3)
+    external = getattr(config, "target_profile", None) is not None
     profile = {
         "scenario": config.scenario,
         "adapter": f"{adapter.language}/{adapter.name}",
@@ -472,12 +536,21 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
         "load_cpus": config.load_cpus,
         "warmup_seconds": warmup_seconds,
         "rank_eligible": False,
+        "target_mode": "external" if external else "local",
+        "traffic_protocol": workload_protocol(config.scenario),
     }
+    if not external:
+        profile["traffic_path"] = "loopback"
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
     measurements, warmups = [], []
     failure = None
+    interruption_status = None
     try:
+        write_json(
+            evidence / "generator-host.json",
+            host_inventory(workspace, config.load_cpus, role="generator"),
+        )
         driver = generator(config, workspace)
         profile.update(
             generator=driver.version,
@@ -486,7 +559,7 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
             workers=driver.threads,
         )
         write_json(profile_path, profile)
-        if getattr(config, "target_profile", None) is None:
+        if not external:
             session = session_factory(
                 adapter, workspace, config.target_cpus, load_cpus=config.load_cpus
             )
@@ -525,27 +598,33 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
                 )
                 if window["verdict"] == "execution_failed":
                     break
+    except KeyboardInterrupt as error:
+        interruption_status, failure = interruption_outcome(error)
     except RUN_FAILURES as error:
         failure = failure_details(error)
 
-    verdicts = {window["verdict"] for window in measurements}
-    valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
-    if failure is not None or "execution_failed" in verdicts:
-        status = "execution_failed"
-    elif any(warmup["verdict"] != "pass" for warmup in warmups):
-        status = "warmup_failed"
-    elif "verification_failed" in verdicts:
-        status = "verification_failed"
-    else:
-        status = "measured" if valid else "inconclusive"
-    outcome = {
-        "status": status,
-        "warmups": warmups,
-        "windows": measurements,
-        "median_goodput": median(valid) if valid else None,
-        "failure": failure,
-    }
-    write_json(evidence / "result.json", outcome)
-    archive = bundle(workspace, evidence, compresslevel=1)
+    archive = workspace / "evidence.tar.gz"
+    with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+        verdicts = {window["verdict"] for window in measurements}
+        valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
+        if interruption_status is not None:
+            status = "interrupted"
+        elif failure is not None or "execution_failed" in verdicts:
+            status = "execution_failed"
+        elif any(warmup["verdict"] != "pass" for warmup in warmups):
+            status = "warmup_failed"
+        elif "verification_failed" in verdicts:
+            status = "verification_failed"
+        else:
+            status = "measured" if valid else "inconclusive"
+        outcome = {
+            "status": status,
+            "warmups": warmups,
+            "windows": measurements,
+            "median_goodput": median(valid) if valid else None,
+            "failure": failure,
+        }
+        write_json(evidence / "result.json", outcome)
+        bundle(workspace, evidence, compresslevel=1)
     print(f"{outcome}. Evidence {archive}", flush=True)
-    return 0 if status == "measured" else 1
+    return interruption_status or int(status != "measured")

@@ -20,13 +20,14 @@ jobs:
   benchmark:
     name: Benchmark ${{ matrix.scenario }}
     if: inputs.java_reviewed && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     environment: benchmark
     timeout-minutes: 180
     strategy:
       max-parallel: 1
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04]
         scenario: [health, json, download, catalog, webhook, websocket, upload]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,6 +38,8 @@ jobs:
           python-version-file: .python-version
       - name: Run the scenario cohort
         env:
+          BENCHMARK_RUNNER_LABEL: ${{ matrix.runner }}
+          BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BENCHMARK_SCENARIO: ${{ matrix.scenario }}
           BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
           BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
@@ -50,6 +53,8 @@ jobs:
           name: benchmark-${{ matrix.scenario }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/benchmark-evidence/cohort.json
+            ${{ runner.temp }}/benchmark-evidence/generator-host.json
+            ${{ runner.temp }}/benchmark-evidence/**/evidence/generator-host.json
             ${{ runner.temp }}/benchmark-evidence/*.log
             ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz
             ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz.sha256

@@ -81,8 +81,8 @@ def expect_health(response):
 
 
 @contextmanager
-def process_transition():
-    """Defer custom control handlers until the child process has a known owner."""
+def process_transition(signums=(signal.SIGALRM, signal.SIGHUP, signal.SIGTERM)):
+    """Defer control handlers while recording process ownership or evidence."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -93,7 +93,7 @@ def process_transition():
         pending.setdefault(signum, frame)
 
     try:
-        for signum in (signal.SIGALRM, signal.SIGHUP, signal.SIGTERM):
+        for signum in signums:
             handler = signal.getsignal(signum)
             if callable(handler):
                 signal.signal(signum, defer)

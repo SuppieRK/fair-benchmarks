@@ -16,10 +16,10 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from harness.host_inventory import check_cpu_cores, external_deployment, machine_labels
 from harness.http import exchange
 from harness.lifecycle import expect_health
 from harness.runtime import read_json, write_json
-from harness.target_session import check_cpu_cores
 
 CONTROL_SECONDS = 180
 
@@ -35,13 +35,19 @@ class TargetProfile:
     benchmark_endpoint: str
     traffic_path: str
     lease_seconds: int
+    machine: dict | None = None
 
     @classmethod
     def read(cls, path):
         value = read_json(path)
-        if not isinstance(value, dict) or set(value) != cls.__annotations__.keys():
-            raise ValueError(f"Set these target profile fields: {', '.join(cls.__annotations__)}")
+        required = cls.__annotations__.keys() - {"machine"}
+        if (
+            not isinstance(value, dict)
+            or not required <= value.keys() <= cls.__annotations__.keys()
+        ):
+            raise ValueError(f"Set these target profile fields: {', '.join(sorted(required))}")
         profile = cls(**value)
+        machine_labels(profile.machine)
         for key in ("checkout", "python", "workspace_dir"):
             setting = getattr(profile, key)
             if (
@@ -183,12 +189,10 @@ class RemoteTargetSession:
             {
                 "run_id": run_id,
                 "revision": profile.revision,
-                "ssh_destination": profile.ssh_destination,
-                "benchmark_endpoint": profile.benchmark_endpoint,
+                "benchmark_port": urlsplit(profile.benchmark_endpoint).port or 80,
                 "backend_port": profile.backend_port,
-                "traffic_path": profile.traffic_path,
                 "lease_seconds": profile.lease_seconds,
-                "target_allocation": "inherited-whole-machine",
+                **external_deployment(scenario, profile.machine, profile.traffic_path),
                 "generator_cpu_topology": self.generator_cores,
                 "generator_runner": os.environ.get("RUNNER_NAME"),
                 "generator_image": os.environ.get("ImageVersion"),
@@ -212,6 +216,8 @@ class RemoteTargetSession:
                     revision=profile.revision,
                     run_id=run_id,
                     lease_seconds=profile.lease_seconds,
+                    machine=profile.machine,
+                    traffic_path=profile.traffic_path,
                 )
                 if not ready.get("ready"):
                     self.collect(ready)

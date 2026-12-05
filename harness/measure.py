@@ -33,6 +33,7 @@ from harness.corpus import (
     write_rows,
 )
 from harness.events import event, event_receipt, wire
+from harness.host_inventory import system_memory
 from harness.http import assert_json
 from harness.lifecycle import Target, prepare_fixtures, process_fields, process_status, uptime
 from harness.probes import complete_routes
@@ -63,15 +64,6 @@ ZRK_VERSION = "3.0.5"
 ZRK_REPORT = "zrk.json"
 ZRK_LOG = "zrk.log"
 GATLING_REPORT = "gatling.json"
-
-
-def system_memory():
-    return {
-        key: value
-        for key, _, value in (
-            line.partition(":") for line in Path("/proc/meminfo").read_text().splitlines()
-        )
-    }
 
 
 def resource_sample(pid):

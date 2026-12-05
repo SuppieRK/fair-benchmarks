@@ -45,9 +45,10 @@ def execute(config):
         print(f"Dependency policy passed for {adapter.language}/{adapter.name}")
         return 0
     if config.mode == "run":
-        from harness.peak import measure_peak
+        from harness.peak import benchmark_interrupts, measure_peak
 
-        return measure_peak(adapter, config, workspace)
+        with benchmark_interrupts():
+            return measure_peak(adapter, config, workspace)
     if config.all or config.ci:
         checks = ("startup", *SCENARIOS)
     elif config.startup:

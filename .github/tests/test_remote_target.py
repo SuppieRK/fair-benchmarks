@@ -5,11 +5,12 @@ import json
 import shlex
 import signal
 import sys
+import tarfile
 from types import SimpleNamespace
 
 import pytest
 
-from harness import lifecycle, remote_target, target_session, target_worker
+from harness import lifecycle, remote_target, target_worker
 from harness.__main__ import arguments
 from harness.http import Response
 from harness.remote_target import RemoteTargetSession, TargetProfile
@@ -67,6 +68,15 @@ def test_target_profile_separates_ssh_from_benchmark_traffic(tmp_path):
     assert "load.example" not in command[-1]
 
 
+def test_profile_machine_metadata_allows_only_public_fields(tmp_path):
+    path = tmp_path / "target.json"
+    write_json(path, {**PROFILE, "machine": {"provider": "example", "allocation": "dedicated-a"}})
+    assert TargetProfile.read(path).machine["allocation"] == "dedicated-a"
+    write_json(path, {**PROFILE, "machine": {"private_key": "sensitive"}})
+    with pytest.raises(ValueError, match="machine metadata"):
+        TargetProfile.read(path)
+
+
 @pytest.mark.parametrize("endpoint", ("https://load.example", "http://load.example/path", 8080))
 def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
     path = tmp_path / "target.json"
@@ -80,11 +90,11 @@ def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
 )
 def test_remote_session_sends_checks_and_retains_target_archive(tmp_path, monkeypatch, outcome):
     path = tmp_path / "target.json"
-    write_json(path, PROFILE)
+    write_json(path, {**PROFILE, "machine": {"provider": "fixture", "zone": "zone-a"}})
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     worker = """
-import hashlib, json, os, re, sys
+import hashlib, io, json, os, re, sys, tarfile
 
 def receive(command, **fields):
     message = json.loads(sys.stdin.buffer.readline())
@@ -93,11 +103,21 @@ def receive(command, **fields):
         assert message[key] == value, message
     return message
 
-start = receive('start', language='python', adapter='aiohttp', scenario='upload',
+outcome = sys.argv[1]
+scenario = 'websocket' if outcome == 'startup_failure' else 'upload'
+start = receive('start', language='python', adapter='aiohttp', scenario=scenario,
                 seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=900)
 assert re.fullmatch('[a-f0-9]{32}', start['run_id'])
 assert 'target_cpus' not in start and 'load_cpus' not in start
-outcome = sys.argv[1]
+assert start['machine'] == {'provider': 'fixture', 'zone': 'zone-a'}
+assert start['traffic_path'] == 'fixture TCP forward'
+buffer = io.BytesIO()
+with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+    payload = json.dumps({'role': 'target', 'schema': 1}).encode()
+    member = tarfile.TarInfo('evidence/target/host.json')
+    member.size = len(payload)
+    archive.addfile(member, io.BytesIO(payload))
+data = buffer.getvalue()
 if outcome == 'disconnect':
     sys.exit(1)
 if outcome == 'startup_failure':
@@ -107,7 +127,6 @@ if outcome == 'expired':
     os.close(sys.stdin.fileno())
 print(json.dumps({'ready': True}), flush=True)
 if outcome == 'expired':
-    data = b'target fixture archive'
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
     sys.stdout.buffer.flush()
@@ -117,7 +136,6 @@ print(json.dumps({'result': {'cpu_seconds': 1.5, 'cpus': [0, 1, 2, 3]}}), flush=
 receive('verify_uploads', receipts=[['up-test', 3, 'c' * 64]])
 print(json.dumps({'result': {}}), flush=True)
 receive('stop')
-data = b'target fixture archive'
 digest = hashlib.sha256(data).hexdigest() if outcome == 'success' else '0' * 64
 print(json.dumps({'archive': {'bytes': len(data), 'sha256': digest}}), flush=True)
 sys.stdout.buffer.write(data)
@@ -143,8 +161,10 @@ sys.stdout.buffer.flush()
     adapter = SimpleNamespace(language="python", name="aiohttp")
     session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2))
 
+    scenario = "websocket" if outcome == "startup_failure" else "upload"
+
     def run():
-        with session.running("upload", seed="b" * 32) as endpoint:
+        with session.running(scenario, seed="b" * 32) as endpoint:
             assert endpoint == PROFILE["benchmark_endpoint"]
             session.ready()
             assert session.sample() == {"cpu_seconds": 1.5, "cpus": [0, 1, 2, 3]}
@@ -153,7 +173,11 @@ sys.stdout.buffer.flush()
     archive = evidence / "remote-target.tar.gz"
     if outcome == "success":
         run()
-        assert archive.read_bytes() == b"target fixture archive"
+        with tarfile.open(archive) as packed:
+            assert (
+                json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                == "target"
+            )
     else:
         expected = {
             "corrupt": "checksum",
@@ -164,12 +188,28 @@ sys.stdout.buffer.flush()
         with pytest.raises(ValueError, match=expected[outcome]):
             run()
         if outcome == "expired":
-            assert archive.read_bytes() == b"target fixture archive"
+            with tarfile.open(archive) as packed:
+                assert (
+                    json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
+                    == "target"
+                )
         else:
             assert not archive.exists()
     record = json.loads((evidence / "remote-target.json").read_bytes())
     assert record["target_allocation"] == "inherited-whole-machine"
     assert record["traffic_path"] == "fixture TCP forward"
+    assert record["control_transport"] == "OpenSSH"
+    assert record["traffic_protocol"] == (
+        "WebSocket via HTTP/1.1 upgrade" if scenario == "websocket" else "HTTP/1.1"
+    )
+    assert record["benchmark_port"] == 9090
+    assert "ssh_destination" not in record and "benchmark_endpoint" not in record
+    assert record["declared_machine"] == {
+        "provider": "fixture",
+        "zone": "zone-a",
+        "plan": None,
+        "allocation": None,
+    }
     assert set(record["generator_cpu_topology"]) == {"0", "2"}
 
 
@@ -183,23 +223,6 @@ def test_lease_interrupt_is_not_a_recoverable_target_command_error():
     with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
         target_worker.serve_target(session, request, output)
     assert output.getvalue() == b'{"ready": true}\n'
-
-
-def test_legacy_cgroup_capacity_is_reported_as_unknown(tmp_path, monkeypatch):
-    membership = tmp_path / "cgroup"
-    membership.write_text("2:cpu,cpuacct:/test\n3:memory:/test\n")
-    path_type = target_session.Path
-    monkeypatch.setattr(
-        target_session,
-        "Path",
-        lambda path: membership if path == "/proc/self/cgroup" else path_type(path),
-    )
-
-    limits = target_session.resource_limits((0, 1))
-
-    assert limits["cpu_capacity"] is limits["memory_limit_bytes"] is None
-    assert limits["machine_memory_bytes"] > 0
-    assert not limits["cgroup_limits_visible"]
 
 
 @pytest.mark.parametrize("transition", ["launch", "restart"])

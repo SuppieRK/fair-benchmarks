@@ -24,7 +24,8 @@ PROFILE = {
 @pytest.fixture
 def runner(tmp_path, monkeypatch):
     values = {
-        "RUNNER_ENVIRONMENT": "github-hosted",
+        "GITHUB_ACTIONS": "true",
+        "BENCHMARK_RUNNER_ENVIRONMENT": "github-hosted",
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_SHA": "a" * 40,
         "GITHUB_RUN_ID": "10",
@@ -48,6 +49,9 @@ def runner(tmp_path, monkeypatch):
         "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
     }
     monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
+    monkeypatch.setattr(
+        benchmark_actions, "host_inventory", lambda _path, cpus, **kwargs: {"cpu_ids": cpus}
+    )
     return values
 
 
@@ -79,6 +83,7 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
     assert benchmark_actions.run_cohort(runner) == 1
     cohort = read_json(tmp_path / "benchmark-evidence/cohort.json")
     assert cohort["revision"] == "a" * 40
+    assert read_json(tmp_path / "benchmark-evidence/generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
     assert len(calls) == len(cohort["adapters"]) == 6
     assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0, 0, 0, 0, 0]
@@ -110,3 +115,13 @@ def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
     profiles["health"][setting] = value
     with pytest.raises(ValueError):
         benchmark_actions.profile_arguments("health", json.dumps(profiles))
+
+
+def test_runner_inventory_survives_generator_setup_failure(runner, tmp_path, monkeypatch):
+    def failed(*args):
+        raise ValueError("fixture build failure")
+
+    monkeypatch.setattr(benchmark_actions, "install_generator", failed)
+    with pytest.raises(ValueError, match="fixture build failure"):
+        benchmark_actions.run_cohort(runner)
+    assert (tmp_path / "benchmark-evidence/generator-host.json").is_file()

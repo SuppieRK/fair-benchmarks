@@ -10,10 +10,10 @@ from pathlib import Path
 
 from harness.automation import adapter_matrix, install_java
 from harness.corpus import fixed_seed
+from harness.host_inventory import check_cpu_cores, host_inventory, runner_identity
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, require_python, write_json
-from harness.target_session import check_cpu_cores
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
@@ -77,7 +77,8 @@ def ssh_config(directory, key, host_keys):
 
 
 def run_cohort(environment):
-    if environment.get("RUNNER_ENVIRONMENT") != "github-hosted":
+    runner_details = runner_identity(environment)
+    if not runner_details or runner_details["environment"] != "github-hosted":
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
     scenario = environment["BENCHMARK_SCENARIO"]
     if scenario not in SCENARIOS:
@@ -111,6 +112,10 @@ def run_cohort(environment):
     }
     manifest = results / "cohort.json"
     write_json(manifest, cohort)
+    write_json(
+        results / "generator-host.json",
+        host_inventory(results, profile["load_cpus"], role="generator", environment=environment),
+    )
     with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-tools.") as temporary:
         directory = Path(temporary)
         target_file = directory / "target.json"

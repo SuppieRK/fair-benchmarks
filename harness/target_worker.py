@@ -11,12 +11,14 @@ import sys
 import tempfile
 from pathlib import Path
 
+from harness.host_inventory import external_deployment
 from harness.measure import bundle
-from harness.runtime import ROOT, Adapter, require_python, sha256_file
+from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
 from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
 
 FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")
 
 
 class TargetInterrupted(KeyboardInterrupt):
@@ -90,9 +92,8 @@ def target_archive(request, reader, output):
     base.mkdir(parents=True, exist_ok=True)
     record = base / run_id
     error_message = None
-    lock_path = Path("/tmp/fair-benchmarks-target.lock")
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-    with os.fdopen(os.open(lock_path, flags, 0o600), "a") as lock:
+    with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -104,6 +105,12 @@ def target_archive(request, reader, output):
             evidence.mkdir()
             signal.alarm(lease)
             try:
+                write_json(
+                    evidence / "target-deployment.json",
+                    external_deployment(
+                        scenario, request.get("machine"), request.get("traffic_path")
+                    ),
+                )
                 adapter = Adapter(request["language"], request["adapter"])
                 session = LocalTargetSession(adapter, workspace, (), load_cpus=(), bind_port=port)
                 with session.running(scenario, seed=request["seed"]):
@@ -111,7 +118,7 @@ def target_archive(request, reader, output):
                         serve_target(session, reader, output)
                     finally:
                         protect_cleanup()
-            except (*FAILURES, TargetInterrupted) as error:
+            except (*FAILURES, KeyboardInterrupt) as error:
                 error_message = str(error) or type(error).__name__
                 (evidence / "target-failure.txt").write_text(error_message + "\n")
             finally:
@@ -126,6 +133,7 @@ def target_archive(request, reader, output):
 
 def protect_cleanup():
     signal.alarm(0)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
