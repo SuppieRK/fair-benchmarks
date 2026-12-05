@@ -181,9 +181,9 @@ def test_cohort_requires_manual_dispatch_on_exact_main(runner, tmp_path, name, v
         "BENCHMARK_SSH_HOST_KEYS",
     ],
 )
-def test_cohort_requires_each_repository_secret(runner, tmp_path, name):
+def test_cohort_requires_each_connection_secret(runner, tmp_path, name):
     runner[name] = ""
-    with pytest.raises(ValueError, match=f"Configure the {name} repository secret"):
+    with pytest.raises(ValueError, match=f"Configure {name} in the benchmark-handoff environment"):
         benchmark_actions.run_cohort(runner)
     assert not (tmp_path / "benchmark-evidence").exists()
 

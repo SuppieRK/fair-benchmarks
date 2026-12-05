@@ -296,9 +296,6 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
         "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
         "RUNNER_TEMP": str(tmp_path),
     }
-    receipt = tmp_path / target.RECEIPT
-    receipt.parent.mkdir()
-    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
 
     def request(command):
         assert command == ["gh", "api", "repos/example/fair-benchmarks/actions/runs/220/attempts/2"]
@@ -310,6 +307,12 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
         "teardown",
         lambda lease: seen.append((lease.label, lease.client.instances)),
     )
+    target.run("verify-recovery", environment)
+    assert not seen
+
+    receipt = tmp_path / target.RECEIPT
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
     target.run("recover", environment)
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
     source["status"] = "in_progress"

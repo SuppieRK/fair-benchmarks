@@ -86,10 +86,10 @@ def ssh_config(directory, key, host_keys):
     return path
 
 
-def repository_secret(environment, name):
+def connection_secret(environment, name):
     value = environment.pop(name, "")
     if not value.strip():
-        raise ValueError(f"Configure the {name} repository secret")
+        raise ValueError(f"Configure {name} in the benchmark-handoff environment")
     return value
 
 
@@ -102,8 +102,8 @@ def target_settings(environment):
         raise ValueError("Set the BENCHMARK_TARGET_PROFILE repository variable to a JSON object")
     return {
         **settings,
-        "ssh_destination": repository_secret(environment, "BENCHMARK_SSH_DESTINATION").strip(),
-        "benchmark_endpoint": repository_secret(environment, "BENCHMARK_ENDPOINT").strip(),
+        "ssh_destination": connection_secret(environment, "BENCHMARK_SSH_DESTINATION").strip(),
+        "benchmark_endpoint": connection_secret(environment, "BENCHMARK_ENDPOINT").strip(),
     }
 
 
@@ -136,8 +136,8 @@ def run_cohort(environment, *, results=None):
         raise ValueError(f"Unknown benchmark scenario {scenario}")
     profile, arguments = profile_arguments(scenario, environment.pop("BENCHMARK_LOAD_PROFILES"))
     target = target_settings(environment)
-    key = repository_secret(environment, "BENCHMARK_SSH_PRIVATE_KEY")
-    host_keys = repository_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
+    key = connection_secret(environment, "BENCHMARK_SSH_PRIVATE_KEY")
+    host_keys = connection_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
     revision = environment["GITHUB_SHA"]
     runner = Path(environment["RUNNER_TEMP"])
     if results is None:
