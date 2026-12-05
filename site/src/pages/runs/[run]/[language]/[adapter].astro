@@ -30,8 +30,8 @@ const score = scoreFor(run, id);
     <details class="panel">
       <summary>Overall score breakdown · {run.scoring.version}</summary>
       <ul>
-        {score.workload.map((part) => <li>{scenarios[part.id].name} · {format(part.contribution)} points · {format(part.goodput)} measured / {format(part.reference)} reference</li>)}
-        {score.startup.map((part) => <li>{part.key} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
+        {score.workload.map((part) => <li>{scenarios[part.id].name} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
+        {score.startup.map((part) => <li>{part.id} · {format(part.contribution)} points · {format(part.measurement)} measured / {format(part.reference)} reference</li>)}
       </ul>
     </details>
   )}
@@ -75,7 +75,7 @@ const score = scoreFor(run, id);
                     <tbody>
                       {result.windows.map((window, i) => (
                         <tr data-window={i + 1}>
-                          <th scope="row">{i + 1}</th><td>{window.verdict.replaceAll("_", " ")}</td>
+                          <th scope="row">{i + 1}{window.launch && <small> · launch {window.launch}</small>}</th><td>{window.verdict.replaceAll("_", " ")}{window.target_busy != null && window.target_busy < 0.5 && <small> · target CPU below 50%</small>}</td>
                           <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
                           <td class="number">{percentage(window.correct_completion_share)}</td>
                           <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
@@ -99,7 +99,7 @@ const score = scoreFor(run, id);
               ) : <p class="status">No startup attempts were recorded.</p>}
               <div class="cards">
                 <Hardware title="Benchmark target" host={result.target} />
-                <Hardware title="GitHub Actions generator" host={result.generator_host ?? cohort.generator_host} />
+                <Hardware title="GitHub Actions generator" host={result.generator_host?.architecture ? result.generator_host : cohort.generator_host} />
               </div>
             </details>
             {result.windows?.length > 0 && (
@@ -119,6 +119,9 @@ const score = scoreFor(run, id);
                         <div><dt>Unresolved after drain</dt><dd>{format(window.unresolved_after_drain ?? window.missing_after_drain)}</dd></div>
                         {scenario === "websocket" && <div><dt>Verified deliveries</dt><dd>{format(window.delivery?.correct)} / {format(window.delivery?.expected)}</dd></div>}
                       </dl>
+                      {Object.entries(window.latency_ms ?? {}).map(([scope, summary]) => (
+                        <p class="status">{scope} · observed closed-loop latency · {Object.entries(summary).map(([label, value]) => `${label} ${format(value)} ms`).join(" · ")}</p>
+                      ))}
                     </li>
                   ))}
                 </ul>

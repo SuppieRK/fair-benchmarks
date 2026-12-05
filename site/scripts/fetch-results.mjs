@@ -5,18 +5,22 @@ import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
 const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
 
-export async function collectReleases(releases, download, requiredTag) {
+export async function collectReleases(releases, download, requiredTag, expectedTags = []) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
     throw new Error(`The published release ${requiredTag} is missing from the catalog`);
   }
+  for (const tag of expectedTags) {
+    if (!published.some((release) => release.tag_name === tag)) throw new Error(`The archived release ${tag} is missing`);
+  }
   return Promise.all(published.map(async (release) => {
+    if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
     const contents = await download(manifest.id);
     const hash = createHash("sha256").update(contents).digest("hex");
     if (manifest.digest !== `sha256:${hash}`) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
-    const run = validateSnapshot(JSON.parse(contents));
+    const run = validateSnapshot(JSON.parse(new TextDecoder().decode(Buffer.from(contents))));
     if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
     const assets = new Map(release.assets.map(({ name, digest }) => [name, digest]));
     for (const scenario of Object.values(run.scenarios)) {
@@ -31,13 +35,19 @@ export async function collectReleases(releases, download, requiredTag) {
 }
 
 export async function fetchCatalog(repository, token, requiredTag, request = fetch) {
-  const endpoint = `https://api.github.com/repos/${repository}/releases`;
+  const root = `https://api.github.com/repos/${repository}`;
+  const endpoint = `${root}/releases`;
   async function get(url, accept) {
     const headers = { Accept: accept };
     if (token) headers.Authorization = `Bearer ${token}`;
     const response = await request(url, { headers });
     if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`);
     return response;
+  }
+  const index = await get(`${root}/contents/benchmark-releases.json?ref=benchmark-release-index`, "application/vnd.github.raw+json");
+  const expectedTags = await index.json();
+  if (!Array.isArray(expectedTags) || expectedTags.some((tag) => typeof tag !== "string" || !releaseTag.test(tag))) {
+    throw new Error("The published release index contains invalid tags");
   }
   const releases = [];
   for (let page = 1; ; page++) {
@@ -48,8 +58,8 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
   }
   return collectReleases(releases, async (id) => {
     const response = await get(`${endpoint}/assets/${id}`, "application/octet-stream");
-    return response.text();
-  }, requiredTag);
+    return Buffer.from(await response.arrayBuffer());
+  }, requiredTag, expectedTags);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

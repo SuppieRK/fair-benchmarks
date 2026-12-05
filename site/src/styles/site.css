@@ -70,6 +70,7 @@ p { margin: .4rem 0 1rem; }
 .muted, small { color: var(--muted); }
 .mono, code, .number { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .number { white-space: nowrap; }
+.goodput-meter { display: block; width: 7rem; height: .55rem; margin-top: .2rem; accent-color: var(--accent); }
 .scroll-table { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--cream); }
 .scroll-table:focus-visible { outline-offset: 2px; }
 table { text-align: left; width: 100%; border-collapse: collapse; }

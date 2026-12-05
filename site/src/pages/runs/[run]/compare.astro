@@ -1,7 +1,7 @@
 ---
 import Site from "../../../layouts/Site.astro";
 import {
-  adaptersFor, format, keyFor, mib, percentage, readSnapshots, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
+  adaptersFor, format, keyFor, mib, passingStats, percentage, readSnapshots, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
 } from "../../../lib/results.mjs";
 
 export function getStaticPaths() {
@@ -15,7 +15,7 @@ const workloads = Object.entries(scenarios);
   <p class="crumbs"><a href={route(runPath(run))}>Run {keyFor(run)}</a> / Compare</p>
   <div class="hero">
     <h1>Compare frameworks</h1>
-    <p class="lead">Compare the measurements for the same workload and window in this run.</p>
+    <p class="lead">Start with the median goodput of passing windows. Individual windows are separate observations from each framework’s launches.</p>
   </div>
   <form class="selectors" data-compare-controls hidden>
     <label>Scenario
@@ -34,29 +34,31 @@ const workloads = Object.entries(scenarios);
     return (
       <section class="section" data-compare-scene={scenario}>
         <h2>{info.name}</h2>
-        {windows > 1 && (
+        {windows > 0 && (
           <div class="selectors" data-compare-window hidden>
             <label>Measurement
-              <select>{Array.from({ length: windows }, (_unused, i) => <option value={i + 1}>Window {i + 1}</option>)}</select>
+              <select><option value="summary">Passing windows (median)</option>{Array.from({ length: windows }, (_unused, i) => <option value={i + 1}>Observation {i + 1}</option>)}</select>
             </label>
           </div>
         )}
-        {Array.from({ length: Math.max(windows, 1) }, (_unused, i) => (
-          <div data-compare-section={i + 1}>
-            {windows > 1 && <h3>Window {i + 1}</h3>}
-            <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} window ${i + 1} comparison`}>
+        {Array.from({ length: windows + 1 }, (_unused, i) => (
+          <div data-compare-section={i === 0 ? "summary" : i}>
+            {i > 0 && <h3>Observation {i}</h3>}
+            <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} ${i ? `observation ${i}` : "passing windows"} comparison`}>
               <table>
-                <thead><tr><th scope="col">Framework</th><th scope="col">Verdict</th><th scope="col">{info.unit}</th><th scope="col">Completion share</th><th scope="col">p95 (ms)</th><th scope="col">Readiness (ms)</th><th scope="col">Startup CPU (s)</th><th scope="col">Startup peak RSS (MiB)</th><th scope="col">Startup peak accounted RAM (MiB)</th></tr></thead>
+                <thead><tr><th scope="col">Framework</th><th scope="col">Verdict</th><th scope="col">{i ? info.unit : `Median ${info.unit}`}</th>{i === 0 && <><th scope="col">Min–max</th><th scope="col">Launch median 95% CI</th></>}<th scope="col">Completion share</th><th scope="col">{i ? "Observed closed-loop p95 (ms)" : "Median observed p95 (ms)"}</th><th scope="col">Median readiness (ms)</th><th scope="col">Median startup CPU (s)</th><th scope="col">Median startup peak RSS (MiB)</th><th scope="col">Median startup peak accounted RAM (MiB)</th></tr></thead>
                 <tbody>
                   {adapters.map((id) => {
                     const result = results?.[id];
-                    const window = result?.windows?.[i];
+                    const window = i ? result?.windows?.[i - 1] : passingStats(result);
                     const startup = startupFor(result);
+                    const interval = result?.launch_interval;
                     return (
                       <tr data-compare-adapter={id}>
                         <th scope="row"><a href={route(`${runPath(run)}${id}/#${scenario}`)}>{id}</a></th>
-                        <td>{(window?.verdict ?? (result?.status === "measured" ? "missing window" : result?.status) ?? "missing").replaceAll("_", " ")}</td>
+                        <td>{(window?.verdict ?? (result?.status === "measured" ? "missing window" : result?.status) ?? "missing").replaceAll("_", " ")}{window?.launch && <small> · launch {window.launch}</small>}</td>
                         <td class="number">{format(window?.goodput)}</td>
+                        {i === 0 && <><td class="number">{window?.min == null ? "—" : `${format(window.min)}–${format(window.max)}`}</td><td class="number">{interval ? `${format(interval.low)}–${format(interval.high)}` : "—"}</td></>}
                         <td class="number">{percentage(window?.correct_completion_share)}</td>
                         <td class="number">{format(window?.p95_ms)}</td>
                         <td class="number">{scaled(startup?.readiness_elapsed_ns, 1e6)}</td>
@@ -85,7 +87,7 @@ const workloads = Object.entries(scenarios);
       for (const section of scenarios) {
         section.hidden = section.dataset.compareScene !== scenario;
         const filter = section.querySelector<HTMLElement>("[data-compare-window]");
-        const window = filter?.querySelector("select")?.value ?? "1";
+        const window = filter?.querySelector("select")?.value ?? "summary";
         for (const table of section.querySelectorAll<HTMLElement>("[data-compare-section]")) {
           table.hidden = table.dataset.compareSection !== window;
         }
@@ -95,10 +97,32 @@ const workloads = Object.entries(scenarios);
       }
     }
     form.hidden = false;
-    form.addEventListener("change", () => showComparison(form));
+    const url = new URL(location.href);
+    for (const select of form.querySelectorAll("select")) {
+      const requested = url.searchParams.get(select.name);
+      if (requested && [...select.options].some((option) => option.value === requested)) select.value = requested;
+    }
+    const updateURL = () => {
+      const data = new FormData(form);
+      for (const name of ["scenario", "first", "second"]) {
+        const value = data.get(name);
+        if (typeof value === "string" && value) url.searchParams.set(name, value);
+        else url.searchParams.delete(name);
+      }
+      const selected = [...scenarios].find((section) => section.dataset.compareScene === data.get("scenario"));
+      const window = selected?.querySelector<HTMLSelectElement>("[data-compare-window] select")?.value;
+      if (window && window !== "summary") url.searchParams.set("window", window);
+      else url.searchParams.delete("window");
+      history.replaceState(null, "", url);
+      showComparison(form);
+    };
+    form.addEventListener("change", updateURL);
     for (const filter of document.querySelectorAll<HTMLElement>("[data-compare-window]")) {
       filter.hidden = false;
-      filter.addEventListener("change", () => showComparison(form));
+      const select = filter.querySelector("select");
+      const requested = url.searchParams.get("window");
+      if (select && requested && [...select.options].some((option) => option.value === requested)) select.value = requested;
+      filter.addEventListener("change", updateURL);
     }
     showComparison(form);
   }

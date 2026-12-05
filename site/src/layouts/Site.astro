@@ -2,6 +2,7 @@
 import "../styles/site.css";
 import { repository, route } from "../lib/results.mjs";
 const { title, description = "Comparable HTTP framework benchmarks with downloadable evidence." } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site);
 ---
 <!doctype html>
 <html lang="en">
@@ -10,6 +11,13 @@ const { title, description = "Comparable HTTP framework benchmarks with download
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content={description} />
     <meta name="theme-color" content="#f3eee5" />
+    <link rel="canonical" href={canonical} />
+    <link rel="icon" href={route("favicon.png")} type="image/png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Fair Benchmarks" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
     <title>{title} · Fair Benchmarks</title>
   </head>
   <body>

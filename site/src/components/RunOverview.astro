@@ -1,6 +1,6 @@
 ---
 import {
-  assetURL, complete, formatDate, keyFor, mib, rankings, releaseURL, repository, route, runPath, runURL,
+  assetURL, complete, duration, format, formatDate, keyFor, methodologyURL, mib, percentage, rankings, releaseURL, repository, route, runPath, runURL, scenarios,
 } from "../lib/results.mjs";
 const { run } = Astro.props;
 const rows = rankings(run);
@@ -20,6 +20,10 @@ const targets = Object.values(run.scenarios).flatMap(
 const target = targets[0]?.target;
 const cpu = target && Object.values(target.cpu_models ?? {})[0]?.["model name"];
 const machine = targets[0]?.deployment?.declared_machine;
+const workloads = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
+const best = Object.fromEntries(workloads.map(([id]) => [
+  id, Math.max(0, ...rows.map((entry) => run.scenarios[id].adapters[entry.id]?.median_goodput ?? 0)),
+]));
 ---
 <section class="section" aria-labelledby="run">
   <div class="section-heading">
@@ -29,6 +33,7 @@ const machine = targets[0]?.deployment?.declared_machine;
   <div class="panel">
     <dl class="fact-grid">
       <div><dt>Run started (UTC)</dt><dd>{formatDate(run.started_at)}</dd></div>
+      <div><dt>Run duration</dt><dd>{duration(run)}</dd></div>
       <div><dt>Snapshot</dt><dd><a href={route(runPath(run))} class="mono">{keyFor(run)}</a></dd></div>
       <div><dt>Source revision</dt><dd><a href={`${repository}/commit/${run.revision}`} class="mono">{run.revision.slice(0, 12)}</a></dd></div>
       <div><dt>Status</dt><dd>{complete(run) ? "Complete" : "Incomplete"} · {qualified ? "Ranked" : "Unranked"}</dd></div>
@@ -40,6 +45,7 @@ const machine = targets[0]?.deployment?.declared_machine;
       <a href={runURL(run)}>GitHub Actions run ↗</a>
       <a href={releaseURL(run)}>Evidence release ↗</a>
       <a href={assetURL(run, "snapshot.json")}>Download snapshot JSON ↗</a>
+      <a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision ↗</a>
     </div>
   </div>
   <div class="selectors" data-filter-toolbar hidden>
@@ -52,10 +58,14 @@ const machine = targets[0]?.deployment?.declared_machine;
     <label>Group by
       <select data-group><option value="rank">Overall rank</option><option value="language">Language</option><option value="runtime">Runtime</option></select>
     </label>
+    <label>Goodput
+      <select data-scenario><option value="">All scenarios</option>{workloads.map(([id, info]) => <option value={id}>{info.name}</option>)}</select>
+    </label>
   </div>
+  <p class="status" data-result-count aria-live="polite"></p>
   <div class="scroll-table" tabindex="0" role="region" aria-label="Framework results">
     <table>
-      <thead><tr><th scope="col">Rank</th><th scope="col">Framework</th><th scope="col">Language</th><th scope="col">Overall score</th><th scope="col">Measured scenarios</th></tr></thead>
+      <thead><tr><th scope="col">Rank</th><th scope="col">Framework</th><th scope="col">Language</th><th scope="col">Overall score</th><th scope="col">Measured scenarios</th>{workloads.map(([id, info]) => <th scope="col" data-goodput={id}>{info.name}<br /><small>{info.unit}</small></th>)}</tr></thead>
       <tbody data-ranked-table>
         {rows.map(({ id, rank, score }, index) => {
           const [language, name] = id.split("/");
@@ -69,6 +79,11 @@ const machine = targets[0]?.deployment?.declared_machine;
               <td>{language}</td>
               <td class="number">{score ? score.displayed.toFixed(score.precision) : "—"}</td>
               <td class="number">{measured} / 7</td>
+              {workloads.map(([id]) => {
+                const value = run.scenarios[id].adapters[rows[index].id]?.median_goodput;
+                const share = best[id] > 0 && value != null ? value / best[id] : null;
+                return <td data-goodput={id} class="number">{format(value)}{share != null && <><br /><small>{percentage(share)} of best</small><meter class="goodput-meter" aria-label="Share of best measured goodput" min="0" max="1" value={share}></meter></>}</td>;
+              })}
             </tr>
           );
         })}
@@ -84,9 +99,17 @@ const machine = targets[0]?.deployment?.declared_machine;
     const language = toolbar.querySelector<HTMLSelectElement>("[data-language]");
     const runtime = toolbar.querySelector<HTMLSelectElement>("[data-runtime]");
     const group = toolbar.querySelector<HTMLSelectElement>("[data-group]");
+    const scenario = toolbar.querySelector<HTMLSelectElement>("[data-scenario]");
+    const count = document.querySelector<HTMLElement>("[data-result-count]");
     const rows = [...table.rows];
+    const url = new URL(location.href);
+    const filters = { language, runtime, group, scenario };
+    for (const [name, select] of Object.entries(filters)) {
+      const requested = url.searchParams.get(name);
+      if (select && requested && [...select.options].some((option) => option.value === requested)) select.value = requested;
+    }
     toolbar.hidden = false;
-    toolbar.addEventListener("change", () => {
+    function updateOverview() {
       rows.sort((a, b) => {
         const byLanguage = a.dataset.languageRow?.localeCompare(b.dataset.languageRow ?? "") ?? 0;
         const byRuntime = a.dataset.runtimeRow?.localeCompare(b.dataset.runtimeRow ?? "") ?? 0;
@@ -102,6 +125,19 @@ const machine = targets[0]?.deployment?.declared_machine;
         );
         table.append(row);
       }
+      for (const cell of document.querySelectorAll<HTMLElement>("[data-goodput]")) {
+        cell.hidden = Boolean(scenario?.value && cell.dataset.goodput !== scenario.value);
+      }
+      if (count) count.textContent = `${rows.filter((row) => !row.hidden).length} of ${rows.length} frameworks`;
+    }
+    toolbar.addEventListener("change", () => {
+      for (const [name, select] of Object.entries(filters)) {
+        if (select?.value) url.searchParams.set(name, select.value);
+        else url.searchParams.delete(name);
+      }
+      history.replaceState(null, "", url);
+      updateOverview();
     });
+    updateOverview();
   }
 </script>

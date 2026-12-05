@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { collectReleases, fetchCatalog } from "../scripts/fetch-results.mjs";
 import {
   adaptersFor, complete, format, keyFor, mib, percentage, rankings, readSnapshots, scenarios,
-  scoreFor, startupFor, validateSnapshot,
+  passingStats, scoreFor, startupFor, validateSnapshot,
 } from "../src/lib/results.mjs";
 
 const digest = "f".repeat(64);
@@ -24,6 +24,9 @@ function snapshot() {
       goodput: Object.fromEntries(ids.map((id) => [id, 100])),
       startup: { readiness_elapsed_ns: 150_000_000, cpu_seconds: 0.1, peak_memory_bytes: 4096 },
     },
+    scores: Object.fromEntries(["java/javalin", "python/aiohttp"].map((id) => [id, {
+      displayed: 50.5, precision: 1, bounds: [49, 52], workload: [], startup: [],
+    }])),
     scenarios: Object.fromEntries(ids.map((id) => [id, {
       load_profile: { seconds: 2, warmup_seconds: 3, concurrency: 32 },
       adapters: Object.fromEntries(["java/javalin", "python/aiohttp"].map((adapter) => [adapter, {
@@ -39,8 +42,8 @@ function snapshot() {
         },
         runtime: { version: "Fixture runtime" }, generator: "Fixture generator",
         windows: [
-          { verdict: "pass", issued: 202, correct: 200, goodput: 100, p95_ms: 2, correct_completion_share: 0.99 },
-          { verdict: "pass", issued: 205, correct: 200, goodput: 100, p95_ms: 3, correct_completion_share: 0.97 },
+          { verdict: "pass", issued: 202, correct: 160, goodput: 80, p95_ms: 2, correct_completion_share: 0.79 },
+          { verdict: "pass", issued: 245, correct: 240, goodput: 120, p95_ms: 3, correct_completion_share: 0.98 },
         ],
       }])),
     }])),
@@ -53,8 +56,14 @@ test("scores a complete eligible cohort with frozen references and displayed tie
   assert.equal(scoreFor(run, "java/javalin").displayed, 50.5);
   assert.deepEqual(rankings(run).map(({ rank }) => rank), [1, 1]);
   run.scenarios.json.adapters["java/javalin"].median_goodput = 200;
+  assert.equal(scoreFor(run, "java/javalin").displayed, 50.5);
+  run.scores["java/javalin"] = { displayed: 53.1, bounds: [50, 56] };
+  assert.deepEqual(rankings(run).map(({ rank }) => rank), [1, 1]);
+  run.scores["java/javalin"].bounds = [53, 56];
   assert.deepEqual(rankings(run).map(({ rank }) => rank), [1, 2]);
-  assert.equal(startupFor(run.scenarios.health.adapters["java/javalin"]).status, "ready");
+  assert.equal(startupFor(run.scenarios.health.adapters["java/javalin"]).cpu_seconds, 0.1);
+  assert.equal(passingStats(run.scenarios.health.adapters["java/javalin"]).min, 80);
+  assert.equal(passingStats(run.scenarios.health.adapters["java/javalin"]).max, 120);
   assert.equal(format(undefined), "—");
   assert.equal(percentage(0.5), "50%");
   assert.equal(mib(2 ** 20), "1");
@@ -64,47 +73,38 @@ test("keeps unavailable workloads and unqualified inputs out of the leaderboard"
   const run = snapshot();
   const adapter = "java/javalin";
   run.scenarios.catalog = null;
+  run.scores = {};
   assert(!complete(run));
   assert.deepEqual(adaptersFor(run), [adapter, "python/aiohttp"]);
   assert.equal(scoreFor(run, adapter), null);
-  run.scenarios.catalog = snapshot().scenarios.catalog;
-  run.scenarios.health.adapters[adapter].rank_eligible = false;
-  assert.equal(scoreFor(run, adapter), null);
-  run.scenarios.health.adapters[adapter].rank_eligible = true;
-  run.scoring.startup_minimum = 8;
-  assert.equal(scoreFor(run, adapter), null);
-  run.scoring.startup_minimum = 1;
-  delete run.scoring.startup.peak_memory_bytes;
-  assert.equal(scoreFor(run, adapter), null);
-  run.scoring.startup.peak_memory_bytes = 40;
-  run.scoring.precision = 9;
-  assert.equal(scoreFor(run, adapter), null);
-  run.scoring.version = "v2";
-  assert.equal(scoreFor(run, adapter), null);
-  run.scoring = null;
-  assert.equal(scoreFor(run, adapter), null);
+  assert.equal(passingStats(run.scenarios.catalog).goodput, null);
 });
 
 test("validates source identities and evidence paths", () => {
   const run = snapshot();
   assert.equal(validateSnapshot(run), run);
   assert.throws(() => validateSnapshot({ ...run, revision: "elsewhere" }), /Unrecognized/);
+  const { health: unused, ...others } = run.scenarios;
+  assert.throws(() => validateSnapshot({ ...run, scenarios: { ...others, other: null } }), /Unrecognized/);
   const health = run.scenarios.health.adapters;
   health["java/../"] = {};
   assert.throws(() => validateSnapshot(run), /Invalid benchmark adapter/);
   delete health["java/../"];
+  health["java/javalin"].median_goodput = "12";
+  assert.throws(() => validateSnapshot(run), /Invalid median goodput/);
+  health["java/javalin"].median_goodput = 100;
   health["java/javalin"].asset = "/wrong.tar.gz";
   assert.throws(() => validateSnapshot(run), /Invalid evidence reference/);
 });
 
 test("reads only published benchmark releases and verifies every referenced digest", async () => {
   const run = snapshot();
-  const content = JSON.stringify(run);
+  const content = Buffer.from(`\uFEFF${JSON.stringify(run)}`);
   const checksum = createHash("sha256").update(content).digest("hex");
   const assets = Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario.adapters)
     .map((result) => ({ name: result.asset, digest: `sha256:${result.sha256}` })));
   const release = {
-    tag_name: "benchmark-128-2", draft: false,
+    tag_name: "benchmark-128-2", draft: false, immutable: true,
     assets: [{ id: 1, name: "snapshot.json", digest: `sha256:${checksum}` }, ...assets],
   };
   assert.deepEqual(await collectReleases(
@@ -112,6 +112,8 @@ test("reads only published benchmark releases and verifies every referenced dige
     (id) => { assert.equal(id, 1); return content; }, release.tag_name,
   ), [run]);
   await assert.rejects(collectReleases([release], () => content, "benchmark-128-7"), /missing from the catalog/);
+  await assert.rejects(collectReleases([release], () => content, null, ["benchmark-100-1"]), /archived release/);
+  await assert.rejects(collectReleases([{ ...release, immutable: false }], () => content), /mutable/);
   await assert.rejects(collectReleases([{ ...release, assets: [] }], () => content), /Invalid snapshot/);
   await assert.rejects(collectReleases([release], () => "bad"), /Snapshot checksum mismatch/);
   await assert.rejects(collectReleases([{ ...release, tag_name: "benchmark-128-3" }], () => content), /identity/);
@@ -122,6 +124,7 @@ test("reads only published benchmark releases and verifies every referenced dige
     const path = new URL(url);
     visited.push(path.searchParams.get("page") ?? path.pathname);
     assert.equal(headers.Authorization, "Bearer fixture");
+    if (path.pathname.endsWith("/contents/benchmark-releases.json")) return Response.json([release.tag_name]);
     if (path.pathname.endsWith("/assets/1")) {
       assert.equal(headers.Accept, "application/octet-stream");
       return new Response(content);
@@ -131,7 +134,7 @@ test("reads only published benchmark releases and verifies every referenced dige
       : [release]);
   };
   assert.deepEqual(await fetchCatalog("org/repo", "fixture", release.tag_name, request), [run]);
-  assert.deepEqual(visited, ["1", "2", "/repos/org/repo/releases/assets/1"]);
+  assert.deepEqual(visited, ["/repos/org/repo/contents/benchmark-releases.json", "1", "2", "/repos/org/repo/releases/assets/1"]);
   await assert.rejects(fetchCatalog("org/repo", "", "", () => new Response(null, { status: 403 })), /HTTP 403/);
 });
 
@@ -152,14 +155,19 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(html(), /Results are pending/);
     assert.match(html("methodology"), /whole machine/i);
     const run = snapshot();
-    const later = { ...snapshot(), run_id: 129, conclusion: "failure" };
+    const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
+    const later = external
+      ? { ...readSnapshots(external)[0], run_id: 129 }
+      : { ...snapshot(), run_id: 129, conclusion: "failure" };
     later.scenarios.json = null;
     writeFileSync(input, JSON.stringify([run, later]));
     assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
     build(input);
     assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/compare\/"/);
     assert.match(html(), /Run 129-2/);
-    assert.match(html("runs", "128-2", "compare"), /Startup peak RSS/);
+    assert.match(html("runs", "128-2", "compare"), /startup peak RSS/);
+    assert.match(html("runs", "128-2", "compare"), /Passing windows \(median\)/);
+    assert.match(html("runs", "128-2", "compare"), /80–120/);
     assert.match(html("runs", "128-2", "java", "javalin"), /benchmark-128-2\/health--java--javalin\.tar\.gz/);
     assert.match(html("runs", "129-2", "java", "javalin"), /no published evidence/);
     assert.match(html("runs", "128-2"), /blob|commit\/a{40}/);

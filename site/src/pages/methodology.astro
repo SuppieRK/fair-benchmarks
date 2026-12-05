@@ -1,6 +1,7 @@
 ---
 import Site from "../layouts/Site.astro";
 import { repository, scenarios, websocketMetrics } from "../lib/results.mjs";
+import scoring from "../../scoring.json";
 ---
 <Site title="Methodology">
   <div class="hero">
@@ -17,6 +18,8 @@ import { repository, scenarios, websocketMetrics } from "../lib/results.mjs";
     <p>The harness starts a fresh process, checks that it serves the expected health and representative JSON responses, then sends warm-up traffic for the scenario. It records startup time, CPU time, and peak resident memory. Once warm-up passes, it opens a short measurement window under the same closed-loop load profile for each framework.</p>
     <p>In closed-loop load, each client issues its next operation when the previous operation makes room for it. The report shows how much work the generator issued and how much the service completed correctly before cutoff. A short drain accounts for late and missing work. Goodput is the number of verified completions divided by the full measurement window.</p>
     <p>For WebSockets, the unit of comparison differs from the issued work. {websocketMetrics}</p>
+    <p>Each scenario uses one concurrency level for the whole cohort. The result applies to that profile. Qualification checks whether it reaches the target’s limit. A round gives each framework a fresh process, and the order rotates from a recorded shuffle.</p>
+    <p>Closed-loop latency describes verified completions at the configured load. Clients send less often when responses slow down, so these percentiles do not estimate latency at a fixed arrival rate. The comparison shows the passing-window range and a confidence interval across launch medians when enough samples are available.</p>
     <h2>How scores work</h2>
     <p>The leaderboard requires valid results for all seven scenarios and qualified startup evidence. When a profile is repeated, the score uses the median goodput of valid windows. The fixed references come from qualification and are published with the scoring version.</p>
     <p>Throughput makes up 90% of the score. The table shows each scenario’s share of that portion. Startup makes up the other 10%, split between readiness time (half), CPU time (a quarter), and peak accounted RAM (a quarter).</p>
@@ -24,16 +27,17 @@ import { repository, scenarios, websocketMetrics } from "../lib/results.mjs";
       <table>
         <thead><tr><th scope="col">Scenario</th><th scope="col">Workload share</th><th scope="col">Goodput unit</th></tr></thead>
         <tbody>
-          {Object.values(scenarios).map((scenario) => <tr><th scope="row">{scenario.name}</th><td>{scenario.weight}%</td><td>{scenario.unit}</td></tr>)}
+          {Object.entries(scenarios).map(([id, scenario]) => <tr><th scope="row">{scenario.name}</th><td>{Math.round(scoring.workloads[id] * 100)}%</td><td>{scenario.unit}</td></tr>)}
         </tbody>
       </table>
     </div>
     <h2>Follow a result back to its evidence</h2>
     <p>Each published snapshot identifies one GitHub Actions run attempt. The framework pages list its measured windows, startup attempts, and evidence downloads. Failed and missing results stay visible. A snapshot can show measurements before qualification, with the ranking left blank.</p>
-    <p>The evidence archives contain the machine inventories, timing and resource samples, response verification, and file hashes. Each archive has a SHA-256 digest on its results page.</p>
+    <p>The public archive contains selected machine and measurement summaries. Each archive has a SHA-256 digest on its results page. The versioned policy and score contributions are in the snapshot.</p>
     <div class="actions">
       <a href={`${repository}/blob/develop/CONTRIBUTING.md#benchmark-api`}>Workload contract</a>
       <a href={`${repository}/blob/develop/README.md#run-evidence`}>Run evidence</a>
+      <a href={`${repository}/blob/develop/site/METHODOLOGY.md`}>Methodology and score formula</a>
     </div>
   </article>
 </Site>
