@@ -88,7 +88,8 @@ export function scoreBreakdown(run, id) {
   const startup = Object.entries(startupMetrics).map(([key, metric]) => {
     const value = startupValue(run, id, key);
     const best = Math.min(...adaptersFor(run).map((other) => startupValue(run, other, key)).filter(Number.isFinite));
-    const share = Number.isFinite(value) ? (value === best ? 1 : best / value) : null;
+    let share = null;
+    if (Number.isFinite(value)) share = value === best ? 1 : best / value;
     return {
       label: metric.name,
       unit: metric.unit,
