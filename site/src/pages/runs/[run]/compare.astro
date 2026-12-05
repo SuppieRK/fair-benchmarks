@@ -56,7 +56,11 @@ const observation = (key) => {
                     <td class="number">{format(stats.goodput)}</td>
                     <td><ResultBar value={share} caption /></td>
                     <td class="number">{stats.min == null ? "—" : `${format(stats.min)}–${format(stats.max)}`}</td>
-                    <td>{status}</td>
+                    <td>{status}
+                      {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
+                      {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
+                      {stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
+                    </td>
                   </tr>
                 );
               })}
@@ -76,11 +80,7 @@ const observation = (key) => {
                   const interval = result?.launch_interval;
                   return (
                     <tr data-compare-adapter={id}>
-                      <th scope="row">{id}
-                        {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
-                        {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
-                        {stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
-                      </th>
+                      <th scope="row">{id}</th>
                       <td class="number">{intervalText(interval && [interval.low, interval.high])}</td>
                       <td class="number">{percentage(stats.correct_completion_share)}</td>
                       <td class="number">{format(stats.p95_ms)}</td>

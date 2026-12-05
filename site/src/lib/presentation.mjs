@@ -13,7 +13,7 @@ export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";
   if (!result || result.status === "missing") return "Missing";
   return {
-    measured: "Measured",
+    measured: result.eligible_windows === true ? "Measured" : "Unqualified",
     incomplete_launches: Number.isFinite(result.median_goodput) ? "Incomplete" : "Failed",
   }[result.status] ?? result.status.replaceAll("_", " ");
 }
@@ -22,8 +22,8 @@ export function workloadRanking(run, workload) {
   const entries = adaptersFor(run).map((id) => {
     const result = run.scenarios[workload]?.adapters[id];
     const value = Number.isFinite(result?.median_goodput) ? result.median_goodput : null;
-    const ranked = value !== null && result.status === "measured" && !excludedFromScoring(run, workload, id);
-    return { id, result, value, ranked, status: workloadStatus(run, workload, id, result) };
+    const status = workloadStatus(run, workload, id, result);
+    return { id, result, value, ranked: value !== null && status === "Measured", status };
   });
   entries.sort((a, b) => Number(b.ranked) - Number(a.ranked) || (b.value ?? -1) - (a.value ?? -1));
   const best = entries.find((entry) => entry.ranked)?.value;

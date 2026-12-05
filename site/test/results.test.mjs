@@ -102,6 +102,8 @@ test("uses each run's points policy and ranks workloads against eligible results
   next.scenarios.health.adapters[id].median_goodput = 50;
   assert.equal(leaderboard(next).defaultMetric, "health");
   assert.deepEqual(workloadRanking(next, "health").map(({ rank, share }) => [rank, share]), [[1, 1], [2, 0.5]]);
+  next.scenarios.health.adapters["python/aiohttp"].eligible_windows = false;
+  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, 1, "Measured"], [null, null, "Unqualified"]]);
   next.scoring.exclusions = { health: ["python/aiohttp"] };
   assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, 1, "Measured"], [null, null, "Excluded"]]);
   next.scenarios.health.adapters[id].status = "incomplete_launches";

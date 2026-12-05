@@ -16,7 +16,7 @@ const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", ro
             <dt>{row.label}</dt>
             <dd class="breakdown-result number">
               {row.result === null ? row.status ?? "—" : <>{row.result} <small>{row.unit}</small>
-                {row.status === "Excluded" || row.status === "Incomplete" ? <small class="metric-note">{row.status}</small> : null}
+                {row.status && row.status !== "Measured" && <small class="metric-note">{row.status}</small>}
               </>}
             </dd>
             <dd class="breakdown-bar"><ResultBar value={row.share} caption /></dd>

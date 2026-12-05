@@ -1,12 +1,13 @@
 ---
 import Hardware from "./Hardware.astro";
 import { assetURL, format, mib, passingStats, percentage, scaled, scenarios, websocketMetrics } from "../lib/results.mjs";
-import { excludedFromScoring, intervalText, workloadStatus } from "../lib/presentation.mjs";
+import { intervalText, workloadStatus } from "../lib/presentation.mjs";
 
 const { run, id, workload } = Astro.props;
 const info = scenarios[workload];
 const cohort = run.scenarios[workload];
 const result = cohort?.adapters[id];
+const status = workloadStatus(run, workload, id, result);
 const stats = passingStats(result);
 const windows = result?.windows ?? [];
 const starts = result?.startup ?? [];
@@ -20,8 +21,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
       <p class="workload-synopsis">
         {stats.goodput != null ? <><strong>{format(stats.goodput)} {info.unit}</strong> median across {passing} passing {passing === 1 ? "window" : "windows"}. Range {format(stats.min)}–{format(stats.max)}.</>
           : <strong>No passing measurement window.</strong>}
-        {excludedFromScoring(run, workload, id) ? " This workload is excluded from scoring." :
-          result.status !== "measured" && ` ${workloadStatus(run, workload, id, result)}.`}
+        {status === "Excluded" ? " This workload is excluded from scoring." : status !== "Measured" && ` ${status}.`}
         {result.launch_interval && ` Launch median 95% interval ${intervalText([result.launch_interval.low, result.launch_interval.high])}.`}
       </p>
       <dl class="fact-grid brief-facts">
