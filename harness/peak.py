@@ -10,6 +10,7 @@ from math import ceil
 from pathlib import Path
 from statistics import median
 from threading import current_thread, main_thread
+from urllib.parse import urlsplit
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
 from harness.events import wire
@@ -38,6 +39,7 @@ from harness.target_session import LocalTargetSession
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
+HTTP_ORIGIN = "${BENCHMARK_HTTP_ORIGIN}"
 RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 
 
@@ -294,7 +296,7 @@ def record_window_input(path, command, seed, endpoint):
     replay = []
     websocket = websocket_endpoint(endpoint)
     for argument in map(str, command):
-        argument = argument.replace(endpoint, "${BENCHMARK_HTTP_ORIGIN}")
+        argument = argument.replace(endpoint, HTTP_ORIGIN)
         replay.append(argument.replace(websocket, "${BENCHMARK_WS_ORIGIN}"))
     write_json(path / "input.json", {"command": replay, "seed": seed})
 
@@ -456,6 +458,11 @@ class ZrkWindows:
                 raise RuntimeError(f"zrk failed with exit {observed['exit_code']}. See {log}")
             report = read_json(report_path)
             if isinstance(report, dict):
+                target = report.get("target")
+                if isinstance(target, dict) and isinstance(target.get("url"), str):
+                    route = urlsplit(target["url"])._replace(scheme="", netloc="").geturl()
+                    target["url"] = HTTP_ORIGIN + route
+                    write_json(report_path, report)
                 record_native_phase_markers(path, report.get("closed_window"))
 
             def verify(receipts):

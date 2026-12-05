@@ -17,16 +17,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  start-target:
-    name: Start Scaleway target
-    if: inputs.java_reviewed && github.ref == 'refs/heads/main' && vars.BENCHMARK_SCALEWAY_INSTANCE_ID != ''
+  allocate:
+    name: Allocate a disposable Scaleway target
+    if: inputs.java_reviewed && github.ref == 'refs/heads/main' && vars.BENCHMARK_SCALEWAY_PROJECT_ID != ''
     runs-on: ubuntu-24.04
     environment: benchmark-lifecycle
-    timeout-minutes: 10
-    outputs:
-      zone: ${{ steps.start.outputs.zone }}
-      instance_id: ${{ steps.start.outputs.instance_id }}
-      attempt: ${{ steps.start.outputs.attempt }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,91 +30,94 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
-      - name: Power on the target
-        id: start
+      - name: Record the allocation scope before creating resources
         env:
-          BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
-          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
+          BENCHMARK_SCALEWAY_PROJECT_ID: ${{ vars.BENCHMARK_SCALEWAY_PROJECT_ID }}
           BENCHMARK_SCALEWAY_ZONE: ${{ vars.BENCHMARK_SCALEWAY_ZONE }}
-          BENCHMARK_SCALEWAY_INSTANCE_ID: ${{ vars.BENCHMARK_SCALEWAY_INSTANCE_ID }}
+          BENCHMARK_HANDOFF_KEY: ${{ secrets.BENCHMARK_HANDOFF_KEY }}
+        run: python -B -m harness.scaleway_target record
+      - name: Upload the cleanup receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-lease-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-lease/lease.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Provision and verify the target
+        env:
+          BENCHMARK_SCALEWAY_INSTANCE_TYPE: ${{ vars.BENCHMARK_SCALEWAY_INSTANCE_TYPE }}
           BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
-        run: python -B -m harness.scaleway_lifecycle start
+        run: python -B -m harness.scaleway_target provision
+      - name: Encrypt the disposable target connection
+        env:
+          BENCHMARK_HANDOFF_KEY: ${{ secrets.BENCHMARK_HANDOFF_KEY }}
+        run: python -B -m harness.benchmark_handoff seal
+      - name: Upload the encrypted connection
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-connection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-handoff/connection.gpg
+          if-no-files-found: error
+          retention-days: 1
 
   benchmark:
     name: Benchmark ${{ matrix.scenario }}
-    needs: start-target
+    needs: allocate
     if: >-
       !cancelled() && inputs.java_reviewed && github.ref == 'refs/heads/main' &&
-      (needs.start-target.result == 'success' ||
-       (vars.BENCHMARK_SCALEWAY_INSTANCE_ID == '' && needs.start-target.result == 'skipped'))
-    runs-on: ${{ matrix.runner }}
+      (needs.allocate.result == 'success' ||
+       (vars.BENCHMARK_SCALEWAY_PROJECT_ID == '' && needs.allocate.result == 'skipped'))
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
       max-parallel: 1
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04]
         scenario: [health, json, download, catalog, webhook, websocket, upload]
     steps:
-      - name: Require a fresh target start for this attempt
-        if: vars.BENCHMARK_SCALEWAY_INSTANCE_ID != ''
-        env:
-          START_ATTEMPT: ${{ needs.start-target.outputs.attempt }}
-        run: |
-          if [[ "$START_ATTEMPT" != "$GITHUB_RUN_ATTEMPT" ]]; then
-            echo "::error::Use Re-run all jobs to restart the managed benchmark target"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
-      - name: Run the scenario cohort
-        env:
-          BENCHMARK_RUNNER_LABEL: ${{ matrix.runner }}
-          BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          BENCHMARK_SCENARIO: ${{ matrix.scenario }}
-          BENCHMARK_TARGET_PROFILE: ${{ vars.BENCHMARK_TARGET_PROFILE }}
-          BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
-          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
-          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
-          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
-          BENCHMARK_SSH_HOST_KEYS: ${{ secrets.BENCHMARK_SSH_HOST_KEYS }}
-        run: python -B -m harness.benchmark_actions
-      - name: Audit evidence for private connection details
-        id: audit
-        if: ${{ !cancelled() }}
-        env:
-          BENCHMARK_SSH_DESTINATION: ${{ secrets.BENCHMARK_SSH_DESTINATION }}
-          BENCHMARK_ENDPOINT: ${{ secrets.BENCHMARK_ENDPOINT }}
-          BENCHMARK_SSH_PRIVATE_KEY: ${{ secrets.BENCHMARK_SSH_PRIVATE_KEY }}
-        run: python -B -m harness.evidence_audit
-      - name: Upload audited benchmark evidence
-        if: ${{ always() && steps.audit.outcome == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Download this attempt's encrypted connection
+        if: needs.allocate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: benchmark-${{ matrix.scenario }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/benchmark-evidence/cohort.json
-            ${{ runner.temp }}/benchmark-evidence/generator-host.json
-            ${{ runner.temp }}/benchmark-evidence/**/evidence/generator-host.json
-            ${{ runner.temp }}/benchmark-evidence/**/*.log
-            ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz
-            ${{ runner.temp }}/benchmark-evidence/**/evidence.tar.gz.sha256
-          if-no-files-found: warn
-          retention-days: 30
+          name: benchmark-connection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-handoff
+      - name: Authenticate the target connection
+        if: needs.allocate.result == 'success'
+        env:
+          BENCHMARK_HANDOFF_KEY: ${{ secrets.BENCHMARK_HANDOFF_KEY }}
+        run: python -B -m harness.benchmark_handoff open
+      - uses: ./.github/actions/benchmark-scenario
+        with:
+          scenario: ${{ matrix.scenario }}
+          ssh-destination: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_DESTINATION || '' }}
+          endpoint: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_ENDPOINT || '' }}
+          ssh-private-key: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
+          ssh-host-keys: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
+        env:
+          BENCHMARK_RUNNER_LABEL: ubuntu-24.04
+          BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
+          BENCHMARK_MANAGED_TARGET: ${{ needs.allocate.result == 'success' }}
+          BENCHMARK_TARGET_PROFILE: ${{ needs.allocate.result == 'skipped' && vars.BENCHMARK_TARGET_PROFILE || '' }}
 
-  stop-target:
-    name: Stop Scaleway target
-    needs: [start-target, benchmark]
+  teardown:
+    name: Delete Scaleway target resources
+    needs: [allocate, benchmark]
     if: >-
       always() && inputs.java_reviewed && github.ref == 'refs/heads/main' &&
-      needs.start-target.outputs.instance_id != '' && needs.start-target.outputs.attempt == github.run_attempt
+      needs.allocate.result != 'skipped'
     runs-on: ubuntu-24.04
     environment: benchmark-lifecycle
-    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,9 +125,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
-      - name: Power off the target
-        env:
-          BENCHMARK_SCALEWAY_ZONE: ${{ needs.start-target.outputs.zone }}
-          BENCHMARK_SCALEWAY_INSTANCE_ID: ${{ needs.start-target.outputs.instance_id }}
-          BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
-        run: python -B -m harness.scaleway_lifecycle stop
+      - uses: ./.github/actions/delete-benchmark-target
+        with:
+          run-id: ${{ github.run_id }}
+          attempt: ${{ github.run_attempt }}
+          scaleway-key: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}

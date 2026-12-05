@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from harness.publication import SNAPSHOT, build_snapshot
 from harness.runtime import read_json, sha256_file
+from harness.verify import SCENARIOS
 
 INDEX_BRANCH = "benchmark-release-index"
 INDEX_FILE = "benchmark-releases.json"
@@ -154,11 +155,11 @@ def publish(repository, run_id, attempt, policy_file, revision):
         "--jq",
         ".artifacts[] | {name, expired} | @json",
     )
+    evidence_names = {f"benchmark-{scenario}-{attempt}" for scenario in SCENARIOS}
     matching = [
         asset
         for line in artifact_lines.splitlines()
-        if (asset := json.loads(line))
-        and re.fullmatch(rf"benchmark-[a-z]+-{attempt}", asset["name"])
+        if (asset := json.loads(line)) and asset["name"] in evidence_names
     ]
     if not matching or any(asset["expired"] for asset in matching):
         raise ValueError(
@@ -176,8 +177,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
             repository,
             "--dir",
             str(artifacts),
-            "--pattern",
-            f"benchmark-*-{attempt}",
+            *(option for asset in matching for option in ("--pattern", asset["name"])),
         )
         build_snapshot(artifacts, release, run, scoring, publication_revision=revision)
         if existing is None:
