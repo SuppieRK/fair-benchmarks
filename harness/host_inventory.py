@@ -80,6 +80,20 @@ def check_cpu_cores(cpus):
     return cores
 
 
+def select_guest_cpus(count):
+    if type(count) is not int or count < 1:
+        raise ValueError("Set load_cores to a positive integer")
+    topology = cpu_topology(sorted(os.sched_getaffinity(0)))
+    per_core = {}
+    for cpu, core in topology.items():
+        per_core.setdefault(tuple(core.values()), cpu)
+    if len(per_core) < count:
+        raise ValueError(
+            f"The runner exposes only {len(per_core)} distinct guest cores; {count} required"
+        )
+    return list(per_core.values())[:count]
+
+
 def optional_text(path):
     try:
         return path.read_text().strip()

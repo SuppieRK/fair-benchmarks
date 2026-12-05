@@ -12,17 +12,37 @@ from pathlib import Path
 from harness.automation import adapter_matrix, install_java
 from harness.corpus import fixed_seed
 from harness.evidence_audit import audit_evidence, secret_markers
-from harness.host_inventory import check_cpu_cores, host_inventory, runner_identity
+from harness.host_inventory import (
+    check_cpu_cores,
+    host_inventory,
+    runner_identity,
+    select_guest_cpus,
+)
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
-PROFILE_OPTIONS = ("load_cpus", "concurrency", "seconds", "warmup_seconds", "repeat")
+PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
+CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 6
 METHODOLOGY_VERSION = 1
 CONNECTION_FILE = "benchmark-connection.json"
+
+
+def load_cpu_ids(profile, scenario):
+    if "load_cores" in profile:
+        return select_guest_cpus(profile["load_cores"])
+    cpus = profile["load_cpus"]
+    if (
+        not isinstance(cpus, list)
+        or not cpus
+        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
+        or len(cpus) != len(set(cpus))
+    ):
+        raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
+    return cpus
 
 
 def profile_arguments(scenario, raw_profiles):
@@ -33,26 +53,22 @@ def profile_arguments(scenario, raw_profiles):
     if (
         not isinstance(profile, dict)
         or not set(PROFILE_OPTIONS) <= profile.keys()
-        or (profile.keys() - {*PROFILE_OPTIONS, "fixture_rate", "launches"})
+        or len(profile.keys() & CPU_OPTIONS) != 1
+        or (profile.keys() - {*PROFILE_OPTIONS, *CPU_OPTIONS, "fixture_rate", "launches"})
     ):
         raise ValueError(
-            f"Set {', '.join(PROFILE_OPTIONS)} and optional fixture_rate and launches for {scenario}"
+            f"Set {', '.join(PROFILE_OPTIONS)} and one of load_cpus or load_cores for {scenario}"
         )
     launches = profile.get("launches", DEFAULT_LAUNCHES)
     if type(launches) is not int or launches < 2:
         raise ValueError(f"Set launches to an integer of at least two for {scenario}")
     profile["launches"] = launches
-    cpus = profile["load_cpus"]
-    if (
-        not isinstance(cpus, list)
-        or not cpus
-        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
-        or len(cpus) != len(set(cpus))
-    ):
-        raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
-    arguments = ["--load-cpus", ",".join(map(str, cpus))]
+    cpus = load_cpu_ids(profile, scenario)
+    profile["load_cpus"] = cpus
+    profile.pop("load_cores", None)
     check_cpu_cores(cpus)
-    for name in (*PROFILE_OPTIONS[1:], "fixture_rate"):
+    arguments = ["--load-cpus", ",".join(map(str, cpus))]
+    for name in (*PROFILE_OPTIONS, "fixture_rate"):
         if name in profile:
             value = profile[name]
             if type(value) is not int:

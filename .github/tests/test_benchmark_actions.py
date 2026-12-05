@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import benchmark_actions
+from harness import benchmark_actions, host_inventory
 from harness.remote_target import TargetProfile
 from harness.runtime import read_json
 from harness.verify import SCENARIOS
@@ -196,12 +196,48 @@ def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
 
 
 @pytest.mark.parametrize(
-    ("setting", "value"), [("load_cpus", [0, 0]), ("concurrency", True), ("seconds", 1)]
+    ("setting", "value"),
+    [("load_cpus", [0, 0]), ("load_cores", 2), ("concurrency", True), ("seconds", 1)],
 )
 def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
     profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
     profiles["health"][setting] = value
     with pytest.raises(ValueError):
+        benchmark_actions.profile_arguments("health", json.dumps(profiles))
+
+
+@pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [0, 2]), ([0, 1, 0, 1], [0, 1])])
+def test_core_budget_resolves_distinct_cores_on_the_actual_runner(
+    runner, monkeypatch, core_ids, expected
+):
+    topology = {
+        cpu: {"physical_package_id": 0, "core_id": core} for cpu, core in enumerate(core_ids)
+    }
+    monkeypatch.setattr(host_inventory.os, "sched_getaffinity", lambda _: set(topology))
+    monkeypatch.setattr(
+        host_inventory, "cpu_topology", lambda cpus: {cpu: topology[cpu] for cpu in cpus}
+    )
+    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
+    profiles["health"].pop("load_cpus")
+    profiles["health"]["load_cores"] = 2
+    resolved, arguments = benchmark_actions.profile_arguments("health", json.dumps(profiles))
+
+    assert resolved["load_cpus"] == expected
+    assert "load_cores" not in resolved
+    assert arguments[:2] == ["--load-cpus", ",".join(map(str, expected))]
+
+
+def test_core_budget_rejects_insufficient_guest_cores(runner, monkeypatch):
+    topology = {
+        0: {"physical_package_id": 0, "core_id": 0},
+        2: {"physical_package_id": 0, "core_id": 0},
+    }
+    monkeypatch.setattr(host_inventory.os, "sched_getaffinity", lambda _: set(topology))
+    monkeypatch.setattr(host_inventory, "cpu_topology", lambda _: topology)
+    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
+    profiles["health"].pop("load_cpus")
+    profiles["health"]["load_cores"] = 2
+    with pytest.raises(ValueError, match="only 1 distinct guest core"):
         benchmark_actions.profile_arguments("health", json.dumps(profiles))
 
 
