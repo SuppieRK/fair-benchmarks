@@ -60,8 +60,9 @@ def runner(tmp_path, monkeypatch):
     return values
 
 
+@pytest.mark.parametrize("nested_results", (False, True))
 def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_environment(
-    runner, tmp_path, monkeypatch
+    runner, tmp_path, monkeypatch, nested_results
 ):
     calls = []
 
@@ -93,10 +94,13 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
 
     monkeypatch.setattr(benchmark_actions.subprocess, "run", benchmark)
     monkeypatch.setattr(benchmark_actions, "install_generator", lambda *_: {"PILOT_ZRK": "/zrk"})
-    assert benchmark_actions.run_cohort(runner) == 1
-    cohort = read_json(tmp_path / "benchmark-evidence/cohort.json")
+    evidence = tmp_path / "benchmark-evidence"
+    if nested_results:
+        evidence /= "health"
+    assert benchmark_actions.run_cohort(runner, results=evidence) == 1
+    cohort = read_json(evidence / "cohort.json")
     assert cohort["revision"] == "a" * 40
-    assert read_json(tmp_path / "benchmark-evidence/generator-host.json")["cpu_ids"] == [0, 2]
+    assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
     assert len(calls) == 2 * len(cohort["adapters"]) == 12
     assert cohort["rounds"][0] != cohort["rounds"][1]
@@ -109,8 +113,7 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
         assert env["BENCH_HEALTH_SEED"] == cohort["seed"]
         assert not Path(env["BENCHMARK_SSH_CONFIG"]).exists()
         log = (
-            tmp_path
-            / "benchmark-evidence"
+            evidence
             / f"launch-{outcome['launch']}"
             / f"{outcome['language']}-{outcome['adapter']}.log"
         )

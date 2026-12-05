@@ -33,5 +33,4 @@ jobs:
         with:
           run-id: ${{ github.event.workflow_run.id }}
           attempt: ${{ github.event.workflow_run.run_attempt }}
-        env:
-          BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
+          scaleway-key: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}

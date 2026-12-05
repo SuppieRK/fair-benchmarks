@@ -142,7 +142,7 @@ def run_cohort(environment, *, results=None):
     runner = Path(environment["RUNNER_TEMP"])
     if results is None:
         results = runner / "benchmark-evidence"
-    results.mkdir(exist_ok=True)
+    results.mkdir(parents=True, exist_ok=True)
     seed_key = f"BENCH_{scenario.upper()}_SEED"
     seed = fixed_seed(scenario)
     adapters = adapter_matrix(ROOT)["include"]

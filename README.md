@@ -139,6 +139,8 @@ Set `BENCHMARK_SCALEWAY_SECRET_KEY` in the `benchmark-lifecycle` environment, re
 
 Cleanup uses the recorded project, zone, and attempt to delete the instance, boot disk, IPv4, and security group and verify their absence. Keep the **Verify benchmark cleanup** workflow on the repository's default branch. It retries teardown when the Benchmark workflow completes unsuccessfully, including after a force-cancel. A failed cleanup run can be retried from its Actions page. Use **Re-run all jobs** to provision a new target for a complete new attempt. The workflow takes no snapshots. Compute stops billing on power-off. A volume or reserved IPv4 continues to bill until it is deleted. [GitHub force-cancel behavior](https://docs.github.com/en/rest/actions/workflow-runs#force-cancel-a-workflow-run) · [Scaleway billing](https://www.scaleway.com/en/docs/instances/reference-content/understanding-instance-pricing/)
 
+If cleanup reports a missing receipt or an unrecognized disk, check the attempt's inventory in the Scaleway console, identify the resources owned by that attempt, and delete them. The next allocation requires the benchmark zone to have no existing VM, disk, or reserved IP in the project.
+
 ### Shoostr dependency
 
 Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses the published `shoostr-core:2026.11.29.0` release from Maven Central. Its upload handler reads the file part's `Content-Type` through Shoostr's public upload API. [Shoostr release](https://github.com/SuppieRK/Shoostr/releases/tag/2026.11.29.0-core) · [Dependency pin](java/shoostr/pom.xml)

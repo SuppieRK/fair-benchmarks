@@ -95,16 +95,16 @@ jobs:
       - uses: ./.github/actions/benchmark-scenario
         with:
           scenario: ${{ matrix.scenario }}
+          ssh-destination: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_DESTINATION || '' }}
+          endpoint: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_ENDPOINT || '' }}
+          ssh-private-key: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
+          ssh-host-keys: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         env:
           BENCHMARK_RUNNER_LABEL: ubuntu-24.04
           BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
           BENCHMARK_MANAGED_TARGET: ${{ needs.allocate.result == 'success' }}
           BENCHMARK_TARGET_PROFILE: ${{ needs.allocate.result == 'skipped' && vars.BENCHMARK_TARGET_PROFILE || '' }}
-          BENCHMARK_SSH_DESTINATION: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_DESTINATION || '' }}
-          BENCHMARK_ENDPOINT: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_ENDPOINT || '' }}
-          BENCHMARK_SSH_PRIVATE_KEY: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
-          BENCHMARK_SSH_HOST_KEYS: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
 
   teardown:
     name: Delete Scaleway target resources
@@ -129,5 +129,4 @@ jobs:
         with:
           run-id: ${{ github.run_id }}
           attempt: ${{ github.run_attempt }}
-        env:
-          BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
+          scaleway-key: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
