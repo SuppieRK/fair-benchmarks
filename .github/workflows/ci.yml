@@ -157,12 +157,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore pinned Maven artifacts
+        if: matrix.language == 'java'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          restore-keys: |
+            maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+            maven-${{ runner.os }}-${{ runner.arch }}-
       - name: Run the contributor verification command
         shell: bash
         env:
           LANGUAGE: ${{ matrix.language }}
           ADAPTER: ${{ matrix.adapter }}
-        run: docker compose run --build --rm -T "$LANGUAGE" --adapter "$ADAPTER" --all
+        run: |
+          options=()
+          if [[ "$LANGUAGE" == java && -d "$HOME/.m2/repository" ]]; then
+            # The rootless Java verifier in the container uses UID 10001.
+            sudo chown -R 10001:10001 "$HOME/.m2/repository"
+            options+=(--volume "$HOME/.m2/repository:/home/benchmark/.m2/repository")
+          fi
+          docker compose run --build --rm -T "${options[@]}" "$LANGUAGE" --adapter "$ADAPTER" --all
 
   site:
     name: Verify results site
