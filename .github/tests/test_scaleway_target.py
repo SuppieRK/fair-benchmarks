@@ -42,10 +42,11 @@ class Provider:
         items = self.items[kind]
         if method == "POST":
             if kind == "servers":
+                assert "name" not in payload["volumes"]["0"]
                 volume = self.add(
                     "volumes",
                     project_id=PROJECT,
-                    name=payload["volumes"]["0"]["name"],
+                    name="provider-assigned",
                     status="available",
                 )
                 server = self.add(
@@ -123,6 +124,9 @@ def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatc
     lease = target.TargetLease(provider, PROJECT, LABEL)
     lease.create("STANDARD2-A2C-8G")
     disk = next(iter(provider.items["volumes"].values()))
+    assert disk["name"] == LABEL
+
+    provider.requests.clear()
     disk["name"] = "provider-assigned"
     monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
 
