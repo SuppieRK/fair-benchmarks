@@ -224,7 +224,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
 .compare-controls:not([hidden]) ~ .compare-scene .compare-workload { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .comparison-table { table-layout: fixed; border-block: 1px solid var(--ink); }
 .comparison-table :is(th, td) { padding: .625rem .75rem; overflow-wrap: anywhere; }
-.comparison-table thead th { font: 650 var(--text-meta)/1.4 system-ui, sans-serif; letter-spacing: normal; }
+.comparison-table thead th { font: 650 var(--text-meta)/1.4 system-ui, sans-serif; letter-spacing: normal; overflow-wrap: normal; }
 .comparison-table tbody th { letter-spacing: normal; }
 .comparison-table thead small, .comparison-table .metric-note { font-size: var(--text-meta); }
 .comparison-table thead th:first-child { width: 25%; }
@@ -267,7 +267,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
   .compare-controls label:first-child { grid-column: 1 / -1; }
   .compare-controls label { min-width: 0; }
   .comparison-table :is(th, td) { padding: .5rem .25rem; }
-  .comparison-table thead th:first-child { width: 32%; }
+  .comparison-table thead th:first-child { width: 33.5%; }
   .comparison-table thead th:last-child { width: 35%; }
   .comparison-table .comparison-range, .comparison-table thead small { font-size: var(--text-meta); }
   .comparison-table .result-bar-captioned { grid-template-columns: minmax(0, 1fr); gap: 0; }

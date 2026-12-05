@@ -47,7 +47,7 @@ const workloads = Object.entries(scenarios);
   </section>
   <section class="section workload-section" aria-labelledby="evidence-heading" data-workload-switcher>
     <div class="section-heading">
-      <h2 id="evidence-heading">Measurements and evidence</h2>
+      <h2 id="evidence-heading" tabindex="-1">Measurements and evidence</h2>
       <a href={`${repository}/tree/${run.revision}/${id}`}>Adapter source</a>
     </div>
     <div class="workload-tabs" role="tablist" aria-label="Workloads" data-workload-tabs hidden>
@@ -136,6 +136,7 @@ const workloads = Object.entries(scenarios);
     }
     desktop.addEventListener("change", renderTabs);
     addEventListener("hashchange", () => {
+      if (location.hash === "#evidence-heading") return;
       active = fromHash() ?? panels[0].id;
       renderTabs();
     });
