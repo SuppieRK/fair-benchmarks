@@ -41,6 +41,16 @@ The dependency check resolves the runtime graph without building or launching th
 
 For a matched comparison, use the same seed across adapters for each workload. Set `BENCH_JSON_SEED`, `BENCH_UPLOAD_SEED`, `BENCH_DOWNLOAD_SEED`, `BENCH_CATALOG_SEED`, `BENCH_WEBHOOK_SEED`, or `BENCH_WEBSOCKET_SEED` to 32 lowercase hexadecimal digits. The runner generates a seed when you omit it. Keep the seeds private until the comparison is complete. The webhook seed derives a benchmark-only signing key.
 
+### Build the HTTP transport accounting tool
+
+Build zrk from its pinned source with the [closed-window patch](harness/third_party/zrk/closed-window.patch). The build uses the checksum-verified Zig 0.17.1 compiler and records source, patch, dependency manifest, and executable hashes in `build.json`. The build strips debug paths so temporary checkout names do not affect the executable hash. Use a new directory on the Linux filesystem.
+
+```sh
+python -m harness.zrk_build --out /tmp/benchmark-zrk --test
+```
+
+The optional tests exercise cutoff, drain, HTTP framing, and Lua request identity with in-memory and finite loopback fixtures. The instrumented binary's `--closed-window` option emits transport accounting for plaintext HTTP/1.1 closed-loop JSON reports. That report records logical admissions and observed transport outcomes. The benchmark's HTTP workload verification will reconcile them before the results can be scored.
+
 ### Find the local peak load
 
 The `run` command measures verified throughput for all seven workloads on Linux or WSL2. Use the same concurrency, CPU allocations, scenario settings, and seed across frameworks for a comparison. Pick CPU IDs on distinct cores from `lscpu -p=CPU,CORE,SOCKET` and keep the target and generator sets separate. Use an output directory on the Linux filesystem. The `peak` alias accepts the same arguments.

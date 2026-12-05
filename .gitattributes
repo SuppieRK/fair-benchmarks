@@ -2,3 +2,4 @@
 */verify.Dockerfile.dockerignore text eol=lf
 harness/conformance/*.tsv text eol=lf
 python/**/requirements.txt text eol=lf
+harness/third_party/zrk/*.patch text eol=lf whitespace=-blank-at-eol
