@@ -5,22 +5,25 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 from argparse import Namespace
 from pathlib import Path
 
 from harness.automation import adapter_matrix, install_java
 from harness.corpus import fixed_seed
+from harness.evidence_audit import audit_evidence, secret_markers
 from harness.host_inventory import check_cpu_cores, host_inventory, runner_identity
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
-from harness.runtime import ROOT, require_python, sha256_file, write_json
+from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("load_cpus", "concurrency", "seconds", "warmup_seconds", "repeat")
 DEFAULT_LAUNCHES = 6
 METHODOLOGY_VERSION = 1
+CONNECTION_FILE = "benchmark-connection.json"
 
 
 def profile_arguments(scenario, raw_profiles):
@@ -121,7 +124,7 @@ def launch_schedule(adapters, launches, seed):
     ]
 
 
-def run_cohort(environment):
+def run_cohort(environment, *, results=None):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
     if dispatch != ("workflow_dispatch", "refs/heads/main"):
@@ -138,7 +141,8 @@ def run_cohort(environment):
     host_keys = repository_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
     revision = environment["GITHUB_SHA"]
     runner = Path(environment["RUNNER_TEMP"])
-    results = runner / "benchmark-evidence"
+    if results is None:
+        results = runner / "benchmark-evidence"
     results.mkdir(exist_ok=True)
     seed_key = f"BENCH_{scenario.upper()}_SEED"
     seed = fixed_seed(scenario)
@@ -223,6 +227,43 @@ def run_cohort(environment):
     return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
 
 
+def run_suite(environment):
+    runner = Path(environment["RUNNER_TEMP"])
+    settings = dict(environment)
+    if settings.pop("BENCHMARK_SCALEWAY_PROJECT_ID", ""):
+        settings.update(read_json(runner / CONNECTION_FILE))
+    markers = secret_markers(settings)
+    artifact = runner / "benchmark-evidence"
+    failed = False
+    for scenario in SCENARIOS:
+        print(f"::group::Benchmark {scenario}", flush=True)
+        with tempfile.TemporaryDirectory(dir=runner, prefix=f"benchmark-{scenario}.") as temporary:
+            results = Path(temporary) / "evidence"
+            try:
+                status = run_cohort({**settings, "BENCHMARK_SCENARIO": scenario}, results=results)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"{scenario} could not complete its cohort ({type(error).__name__}).")
+                status = 1
+            if (results / "cohort.json").is_file():
+                try:
+                    audit_evidence(results, markers)
+                except (OSError, ValueError, tarfile.TarError) as error:
+                    print(f"{scenario} evidence failed its connection privacy audit ({type(error).__name__}).")
+                    status = 1
+                else:
+                    artifact.mkdir(exist_ok=True)
+                    results.rename(artifact / f"benchmark-{scenario}-{settings['GITHUB_RUN_ATTEMPT']}")
+            failed |= status != 0
+        print("::endgroup::", flush=True)
+    return int(failed)
+
+
 if __name__ == "__main__":
     require_python()
-    sys.exit(run_cohort(os.environ))
+    if sys.argv[1:] == ["check-profiles"]:
+        for scenario in SCENARIOS:
+            profile_arguments(scenario, os.environ["BENCHMARK_LOAD_PROFILES"])
+    elif len(sys.argv) == 1:
+        sys.exit(run_suite(os.environ))
+    else:
+        sys.exit("Use no arguments to benchmark or check-profiles for an untimed preflight")

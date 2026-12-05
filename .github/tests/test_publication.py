@@ -22,8 +22,15 @@ def evidence(tmp_path):
     return evidence_tree(tmp_path)
 
 
-def test_snapshot_keeps_attempts_and_missing_adapters_separate(tmp_path, evidence):
-    _directory, archive, _checksum = evidence
+@pytest.mark.parametrize("bundled", (False, True))
+def test_snapshot_keeps_attempts_and_missing_adapters_separate(tmp_path, evidence, bundled):
+    directory, archive, _checksum = evidence
+    if bundled:
+        suite = tmp_path / "benchmark-suite-2"
+        suite.mkdir()
+        archive_relative = archive.relative_to(directory)
+        directory.rename(suite / directory.name)
+        archive = suite / directory.name / archive_relative
     release = tmp_path / "release"
     build_snapshot(tmp_path, release, RUN)
     snapshot = read_json(release / "snapshot.json")

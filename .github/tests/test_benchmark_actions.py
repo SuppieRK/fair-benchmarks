@@ -127,6 +127,38 @@ def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypat
         benchmark_actions.run_cohort(runner)
 
 
+def test_suite_uploads_audited_cohorts_and_keeps_running_after_an_audit_failure(
+    runner, tmp_path, monkeypatch
+):
+    settings = {
+        "BENCHMARK_ENDPOINT": "http://192.0.2.10:8080",
+        "BENCHMARK_SSH_DESTINATION": "bench@192.0.2.10",
+        "BENCHMARK_SSH_PRIVATE_KEY": "ephemeral-example-private-key",
+    }
+    (tmp_path / benchmark_actions.CONNECTION_FILE).write_text(json.dumps(settings))
+    runner["BENCHMARK_SCALEWAY_PROJECT_ID"] = "fixture"
+    seen = []
+
+    def cohort(env, *, results):
+        assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
+        scenario = env["BENCHMARK_SCENARIO"]
+        seen.append(scenario)
+        results.mkdir()
+        (results / "cohort.json").write_text(json.dumps({"scenario": scenario}))
+        if scenario == "health":
+            (results / "generator.log").write_text(settings["BENCHMARK_ENDPOINT"])
+        return int(scenario == "json")
+
+    monkeypatch.setattr(benchmark_actions, "run_cohort", cohort)
+    assert benchmark_actions.run_suite(runner) == 1
+    assert seen == list(SCENARIOS)
+    artifact = tmp_path / "benchmark-evidence"
+    assert sorted(path.name for path in artifact.iterdir()) == sorted(
+        f"benchmark-{scenario}-2" for scenario in SCENARIOS if scenario != "health"
+    )
+    assert not list(artifact.rglob("generator.log"))
+
+
 @pytest.mark.parametrize(
     ("name", "value"),
     [

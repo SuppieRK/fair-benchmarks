@@ -1,0 +1,213 @@
+import base64
+import hashlib
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import pytest
+
+from harness import scaleway_target as target
+from harness.scaleway_lifecycle import ScalewayError
+
+PROJECT = str(UUID(int=1))
+LABEL = "fair-benchmarks-11-220-2"
+
+
+class Provider:
+    instances = "/instance/v1/zones/nl-ams-1"
+    block = "/block/v1/zones/nl-ams-1"
+
+    def __init__(self):
+        self.items = {kind: {} for kind in ("servers", "security_groups", "ips", "volumes")}
+        self.deleted = []
+        self.requests = []
+        self.lost_server_response = False
+
+    def add(self, kind, **fields):
+        identity = str(UUID(int=2 + sum(map(len, self.items.values()))))
+        item = {"id": identity, "project": PROJECT, **fields}
+        self.items[kind][identity] = item
+        return item
+
+    def instance(self, identity):
+        return target.Scaleway("nl-ams-1", "fixture").instance(identity)
+
+    def request(self, method, url, payload=None):
+        self.requests.append((method, url, payload))
+        path = urlsplit(url).path
+        parts = path.split("/")[5:]
+        kind = parts[0]
+        items = self.items[kind]
+        if method == "POST":
+            if kind == "servers":
+                volume = self.add(
+                    "volumes", project_id=PROJECT, name=payload["volumes"]["0"]["name"]
+                )
+                server = self.add(
+                    kind,
+                    name=payload["name"],
+                    volumes={"0": {**volume, "volume_type": "sbs_volume"}},
+                )
+                if self.lost_server_response:
+                    raise OSError("the response was lost")
+                return {"server": server}
+            singular = {"security_groups": "security_group", "ips": "ip"}[kind]
+            return {singular: self.add(kind, **payload, address="192.0.2.10")}
+        if method == "GET" and len(parts) == 1:
+            return {kind: list(items.values())}
+        if method == "PUT":
+            return {}
+        identity = parts[1]
+        if identity not in items:
+            raise ScalewayError(method, 404)
+        if method == "DELETE":
+            self.deleted.append(kind)
+            del items[identity]
+        if method == "PATCH":
+            items[identity].update(payload)
+        if method == "GET":
+            return items[identity]
+        return {}
+
+
+def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(monkeypatch):
+    provider = Provider()
+    provider.lost_server_response = True
+    own = target.TargetLease(provider, PROJECT, LABEL)
+    other = provider.add("volumes", name="fair-benchmarks-11-220-1", project_id=PROJECT)
+    with pytest.raises(OSError, match="response was lost"):
+        own.create("STANDARD2-A2C-8G")
+    stopped = []
+    monkeypatch.setattr(target, "set_power", lambda instance, *, running: stopped.append(running))
+
+    own.teardown()
+    own.teardown()
+
+    assert stopped == [False]
+    assert provider.deleted == ["servers", "ips", "volumes", "security_groups"]
+    assert provider.items["volumes"] == {other["id"]: other}
+    assert (
+        sum(method == "POST" and url.endswith("/servers") for method, url, _ in provider.requests)
+        == 1
+    )
+
+
+def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    provider.add("ips", tags=[LABEL])
+    provider.add("security_groups", name=LABEL)
+    request = provider.request
+    seen = []
+
+    def intermittent(method, path, payload=None):
+        if method == "DELETE" and "/ips/" in path and not seen:
+            seen.append(path)
+            raise OSError("temporary provider error")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", intermittent)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    lease.teardown()
+    assert seen
+    assert provider.deleted == ["ips", "security_groups"]
+
+
+def test_host_key_must_match_authenticated_scaleway_metadata(monkeypatch):
+    public = b"example-ed25519-public-key"
+    encoded = base64.b64encode(public).decode()
+    fingerprint = base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip("=")
+    instance = Provider().instance(str(UUID(int=2)))
+    provider_data = base64.b64encode(f"ssh-ed25519 SHA256:{fingerprint}\n".encode()).decode()
+    monkeypatch.setattr(
+        instance.client,
+        "request",
+        lambda *_args, **_kwargs: json.dumps({"content": provider_data}).encode(),
+    )
+    address = "192.0.2.10"
+    known_host = f"{address} ssh-ed25519 {encoded}\n"
+    stdout = f"{address} ssh-ed25519 eA==\n{known_host}"
+    monkeypatch.setattr(
+        target.subprocess, "run", lambda *args, **kwargs: CompletedProcess(args, 0, stdout)
+    )
+    assert target.host_key(instance, address, target.monotonic() + 1) == known_host
+
+
+def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypatch, tmp_path):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    instance = provider.instance(str(UUID(int=2)))
+    calls = []
+
+    def command(argv, **kwargs):
+        if argv[0] == "ssh-keygen":
+            key = Path(argv[-1])
+            key.write_text("test private client key")
+            key.with_suffix(".pub").write_text("ssh-ed25519 test-public-key")
+            return CompletedProcess(argv, 0)
+        assert argv[-1] == "fair-benchmarks-preflight"
+        assert "StrictHostKeyChecking=yes" in argv
+        assert not (tmp_path / target.CONNECTION_FILE).exists()
+        return CompletedProcess(argv, 0, "a" * 40 + "\n")
+
+    def cloud_config(method, path, payload):
+        assert method == "PATCH" and path.endswith("/user_data/cloud-init")
+        assert "test private client key" not in payload
+        assert "test-public-key" in payload
+        calls.append("user_data")
+
+    monkeypatch.setattr(lease, "create", lambda plan: (instance, "192.0.2.10"))
+    monkeypatch.setattr(instance.client, "request", cloud_config)
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: calls.append("poweron"))
+    monkeypatch.setattr(target, "host_key", lambda *args: "checked-host-key\n")
+    monkeypatch.setattr(target.subprocess, "run", command)
+    target.provision(
+        lease,
+        {
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_REPOSITORY": "example/fair-benchmarks",
+            "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
+        },
+        tmp_path,
+    )
+
+    path = tmp_path / target.CONNECTION_FILE
+    assert calls == ["user_data", "poweron"]
+    assert path.stat().st_mode & 0o777 == 0o600
+    connection = json.loads(path.read_text())
+    assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == "a" * 40
+    assert connection["BENCHMARK_SSH_HOST_KEYS"] == "checked-host-key\n"
+    assert set(tmp_path.iterdir()) == {path}
+
+
+def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
+    payload = tmp_path / "event.json"
+    source = {
+        "id": 220,
+        "run_attempt": 2,
+        "event": "workflow_dispatch",
+        "path": ".github/workflows/benchmark.yml",
+        "head_branch": "main",
+        "head_repository": {"full_name": "example/fair-benchmarks"},
+        "status": "completed",
+    }
+    payload.write_text(json.dumps({"workflow_run": source}))
+    seen = []
+    monkeypatch.setattr(target.TargetLease, "teardown", lambda lease: seen.append(lease.label))
+    environment = {
+        "GITHUB_EVENT_NAME": "workflow_run",
+        "GITHUB_EVENT_PATH": str(payload),
+        "GITHUB_REPOSITORY": "example/fair-benchmarks",
+        "GITHUB_REPOSITORY_ID": "11",
+        "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
+        "BENCHMARK_SCALEWAY_PROJECT_ID": PROJECT,
+        "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+    }
+    target.run("teardown", environment)
+    assert seen == [LABEL]
+    source["head_branch"] = "develop"
+    payload.write_text(json.dumps({"workflow_run": source}))
+    with pytest.raises(ValueError, match="completed benchmark"):
+        target.run("teardown", environment)

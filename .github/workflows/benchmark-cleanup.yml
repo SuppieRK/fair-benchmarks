@@ -1,0 +1,37 @@
+name: Verify benchmark cleanup
+
+on:
+  workflow_run:
+    workflows: [Benchmark]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  teardown:
+    name: Verify the completed attempt owns no Scaleway resources
+    if: >-
+      vars.BENCHMARK_SCALEWAY_PROJECT_ID != '' &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.path == '.github/workflows/benchmark.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    environment: benchmark-cleanup
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Delete and verify absence of attempt resources
+        env:
+          BENCHMARK_SCALEWAY_PROJECT_ID: ${{ vars.BENCHMARK_SCALEWAY_PROJECT_ID }}
+          BENCHMARK_SCALEWAY_ZONE: ${{ vars.BENCHMARK_SCALEWAY_ZONE }}
+          BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
+        run: python -B -m harness.scaleway_target teardown
