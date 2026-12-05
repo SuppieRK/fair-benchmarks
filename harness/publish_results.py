@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness.benchmark_identity import measurement_revision
 from harness.benchmark_run import completed_attempt, github
 from harness.publication import SNAPSHOT, build_snapshot
 from harness.runtime import read_json, sha256_file
@@ -235,6 +236,11 @@ def publish(repository, run_id, attempt, policy_file, revision):
             )
             else None,
         )
+        snapshot = read_json(release / SNAPSHOT)
+        if snapshot["schema"] == 2 and snapshot["harness_revision"] != measurement_revision(
+            run["head_sha"]
+        ):
+            raise ValueError("The reported harness revision does not match the measured Git tree")
         if existing is None:
             github(
                 "release",
