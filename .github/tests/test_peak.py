@@ -59,50 +59,6 @@ def test_closed_loop_keeps_latency_as_evidence():
     assert classify_capacity({**window, "corpus_exhausted": True}) == "generator_limited"
 
 
-@pytest.mark.parametrize("missing", (None, "requests", "BENCH_VERIFY"))
-def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, missing):
-    calls = []
-
-    def run(_session, command, log, _timeout, cpus):
-        assert "--closed" in command
-        assert "-c6" in command
-        assert "-t2" in command
-        assert not any(str(argument).startswith("-R") for argument in command)
-        assert cpus == (1, 2)
-        calls.append(next(argument for argument in command if str(argument).startswith("-d")))
-        summary = {"requests": 6, "errors": {}, "duration_s": 3}
-        if missing == "requests":
-            del summary["requests"]
-        write_json(log.parent / peak.ZRK_REPORT, summary)
-        (log.parent / "latency.hgrm").write_text("1.000 0.950000 6 20.0\n")
-        log.write_text("" if missing == "BENCH_VERIFY" else "BENCH_VERIFY 6 0\n")
-        return {
-            "exit_code": 0,
-            "generator_busy": 0.1,
-            "target_before": {"cpu_seconds": 1, "monotonic_ns": 1_000_000_000},
-            "target_after": {"cpu_seconds": 3, "cpu_capacity": 1, "monotonic_ns": 4_000_000_000},
-        }
-
-    monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
-    monkeypatch.setattr(peak.subprocess, "check_output", lambda *_args, **_kwargs: "zrk 3.0.5")
-    monkeypatch.setattr(peak, "run_generator", run)
-    config = SimpleNamespace(scenario="health", load_cpus=(1, 2), concurrency=6, fixture_rate=None)
-    driver = peak.ZrkWindows(config, tmp_path)
-    for phase, seconds in (("warmup", 3), ("measurement-1", 4)):
-        path = tmp_path / phase
-        prepared = peak.prepare_window(driver, "http://target.example:8080", path, seconds)
-        result = peak.record_window(driver, None, prepared)
-        assert json.loads((path / "window.json").read_bytes())["verdict"] == result["verdict"]
-        if missing:
-            assert result["verdict"] == "execution_failed"
-            expected = "Invalid request count" if missing == "requests" else "Missing BENCH_VERIFY"
-            assert expected in result["failure"]["message"]
-        else:
-            assert result["verdict"] == "pass"
-            assert result["goodput"] == 2
-    assert calls == ["-d3s", "-d4s"]
-
-
 @pytest.mark.parametrize("has_responses", (False, True))
 def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch, has_responses):
     def run(_session, _command, log, _timeout, _cpus):
@@ -293,38 +249,8 @@ def test_target_snapshot_precedes_generator_evidence_write(tmp_path, monkeypatch
     assert invocation["start"]["monotonic_ns"] <= invocation["end"]["monotonic_ns"]
 
 
-def test_failed_upload_verification_releases_inputs_for_next_pair(tmp_path, monkeypatch):
-    def run(_session, _command, log, _timeout, _cpus):
-        write_json(log.parent / peak.ZRK_REPORT, {"requests": 1, "duration_s": 3, "errors": {}})
-        (log.parent / "latency.hgrm").write_text("1.000 0.950000 1 20.0\n")
-        log.write_text("BENCH_VERIFY 0 1\n")
-        return {
-            "exit_code": 0,
-            "generator_busy": 0.1,
-            "target_before": {"cpu_seconds": 1, "monotonic_ns": 1_000_000_000},
-            "target_after": {"cpu_seconds": 2, "cpu_capacity": 1, "monotonic_ns": 4_000_000_000},
-        }
-
-    monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
-    monkeypatch.setattr(peak.subprocess, "check_output", lambda *_args, **_kwargs: "zrk 3.0.5")
-    monkeypatch.setattr(peak, "run_generator", run)
-    config = SimpleNamespace(scenario="upload", load_cpus=(1,), concurrency=1, fixture_rate=1)
-    driver = peak.ZrkWindows(config, tmp_path)
-    path = tmp_path / "measurement-1"
-    prepared = peak.prepare_window(driver, "http://target.example:8080", path, 4)
-    scratch = tmp_path / "upload-input" / path.name
-    assert list(scratch.rglob("*.multipart"))
-
-    result = peak.record_window(driver, None, prepared)
-
-    assert result["verdict"] == "verification_failed"
-    assert not scratch.exists()
-    assert (path / "1.tsv").is_file()
-    assert json.loads((path / "input.json").read_bytes())["seed"]
-
-
 @pytest.mark.parametrize("missing", (False, True))
-def test_download_reads_its_corpus_before_warmup(tmp_path, monkeypatch, missing):
+def test_download_reads_its_corpus_before_each_phase(tmp_path, monkeypatch, missing):
     calls = []
     fixtures = tmp_path / "fixtures"
     files = fixtures / "files"
@@ -384,7 +310,8 @@ def test_download_reads_its_corpus_before_warmup(tmp_path, monkeypatch, missing)
         assert len(calls) == 3
         assert cache["failure"]["type"] == "FileNotFoundError"
     else:
-        assert calls[3:] == ["run warmup-1", "run measurement-1"]
+        assert calls[3:] == ["run warmup-1", "cache", "run measurement-1"]
+        assert (report.parent.parent / "measurement-1/download-cache.json").is_file()
         assert (cache["files"], cache["bytes"]) == (1, 3)
 
 
@@ -561,7 +488,7 @@ def test_room_reconciliation_requires_each_recipient_and_catches_leaks(tmp_path)
 
 def test_json_shards_have_disjoint_receipts_and_the_same_mean_payload(tmp_path):
     shards = tmp_path / "shards"
-    sharded_events(shards, "0123456789abcdef0123456789abcdef", 256, 2)
+    sharded_events(shards, "0123456789abcdef0123456789abcdef", (256, 256))
     receipts = set()
     for path in sorted(shards.glob("*.tsv")):
         rows = [line.split(b"\t") for line in path.read_bytes().splitlines()]

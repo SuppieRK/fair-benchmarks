@@ -115,7 +115,7 @@ if outcome == 'expired':
 receive('sample')
 print(json.dumps({'result': {'cpu_seconds': 1.5, 'cpus': [0, 1, 2, 3]}}), flush=True)
 receive('verify_uploads', receipts=[['up-test', 3, 'c' * 64]])
-print(json.dumps({'result': None}), flush=True)
+print(json.dumps({'result': {}}), flush=True)
 receive('stop')
 data = b'target fixture archive'
 digest = hashlib.sha256(data).hexdigest() if outcome == 'success' else '0' * 64
@@ -148,7 +148,7 @@ sys.stdout.buffer.flush()
             assert endpoint == PROFILE["benchmark_endpoint"]
             session.ready()
             assert session.sample() == {"cpu_seconds": 1.5, "cpus": [0, 1, 2, 3]}
-            session.verify_uploads([("up-test", 3, "c" * 64)])
+            assert session.verify_uploads([("up-test", 3, "c" * 64)]) == {}
 
     archive = evidence / "remote-target.tar.gz"
     if outcome == "success":

@@ -306,23 +306,30 @@ def verify_catalog(directory, count):
         assert_json(response, json.loads(body))
 
 
-def assert_closed_upload_writers(target, saved):
-    identities = {(path.stat().st_dev, path.stat().st_ino) for path in saved}
+def open_upload_writers(target, saved):
+    identities = {(stat.st_dev, stat.st_ino): path for path in saved for stat in (path.stat(),)}
     proc = Path(f"/proc/{target.pid}")
+    open_writers = {}
     for descriptor in (proc / "fd").iterdir():
         try:
             stat = descriptor.stat()
-            if (stat.st_dev, stat.st_ino) in identities:
+            path = identities.get((stat.st_dev, stat.st_ino))
+            if path is not None:
                 flags = next(
                     line.split()[1]
                     for line in (proc / "fdinfo" / descriptor.name).read_text().splitlines()
                     if line.startswith("flags:")
                 )
-                assert int(flags, 8) & os.O_ACCMODE == os.O_RDONLY, (
-                    f"Upload writer still open: fd {descriptor.name}"
-                )
+                if int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
+                    open_writers[path] = f"Upload writer still open: fd {descriptor.name}"
         except FileNotFoundError:
             continue
+    return open_writers
+
+
+def assert_closed_upload_writers(target, saved):
+    open_writers = open_upload_writers(target, saved)
+    assert not open_writers, next(iter(open_writers.values()), "")
 
 
 def verify_upload(target, directory, count):

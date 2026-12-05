@@ -14,7 +14,7 @@ from harness.lifecycle import (
     process_fields,
     process_status,
 )
-from harness.measure import assert_closed_upload_writers, system_memory
+from harness.measure import open_upload_writers, system_memory
 from harness.peak_messages import signing_key
 from harness.probes import complete_routes
 from harness.runtime import sha256_file, source_hashes, write_json
@@ -151,7 +151,8 @@ class LocalTargetSession:
         return {"files": len(rows), "bytes": size}
 
     def verify_uploads(self, receipts):
-        saved = []
+        saved = {}
+        failures = {}
         staged = {
             (stat.st_dev, stat.st_ino)
             for path in self.target.spool.rglob("*")
@@ -160,16 +161,27 @@ class LocalTargetSession:
         }
         for name, size, digest in receipts:
             path = self.target.uploads / f"{name}.bin"
-            assert path.is_file() and not path.is_symlink() and path.stat().st_size == int(size), (
-                f"Upload {name} has no complete stored file"
-            )
-            assert sha256_file(path) == digest, f"Stored upload {name} has incorrect bytes"
-            stat = path.stat()
-            assert (stat.st_dev, stat.st_ino) not in staged, f"Upload {name} still links to spool"
-            saved.append(path)
-        assert_closed_upload_writers(self.target, saved)
+            try:
+                assert (
+                    path.is_file() and not path.is_symlink() and path.stat().st_size == int(size)
+                ), f"Upload {name} has no complete stored file"
+                assert sha256_file(path) == digest, f"Stored upload {name} has incorrect bytes"
+                stat = path.stat()
+                assert (stat.st_dev, stat.st_ino) not in staged, (
+                    f"Upload {name} still links to spool"
+                )
+            except AssertionError as error:
+                failures[name] = str(error)
+            except FileNotFoundError:
+                failures[name] = f"Stored upload {name} disappeared during verification"
+            else:
+                saved[path] = name
+        still_open = open_upload_writers(self.target, saved) if saved else {}
+        for path, error in still_open.items():
+            failures[saved.pop(path)] = error
         for path in saved:
             path.unlink()
+        return failures
 
     def sample(self):
         fields = process_fields(self.target.pid)

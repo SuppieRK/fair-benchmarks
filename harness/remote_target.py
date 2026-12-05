@@ -10,6 +10,7 @@ import subprocess
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPConnection
+from itertools import batched
 from pathlib import PurePosixPath
 from time import monotonic
 from urllib.parse import urlsplit
@@ -278,4 +279,10 @@ class RemoteTargetSession:
         return self.call("warm_download_cache")
 
     def verify_uploads(self, receipts):
-        self.call("verify_uploads", receipts=receipts)
+        failures = {}
+        for batch in batched(receipts, 256):
+            result = self.call("verify_uploads", receipts=batch)
+            if not isinstance(result, dict) or not result.keys() <= {row[0] for row in batch}:
+                raise ValueError("External target sent invalid upload verification evidence")
+            failures.update(result)
+        return failures

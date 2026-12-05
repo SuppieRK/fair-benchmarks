@@ -1,4 +1,5 @@
 local workers = {}
+local window
 
 function setup(thread)
     table.insert(workers, thread)
@@ -6,6 +7,9 @@ function setup(thread)
 end
 
 function init(args)
+    if args[1] == "closed-window-v2" then
+        window, args = dofile(args[2]).open(args, workerId)
+    end
     local manifest = assert(args[1], "pass the download corpus path after the URL")
     sharded = args[3] == "sharded"
     local directory = assert(manifest:match("^(.*)/[^/]+$"))
@@ -28,13 +32,23 @@ function init(args)
     nextResponse, correct, incorrect, fileBytes = nextRequest, 0, 0, 0
 end
 
-function request()
+function request(connection, sequence)
+    if window then
+        return corpus[window.cyclic_slot(connection, sequence, #corpus)].request
+    end
     local fixture = assert(corpus[nextRequest], "download corpus exhausted before the window ended")
     nextRequest = sharded and nextRequest % #corpus + 1 or nextRequest + 1
     return fixture.request
 end
 
-function response(status, headers, body)
+function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
+    if window then
+        local fixture = corpus[window.cyclic_slot(connection, sequence, #corpus)]
+        local valid, length, transfer = window.headers(headers, duplicates, "application/octet-stream")
+        valid = valid and status == 200 and not transfer and body == fixture.body and length == tostring(#body)
+        window:record(phase, valid, latency_ns, #body, #fixture.body)
+        return
+    end
     -- One HTTP/1.1 connection preserves the order of completed responses.
     local fixture = corpus[nextResponse]
     nextResponse = sharded and nextResponse % #corpus + 1 or nextResponse + 1
@@ -68,7 +82,14 @@ function response(status, headers, body)
     end
 end
 
+function window_failure(connection, sequence, phase, outcome)
+    window:failure(phase, outcome, #corpus[window.cyclic_slot(connection, sequence, #corpus)].body)
+end
+
 function done()
+    if workers[1]:get("closed_window_v2") then
+        return
+    end
     local verified, wrong, bytes = 0, 0, 0
     for _, thread in ipairs(workers) do
         verified = verified + thread:get("correct")

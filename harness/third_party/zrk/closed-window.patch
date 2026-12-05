@@ -133,7 +133,7 @@ index 832ffea..7601a49 100644
 +    try testing.expect(!stock.closed_window);
 +}
 diff --git a/src/connection.zig b/src/connection.zig
-index 15d34d8..8783246 100644
+index 15d34d8..66d617a 100644
 --- a/src/connection.zig
 +++ b/src/connection.zig
 @@ -20,6 +20,7 @@ const h2conn = @import("h2conn.zig");
@@ -171,7 +171,21 @@ index 15d34d8..8783246 100644
              // Generated before the clock is read, so the generator's cost is
              // never part of a latency: an open-loop send pays it before the
              // pacing wait, which `t` below then measures from, and a
-@@ -509,6 +518,13 @@ pub fn run(p: *Params) void {
+@@ -455,6 +464,13 @@ pub fn run(p: *Params) void {
+             // held for this index — generated before a reconnect, or declined
+             // and being resent — costs nothing.
+             const wire = if (generator) |g| g.at(send_index) catch |err| {
++                if (err == error.ClosedWindowInputExhausted) {
++                    if (p.closed_window) |accounting| {
++                        accounting.input_exhausted = !p.stop.load(.monotonic) and
++                            now(io).nanoseconds < p.end.nanoseconds;
++                        return;
++                    }
++                }
+                 failWorkload(p, err);
+                 return;
+             } else fixed;
+@@ -509,6 +525,13 @@ pub fn run(p: *Params) void {
                  io.sleep(wait, .awake) catch return;
                  send_ts = now(io);
              }
@@ -185,7 +199,7 @@ index 15d34d8..8783246 100644
              send_index += 1;
  
              // Publish this request's bound to the connection's watcher. Both
-@@ -530,20 +546,30 @@ pub fn run(p: *Params) void {
+@@ -530,20 +553,41 @@ pub fn run(p: *Params) void {
                  co_binds,
              );
  
@@ -198,7 +212,7 @@ index 15d34d8..8783246 100644
 +            const expired = if (wd_active) wd.disarm() else null;
 +            const timed_out = if (expired) |attempt| attempt.appliesAt(observed) else false;
 +            const deadline_hit = timed_out and expired.?.co_bound;
-+            const phase = if (p.closed_window) |accounting| recordClosedOutcome(
++            const terminal = if (p.closed_window) |accounting| recordClosedOutcome(
 +                accounting,
 +                work,
 +                observed.?.nanoseconds,
@@ -207,6 +221,17 @@ index 15d34d8..8783246 100644
 +                timed_out,
 +                if (collector) |c| c.captures[0].failed else false,
 +            ) else null;
++
++            if (terminal) |event| {
++                if (event.outcome != .responses) {
++                    if (generator) |request_generator| {
++                        request_generator.recordFailure(send_index - 1, event) catch |err| {
++                            failWorkload(p, err);
++                            return;
++                        };
++                    }
++                }
++            }
  
              switch (work) {
                  .write_failed => {
@@ -222,7 +247,7 @@ index 15d34d8..8783246 100644
                      conn_open = false;
                  },
                  // The peer declined the request without processing it, so it
-@@ -553,7 +579,7 @@ pub fn run(p: *Params) void {
+@@ -553,7 +597,7 @@ pub fn run(p: *Params) void {
                      if (deadline_hit) {
                          noteDeadline(p);
                      } else if (timed_out) {
@@ -231,7 +256,7 @@ index 15d34d8..8783246 100644
                      } else if (!resending) {
                          send_index -= 1;
                          resending = true;
-@@ -570,17 +596,26 @@ pub fn run(p: *Params) void {
+@@ -570,17 +614,26 @@ pub fn run(p: *Params) void {
                      // Coordinated-omission-corrected latency: measured from the
                      // time the request *should* have been sent, not when it
                      // actually went out.
@@ -249,9 +274,9 @@ index 15d34d8..8783246 100644
 -                        return;
 -                    };
 +                    if (collector) |c| {
-+                        if (p.closed_window == null or phase != null) {
-+                            const context: ?window.ResponseContext = if (phase) |value| .{
-+                                .phase = value,
++                        if (p.closed_window == null or terminal != null) {
++                            const context: ?window.ResponseContext = if (terminal) |value| .{
++                                .phase = value.phase,
 +                                .admitted_ns = send_ts.nanoseconds,
 +                                .completed_ns = done.nanoseconds,
 +                            } else null;
@@ -264,7 +289,7 @@ index 15d34d8..8783246 100644
  
                      // A timer may have fired in the same event batch as the
                      // response; the response still counts, but the socket is
-@@ -593,7 +628,7 @@ pub fn run(p: *Params) void {
+@@ -593,7 +646,7 @@ pub fn run(p: *Params) void {
                      // compliant one paid for a connection per request, which
                      // would make the two incomparable in the one mode whose
                      // entire purpose is comparing them.
@@ -273,7 +298,7 @@ index 15d34d8..8783246 100644
                          conn_open = false;
                      }
                  },
-@@ -656,6 +691,30 @@ const WorkResult = union(enum) {
+@@ -656,6 +709,32 @@ const WorkResult = union(enum) {
      refused,
  };
  
@@ -285,7 +310,7 @@ index 15d34d8..8783246 100644
 +    write_canceled: bool,
 +    timed_out: bool,
 +    capture_failed: bool,
-+) ?window.Phase {
++) ?window.Terminal {
 +    const canceled = (work == .read_failed and read_canceled) or
 +        (work == .write_failed and write_canceled);
 +    if (canceled) {
@@ -298,13 +323,15 @@ index 15d34d8..8783246 100644
 +        .read_failed => if (capture_failed) .capture_errors else if (timed_out) .timeouts else .read_errors,
 +        .refused => unreachable, // HTTP/2 only.
 +    };
-+    return accounting.record(observed_ns, outcome);
++    const phase = accounting.record(observed_ns, outcome) orelse return null;
++    if (work == .ok) accounting.response_body_bytes[@backingInt(phase)] += work.ok.body_bytes;
++    return .{ .phase = phase, .outcome = outcome };
 +}
 +
  /// One connection's wire-timeout/CO-abort state, enforced by a single
  /// long-lived `watchConnection` task instead of a task spawned per request.
  ///
-@@ -670,30 +729,47 @@ const Watchdog = struct {
+@@ -670,30 +749,47 @@ const Watchdog = struct {
      /// Whether `deadline_ns` came from the CO abort bound rather than the wire
      /// timeout, so a fire lands in the right error class.
      co_bound: std.atomic.Value(bool) = .init(false),
@@ -369,7 +396,7 @@ index 15d34d8..8783246 100644
      }
  };
  
-@@ -721,17 +797,13 @@ fn watchConnection(
+@@ -721,17 +817,13 @@ fn watchConnection(
      const idle_slice_ns: u64 = @max(timeout_ns / 4, std.time.ns_per_ms);
  
      while (true) {
@@ -391,7 +418,7 @@ index 15d34d8..8783246 100644
  
          const remaining: i128 = @as(i128, deadline) - now(io).nanoseconds;
          if (remaining > 0) {
-@@ -741,12 +813,9 @@ fn watchConnection(
+@@ -741,12 +833,9 @@ fn watchConnection(
              if (@as(i128, deadline) > now(io).nanoseconds) continue;
          }
  
@@ -407,7 +434,7 @@ index 15d34d8..8783246 100644
          stream.shutdown(io, .both) catch {};
          return;
      }
-@@ -1719,6 +1788,7 @@ fn performWork(
+@@ -1719,6 +1808,7 @@ fn performWork(
      app_writer: *Io.Writer,
      session: ?*h2conn.Session,
      collector: ?*Collector,
@@ -415,7 +442,7 @@ index 15d34d8..8783246 100644
  ) WorkResult {
      if (session) |active| {
          const c = collector orelse return performWorkHttp2(wire, active);
-@@ -1735,11 +1805,20 @@ fn performWork(
+@@ -1735,11 +1825,20 @@ fn performWork(
      // encrypted into the socket writer's buffer and needed a second flush
      // behind it.
      app_writer.flush() catch return .write_failed;
@@ -441,7 +468,7 @@ index 15d34d8..8783246 100644
  }
  
  /// The HTTP/2 half of `performWork`.
-@@ -3650,3 +3729,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
+@@ -3650,3 +3749,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
          try testing.expectEqual(@as(u64, 0), responses.repeated);
      }
  }
@@ -485,14 +512,14 @@ index 15d34d8..8783246 100644
 +    const wire: workload.Wire = .{ .http1 = "GET / HTTP/1.1\r\nHost: test\r\n\r\n" };
 +    const failed = performWork(&wire, &broken_read, &sink.writer, null, null, true);
 +    try testing.expect(failed == .read_failed);
-+    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, failed, 12, false, false, false, false).?);
++    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, failed, 12, false, false, false, false).?.phase);
 +    try testing.expect(accounting.admit(13));
 +    var response: Io.Reader = .fixed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
 +    const complete = performWork(&wire, &response, &sink.writer, null, null, true);
 +    // A fully parsed response wins even when the watchdog also fired.
-+    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, complete, 14, false, false, true, false).?);
++    try testing.expectEqual(window.Phase.measured, recordClosedOutcome(&accounting, complete, 14, false, false, true, false).?.phase);
 +    try testing.expect(accounting.admit(15));
-+    try testing.expectEqual(window.Phase.drain, recordClosedOutcome(&accounting, .write_failed, 120, false, false, true, false).?);
++    try testing.expectEqual(window.Phase.drain, recordClosedOutcome(&accounting, .write_failed, 120, false, false, true, false).?.phase);
 +
 +    var canceled: window.Connection = .{ .bounds = bounds };
 +    try testing.expect(canceled.admit(20));
@@ -521,6 +548,35 @@ index 15d34d8..8783246 100644
 +    try testing.expect(!expired.appliesAt(.{ .nanoseconds = 39 }));
 +    try testing.expect(expired.appliesAt(.{ .nanoseconds = 40 }));
 +}
+diff --git a/src/http.zig b/src/http.zig
+index 4b1ff6d..d854aa2 100644
+--- a/src/http.zig
++++ b/src/http.zig
+@@ -301,6 +301,8 @@ pub const Response = struct {
+     status: u16,
+     /// Total bytes consumed from the wire for this response (headers + body).
+     bytes: u64,
++    /// Decoded HTTP/1.1 framing, before any content-coding decompression.
++    body_bytes: u64 = 0,
+     /// Whether the server indicated the connection may be reused.
+     keep_alive: bool,
+ };
+@@ -376,6 +378,7 @@ pub fn parseResponse(r: *Io.Reader, method: RequestMethod) ParseError!Response {
+         // would be the DECODED size and would under-report every chunked
+         // response by exactly its framing.
+         .bytes = head.head_len + body.wire_len,
++        .body_bytes = body.len,
+         // The exchange's verdict rather than the head's: a close-delimited
+         // body forces the connection shut whatever the headers claimed.
+         .keep_alive = body.keep_alive,
+@@ -428,6 +431,7 @@ pub fn parseResponseCapturing(
+     return .{
+         .status = head.status,
+         .bytes = head.head_len + body.wire_len,
++        .body_bytes = body.len,
+         .keep_alive = body.keep_alive,
+     };
+ }
 diff --git a/src/main.zig b/src/main.zig
 index affdaa1..3c1657f 100644
 --- a/src/main.zig
@@ -609,7 +665,7 @@ index 0478f03..e248c6e 100644
 +    try testing.expectEqual(@as(i64, 0), metrics.get("unresolved_after_drain").?.integer);
 +}
 diff --git a/src/runner.zig b/src/runner.zig
-index 15e4a8e..10c5b9e 100644
+index 15e4a8e..1b4b329 100644
 --- a/src/runner.zig
 +++ b/src/runner.zig
 @@ -16,6 +16,7 @@ const pace = @import("pace.zig");
@@ -636,20 +692,30 @@ index 15e4a8e..10c5b9e 100644
      const request = try httpmod.buildRequest(arena, cfg);
      // Built once for the whole run and shared by every connection, which is
      // what `Encoder.Mode.static_only` guarantees is legal: the block depends on
-@@ -193,6 +196,8 @@ pub fn run(
+@@ -193,7 +196,11 @@ pub fn run(
      else
          pace.Schedule.constantTotal(cfg.rate, cfg.connections);
  
+-    const start = Io.Timestamp.now(io, .awake);
 +    const window_connections = if (cfg.closed_window) try arena.alloc(window.Connection, cfg.connections) else null;
 +    defer if (window_connections) |connections| arena.free(connections);
-     const start = Io.Timestamp.now(io, .awake);
++    const cpu_start = if (cfg.closed_window) window.CpuSample.now(io) else null;
++    const start = if (cpu_start) |sample| Io.Timestamp{ .nanoseconds = sample.monotonic_ns } else Io.Timestamp.now(io, .awake);
++    var cpu_cutoff: ?window.CpuSample = null;
      const end = start.addDuration(Io.Duration.fromNanoseconds(@intCast(cfg.duration_ns)));
  
-@@ -226,6 +231,14 @@ pub fn run(
+     const params = fleet.buildParams(.{
+@@ -226,6 +233,20 @@ pub fn run(
          .counters = undefined,
      });
  
 +    const bounds = window.Bounds.init(start.nanoseconds, cfg.duration_ns);
++    if (dynamic_ptr) |dynamic_workload| {
++        const active_workload = dynamic_workload.workload;
++        if (active_workload.vtable.set_window) |set_window| {
++            set_window(active_workload.ptr, if (cfg.closed_window) bounds else null);
++        }
++    }
 +    if (window_connections) |connections| {
 +        for (params, connections) |*p, *accounting| {
 +            accounting.* = .{ .bounds = bounds };
@@ -660,10 +726,20 @@ index 15e4a8e..10c5b9e 100644
      // Launch each connection as a zio coroutine. `concurrent` (unlike
      // `async`) guarantees real parallelism across executor threads.
      var group: Io.Group = .init;
-@@ -333,6 +346,24 @@ pub fn run(
+@@ -299,6 +320,7 @@ pub fn run(
+         // The wake at `end` flushes both consumers so the last partial window
+         // is never dropped.
+         const at_end = t.nanoseconds >= end.nanoseconds;
++        if (at_end and cfg.closed_window) cpu_cutoff = window.CpuSample.now(io);
+         // A raised interrupt ends the run here rather than at the top of the
+         // next pass, so it takes the same last-frame flush as `at_end` does.
+         // Stopping is not instant — the fleet still has to be joined — and
+@@ -333,6 +355,26 @@ pub fn run(
          if (at_end or interrupted) break;
      }
  
++    if (cfg.closed_window and cpu_cutoff == null) cpu_cutoff = window.CpuSample.now(io);
++
 +    var drain_complete = false;
 +    if (cfg.closed_window and !interrupted) {
 +        while (!stop.load(.monotonic)) {
@@ -685,15 +761,34 @@ index 15e4a8e..10c5b9e 100644
      // Signal stop, then cancel: connections idling between paced sends
      // observe `stop`, while any blocked on a stalled server read are
      // interrupted by the cancellation so shutdown never hangs.
-@@ -366,6 +397,7 @@ pub fn run(
+@@ -352,6 +394,18 @@ pub fn run(
+     const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s;
+     fleet.readFinal(&snap);
+ 
++    const closed_report = if (window_connections) |connections| blk: {
++        var summary = window.Report.merge(bounds, connections, drain_complete);
++        const issued_by_connection = try arena.alloc(u64, connections.len);
++        for (connections, issued_by_connection) |accounting, *issued| {
++            issued.* = accounting.issued;
++        }
++        summary.issued_by_connection = issued_by_connection;
++        summary.cpu_start = cpu_start;
++        summary.cpu_cutoff = cpu_cutoff;
++        if (workload_timing) |timing_result| summary.measured_max_lua_worker_ns = timing_result.measured_max_worker_ns;
++        break :blk summary;
++    } else null;
+     const tail = tailWindow(rows[0..], row_count, cfg.interval_ns);
+     return .{
+         .snapshot = snap,
+@@ -366,6 +420,7 @@ pub fn run(
          else
              elapsed_s,
          .workload = workload_timing,
-+        .closed_window = if (window_connections) |connections| window.Report.merge(bounds, connections, drain_complete) else null,
++        .closed_window = closed_report,
      };
  }
  
-@@ -822,3 +854,167 @@ test "a self-timed workload's report covers only the run it ends" {
+@@ -822,3 +877,190 @@ test "a self-timed workload's report covers only the run it ends" {
      try testing.expectEqual(@as(u32, 2), stale.reports);
      try testing.expectEqual(@as(u64, 1), result.workload.?.next.calls);
  }
@@ -779,6 +874,7 @@ index 15e4a8e..10c5b9e 100644
 +    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/", .{server.socket.address.getPort()});
 +    var cfg: cli.Config = .{
 +        .connections = 1,
++        .threads = 1,
 +        .closed = true,
 +        .closed_window = true,
 +        .format = .json,
@@ -795,6 +891,11 @@ index 15e4a8e..10c5b9e 100644
 +        \\function response(status, headers, body, connection, seq, phase)
 +        \\    assert(status == 200 and body == "ok" and connection == 0 and seq == 1 and phase == "drain")
 +        \\end
++        \\function window_failure(connection, seq, phase, outcome)
++        \\    assert(connection == 0 and seq == 0 and phase == "measured" and outcome == "read_errors")
++        \\    lost_first = true
++        \\end
++        \\function window_done() assert(lost_first) end
 +    , &.{url}, &diagnostic);
 +    defer script.deinit();
 +    cfg.workload = script.workload();
@@ -805,10 +906,27 @@ index 15e4a8e..10c5b9e 100644
 +
 +    const result = try run(arena, io, &cfg, 0, &fixture, ClosedFixture.markCutoff, null);
 +    const report = result.closed_window.?;
++    try script.done(&.{
++        .duration_us = 0,
++        .requests = 0,
++        .bytes = 0,
++        .errors = .{ .connect = 0, .write = 0, .read = 0, .status = 0, .timeout = 0, .deadline = 0 },
++        .latency = &result.snapshot.hist,
++        .rates = &.{},
++    });
 +    try testing.expect(report.drain_complete);
 +    try testing.expectEqual(@as(u64, 2), report.issued);
++    try testing.expectEqualSlices(u64, &.{2}, report.issued_by_connection);
++    try testing.expectEqual(report.start_ns, @as(i128, report.cpu_start.?.monotonic_ns));
++    try testing.expect(report.cpu_cutoff.?.monotonic_ns >= report.cutoff_ns);
++    try testing.expect(report.cpu_cutoff.?.process_ns > report.cpu_start.?.process_ns);
++    try testing.expect(report.measured_max_lua_worker_ns > 0);
++    try testing.expect(report.measured_max_lua_worker_ns <= result.workload.?.next.total_ns + result.workload.?.response.total_ns);
++
 +    try testing.expectEqual(@as(u64, 1), report.measured.read_errors);
 +    try testing.expectEqual(@as(u64, 1), report.drain.responses);
++    try testing.expectEqual(@as(u64, 0), report.measured_response_body_bytes);
++    try testing.expectEqual(@as(u64, 2), report.drain_response_body_bytes);
 +    try testing.expectEqual(@as(u64, 0), report.unresolved_after_drain);
 +    try group.await(io);
 +    try testing.expectEqual(@as(?anyerror, null), fixture.failure);
@@ -862,10 +980,96 @@ index 15e4a8e..10c5b9e 100644
 +    try group.await(io);
 +}
 diff --git a/src/script.zig b/src/script.zig
-index 5d10b67..8126bee 100644
+index 5d10b67..5255411 100644
 --- a/src/script.zig
 +++ b/src/script.zig
-@@ -395,6 +395,7 @@ pub const Script = struct {
+@@ -62,6 +62,7 @@ const Io = std.Io;
+ 
+ const cli = @import("cli.zig");
+ const lua = @import("lua.zig");
++const window = @import("window.zig");
+ const wl = @import("workload.zig");
+ const hdr = @import("hdr.zig");
+ 
+@@ -142,6 +143,7 @@ pub const Script = struct {
+     /// parsing of what it returned. A state runs one call at a time, so the
+     /// time it records cannot exceed the run's.
+     timing: ?wl.Timing = null,
++    window_bounds: ?window.Bounds = null,
+ 
+     /// Which of wrk's hooks the script defines.
+     const Hooks = struct {
+@@ -174,6 +176,7 @@ pub const Script = struct {
+         /// Its position in the pool, and so its `timing` shard.
+         index: u32 = 0,
+         mutex: Io.Mutex = .init,
++        measured_ns: u64 = 0,
+         /// What this thread sends when the script has no `request()`: its
+         /// `wrk.format()` after `setup` and `init`, which can differ between
+         /// threads. Owned text, read without the lock, since it never changes.
+@@ -315,25 +318,38 @@ pub const Script = struct {
+         };
+     }
+ 
+-    const vtable: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .timing = reportTiming };
+-    const vtable_responding: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .response = respond, .timing = reportTiming };
++    const vtable: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .timing = reportTiming, .set_window = setWindow };
++    const vtable_responding: wl.Workload.VTable = .{ .open = open, .next = next, .close = close, .response = respond, .timing = reportTiming, .set_window = setWindow, .failure = failed };
+ 
+     /// This run's calls, and a clean slate for the next: a library caller
+     /// may run one script many times, and each report divides by its own
+     /// run's length.
++    fn setWindow(ptr: *anyopaque, bounds: ?window.Bounds) void {
++        const script: *Script = @ptrCast(@alignCast(ptr));
++        script.window_bounds = bounds;
++    }
++
+     fn reportTiming(ptr: *anyopaque, gpa: Allocator) anyerror!wl.TimingSummary {
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const timing = if (script.timing) |*t| t else return .{};
+-        const summary = try timing.summarize(gpa);
++        var summary = try timing.summarize(gpa);
++        for (script.pool) |*shared| {
++            summary.measured_max_worker_ns = @max(summary.measured_max_worker_ns, shared.measured_ns);
++            shared.measured_ns = 0;
++        }
+         timing.reset();
+         return summary;
+     }
+ 
+     /// The clock around one Lua call, recorded into the state's shard.
+     /// Called with the state's lock held.
+-    fn timeCall(script: *Script, shared: *const Shared, kind: wl.Timing.Kind, started: Io.Timestamp) void {
+-        const elapsed = started.durationTo(Io.Timestamp.now(script.io, .awake));
++    fn timeCall(script: *Script, shared: *Shared, kind: wl.Timing.Kind, started: Io.Timestamp) void {
++        const finished = Io.Timestamp.now(script.io, .awake);
++        const elapsed = started.durationTo(finished);
+         script.timing.?.record(shared.index, kind, @intCast(@max(elapsed.nanoseconds, 0)));
++        if (script.window_bounds) |bounds| {
++            shared.measured_ns += bounds.measuredOverlap(started.nanoseconds, finished.nanoseconds);
++        }
+     }
+ 
+     /// What a finished run hands `done(summary, latency, requests)`.
+@@ -361,6 +377,17 @@ pub const Script = struct {
+     /// Run `done(summary, latency, requests)` in the main state, when the
+     /// script defines it. After the run, with every connection joined.
+     pub fn done(script: *Script, summary: *const Summary) !void {
++        if (script.cfg.closed_window) {
++            for (script.pool) |*shared| {
++                const L = shared.L;
++                const top = lua.lua_gettop(L);
++                defer lua.lua_settop(L, top);
++                if (isFunction(L, "window_done")) {
++                    lua.getGlobal(L, "window_done");
++                    try script.call(L, 0, "window_done()");
++                }
++            }
++        }
+         if (!script.hooks.done) return;
+         const L = script.main;
+         const top = lua.lua_gettop(L);
+@@ -395,6 +422,7 @@ pub const Script = struct {
      /// collected the moment the lock is let go.
      const Connection = struct {
          shared: *Shared,
@@ -873,7 +1077,7 @@ index 5d10b67..8126bee 100644
          raw: std.ArrayList(u8) = .empty,
          headers: std.ArrayList(wl.Header) = .empty,
      };
-@@ -402,12 +403,11 @@ pub const Script = struct {
+@@ -402,12 +430,11 @@ pub const Script = struct {
      fn open(ptr: *anyopaque, index: u32) anyerror!*anyopaque {
          const script: *Script = @ptrCast(@alignCast(ptr));
          const conn = try script.gpa.create(Connection);
@@ -887,7 +1091,7 @@ index 5d10b67..8126bee 100644
          const script: *Script = @ptrCast(@alignCast(ptr));
          const conn: *Connection = @ptrCast(@alignCast(state));
          if (conn.shared.fixed) |request| return request;
-@@ -419,7 +419,12 @@ pub const Script = struct {
+@@ -419,8 +446,14 @@ pub const Script = struct {
              defer lua.lua_settop(L, 0);
              const started = Io.Timestamp.now(script.io, .awake);
              lua.getGlobal(L, "request");
@@ -899,9 +1103,11 @@ index 5d10b67..8126bee 100644
 +            } else 0;
 +            try script.call(L, nargs, "request()");
              script.timeCall(shared, .next, started);
++            if (script.cfg.closed_window and lua.lua_type(L, -1) == .nil) return error.ClosedWindowInputExhausted;
              const raw = lua.toString(L, -1) orelse {
                  script.diagnostic.set("{s}: request() returned {s}, not a string", .{ script.fileName(), typeName(lua.lua_type(L, -1)) });
-@@ -435,7 +440,6 @@ pub const Script = struct {
+                 return error.ScriptFailed;
+@@ -435,7 +468,6 @@ pub const Script = struct {
      /// Touches only the shared state, under its lock — never `conn.raw`,
      /// which the sender may be filling at the same moment.
      fn respond(ptr: *anyopaque, state: *anyopaque, seq: u64, response: *const wl.Response) anyerror!void {
@@ -909,7 +1115,7 @@ index 5d10b67..8126bee 100644
          const script: *Script = @ptrCast(@alignCast(ptr));
          const conn: *Connection = @ptrCast(@alignCast(state));
          const shared = conn.shared;
-@@ -456,7 +460,16 @@ pub const Script = struct {
+@@ -456,10 +488,56 @@ pub const Script = struct {
          // From here: the headers table above is the script's input, built by
          // zrk, the same as the request text `next` parses after its call.
          const started = Io.Timestamp.now(script.io, .awake);
@@ -921,13 +1127,53 @@ index 5d10b67..8126bee 100644
 +            // LuaJIT numbers are doubles. Relative nanoseconds preserve integer
 +            // precision even on a machine with a large monotonic clock reading.
 +            lua.lua_pushinteger(L, @intCast(context.completed_ns - context.admitted_ns));
-+            break :blk 7;
++            lua.lua_pushboolean(L, @intFromBool(repeatedContractHeader(response.headers)));
++            break :blk 8;
 +        } else 3;
 +        try script.call(L, nargs, "response()");
++        script.timeCall(shared, .response, started);
++    }
++
++    fn failed(ptr: *anyopaque, state: *anyopaque, seq: u64, terminal: window.Terminal) anyerror!void {
++        const script: *Script = @ptrCast(@alignCast(ptr));
++        const conn: *Connection = @ptrCast(@alignCast(state));
++        const shared = conn.shared;
++        shared.lock(script.io);
++        defer shared.mutex.unlock(script.io);
++        const L = shared.L;
++        if (!isFunction(L, "window_failure")) return;
++        defer lua.lua_settop(L, 0);
++        const started = Io.Timestamp.now(script.io, .awake);
++        lua.getGlobal(L, "window_failure");
++        lua.lua_pushinteger(L, conn.index);
++        lua.lua_pushinteger(L, @intCast(seq));
++        lua.pushString(L, @tagName(terminal.phase));
++        lua.pushString(L, @tagName(terminal.outcome));
++        try script.call(L, 4, "window_failure()");
          script.timeCall(shared, .response, started);
      }
  
-@@ -1219,3 +1232,28 @@ test "a script reports its own Lua time, and only calls that ran Lua" {
++    fn repeatedContractHeader(headers: []const wl.Header) bool {
++        const protected = [_][]const u8{
++            "content-type", "cache-control", "content-length", "content-encoding", "transfer-encoding",
++        };
++        var seen: u8 = 0;
++        for (headers) |header| {
++            for (protected, 0..) |name, index| {
++                if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
++                const bit = @as(u8, 1) << @as(u3, @intCast(index));
++                if (seen & bit != 0) return true;
++                seen |= bit;
++                break;
++            }
++        }
++        return false;
++    }
++
+     fn close(ptr: *anyopaque, state: *anyopaque) void {
+         const script: *Script = @ptrCast(@alignCast(ptr));
+         const conn: *Connection = @ptrCast(@alignCast(state));
+@@ -1219,3 +1297,62 @@ test "a script reports its own Lua time, and only calls that ran Lua" {
      const second = try g.vtable.timing.?(g.ptr, testing.allocator);
      try testing.expectEqual(@as(u64, 1), second.next.calls);
  }
@@ -941,9 +1187,9 @@ index 5d10b67..8126bee 100644
 +        \\    assert(connection == 5 and sequence == 17)
 +        \\    return wrk.format("GET", "/fixture-" .. sequence)
 +        \\end
-+        \\function response(status, headers, body, connection, sequence, phase, latency_ns)
++        \\function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
 +        \\    assert(status == 200 and body == "ok")
-+        \\    assert(connection == 5 and sequence == 17 and phase == "drain" and latency_ns == 40)
++        \\    assert(connection == 5 and sequence == 17 and phase == "drain" and latency_ns == 40 and duplicates)
 +        \\end
 +    , &.{test_url}, &diag);
 +    defer script.deinit();
@@ -953,20 +1199,56 @@ index 5d10b67..8126bee 100644
 +    try testing.expect(std.mem.startsWith(u8, (try generator.at(17)).http1, "GET /fixture-17 HTTP/1.1\r\n"));
 +    var capture: wl.Capture = .{ .status = 200 };
 +    defer capture.deinit(testing.allocator);
++    capture.field(testing.allocator, "Content-Type", "application/json");
++    capture.field(testing.allocator, "content-type", "application/json");
 +    capture.bodyBytes(testing.allocator, "ok");
 +    try generator.respondWithContext(17, &capture, .{ .phase = .drain, .admitted_ns = 100, .completed_ns = 140 });
 +}
++
++test "closed window saves worker evidence and allows finite fixture depletion" {
++    var cfg = testConfig();
++    cfg.closed_window = true;
++    cfg.threads = 2;
++    var diag: Diagnostic = .{};
++    const script = try Script.load(testing.allocator, testing.io, &cfg, "evidence.lua",
++        \\local workers = {}
++        \\function setup(thread) table.insert(workers, thread) end
++        \\function request() return nil end
++        \\function window_done() flushed = true end
++        \\function done()
++        \\    assert(#workers == 2)
++        \\    for _, thread in ipairs(workers) do assert(thread:get("flushed")) end
++        \\end
++    , &.{test_url}, &diag);
++    defer script.deinit();
++    const w = script.workload();
++    const conn = try w.open(1);
++    defer w.close(conn);
++    try testing.expectError(error.ClosedWindowInputExhausted, w.next(conn, 0));
++    var hist = try hdr.Histogram.init(testing.allocator, 1, 3_600_000_000, 3);
++    defer hist.deinit();
++    try script.done(&.{
++        .duration_us = 1,
++        .requests = 0,
++        .bytes = 0,
++        .errors = .{ .connect = 0, .read = 0, .write = 0, .status = 0, .timeout = 0, .deadline = 0 },
++        .latency = &hist,
++        .rates = &.{},
++    });
++}
 diff --git a/src/window.zig b/src/window.zig
 new file mode 100644
-index 0000000..842cbd8
+index 0000000..66cf591
 --- /dev/null
 +++ b/src/window.zig
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,191 @@
 +//! Transport accounting for serial plaintext HTTP/1.1 closed-loop runs.
 +const std = @import("std");
 +
 +pub const Phase = enum { measured, drain };
 +pub const Outcome = enum { responses, write_errors, read_errors, timeouts, capture_errors };
++
++pub const Terminal = struct { phase: Phase, outcome: Outcome };
 +
 +pub const Bounds = struct {
 +    start_ns: i128,
@@ -985,6 +1267,22 @@ index 0000000..842cbd8
 +    pub fn phase(bounds: Bounds, observed_ns: i128) ?Phase {
 +        if (observed_ns < bounds.start_ns or observed_ns >= bounds.drain_end_ns) return null;
 +        return if (observed_ns < bounds.cutoff_ns) .measured else .drain;
++    }
++
++    pub fn measuredOverlap(bounds: Bounds, start_ns: i128, end_ns: i128) u64 {
++        return @intCast(@max(0, @min(end_ns, bounds.cutoff_ns) - @max(start_ns, bounds.start_ns)));
++    }
++};
++
++pub const CpuSample = struct {
++    monotonic_ns: i96,
++    process_ns: i96,
++
++    pub fn now(io: std.Io) CpuSample {
++        return .{
++            .monotonic_ns = std.Io.Timestamp.now(io, .awake).nanoseconds,
++            .process_ns = std.Io.Timestamp.now(io, .cpu_process).nanoseconds,
++        };
 +    }
 +};
 +
@@ -1029,6 +1327,8 @@ index 0000000..842cbd8
 +    cancellations: u64 = 0,
 +    after_drain: u64 = 0,
 +    watchdog_unavailable: u64 = 0,
++    input_exhausted: bool = false,
++    response_body_bytes: [2]u64 = .{ 0, 0 },
 +
 +    pub fn admit(connection: *Connection, at_ns: i128) bool {
 +        if (connection.bounds.phase(at_ns) != .measured) return false;
@@ -1050,7 +1350,7 @@ index 0000000..842cbd8
 +};
 +
 +pub const Report = struct {
-+    schema: u8 = 1,
++    schema: u8 = 2,
 +    start_ns: i128,
 +    cutoff_ns: i128,
 +    drain_end_ns: i128,
@@ -1063,6 +1363,13 @@ index 0000000..842cbd8
 +    cancellations: u64 = 0,
 +    after_drain: u64 = 0,
 +    watchdog_unavailable: u64 = 0,
++    input_exhausted_connections: u64 = 0,
++    issued_by_connection: []const u64 = &.{},
++    cpu_start: ?CpuSample = null,
++    cpu_cutoff: ?CpuSample = null,
++    measured_max_lua_worker_ns: u64 = 0,
++    measured_response_body_bytes: u64 = 0,
++    drain_response_body_bytes: u64 = 0,
 +
 +    pub fn merge(bounds: Bounds, connections: []const Connection, drain_complete: bool) Report {
 +        var report: Report = .{
@@ -1075,9 +1382,12 @@ index 0000000..842cbd8
 +            report.issued += connection.issued;
 +            report.measured.add(connection.measured);
 +            report.drain.add(connection.drain);
++            report.measured_response_body_bytes += connection.response_body_bytes[@backingInt(Phase.measured)];
++            report.drain_response_body_bytes += connection.response_body_bytes[@backingInt(Phase.drain)];
 +            report.cancellations += connection.cancellations;
 +            report.after_drain += connection.after_drain;
 +            report.watchdog_unavailable += connection.watchdog_unavailable;
++            if (connection.input_exhausted) report.input_exhausted_connections += 1;
 +        }
 +        report.outstanding_at_cutoff = report.issued - report.measured.total();
 +        report.unresolved_after_drain = report.outstanding_at_cutoff - report.drain.total();
@@ -1115,8 +1425,16 @@ index 0000000..842cbd8
 +    try std.testing.expectEqual(@as(u64, 1), report.cancellations);
 +    try std.testing.expectEqual(@as(u64, 1), report.after_drain);
 +}
++
++test "closed window callback time is clipped to the measurement interval" {
++    const bounds = Bounds.init(10, 100);
++    try std.testing.expectEqual(@as(u64, 0), bounds.measuredOverlap(110, 125));
++    try std.testing.expectEqual(@as(u64, 0), bounds.measuredOverlap(3, 10));
++    try std.testing.expectEqual(@as(u64, 2), bounds.measuredOverlap(108, 120));
++    try std.testing.expectEqual(@as(u64, 5), bounds.measuredOverlap(8, 15));
++}
 diff --git a/src/workload.zig b/src/workload.zig
-index cb3c08d..e24b7ba 100644
+index cb3c08d..3d0e081 100644
 --- a/src/workload.zig
 +++ b/src/workload.zig
 @@ -17,6 +17,7 @@
@@ -1127,7 +1445,18 @@ index cb3c08d..e24b7ba 100644
  const Allocator = std.mem.Allocator;
  
  const cli = @import("cli.zig");
-@@ -128,6 +129,7 @@ pub const Response = struct {
+@@ -107,6 +108,10 @@ pub const Workload = struct {
+         /// — a script, for its thread's Lua state — measures inside that wait
+         /// and reports here, and zrk then times nothing itself.
+         timing: ?*const fn (ptr: *anyopaque, gpa: Allocator) anyerror!TimingSummary = null,
++        /// Optional measurement bounds provided before the closed-window fleet starts.
++        set_window: ?*const fn (ptr: *anyopaque, bounds: ?window.Bounds) void = null,
++        /// Optional notification of a measured or drain transport failure.
++        failure: ?*const fn (ptr: *anyopaque, state: *anyopaque, seq: u64, terminal: window.Terminal) anyerror!void = null,
+     };
+ 
+     pub fn open(w: Workload, connection: u32) anyerror!*anyopaque {
+@@ -128,6 +133,7 @@ pub const Response = struct {
      status: u16,
      headers: []const Header,
      body: []const u8,
@@ -1135,7 +1464,15 @@ index cb3c08d..e24b7ba 100644
  };
  
  /// One response being collected for `Workload.VTable.response`, reused from
-@@ -507,8 +509,13 @@ pub const Generator = struct {
+@@ -393,6 +399,7 @@ pub const CallStats = struct {
+ };
+ 
+ pub const TimingSummary = struct {
++    measured_max_worker_ns: u64 = 0,
+     next: CallStats = .{},
+     response: CallStats = .{},
+ };
+@@ -507,13 +514,23 @@ pub const Generator = struct {
      /// requests this generator holds, so a multiplexed connection's receiver
      /// may call it while its sender is in `at`.
      pub fn respond(g: *const Generator, seq: u64, capture: *Capture) anyerror!void {
@@ -1150,3 +1487,13 @@ index cb3c08d..e24b7ba 100644
          const started = g.startTimer();
          defer g.stopTimer(started, .response);
          try respond_fn(g.dynamic.workload.ptr, g.state, seq, &response);
+     }
+ 
++    pub fn recordFailure(g: *const Generator, seq: u64, terminal: window.Terminal) anyerror!void {
++        const active = g.dynamic.workload;
++        if (active.vtable.failure) |failure| try failure(active.ptr, g.state, seq, terminal);
++    }
++
+     pub fn close(g: *Generator) void {
+         g.dynamic.workload.close(g.state);
+         g.ahead.deinit(g.dynamic.allocator);

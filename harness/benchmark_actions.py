@@ -2,27 +2,22 @@
 
 import json
 import os
-import platform
-import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 from argparse import Namespace
 from pathlib import Path
 
-from harness.automation import adapter_matrix, install_java, release_asset
+from harness.automation import adapter_matrix, install_java
 from harness.corpus import fixed_seed
-from harness.measure import ZRK_VERSION
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, require_python, write_json
 from harness.target_session import check_cpu_cores
 from harness.verify import SCENARIOS
+from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("load_cpus", "concurrency", "seconds", "warmup_seconds", "repeat")
-ZRK_ASSET = f"zrk-{ZRK_VERSION}-x86_64-linux.tar.gz"
-ZRK_SHA256 = "7416bf9260b262ffe748f58201fdb919dee295489945c954898a8ab26ec866d6"
 
 
 def profile_arguments(scenario, raw_profiles):
@@ -60,23 +55,7 @@ def profile_arguments(scenario, raw_profiles):
 def install_generator(scenario, directory):
     if scenario in {"webhook", "websocket"}:
         return {"PILOT_JAVA_HOME": str(install_java(directory / "temurin-27"))}
-    if platform.machine() != "x86_64":
-        raise ValueError("This workflow uses the pinned x86-64 Linux zrk release")
-    asset = directory / ZRK_ASSET
-    release_asset(
-        f"https://github.com/zoxy-io/zrk/releases/download/v{ZRK_VERSION}/{ZRK_ASSET}",
-        ZRK_SHA256,
-        asset,
-    )
-    tool = directory / "zrk"
-    with tarfile.open(asset, "r:gz") as archive:
-        member = archive.getmember("zrk")
-        if not member.isfile():
-            raise ValueError("The pinned zrk release did not contain a regular executable")
-        with archive.extractfile(member) as source, tool.open("wb") as executable:
-            shutil.copyfileobj(source, executable)
-    tool.chmod(0o700)
-    return {"PILOT_ZRK": str(tool)}
+    return {"PILOT_ZRK": str(build_zrk(directory / "zrk-build"))}
 
 
 def ssh_config(directory, key, host_keys):

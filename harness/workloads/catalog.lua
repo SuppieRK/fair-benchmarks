@@ -1,4 +1,5 @@
 local workers = {}
+local window
 
 function setup(thread)
     table.insert(workers, thread)
@@ -6,13 +7,18 @@ function setup(thread)
 end
 
 function init(args)
+    if args[1] == "closed-window-v2" then
+        window, args = dofile(args[2]).open(args, workerId)
+    end
     local paths = assert(args[1], "pass the catalog request paths after the URL")
     local responsePath = assert(args[2], "pass the catalog response evidence path")
     sharded = args[3] == "sharded"
     if sharded then
         responsePath = responsePath .. "/" .. workerId .. ".responses"
     end
-    responses = assert(io.open(responsePath, "ab"))
+    if not window then
+        responses = assert(io.open(responsePath, "ab"))
+    end
     requests = {}
     for path in io.lines(paths) do
         requests[#requests + 1] = wrk.format("GET", path, {["Accept-Encoding"] = "identity"})
@@ -21,13 +27,24 @@ function init(args)
     correct, incorrect = 0, 0
 end
 
-function request()
+function request(connection, sequence)
+    if window then
+        return requests[window.cyclic_slot(connection, sequence, #requests)]
+    end
     local payload = assert(requests[nextRequest], "catalog corpus exhausted before the window ended")
     nextRequest = sharded and nextRequest % #requests + 1 or nextRequest + 1
     return payload
 end
 
-function response(status, headers, body)
+function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
+    if window then
+        if status == 200 and window.headers(headers, duplicates, "application/json") then
+            window:capture(connection, sequence, phase, latency_ns, body)
+        else
+            window:record(phase, false, latency_ns, #body)
+        end
+        return
+    end
     local contentType, cacheControl, encoding
     for name, value in pairs(headers) do
         name = name:lower()
@@ -50,6 +67,9 @@ function response(status, headers, body)
 end
 
 function done()
+    if workers[1]:get("closed_window_v2") then
+        return
+    end
     local captured, wrong = 0, 0
     local counts = {}
     for _, thread in ipairs(workers) do

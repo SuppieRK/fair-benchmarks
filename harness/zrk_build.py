@@ -11,10 +11,11 @@ from pathlib import Path
 
 from harness.automation import release_asset
 from harness.measure import ZRK_VERSION
-from harness.runtime import ROOT, require_python, sha256_file, write_json
+from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 
 ZRK_SOURCE = "https://github.com/zoxy-io/zrk.git"
 ZRK_REVISION = "e4c529665a58c340f5020a02730ff66e0ed81e0f"
+DEPENDENCY_MANIFEST_SHA256 = "8b226c405d05879791cdc09b6d0bc08c43cc1c8245f38d0d28e4c0f0cfd1d7bb"
 ZRK_PATCH = ROOT / "harness/third_party/zrk/closed-window.patch"
 ZIG_VERSION = "0.17.1"
 ZIG_DISTRIBUTION = f"zig-x86_64-linux-{ZIG_VERSION}"
@@ -22,6 +23,40 @@ ZIG_SHA256 = "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
 TARGET = "x86_64-linux-musl"
 OPTIMIZATION = "ReleaseFast"
 TEST_FILTERS = ("closed window", "the README's usage block")
+
+
+def build_identity(binary):
+    return {
+        "zrk": f"zrk {ZRK_VERSION}",
+        "revision": ZRK_REVISION,
+        "source": ZRK_SOURCE,
+        "dependency_manifest_sha256": DEPENDENCY_MANIFEST_SHA256,
+        "strip": True,
+        "patch_sha256": sha256_file(ZRK_PATCH),
+        "zig_version": ZIG_VERSION,
+        "zig_archive_sha256": ZIG_SHA256,
+        "target": TARGET,
+        "optimization": OPTIMIZATION,
+        "binary_sha256": sha256_file(binary),
+        "window_schema": 2,
+    }
+
+
+def checked_zrk(executable):
+    located = shutil.which(executable)
+    if located is None:
+        raise ValueError("Build zrk with python -m harness.zrk_build and set PILOT_ZRK")
+    binary = Path(located).resolve()
+    try:
+        provenance = read_json(binary.parent / "build.json")
+    except FileNotFoundError as error:
+        raise ValueError("Missing build.json for the pinned instrumented zrk") from error
+    expected = build_identity(binary)
+    if not isinstance(provenance, dict) or any(
+        provenance.get(key) != value for key, value in expected.items()
+    ):
+        raise ValueError("zrk build provenance does not match the pinned tool and patch")
+    return binary, provenance
 
 
 def build_zrk(destination, *, run_tests=False):
@@ -78,6 +113,10 @@ def build_zrk(destination, *, run_tests=False):
             [*git, "apply", "--whitespace=error", ZRK_PATCH], env=git_environment, check=True
         )
 
+        dependency_hash = sha256_file(source / "build.zig.zon")
+        if dependency_hash != DEPENDENCY_MANIFEST_SHA256:
+            raise ValueError("Unexpected zrk dependency manifest")
+
         build_environment = {
             **os.environ,
             "ZIG_LOCAL_CACHE_DIR": str(workspace / "local-cache"),
@@ -111,17 +150,7 @@ def build_zrk(destination, *, run_tests=False):
         write_json(
             result / "build.json",
             {
-                "zrk": version,
-                "source": ZRK_SOURCE,
-                "revision": revision,
-                "dependency_manifest_sha256": sha256_file(source / "build.zig.zon"),
-                "patch_sha256": sha256_file(ZRK_PATCH),
-                "zig_version": compiler_version,
-                "zig_archive_sha256": ZIG_SHA256,
-                "target": TARGET,
-                "optimization": OPTIMIZATION,
-                "binary_sha256": sha256_file(executable),
-                "strip": True,
+                **build_identity(executable),
                 "test_filters": list(TEST_FILTERS) if run_tests else [],
             },
         )

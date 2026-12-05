@@ -35,7 +35,7 @@ python -m harness verify --language java --adapter javalin --scenario health
 
 The dependency check resolves the runtime graph without building or launching the adapter. A measurement writes to `benchmark-results/` unless you pass `--out DIRECTORY`.
 
-- Put zrk 3.0.5 on `PATH` for measurements other than webhooks and WebSockets. [zrk release](https://github.com/zoxy-io/zrk/releases/tag/v3.0.5)
+- Build the pinned instrumented zrk for the five HTTP measurements. GitHub Actions builds it from the checked-out revision. [Build instructions](#build-the-http-transport-accounting-tool)
 - Webhook measurements use Gatling 3.16.1. WebSocket measurements use the JDK WebSocket client. Set `JAVA_HOME` to the pinned JDK and install Maven for both drivers.
 - Install OpenSSL for seeded fixture generation. The Docker verifier images include `strace` for local download auditing.
 
@@ -47,9 +47,12 @@ Build zrk from its pinned source with the [closed-window patch](harness/third_pa
 
 ```sh
 python -m harness.zrk_build --out /tmp/benchmark-zrk --test
+export PILOT_ZRK=/tmp/benchmark-zrk/zrk
 ```
 
-The optional tests exercise cutoff, drain, HTTP framing, and Lua request identity with in-memory and finite loopback fixtures. The instrumented binary's `--closed-window` option emits transport accounting for plaintext HTTP/1.1 closed-loop JSON reports. That report records logical admissions and observed transport outcomes. The benchmark's HTTP workload verification will reconcile them before the results can be scored.
+The optional tests exercise cutoff, drain, HTTP framing, and Lua request identity with in-memory and finite loopback fixtures. The instrumented binary's `--closed-window` option emits transport accounting for plaintext HTTP/1.1 closed-loop JSON reports. That report records logical admissions and observed transport outcomes. The runner reconciles each phase with workload verification and preserves the exact build manifest. The HTTP p95 uses verified responses observed during the measurement window, from request admission through final response parsing. Raw tool timing and responses during the one-second drain remain in the evidence. The runner samples process CPU at the measurement boundaries and records the busiest Lua worker’s callback time within the same window.
+
+The harness tests can also replay all five workload scripts directly. Set `BENCHMARK_TEST_LUAJIT` to an installed LuaJIT executable when running `python -m pytest .github/tests/test_http_workload_lua.py`. These fixtures use no benchmark service.
 
 ### Find the local peak load
 
@@ -63,19 +66,19 @@ python -m harness run --language python --adapter aiohttp --scenario health \
 
 The runner stages the input pair and warms up the target at the configured concurrency before each measurement. Clients issue new work as responses complete. The default window is four seconds. Use `--repeat N` to measure the same profile N times and report the median verified throughput of valid windows. Latency and errors stay in the evidence. WebSocket concurrency is the maximum number of publishes awaiting a valid acknowledgment on a single publisher.
 
-Each run writes `evidence/profile.json`, `evidence/result.json`, and the warm-up and measurement evidence under `evidence/windows/`. Window evidence includes timestamps for input preparation, the phase, and the generator invocation. The generator's reported measurement duration supplies the goodput denominator. For workloads with unique payloads, `--fixture-rate` controls the supply of pregenerated inputs without pacing requests.
+Each run writes `evidence/profile.json`, `evidence/result.json`, and the warm-up and measurement evidence under `evidence/windows/`. Window evidence includes timestamps for input preparation, the phase, and the generator invocation. The full fixed measurement window supplies the goodput denominator. For HTTP, the runner verifies that the native monotonic cutoff matches that window. For workloads with unique payloads, `--fixture-rate` controls the supply of pregenerated inputs without pacing requests.
 
 | Workload | Load and verification |
 | --- | --- |
-| Health | zrk verifies each response. Divide connections evenly across the generator CPUs. |
-| Typed JSON | zrk uses one worker per connection and verifies replies against fresh bodies. Use `--seconds 12` for the local rehearsal. |
-| Upload | zrk uses one worker per connection. The target session checks the stored size and SHA-256 for each verified receipt. |
-| Download | zrk uses one worker per connection and checks every byte against the shared, warm file set. |
-| Catalog | zrk uses one worker per connection and checks each page against the generated catalog. |
+| Health | zrk verifies the status, headers, and body of each response. |
+| Typed JSON | zrk verifies each reply against the fresh body issued on that connection and sequence. |
+| Upload | zrk associates each receipt with the issued file. The target session checks the stored size and SHA-256. File counts, transport failures, and work outstanding at cutoff are reported by size band. |
+| Download | zrk checks every returned byte against the shared, warm file set. File and byte rates use the full measurement window. |
+| Catalog | zrk associates each page with its issued query and checks it against the generated catalog. |
 | Signed webhook | Gatling keeps the configured number of virtual users busy and checks each signature class against the 80/20 input mix. |
 | WebSocket | The JDK WebSocket client records acknowledgments and checks every delivery against room membership. The runner reports complete publishes and verified deliveries per second. |
 
-Set the corresponding `BENCH_*_SEED` to reuse the same inputs with a matched profile. The WebSocket profile keeps one publisher, three subscribers, and one outside observer.
+zrk distributes connections over the allocated generator CPUs, up to 64 workers. Set the corresponding `BENCH_*_SEED` to reuse the same inputs with a matched profile. The WebSocket profile keeps one publisher, three subscribers, and one outside observer.
 
 ### Use an external benchmark target
 

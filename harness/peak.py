@@ -4,28 +4,29 @@ import hashlib
 import os
 import subprocess
 from dataclasses import dataclass
-from math import ceil, gcd, isfinite
+from math import ceil
 from pathlib import Path
 from statistics import median
 from time import monotonic_ns, time_ns
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
 from harness.events import wire
+from harness.http_window import FILE_BOUNDS, file_admissions, reconcile_http_window
 from harness.measure import (
     LOAD,
     ZRK_LOG,
     ZRK_REPORT,
-    ZRK_VERSION,
     build_gatling,
     bundle,
-    checked_count,
     gatling_command,
 )
-from harness.peak_http import HttpFixtures
+from harness.peak_http import HttpFixtures, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.runtime import ROOT, read_json, write_json
-from harness.target_session import LocalTargetSession, check_cpu_cores
+from harness.target_session import LocalTargetSession, check_cpu_cores, resource_limits
+from harness.zrk_build import checked_zrk
 
+CAPACITY_LIMIT = 0.9
 RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 
 
@@ -66,12 +67,12 @@ def validate_profile(config):
         raise ValueError("Use a positive --fixture-rate")
 
 
-def sharded_events(directory, seed, rows_per_worker, workers):
+def sharded_events(directory, seed, sizes):
     directory.mkdir()
     seen = set()
-    for worker in range(1, workers + 1):
+    for worker, count in enumerate(sizes, 1):
         with (directory / f"{worker}.tsv").open("wb") as file:
-            for block in range(ceil(rows_per_worker / 256)):
+            for block in range(ceil(count / 256)):
                 for retry in range(10):
                     stream = hashlib.sha256(
                         f"{seed}:{worker}:{block}:{retry}".encode()
@@ -85,16 +86,8 @@ def sharded_events(directory, seed, rows_per_worker, workers):
                 else:
                     raise ValueError("Could not generate distinct JSON receipt IDs")
                 seen.update(keys)
-                for body, receipt in rows:
+                for body, receipt in rows[: count - block * 256]:
                     file.write(body + b"\t" + wire(receipt) + b"\n")
-
-
-def p95_ms(histogram):
-    for line in histogram.read_text().splitlines():
-        fields = line.split()
-        if len(fields) == 4 and fields[1] == "0.950000":
-            return float(fields[0])
-    return None
 
 
 def child_cpu_seconds():
@@ -253,18 +246,17 @@ class ZrkWindows:
         check_cpu_cores(config.load_cpus)
         self.config = config
         self.connections = config.concurrency
-        self.threads = (
-            gcd(self.connections, len(config.load_cpus))
-            if config.scenario == "health"
-            else self.connections
-        )
+        self.threads = min(self.connections, len(config.load_cpus), 64)
+        self.cpu_limits = resource_limits(config.load_cpus)
+        self.cpu_capacity = min(self.threads, self.cpu_limits["cpu_capacity"] or self.threads)
         self.seed = fixed_seed(
             config.scenario, os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
         )
-        executable = os.environ.get("PILOT_ZRK", "zrk")
-        self.version = subprocess.check_output([executable, "--version"], text=True).strip()
-        if not self.version.split() or self.version.split()[-1] != ZRK_VERSION:
-            raise ValueError(f"Expected zrk {ZRK_VERSION}, found {self.version}")
+        executable, provenance = checked_zrk(os.environ.get("PILOT_ZRK", "zrk"))
+        self.version = provenance["zrk"]
+        evidence = workspace / "evidence"
+        evidence.mkdir(exist_ok=True)
+        write_json(evidence / "generator-build.json", provenance)
         self.prefix = ("taskset", "-c", ",".join(map(str, config.load_cpus)), executable)
         self.fixtures = (
             HttpFixtures(config.scenario, workspace, self.seed)
@@ -281,10 +273,11 @@ class ZrkWindows:
         args = ()
         if config.scenario == "json":
             corpus = path / "corpus"
-            sharded_events(corpus, seed, ceil(fixture_count * 1.15 / threads) + 32, threads)
+            sizes = shard_sizes(fixture_count, self.connections, threads)
+            sharded_events(corpus, seed, sizes)
             args = (corpus, "sharded")
         elif self.fixtures:
-            args = self.fixtures.arguments(path, seed, fixture_count, threads)
+            args = self.fixtures.arguments(path, seed, fixture_count, self.connections, threads)
         url = f"{endpoint}/{LOAD[config.scenario][0]}"
         command = [
             *self.prefix,
@@ -292,6 +285,7 @@ class ZrkWindows:
             f"-t{threads}",
             f"-c{self.connections}",
             "--closed",
+            "--closed-window",
             f"-d{seconds}s",
             "--timeout",
             "1s",
@@ -308,6 +302,12 @@ class ZrkWindows:
             "--timeseries",
             path / "load.ndjson",
             url,
+            "closed-window-v2",
+            ROOT / "harness/workloads/closed_window.lua",
+            path,
+            str(self.connections),
+            str(threads),
+            ",".join(map(str, FILE_BOUNDS)),
             *args,
         ]
         write_json(path / "input.json", {"command": list(map(str, command)), "seed": seed})
@@ -315,61 +315,84 @@ class ZrkWindows:
 
     def run(self, session, command, path, seconds):
         config = self.config
-        threads = self.threads
-        observed = run_generator(session, command, path / ZRK_LOG, seconds + 20, config.load_cpus)
-        if observed["exit_code"]:
-            raise RuntimeError(
-                f"zrk failed with exit {observed['exit_code']}. See {path / ZRK_LOG}"
+        log = path / ZRK_LOG
+        try:
+            observed = run_generator(session, command, log, seconds + 20, config.load_cpus)
+            report_path = path / ZRK_REPORT
+            if observed["exit_code"] and not report_path.is_file():
+                raise RuntimeError(f"zrk failed with exit {observed['exit_code']}. See {log}")
+            report = read_json(report_path)
+
+            def verify(receipts):
+                return self.fixtures.verify(path, session, receipts, self.connections, self.threads)
+
+            details = reconcile_http_window(
+                path,
+                report,
+                seconds,
+                config.scenario,
+                self.connections,
+                self.threads,
+                verify if config.scenario in {"upload", "catalog"} else None,
+                cpu_capacity=self.cpu_capacity,
             )
-        report = read_json(path / ZRK_REPORT)
-        if not isinstance(report, dict):
-            raise ValueError(f"Expected a zrk report object in {path / ZRK_REPORT}")
-        completions, duration, errors = (
-            report.get(key) for key in ("requests", "duration_s", "errors")
-        )
-        if (
-            type(completions) is not int
-            or completions < 0
-            or type(duration) not in (int, float)
-            or not isfinite(duration)
-            or duration <= 0
-            or not isinstance(errors, dict)
-        ):
-            raise ValueError(
-                f"Invalid request count, duration, or error totals in {path / ZRK_REPORT}"
-            )
-        correct, wrong = checked_count(path / ZRK_LOG, "BENCH_VERIFY")
-        details = {}
-        if self.fixtures and not wrong:
-            try:
-                details = self.fixtures.verify(path, session, correct, path / ZRK_LOG, threads)
-            except (AssertionError, ValueError) as error:
-                wrong = 1
-                details = {"verification_error": str(error)}
-        if self.fixtures:
-            self.fixtures.release_inputs(path)
-        summary = {
-            "concurrency": self.connections,
-            "workers": threads,
-            "reported_completions": completions,
-            "correct": correct,
-            "wrong": wrong,
-            "errors": errors,
-            "p95_ms": p95_ms(path / "latency.hgrm"),
-            "measured_seconds": duration,
-            "verification_thread_share": report.get("workload", {}).get("thread_share", 0),
-            **observed,
-            **details,
-        }
-        return finish_window(summary, path)
+            issued = details["issued_by_connection"]
+            if config.scenario == "json":
+                details["input"] = offered_json(path / "corpus", issued, self.threads)
+                for group in details["groups"].values():
+                    group["verified_events"] = (
+                        group["correct"] * details["input"]["events_per_batch"]
+                    )
+            elif self.fixtures:
+                details["input"] = self.fixtures.offered(path, issued, self.threads)
+                if config.scenario in {"upload", "download"}:
+                    details["file_admissions_by_size_band"] = file_admissions(
+                        details, details["input"]["by_file_size_band"]
+                    )
+                if config.scenario == "catalog":
+                    for phase, count in read_json(path / "catalog-records.json").items():
+                        details["groups"][phase]["verified_records"] = count
+            summary = {
+                "concurrency": self.connections,
+                "workers": self.threads,
+                "generator_invocation_busy": observed["generator_busy"],
+                "generator_resource_limits": self.cpu_limits,
+                **observed,
+                **details,
+            }
+            limits = {
+                "fixture_corpus_exhausted": summary["corpus_exhausted"],
+                "connection_or_watchdog_unavailable": summary["generator_unavailable"],
+                "cpu_limits_unavailable": self.cpu_limits["cpu_capacity"] is None,
+                "response_capture_failure": bool(summary["errors"]["capture_errors"]),
+                "process_cpu_at_or_near_capacity": (
+                    summary["measurement_cpu_share_upper_bound"] >= CAPACITY_LIMIT
+                ),
+                "lua_worker_saturation": summary["verification_thread_share"] >= CAPACITY_LIMIT,
+            }
+            summary["generator_limit_reasons"] = [
+                reason for reason, active in limits.items() if active
+            ]
+            return finish_window(summary, path)
+        finally:
+            if self.fixtures:
+                self.fixtures.release_inputs(path)
 
 
 def classify_capacity(window):
+    if not window.get("window_complete", True):
+        return "execution_failed"
     if window["wrong"] or window["correct"] != window["reported_completions"]:
         return "verification_failed"
     if (
-        window.get("corpus_exhausted")
-        or max(window["generator_busy"], window.get("verification_thread_share", 0)) >= 0.9
+        window.get("generator_limit_reasons")
+        or window.get("corpus_exhausted")
+        or window.get("generator_unavailable")
+        or max(
+            window.get("measurement_cpu_share_upper_bound", window["generator_busy"]),
+            window.get("verification_thread_share", 0),
+        )
+        >= CAPACITY_LIMIT
     ):
         return "generator_limited"
     if window.get("exit_code"):
@@ -490,6 +513,8 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
                 )
                 if warmup["verdict"] != "pass":
                     break
+                if config.scenario == "download":
+                    record_download_cache(session, path)
                 window = record_window(driver, session, measurement)
                 measurements.append(
                     {
