@@ -10,7 +10,8 @@ const canonical = new URL(Astro.url.pathname, Astro.site);
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content={description} />
-    <meta name="theme-color" content="#f3eee5" />
+    <meta name="theme-color" content="#f3eee5" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171414" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href={canonical} />
     <link rel="icon" href={route("favicon.png")} type="image/png" />
     <meta property="og:type" content="website" />

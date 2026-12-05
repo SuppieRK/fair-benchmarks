@@ -106,7 +106,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
   white-space: nowrap;
 }
 .page-intro { margin-bottom: 2rem; }
-.page-intro h1, .framework-intro h1 { max-width: none; font-size: clamp(2.35rem, 5vw, 4rem); }
+.page-intro h1, .framework-intro h1 { max-width: none; font-size: clamp(2.35rem, 5vw, 4rem); text-wrap: balance; }
 .framework-intro { display: flex; justify-content: space-between; gap: 1rem 2rem; border-bottom: 1px solid var(--line); padding-bottom: 1.5rem; }
 .framework-score { min-width: max-content; text-align: end; }
 .framework-score strong { font-size: clamp(1.7rem, 5vw, 3rem); line-height: 1; }
@@ -115,6 +115,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
 .ranking-controls label { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; color: var(--muted); font-size: .88rem; }
 .ranking-controls select { max-width: 100%; }
 .text-button { border: 0; background: none; padding: .5rem 0; font: inherit; color: var(--accent); text-decoration: underline; text-underline-offset: .2em; cursor: pointer; }
+.text-button:hover { text-decoration-thickness: .14em; }
 .text-button:disabled { visibility: hidden; }
 .ranking-list { list-style: none; padding: 0; margin: 0 0 1.6rem; border-top: 1px solid var(--ink); }
 .ranking-entry { position: relative; border-bottom: 1px solid var(--line); padding-block: .9rem; }
@@ -176,6 +177,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
 .workload-tabs button[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 650; }
 .uses-tabs .workload-disclosure { border: 0; }
 .uses-tabs .workload-disclosure > summary { display: none; }
+.workload-disclosure { scroll-margin-block-start: 1rem; }
 .workload-disclosure > summary span { display: inline-block; margin-inline-start: .2rem; }
 .workload-disclosure > summary small { float: inline-end; color: var(--muted); }
 .workload-panel { padding-block: .8rem 1rem; }
@@ -207,5 +209,14 @@ summary { cursor: pointer; color: var(--accent); font-weight: 650; }
   .masthead-inner, .footer { align-items: flex-start; flex-direction: column; padding-block: .8rem; }
   main { padding-top: 1.6rem; }
   .hero { padding-top: 1rem; }
+  .rankings { margin-block-start: 2rem; }
+  .ranking-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .35rem .7rem; }
+  .ranking-controls label { display: grid; grid-template-columns: minmax(0, 1fr); gap: .15rem; }
+  .ranking-controls .text-button { grid-column: 1 / -1; justify-self: start; }
   th, td { padding: .7rem; }
+}
+
+@media (pointer: coarse) {
+  .ranking-controls select, .text-button { min-height: 2.75rem; }
+  .ranking-details > summary { min-height: 2.75rem; padding-block: .6rem; }
 }
