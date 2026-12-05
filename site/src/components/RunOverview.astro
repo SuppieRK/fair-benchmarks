@@ -52,7 +52,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
               <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small>
             </div>
             <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
-              <span class="rank-number"><span class="sr-only">Rank </span>{rank ?? "—"}</span>
+              <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? rank ?? "—" : "—"}</span>
               <span class="rank-meter"><ResultBar value={score?.displayed} scale={100} /></span>
               <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small><small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
             </div>
@@ -61,7 +61,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
               const entry = workloads[key][order];
               return (
                 <div class="ranking-metric" data-metric={key} data-order={order} hidden={defaultMetric !== key}>
-                  <span class="rank-number"><span class="sr-only">Rank </span>{entry.rank ?? "—"}</span>
+                  <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? entry.rank ?? "—" : "—"}</span>
                   <span class="rank-meter"><ResultBar value={entry.share} caption /></span>
                   <span class="rank-value">{entry.value !== null ? <><strong>{format(entry.value)}</strong> <small>{info.unit}</small>
                     {entry.status !== "Measured" && <small class="metric-note">{entry.status}</small>}

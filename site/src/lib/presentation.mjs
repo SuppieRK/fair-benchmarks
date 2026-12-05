@@ -3,6 +3,7 @@ import { adaptersFor, format, mib, rankings, scaled, scenarios, scoreFor, startu
 const startupMetrics = {
   readiness_elapsed_ns: { name: "Time to ready", unit: "ms", show: (value) => scaled(value, 1e6) },
   cpu_seconds: { name: "Startup CPU time", unit: "s", show: format },
+  peak_rss_kib: { name: "Startup peak RSS", unit: "MiB", show: (value) => scaled(value, 1024) },
   peak_memory_bytes: { name: "Startup accounted memory", unit: "MiB", show: mib },
 };
 
@@ -86,7 +87,10 @@ export function scoreBreakdown(run, id) {
       ...scorePart(policy, "workloads", key, part),
     };
   });
-  const startup = Object.entries(startupMetrics).map(([key, metric]) => {
+  const legacy = Object.hasOwn(policy?.startup ?? {}, "peak_memory_bytes");
+  const startup = Object.entries(startupMetrics).filter(([key]) =>
+    key !== (legacy ? "peak_rss_kib" : "peak_memory_bytes"),
+  ).map(([key, metric]) => {
     const value = startupValue(run, id, key);
     const best = Math.min(...adaptersFor(run).map((other) => startupValue(run, other, key)).filter(Number.isFinite));
     let share = null;

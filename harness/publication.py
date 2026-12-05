@@ -531,6 +531,8 @@ def collect_scenario(directory, scenario, identity, release):
                 result.pop(name, None)
             checksum = public_bundle(release / asset, result, cohort)
             del result["telemetry"]
+            for window in result["windows"]:
+                window.pop("latency_histograms", None)
             published[adapter] = {**result, "asset": asset, "sha256": checksum}
         else:
             published[adapter] = {
@@ -710,4 +712,7 @@ def build_snapshot(
     snapshot["scores"] = snapshot_scores(snapshot)
     if snapshot["schema"] == 2:
         snapshot["comparison_id"] = comparison_identity(snapshot, scoring)
-    write_json(release / SNAPSHOT, snapshot)
+    manifest = release / SNAPSHOT
+    write_json(manifest, snapshot)
+    if manifest.stat().st_size > 10 * 1024**2:
+        raise ValueError("The benchmark snapshot exceeds the Pages asset size limit")

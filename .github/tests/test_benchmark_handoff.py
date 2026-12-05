@@ -3,8 +3,8 @@ import shutil
 
 import pytest
 
-from harness.benchmark_actions import CONNECTION_FILE
 from harness.benchmark_handoff import transfer
+from harness.benchmark_hosting import CONNECTION_FILE
 
 
 @pytest.mark.skipif(shutil.which("gpg") is None, reason="GnuPG is not installed")

@@ -15,7 +15,12 @@ from random import Random
 from harness.events import event_receipt, generated_events, wire
 from harness.http import request
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
-from harness.process_policy import check_process, check_stopped_files, snapshot_fixtures
+from harness.process_policy import (
+    check_process,
+    check_session,
+    check_stopped_files,
+    snapshot_fixtures,
+)
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -238,14 +243,10 @@ class Target:
                 )
                 stage = "resources"
                 sample_started_ns = time.monotonic_ns()
-                resources = process_resources(self.pid)
-                # Submission rules require one process with its own worker threads.
-                # VmHWM is the kernel's high-water RSS for that process since launch.
                 if not self.trace:
-                    startup.resources = {"peak_memory_bytes": resources["peak_rss_kib"] * 1024}
+                    check_session(self.pid)
                 startup.resources = {
-                    **(startup.resources or {}),
-                    **resources,
+                    **process_resources(self.pid),
                     "sample_started_ns": sample_started_ns,
                     "sample_finished_ns": time.monotonic_ns(),
                 }

@@ -154,7 +154,16 @@ def restore_checkpoints(artifacts, attempt):
                 shutil.copyfile(checkpoints[-1] / file, destination / file)
         for checkpoint in checkpoints:
             launch = checkpoint.name.removeprefix(f"{name}-")
-            shutil.move(checkpoint / launch, destination / launch)
+            completed = destination / launch
+            uploaded = checkpoint / launch
+            if completed.exists():
+                for path in uploaded.rglob("*"):
+                    if path.is_file():
+                        part = completed / path.relative_to(uploaded)
+                        if not part.is_file() or sha256_file(part) != sha256_file(path):
+                            raise ValueError(f"Conflicting evidence for {name}/{launch}")
+                continue
+            shutil.move(uploaded, completed)
 
 
 def main_sequence(revision):

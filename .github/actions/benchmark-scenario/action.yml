@@ -48,5 +48,8 @@ runs:
         path: |
           ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/cohort.json
           ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/generator-host.json
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/*.log
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/evidence.tar.gz
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/evidence.tar.gz.sha256
         if-no-files-found: warn
         retention-days: 30

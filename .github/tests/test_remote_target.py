@@ -129,7 +129,8 @@ if outcome == 'startup_failure':
     sys.exit(0)
 if outcome == 'expired':
     os.close(sys.stdin.fileno())
-print(json.dumps({'ready': True, 'contract_version': 1}), flush=True)
+identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed')}
+print(json.dumps({'ready': True, 'contract_version': 1, **identity}), flush=True)
 if outcome == 'expired':
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)

@@ -81,6 +81,10 @@ test("ranks the first qualified server and keeps separate ranks for each harness
   assert.deepEqual([...boards[0].origins.keys()], ["java/javalin"]);
   assert.equal(boards[1].origins.get("java/javalin").server.version, "7.0.0");
   assert.equal(boards[1].origins.get("python/aiohttp"), aiohttp);
+  const unscored = { ...serverSnapshot("java/javalin", "8.0.0", 8), scores: {} };
+  assert.equal(qualifiedBoards([javalin, aiohttp, unscored])[0]
+    .origins.get("java/javalin"), javalin);
+
   const newcomer = serverSnapshot("python/aiohttp", "4.0", 5);
   const oldRoster = { ...javalin, server_roster: ["java/javalin"] };
   assert.deepEqual([...qualifiedBoards([oldRoster, newcomer])[0].origins.keys()],

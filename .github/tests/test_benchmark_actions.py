@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from harness import benchmark_actions, host_inventory
+from harness.benchmark_hosting import CONNECTION_FILE
 from harness.remote_target import TargetProfile
 from harness.runtime import read_json
 from harness.verify import SCENARIOS
@@ -146,10 +147,15 @@ def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohor
         "BENCHMARK_SSH_DESTINATION": "bench@192.0.2.10",
         "BENCHMARK_SSH_PRIVATE_KEY": "ephemeral-example-private-key",
     }
-    (tmp_path / benchmark_actions.CONNECTION_FILE).write_text(json.dumps(settings))
+    (tmp_path / CONNECTION_FILE).write_text(json.dumps(settings))
     runner["BENCHMARK_MANAGED_TARGET"] = "true"
+    runner["ACTIONS_RUNTIME_TOKEN"] = "fixture-token"
+    runner["ACTIONS_RESULTS_URL"] = "https://fixture"
 
-    def cohort(env, *, results):
+    def cohort(env, *, results, credentials):
+        assert credentials["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
+        assert "ACTIONS_RUNTIME_TOKEN" not in env
+        assert "ACTIONS_RUNTIME_TOKEN" not in runner
         assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
         assert "BENCHMARK_SSH_PRIVATE_KEY" not in runner
         results.mkdir(parents=True)

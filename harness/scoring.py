@@ -7,7 +7,8 @@ from statistics import median
 
 from harness.verify import SCENARIOS
 
-STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
+LEGACY_STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
+STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_rss_kib"}
 
 
 def nonnegative(value):
@@ -43,7 +44,10 @@ def check_policy(policy):
         or formula["span"] <= 0
         or not valid_weights(policy["shares"], ("workloads", "startup"))
         or not valid_weights(policy["workloads"], SCENARIOS)
-        or not valid_weights(policy["startup"], STARTUP_FIELDS)
+        or not (
+            valid_weights(policy["startup"], STARTUP_FIELDS)
+            or valid_weights(policy["startup"], LEGACY_STARTUP_FIELDS)
+        )
         or type(policy["precision"]) is not int
         or not 0 <= policy["precision"] <= 4
     ):
@@ -81,7 +85,12 @@ def qualified_score(results, policy):
     startup = [
         sample
         for sample in results["health"].get("startup", [])
-        if sample["status"] == "ready" and sample.get("attempt") == 1
+        if sample["status"] == "ready"
+        and sample.get("attempt") == 1
+        and (
+            "peak_rss_kib" not in policy["startup"]
+            or sample.get("resource_scope") == "adapter PID and its threads"
+        )
     ]
     metrics = {
         "workloads": {

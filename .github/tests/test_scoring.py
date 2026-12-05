@@ -16,7 +16,7 @@ def qualified_snapshot():
         "startup": {
             "readiness_elapsed_ns": 200000000,
             "cpu_seconds": 0.1,
-            "peak_memory_bytes": 2048,
+            "peak_rss_kib": 2048,
         },
     }
     policy["qualification"] = {
@@ -30,11 +30,19 @@ def qualified_snapshot():
         "eligible_windows": True,
         "median_goodput": 100,
         "launches": [{"median_goodput": 100, "goodput_range": [100, 100]}] * 9,
-        "startup": [{"status": "ready", "attempt": 1, **references["startup"]}] * 9,
+        "startup": [
+            {
+                "status": "ready",
+                "resource_scope": "adapter PID and its threads",
+                "attempt": 1,
+                **references["startup"],
+            }
+        ]
+        * 9,
     }
     return {
         "scoring": policy,
-        "methodology_version": 1,
+        "methodology_version": 2,
         "methodology_sha256": "a" * 64,
         "target_fingerprint": "dedicated-machine",
         "scenarios": {

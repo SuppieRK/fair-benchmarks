@@ -2,18 +2,27 @@
 import Site from "../../../../layouts/Site.astro";
 import ScoreBreakdown from "../../../../components/ScoreBreakdown.astro";
 import WorkloadEvidence from "../../../../components/WorkloadEvidence.astro";
-import { adaptersFor, format, keyFor, methodologyURL, rankings, readSnapshots, repository, route, runPath, scenarios } from "../../../../lib/results.mjs";
+import { adaptersFor, format, keyFor, methodologyURL, qualifiedBoards, rankings, readSnapshots, repository, route, runPath, scenarios } from "../../../../lib/results.mjs";
 import { frameworkProfile, intervalText, workloadStatus } from "../../../../lib/presentation.mjs";
 
 export function getStaticPaths() {
-  return readSnapshots().flatMap((run) => adaptersFor(run).map((id) => {
+  const runs = readSnapshots();
+  const boards = qualifiedBoards(runs);
+  return runs.flatMap((run) => adaptersFor(run).map((id) => {
     const [language, adapter] = id.split("/");
-    return { params: { run: keyFor(run), language, adapter }, props: { run, id } };
+    const board = boards.find((candidate) => {
+      const current = candidate.origins.get(id);
+      return current && keyFor(current) === keyFor(run);
+    });
+    const rank = board ? rankings(board.run).find((row) => row.id === id)?.rank : null;
+    return { params: { run: keyFor(run), language, adapter }, props: { run, id, rank, boardId: board?.id } };
   }));
 }
-const { run, id } = Astro.props;
+const { run, id, rank: boardRank, boardId } = Astro.props;
 const { name, language, frameworkVersion, runtimeVersion } = frameworkProfile(run, id);
-const { score, rank } = rankings(run).find((row) => row.id === id);
+const overall = rankings(run).find((row) => row.id === id);
+const { score } = overall;
+const rank = run.schema === 1 ? overall.rank : boardRank;
 const workloads = Object.entries(scenarios);
 ---
 <Site title={`${name} · Run ${keyFor(run)}`}>
@@ -26,13 +35,13 @@ const workloads = Object.entries(scenarios);
     <div class="framework-score">
       {score ? <>
         <span class="sr-only">Overall score </span><strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
-        <p>Rank {rank}{score.bounds && ` · 95% CI ${intervalText(score.bounds)}`}</p>
+        <p>{rank && `Rank ${rank} · `}95% CI {intervalText(score.bounds)}</p>
       </> : <strong>Unranked</strong>}
     </div>
   </div>
   <nav class="page-links" aria-label="Framework results">
     <a href="#evidence-heading">Measurements <span aria-hidden="true">↓</span></a>
-    <a href={route(`${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
+    <a href={route(boardId ? `leaderboards/${boardId}/compare/` : `${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
   </nav>
   <section class="section" aria-labelledby="score-heading">
     <div class="section-heading">

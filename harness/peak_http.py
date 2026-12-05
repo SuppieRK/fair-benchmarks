@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 from harness.corpus import (
     CORPUS_FILE,
     EVENTS,
+    FILES,
     catalog_corpus,
     catalog_fixture,
     file_corpus,
@@ -97,7 +98,17 @@ class HttpFixtures:
     def arguments(self, path, seed, planned, connections, workers):
         if self.scenario == "upload":
             scratch = self.workspace / "upload-input" / path.name
-            for worker, count in enumerate(shard_sizes(planned, connections, workers), 1):
+            shards = shard_sizes(planned, connections, workers)
+            # Corpus blocks contain equally many files from each size band.
+            # Allow for multipart framing, manifests and filesystem block rounding.
+            required_bytes = sum(ceil(count / 128) * 128 for count in shards) * (
+                sum(FILES) // len(FILES) + 8192
+            )
+            if shutil.disk_usage(self.workspace).free < required_bytes:
+                raise ValueError(
+                    f"Insufficient runner disk space to prepare {sum(shards)} upload fixtures"
+                )
+            for worker, count in enumerate(shards, 1):
                 directory = scratch / str(worker)
                 self.upload_shard(directory, seed, worker, count)
                 write_rows(

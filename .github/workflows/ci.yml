@@ -34,6 +34,7 @@ jobs:
         with:
           python-version-file: .python-version
       - name: Install LuaJIT for workload hook replay
+        shell: bash
         run: |
           sudo apt-get -q update
           sudo apt-get -qy install --no-install-recommends luajit

@@ -2,6 +2,10 @@
 
 import json
 
+from harness.evidence_audit import secret_markers
+from harness.remote_target import TargetProfile
+from harness.runtime import read_json, write_json
+
 CONNECTION_FILE = "benchmark-connection.json"
 
 
@@ -42,3 +46,24 @@ def target_settings(environment):
         "ssh_destination": connection_secret(environment, "BENCHMARK_SSH_DESTINATION").strip(),
         "benchmark_endpoint": connection_secret(environment, "BENCHMARK_ENDPOINT").strip(),
     }
+
+
+def connection_settings(environment, runner):
+    settings = dict(environment)
+    if settings.pop("BENCHMARK_MANAGED_TARGET", "") == "true":
+        settings.update(read_json(runner / CONNECTION_FILE))
+    return settings
+
+
+def configure_target(environment, directory, revision):
+    connection = dict(environment)
+    target = target_settings(environment)
+    key = connection_secret(environment, "BENCHMARK_SSH_PRIVATE_KEY")
+    host_keys = connection_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
+    target_file = directory / "target.json"
+    target_file.touch(mode=0o600, exist_ok=False)
+    write_json(target_file, target)
+    profile = TargetProfile.read(target_file)
+    if profile.revision != revision:
+        raise ValueError("Benchmark target revision must match the reviewed Actions revision")
+    return profile, target_file, ssh_config(directory, key, host_keys), secret_markers(connection)

@@ -138,7 +138,8 @@ export function latestServerRuns(runs) {
 
 export function qualifiedBoards(runs) {
   const groups = Map.groupBy(
-    runs.filter((run) => run.schema === 2 && run.comparison_id && complete(run)),
+    runs.filter((run) => run.schema === 2 && run.comparison_id &&
+      complete(run) && scoreFor(run, run.server.id)),
     (run) => run.comparison_id,
   );
   const boards = [];

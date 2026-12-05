@@ -22,7 +22,7 @@ from harness.lifecycle import expect_health
 from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.reference_path import sample_reference
 from harness.runtime import read_json, write_json
-from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract
+from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract, check_target_ready
 
 CONTROL_SECONDS = 180
 
@@ -264,17 +264,20 @@ class RemoteTargetSession:
             self.channel = ControlChannel(process)
             self.control_finished = False
             try:
+                identity = {
+                    "language": self.adapter.language,
+                    "adapter": self.adapter.name,
+                    "scenario": scenario,
+                    "seed": seed,
+                    "revision": profile.revision,
+                    "run_id": run_id,
+                }
                 ready = self.request(
                     "start",
                     contract_version=TARGET_CONTRACT_VERSION,
-                    language=self.adapter.language,
-                    adapter=self.adapter.name,
-                    scenario=scenario,
-                    seed=seed,
+                    **identity,
                     backend_port=profile.backend_port,
                     workspace_dir=profile.workspace_dir,
-                    revision=profile.revision,
-                    run_id=run_id,
                     lease_seconds=profile.lease_seconds,
                     machine=profile.machine,
                     traffic_path=profile.traffic_path,
@@ -282,7 +285,7 @@ class RemoteTargetSession:
                 if not ready.get("ready"):
                     self.collect(ready)
                     raise ValueError("Target did not report readiness")
-                check_contract(ready)
+                check_target_ready(ready, identity)
                 try:
                     yield profile.benchmark_endpoint
                 except BaseException:

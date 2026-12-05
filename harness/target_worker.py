@@ -16,9 +16,13 @@ from pathlib import Path
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
 from harness.reference_path import reference_server
-from harness.resource_timeline import WINDOW_BOUNDARIES
 from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
-from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract
+from harness.target_contract import (
+    TARGET_CONTRACT_VERSION,
+    check_contract,
+    execute_target_operation,
+    target_ready,
+)
 from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
 
@@ -37,38 +41,8 @@ def send(output, response):
     output.flush()
 
 
-def upload_receipts(request):
-    receipts = []
-    for name, length, digest in request["receipts"]:
-        if (
-            not isinstance(name, str)
-            or not re.fullmatch(r"[a-z0-9-]{1,64}", name)
-            or not isinstance(digest, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)
-            or not 0 <= int(length) <= 16 * 1024 * 1024
-        ):
-            raise ValueError("Invalid upload receipt")
-        receipts.append((name, int(length), digest))
-    return receipts
-
-
-def execute_target_operation(session, command, request):
-    if command == "verify_uploads":
-        return session.verify_uploads(upload_receipts(request))
-    if command == "sample":
-        if "phase" not in request:
-            return session.sample()
-        phase = request["phase"]
-        if not isinstance(phase, str) or phase not in WINDOW_BOUNDARIES:
-            raise ValueError("Invalid resource sampling phase")
-        return session.sample(phase)
-    if command == "warm_download_cache":
-        return session.warm_download_cache()
-    raise ValueError(f"Unknown target operation: {command}")
-
-
-def serve_target(session, reader, output):
-    send(output, {"ready": True, "contract_version": TARGET_CONTRACT_VERSION})
+def serve_target(session, reader, output, identity=None):
+    send(output, target_ready(identity))
     for line in reader:
         request = json.loads(line)
         command = request["command"]
@@ -153,7 +127,7 @@ def target_archive(request, reader, output):
                 session = LocalTargetSession(adapter, workspace, (), load_cpus=(), bind_port=port)
                 with session.running(scenario, seed=request["seed"]):
                     try:
-                        serve_target(session, reader, output)
+                        serve_target(session, reader, output, request)
                     finally:
                         protect_cleanup()
             except (*FAILURES, KeyboardInterrupt, TargetInterrupted) as error:

@@ -33,6 +33,8 @@ def measurement_revision(revision, *, root=ROOT):
         if not entry:
             continue
         _, path = entry.split(b"\t", 1)
-        if path.decode() not in HOSTING_MODULES | PUBLICATION_MODULES:
-            digest.update(entry + b"\0")
+        name = path.decode()
+        if name.startswith("harness/hosting/") or name in HOSTING_MODULES | PUBLICATION_MODULES:
+            continue
+        digest.update(entry + b"\0")
     return digest.hexdigest()
