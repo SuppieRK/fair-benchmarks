@@ -1,6 +1,10 @@
 name: Publish benchmark results
 
 on:
+  workflow_run:
+    workflows: [Benchmark]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       run_id:
@@ -21,8 +25,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  request-publication:
+    name: Request reviewed publication
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.path == '.github/workflows/benchmark.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch protected publication on develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: >-
+          gh workflow run publish-benchmark.yml --repo "$GITHUB_REPOSITORY" --ref develop
+          -f "run_id=$SOURCE_RUN_ID" -f "attempt=$SOURCE_ATTEMPT"
+
   publish:
-    if: github.ref == 'refs/heads/develop'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
     environment: benchmark-publication
     runs-on: ubuntu-24.04
     timeout-minutes: 30

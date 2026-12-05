@@ -106,3 +106,22 @@ def test_excludes_a_documented_unranked_adapter_even_when_its_windows_pass():
     for scenario in run["scenarios"].values():
         scenario["adapters"]["java/jooby"] = scenario["adapters"].pop("java/javalin")
     assert snapshot_scores(run) == {}
+
+
+def test_versioned_score_uses_same_harness_runner_and_path_bounds():
+    run = qualified_snapshot()
+    run.update(schema=2, harness_revision="f" * 64)
+    qualification = run["scoring"]["qualification"]
+    qualification["harness_revision"] = run["harness_revision"]
+    qualification["runner_profiles"] = {key: {"architecture": "x86_64"} for key in SCENARIOS}
+    qualification["reference_duration_ns"] = {"small": [9, 11], "bulk": [19, 21]}
+    for key, result in run["scenarios"].items():
+        result["load_profile"] = {**result["load_profile"], "load_cpus": [0, 2]}
+        qualification["load_profiles"][key] = {"seconds": 20, "warmup_seconds": 30, "load_cores": 2}
+        result["generator_host"] = {"architecture": "x86_64"}
+        result["reference_path"] = {
+            phase: {"small": [10] * 5, "bulk": [20] * 5} for phase in ("before", "after")
+        }
+    assert snapshot_scores(run)["java/javalin"]["displayed"] == 50.5
+    run["scenarios"]["health"]["reference_path"]["after"]["bulk"][0] = 22
+    assert snapshot_scores(run) == {}

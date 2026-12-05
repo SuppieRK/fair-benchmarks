@@ -287,7 +287,7 @@ def window_seed(seed, path):
 
 def fixture_rate(config):
     return config.fixture_rate or {
-        "upload": 5500,
+        "upload": 4000,
         "webhook": 36000,
         "websocket": 40000,
         "json": 22000,

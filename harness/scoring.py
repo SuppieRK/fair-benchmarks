@@ -143,59 +143,81 @@ def qualified_score(results, policy):
     }
 
 
+def bounded_reference(readings, bounds):
+    if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
+        return False
+    for phase in readings.values():
+        if not isinstance(phase, dict) or set(phase) != set(bounds):
+            return False
+        for name, durations in phase.items():
+            low, high = bounds[name]
+            if not isinstance(durations, list) or len(durations) != 5:
+                return False
+            if not all(nonnegative(duration) and low <= duration <= high for duration in durations):
+                return False
+    return True
+
+
+def valid_reference_bounds(bounds):
+    return (
+        isinstance(bounds, dict)
+        and set(bounds) == {"small", "bulk"}
+        and all(
+            isinstance(limits, list)
+            and len(limits) == 2
+            and all(nonnegative(limit) for limit in limits)
+            and limits[0] <= limits[1]
+            for limits in bounds.values()
+        )
+    )
+
+
 def qualified_environment(snapshot, qualification):
+    scenarios = snapshot["scenarios"]
+    expected_profiles = qualification.get("load_profiles", {})
     if snapshot.get("schema", 1) == 1:
-        return qualification["methodology_sha256"] == snapshot["methodology_sha256"]
+        return qualification["methodology_sha256"] == snapshot["methodology_sha256"] and all(
+            scenario and scenario["load_profile"] == expected_profiles.get(key)
+            for key, scenario in scenarios.items()
+        )
+    bounds = qualification.get("reference_duration_ns")
     if (
         qualification.get("harness_revision") != snapshot["harness_revision"]
         or type(qualification.get("minimum_launches")) is not int
         or qualification["minimum_launches"] < 9
+        or not valid_reference_bounds(bounds)
     ):
         return False
     expected_runner = qualification.get("runner_profiles", {})
-    expected_profiles = qualification.get("load_profiles", {})
-    bounds = qualification.get("reference_duration_ns", {})
-    if not isinstance(bounds, dict) or set(bounds) != {"small", "bulk"}:
-        return False
-    for workload, scenario in snapshot["scenarios"].items():
+    for workload, scenario in scenarios.items():
         if not scenario:
             return False
         profile = dict(scenario["load_profile"])
         profile["load_cores"] = len(profile.pop("load_cpus"))
-        if profile != expected_profiles.get(workload):
+        if (
+            profile != expected_profiles.get(workload)
+            or scenario.get("generator_host") != expected_runner.get(workload)
+            or not bounded_reference(scenario.get("reference_path"), bounds)
+        ):
             return False
-        if scenario.get("generator_host") != expected_runner.get(workload):
-            return False
-        checks = scenario.get("reference_path")
-        if not isinstance(checks, dict) or set(checks) != {"before", "after"}:
-            return False
-        for readings in checks.values():
-            if not isinstance(readings, dict) or set(readings) != set(bounds):
-                return False
-            for name, durations in readings.items():
-                limits = bounds[name]
-                if (
-                    not isinstance(limits, list)
-                    or len(limits) != 2
-                    or not all(nonnegative(limit) for limit in limits)
-                    or limits[0] > limits[1]
-                    or not isinstance(durations, list)
-                    or len(durations) != 5
-                    or not all(nonnegative(d) and limits[0] <= d <= limits[1] for d in durations)
-                ):
-                    return False
     return True
 
 
-def comparison_identity(snapshot, policy):
+def matching_qualification(snapshot, policy):
+    qualification = policy.get("qualification")
     if (
-        not isinstance(policy, dict)
-        or not policy.get("qualification")
+        not qualification
         or not snapshot["target_fingerprint"]
         or policy["methodology_version"] != snapshot["methodology_version"]
-        or policy["qualification"]["target_fingerprint"] != snapshot["target_fingerprint"]
-        or not qualified_environment(snapshot, policy["qualification"])
+        or qualification["target_fingerprint"] != snapshot["target_fingerprint"]
+        or not qualified_environment(snapshot, qualification)
     ):
+        return None
+    return qualification
+
+
+def comparison_identity(snapshot, policy):
+    if policy is None or matching_qualification(snapshot, policy) is None:
         return None
     content = json.dumps(policy, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(content.encode()).hexdigest()
@@ -206,21 +228,9 @@ def snapshot_scores(snapshot):
     if policy is None:
         return {}
     check_policy(policy)
-    qualification = policy["qualification"]
-    scenarios = snapshot["scenarios"]
-    if (
-        not qualification
-        or not snapshot["target_fingerprint"]
-        or policy["methodology_version"] != snapshot["methodology_version"]
-        or not qualified_environment(snapshot, qualification)
-        or qualification["target_fingerprint"] != snapshot["target_fingerprint"]
-        or snapshot.get("schema", 1) == 1
-        and any(
-            not scenario or scenario["load_profile"] != qualification["load_profiles"].get(key)
-            for key, scenario in scenarios.items()
-        )
-    ):
+    if matching_qualification(snapshot, policy) is None:
         return {}
+    scenarios = snapshot["scenarios"]
     adapters = next(iter(scenarios.values()))["adapters"]
     excluded = {adapter for names in policy.get("exclusions", {}).values() for adapter in names}
     return {
