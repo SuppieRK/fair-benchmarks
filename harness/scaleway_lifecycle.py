@@ -18,7 +18,7 @@ DEADLINE_SECONDS = 300
 
 class Instance:
     def __init__(self, zone, instance_id, token):
-        if not re.fullmatch(r"[a-z]{2}-[a-z]{3}-[0-9]+", zone):
+        if not re.fullmatch(r"[a-z]{2}-[a-z]{3}-\d+", zone, flags=re.ASCII):
             raise ValueError("Set BENCHMARK_SCALEWAY_ZONE to a Scaleway availability zone")
         try:
             identity = str(UUID(instance_id))
@@ -74,13 +74,12 @@ def set_power(instance, *, running):
         if state in desired:
             return
         if state in eligible and not requested:
+            requested = True
             try:
                 instance.action(action)
             except OSError:
                 # The action may have succeeded. Check the instance state before retrying.
-                pass
-            else:
-                requested = True
+                requested = False
         elif state not in eligible | {"starting", "stopping"}:
             raise ValueError(f"Scaleway instance is in unexpected state {state!r}")
         sleep(5)
@@ -94,10 +93,12 @@ def wait_for_ssh(destination):
     deadline = monotonic() + 90
     while monotonic() < deadline:
         try:
-            with create_connection((host, 22), timeout=5) as connection:
-                with connection.makefile("rb") as stream:
-                    if stream.read(4) == b"SSH-":
-                        return
+            with (
+                create_connection((host, 22), timeout=5) as connection,
+                connection.makefile("rb") as stream,
+            ):
+                if stream.read(4) == b"SSH-":
+                    return
         except OSError:
             pass
         sleep(5)
