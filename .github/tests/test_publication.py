@@ -200,7 +200,11 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
             return json.dumps(RUN)
         if args[:2] == ("api", "--paginate"):
             if "/actions/runs/" in args[2]:
-                return b'{"name":"benchmark-health-2","expired":false}'
+                return (
+                    b'{"name":"benchmark-health-2","expired":false}\n'
+                    b'{"name":"benchmark-connection-2","expired":true}\n'
+                    b'{"name":"benchmark-lease-2","expired":false}'
+                )
             return json.dumps(release).encode() if release else b""
         if args[:2] == ("api", "repos/org/project/releases/assets/1"):
             return snapshot
@@ -220,6 +224,7 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
         if args[:2] == ("run", "download"):
             from shutil import copytree
 
+            assert args[args.index("--pattern") :] == ("--pattern", "benchmark-health-2")
             copytree(archive.parents[2], Path(args[args.index("--dir") + 1]) / "benchmark-health-2")
         if args[:2] == ("release", "create"):
             assert args[args.index("--target") + 1] == REVISION

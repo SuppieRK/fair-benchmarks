@@ -11,16 +11,18 @@ from pathlib import Path
 
 from harness.automation import adapter_matrix, install_java
 from harness.corpus import fixed_seed
+from harness.evidence_audit import audit_evidence, secret_markers
 from harness.host_inventory import check_cpu_cores, host_inventory, runner_identity
 from harness.peak import validate_profile
 from harness.remote_target import TargetProfile
-from harness.runtime import ROOT, require_python, sha256_file, write_json
+from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("load_cpus", "concurrency", "seconds", "warmup_seconds", "repeat")
 DEFAULT_LAUNCHES = 6
 METHODOLOGY_VERSION = 1
+CONNECTION_FILE = "benchmark-connection.json"
 
 
 def profile_arguments(scenario, raw_profiles):
@@ -121,7 +123,7 @@ def launch_schedule(adapters, launches, seed):
     ]
 
 
-def run_cohort(environment):
+def run_cohort(environment, *, results=None):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
     if dispatch != ("workflow_dispatch", "refs/heads/main"):
@@ -138,8 +140,9 @@ def run_cohort(environment):
     host_keys = repository_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
     revision = environment["GITHUB_SHA"]
     runner = Path(environment["RUNNER_TEMP"])
-    results = runner / "benchmark-evidence"
-    results.mkdir(exist_ok=True)
+    if results is None:
+        results = runner / "benchmark-evidence"
+    results.mkdir(parents=True, exist_ok=True)
     seed_key = f"BENCH_{scenario.upper()}_SEED"
     seed = fixed_seed(scenario)
     adapters = adapter_matrix(ROOT)["include"]
@@ -223,6 +226,31 @@ def run_cohort(environment):
     return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
 
 
+def run_action(action, environment):
+    runner = Path(environment["RUNNER_TEMP"])
+    settings = dict(environment)
+    if settings.pop("BENCHMARK_MANAGED_TARGET", "") == "true":
+        settings.update(read_json(runner / CONNECTION_FILE))
+    scenario = settings["BENCHMARK_SCENARIO"]
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown benchmark scenario {scenario}")
+    results = runner / "benchmark-evidence" / scenario
+    if action == "audit":
+        audit_evidence(results, secret_markers(settings))
+        return 0
+    if action != "run":
+        raise ValueError("Expected run or audit")
+    for name in (
+        "BENCHMARK_SSH_DESTINATION",
+        "BENCHMARK_ENDPOINT",
+        "BENCHMARK_SSH_PRIVATE_KEY",
+        "BENCHMARK_SSH_HOST_KEYS",
+        "BENCHMARK_TARGET_PROFILE",
+    ):
+        environment.pop(name, None)
+    return run_cohort(settings, results=results)
+
+
 if __name__ == "__main__":
     require_python()
-    sys.exit(run_cohort(os.environ))
+    sys.exit(run_action(sys.argv[1] if len(sys.argv) == 2 else "run", os.environ))

@@ -9,6 +9,7 @@ import pytest
 
 from harness import peak
 from harness.corpus import CORPUS_FILE, write_rows
+from harness.evidence_audit import audit_evidence, secret_markers
 from harness.http_window import GOODPUT_UNITS, TERMINALS, file_band, reconcile_http_window
 from harness.peak_http import HttpFixtures, offered_json
 from harness.runtime import write_json
@@ -63,6 +64,7 @@ def generator_observation():
 @pytest.mark.parametrize("missing", (None, "closed_window", "worker"))
 def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, missing):
     calls = []
+    endpoint = "http://target.example:8080"
 
     def run(_session, command, log, _timeout, cpus):
         assert {"--closed", "--closed-window", "-c6", "-t2", "closed-window-v2"} <= set(command)
@@ -71,6 +73,8 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
         duration = next(argument for argument in command if str(argument).startswith("-d"))
         calls.append(duration)
         report = transport(int(duration[2:-1]), [1] * 6, 6)
+        assert f"{endpoint}/health" in command
+        report["target"] = {"url": f"{endpoint}/health", "method": "GET"}
         if missing == "closed_window":
             del report["closed_window"]
         write_json(log.parent / peak.ZRK_REPORT, report)
@@ -87,8 +91,8 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
     config = SimpleNamespace(scenario="health", load_cpus=(1, 2), concurrency=6, fixture_rate=None)
     driver = peak.ZrkWindows(config, tmp_path)
     for phase, seconds in (("warmup", 3), ("measurement-1", 4)):
-        path = tmp_path / phase
-        prepared = peak.prepare_window(driver, "http://target.example:8080", path, seconds)
+        path = tmp_path / "evidence" / phase
+        prepared = peak.prepare_window(driver, endpoint, path, seconds)
         result = peak.record_window(driver, None, prepared)
         assert json.loads((path / "window.json").read_bytes())["verdict"] == result["verdict"]
         if missing:
@@ -100,6 +104,21 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             assert result["p95_ms"] == 1
     assert calls == ["-d3s", "-d4s"]
     assert (tmp_path / "evidence/generator-build.json").is_file()
+    peak.bundle(tmp_path, tmp_path / "evidence")
+    audit_evidence(
+        tmp_path,
+        secret_markers(
+            {
+                "BENCHMARK_ENDPOINT": endpoint,
+                "BENCHMARK_SSH_DESTINATION": "bench@target.example",
+                "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-key",
+            }
+        ),
+    )
+    assert json.loads((path / peak.ZRK_REPORT).read_bytes())["target"] == {
+        "url": "${BENCHMARK_HTTP_ORIGIN}/health",
+        "method": "GET",
+    }
 
 
 def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypatch):

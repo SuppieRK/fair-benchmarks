@@ -1,0 +1,477 @@
+"""Own a disposable Scaleway target for one GitHub Actions run attempt."""
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import subprocess
+from ipaddress import IPv4Address
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from urllib.parse import urlencode
+from uuid import UUID
+
+from harness.benchmark_actions import CONNECTION_FILE, ssh_config
+from harness.benchmark_handoff import handoff_key
+from harness.remote_target import worker_command
+from harness.runtime import ROOT, read_json, require_python, write_json
+from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
+
+CHECKOUT = "/opt/fair-benchmarks"
+WORKER = "/opt/fair-benchmarks-tools/benchmark-python"
+WORKSPACE = "/home/benchmark/.local/state/fair-benchmarks"
+PUBLIC_PORT = 8080
+BACKEND_PORT = 18080
+SESSION_LEASE = 900
+BOOTSTRAP = ROOT / ".github/scripts/bootstrap-benchmark-target.sh"
+MARKER = "/etc/fair-benchmarks/ready"
+BOOT_DISK_BYTES = 20_000_000_000
+API_TIMEOUT = 180
+BOOTSTRAP_TIMEOUT = 900
+RECEIPT = "benchmark-lease/lease.json"
+
+
+def retry(operation, *args, **kwargs):
+    deadline = monotonic() + API_TIMEOUT
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except OSError:
+            if monotonic() >= deadline:
+                raise
+            sleep(3)
+
+
+def run_label(repository_id, run_id, attempt):
+    ids = (repository_id, run_id, attempt)
+    if any(not re.fullmatch(r"[1-9]\d{0,19}", str(value), flags=re.ASCII) for value in ids):
+        raise ValueError("Expected numeric GitHub repository, run, and attempt IDs")
+    return f"fair-benchmarks-{repository_id}-{run_id}-{attempt}"
+
+
+class TargetLease:
+    def __init__(self, client, project, label):
+        self.client = client
+        self.project = str(UUID(project))
+        self.label = label
+
+    def owns(self, kind, item):
+        if kind == "ips":
+            return self.label in item.get("tags", ())
+        return item.get("name") == self.label
+
+    def inventory(self, kind, *, owned_only=True):
+        storage = kind == "volumes"
+        root = self.client.block if storage else self.client.instances
+        filters = (
+            {"project_id": self.project, "page_size": 100}
+            if storage
+            else {
+                "project": self.project,
+                "per_page": 100,
+            }
+        )
+        project_key = "project_id" if storage else "project"
+        page = 1
+        while True:
+            query = urlencode({**filters, "page": page})
+            items = retry(self.client.request, "GET", f"{root}/{kind}?{query}")[kind]
+            for item in items:
+                if item.get(project_key) == self.project and (
+                    not owned_only or self.owns(kind, item)
+                ):
+                    yield item
+            if len(items) < 100:
+                break
+            page += 1
+
+    def create(self, plan):
+        # A lost create response may still have allocated resources. Cleanup discovers
+        # them by the lease label, so do not repeat non-idempotent allocation requests.
+        root = self.client.instances
+        if any(
+            any(self.inventory(kind, owned_only=False)) for kind in ("servers", "ips", "volumes")
+        ):
+            raise RuntimeError(
+                "The dedicated benchmark project must have no existing VM, disk, or reserved IP in the selected zone"
+            )
+        group = self.client.request(
+            "POST",
+            f"{root}/security_groups",
+            {
+                "project": self.project,
+                "name": self.label,
+                "stateful": True,
+                "inbound_default_policy": "drop",
+                "outbound_default_policy": "accept",
+            },
+        )["security_group"]["id"]
+        rules = [
+            {
+                "action": "accept",
+                "direction": "inbound",
+                "protocol": "TCP",
+                "ip_range": "0.0.0.0/0",
+                "dest_port_from": port,
+                "dest_port_to": port,
+                "position": position,
+            }
+            for position, port in enumerate((22, PUBLIC_PORT), 1)
+        ]
+        retry(
+            self.client.request,
+            "PUT",
+            f"{root}/security_groups/{group}/rules",
+            {"rules": rules},
+        )
+        ip = self.client.request(
+            "POST",
+            f"{root}/ips",
+            {
+                "project": self.project,
+                "type": "routed_ipv4",
+                "tags": [self.label],
+            },
+        )["ip"]
+        server = self.client.request(
+            "POST",
+            f"{root}/servers",
+            {
+                "project": self.project,
+                "name": self.label,
+                "tags": [self.label],
+                "commercial_type": plan,
+                "image": "ubuntu_noble",
+                "dynamic_ip_required": False,
+                "volumes": {
+                    "0": {
+                        "name": self.label,
+                        "volume_type": "sbs_volume",
+                        "size": BOOT_DISK_BYTES,
+                        "boot": True,
+                    }
+                },
+                "public_ips": [ip["id"]],
+                "security_group": group,
+            },
+        )["server"]
+        return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
+
+    def delete(self, root, kind, identity):
+        path = f"{root}/{kind}/{UUID(identity)}"
+        deadline = monotonic() + API_TIMEOUT
+        while monotonic() < deadline:
+            try:
+                if kind == "volumes" and self.client.request("GET", path)["status"] != "available":
+                    sleep(3)
+                    continue
+                self.client.request("DELETE", path)
+                self.client.request("GET", path)
+            except ScalewayError as error:
+                if error.status == 404:
+                    return
+                raise
+            except OSError:
+                pass
+            sleep(3)
+        raise TimeoutError(f"Scaleway {kind} deletion could not be verified")
+
+    def claim_boot_volume(self, volume):
+        if volume["volume_type"] != "sbs_volume":
+            raise ValueError("Unexpected storage attached to the disposable target")
+        path = f"{self.client.block}/volumes/{UUID(volume['id'])}"
+        try:
+            info = retry(self.client.request, "GET", path)
+        except ScalewayError as error:
+            if error.status == 404:
+                return None
+            raise
+        if info["project_id"] != self.project:
+            raise ValueError("The boot volume belongs to a different Scaleway project")
+        if info["name"] != self.label:
+            retry(self.client.request, "PATCH", path, {"name": self.label})
+        return volume["id"]
+
+    def delete_servers(self):
+        attached = set()
+        # Snapshot the paginated results before removing any entries.
+        servers = tuple(self.inventory("servers"))
+        for server in servers:
+            instance = self.client.instance(server["id"])
+            try:
+                set_power(instance, running=False)
+            except ScalewayError as error:
+                if error.status != 404:
+                    raise
+            for volume in server["volumes"].values():
+                if identity := self.claim_boot_volume(volume):
+                    attached.add(identity)
+            self.delete(self.client.instances, "servers", server["id"])
+        return attached
+
+    def delete_remaining(self, attached):
+        root = self.client.instances
+        failures = []
+        for kind, location in (
+            ("ips", root),
+            ("volumes", self.client.block),
+            ("security_groups", root),
+        ):
+            try:
+                identities = {item["id"] for item in self.inventory(kind)}
+            except (OSError, ValueError) as error:
+                failures.append(error)
+                identities = set()
+            if kind == "volumes":
+                identities.update(attached)
+            for identity in sorted(identities):
+                try:
+                    self.delete(location, kind, identity)
+                except (OSError, ValueError) as error:
+                    failures.append(error)
+        return failures
+
+    def teardown(self):
+        attached = self.delete_servers()
+        failures = self.delete_remaining(attached)
+        if failures:
+            raise RuntimeError(
+                "Could not delete all benchmark resources. " + " ".join(map(str, failures))
+            )
+        if any(
+            any(self.inventory(kind)) for kind in ("servers", "ips", "volumes", "security_groups")
+        ):
+            raise RuntimeError("Scaleway still reports resources for this benchmark attempt")
+        for volume in self.inventory("volumes", owned_only=False):
+            if not re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", volume["name"], flags=re.ASCII):
+                raise RuntimeError(
+                    "The dedicated benchmark project contains an unrecognized block volume"
+                )
+        print("Verified that the benchmark VM, boot disk, IPv4, and security group are absent.")
+
+
+def cloud_init(repository, revision, address, public_key):
+    settings = {
+        "disable_root": True,
+        "ssh_pwauth": False,
+        "allow_public_ssh_keys": False,
+        "users": [{"name": "benchmark", "shell": "/bin/bash", "lock_passwd": True}],
+        "write_files": [
+            {
+                "path": "/root/bootstrap-benchmark-target.sh",
+                "permissions": "0700",
+                "content": BOOTSTRAP.read_text(encoding="utf-8"),
+            },
+            {
+                "path": "/etc/fair-benchmarks/worker-command",
+                "permissions": "0644",
+                "content": worker_command(CHECKOUT, WORKER) + "\n",
+            },
+        ],
+        "runcmd": [
+            [
+                "bash",
+                "/root/bootstrap-benchmark-target.sh",
+                repository,
+                revision,
+                address,
+                public_key,
+                CHECKOUT,
+                str(PUBLIC_PORT),
+                str(BACKEND_PORT),
+                str(SESSION_LEASE),
+                WORKSPACE,
+            ]
+        ],
+    }
+    return "#cloud-config\n" + json.dumps(settings) + "\n"
+
+
+def provider_fingerprints(instance):
+    path = f"{instance.path}/user_data/ssh-host-fingerprints"
+    try:
+        metadata = instance.client.request("GET", path, raw=True).decode()
+    except ScalewayError as error:
+        if error.status == 404:
+            return set()
+        raise
+    if metadata.startswith("{"):
+        metadata = base64.b64decode(json.loads(metadata)["content"], validate=True).decode()
+    return set(re.findall(r"SHA256:[a-zA-Z0-9+/]{43}(?![a-zA-Z0-9+/])", metadata))
+
+
+def scan_host_key(address, fingerprints):
+    scan = subprocess.run(
+        ["ssh-keyscan", "-T", "5", "-t", "ed25519", address],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    for line in scan.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or fields[:2] != [address, "ssh-ed25519"]:
+            continue
+        digest = hashlib.sha256(base64.b64decode(fields[2], validate=True)).digest()
+        fingerprint = "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+        if fingerprint in fingerprints:
+            return line + "\n"
+    return None
+
+
+def host_key(instance, address, deadline):
+    while monotonic() < deadline:
+        try:
+            fingerprints = provider_fingerprints(instance)
+            if fingerprints and (known_host := scan_host_key(address, fingerprints)):
+                return known_host
+        except OSError:
+            pass
+        sleep(5)
+    raise TimeoutError("Scaleway did not confirm the new SSH host key")
+
+
+def provision(lease, environment, runner):
+    revision = environment["GITHUB_SHA"]
+    repository = environment["GITHUB_REPOSITORY"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(
+        r"[\w.-]+/[\w.-]+", repository
+    ):
+        raise ValueError("Expected the GitHub repository and exact reviewed revision")
+    plan = environment.get("BENCHMARK_SCALEWAY_INSTANCE_TYPE") or "STANDARD2-A2C-8G"
+    with TemporaryDirectory(dir=runner, prefix="benchmark-bootstrap-") as directory:
+        root = Path(directory)
+        key = root / "client"
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key],
+            check=True,
+            timeout=15,
+            capture_output=True,
+        )
+        instance, address = lease.create(plan)
+        print(f"::add-mask::{address}", flush=True)
+        destination = f"benchmark@{address}"
+        print(f"::add-mask::{destination}", flush=True)
+        config = cloud_init(
+            repository, revision, address, key.with_suffix(".pub").read_text().strip()
+        )
+        retry(instance.client.request, "PATCH", f"{instance.path}/user_data/cloud-init", config)
+        set_power(instance, running=True)
+        deadline = monotonic() + BOOTSTRAP_TIMEOUT
+        known_hosts = host_key(instance, address, deadline)
+        settings = {
+            # The workload contract measures plain HTTP to the isolated benchmark target.
+            "BENCHMARK_ENDPOINT": f"http://{address}:{PUBLIC_PORT}",  # NOSONAR(S5332)
+            "BENCHMARK_SSH_DESTINATION": destination,
+            "BENCHMARK_SSH_PRIVATE_KEY": key.read_text(),
+            "BENCHMARK_SSH_HOST_KEYS": known_hosts,
+            "BENCHMARK_TARGET_PROFILE": json.dumps(
+                {
+                    "checkout": CHECKOUT,
+                    "python": WORKER,
+                    "workspace_dir": WORKSPACE,
+                    "revision": revision,
+                    "backend_port": BACKEND_PORT,
+                    "traffic_path": "Scaleway IPv4 to target loopback via nftables",
+                    "lease_seconds": SESSION_LEASE,
+                    "machine": {
+                        "provider": "Scaleway",
+                        "plan": plan,
+                        "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
+                    },
+                }
+            ),
+        }
+        ssh = ssh_config(root, settings["BENCHMARK_SSH_PRIVATE_KEY"], known_hosts)
+        while monotonic() < deadline:
+            ready = subprocess.run(
+                [
+                    "ssh",
+                    "-T",
+                    "-F",
+                    ssh,
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=yes",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "--",
+                    destination,
+                    "fair-benchmarks-preflight",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=12,
+            )
+            if ready.returncode == 0 and ready.stdout.strip() == revision:
+                path = runner / CONNECTION_FILE
+                path.touch(mode=0o600, exist_ok=False)
+                write_json(path, settings)
+                print(
+                    "Verified the disposable target's toolchain and exact checkout over pinned SSH."
+                )
+                return
+            sleep(5)
+        raise TimeoutError(f"Target bootstrap did not write {MARKER} for the reviewed revision")
+
+
+def run(action, environment):
+    event = environment["GITHUB_EVENT_NAME"]
+    if event == "workflow_dispatch" and environment["GITHUB_REF"] == "refs/heads/main":
+        run_id = environment["GITHUB_RUN_ID"]
+        attempt = environment["GITHUB_RUN_ATTEMPT"]
+    elif action == "teardown" and event == "workflow_run":
+        source = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        if (
+            source["path"] != ".github/workflows/benchmark.yml"
+            or source["head_repository"]["full_name"] != environment["GITHUB_REPOSITORY"]
+            or (source["event"], source["head_branch"], source["status"])
+            != ("workflow_dispatch", "main", "completed")
+        ):
+            raise ValueError(
+                "Cleanup requires a completed benchmark dispatched from this repository's main"
+            )
+        run_id, attempt = source["id"], source["run_attempt"]
+    else:
+        raise ValueError("Provision benchmarks by manual dispatch from main")
+    label = run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
+    runner = Path(environment["RUNNER_TEMP"])
+    receipt = runner / RECEIPT
+    if action == "record":
+        handoff_key(environment)
+        receipt.parent.mkdir(exist_ok=True)
+        write_json(
+            receipt,
+            {
+                "lease": label,
+                "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
+                "project": str(UUID(environment["BENCHMARK_SCALEWAY_PROJECT_ID"])),
+            },
+        )
+        return
+    scope = read_json(receipt)
+    if scope["lease"] != label:
+        raise ValueError("The allocation receipt belongs to a different benchmark run attempt")
+    client = Scaleway(scope["zone"], environment["BENCHMARK_SCALEWAY_SECRET_KEY"])
+    lease = TargetLease(client, scope["project"], label)
+    if action == "provision":
+        provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
+    else:
+        lease.teardown()
+
+
+if __name__ == "__main__":
+    require_python()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("record", "provision", "teardown"))
+    try:
+        run(parser.parse_args().action, os.environ)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        if isinstance(error, subprocess.SubprocessError):
+            parser.exit(1, "The benchmark target setup command failed or timed out.\n")
+        parser.exit(1, f"{error}\n")
