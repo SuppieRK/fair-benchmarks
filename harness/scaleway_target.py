@@ -16,6 +16,7 @@ from uuid import UUID
 
 from harness.benchmark_actions import CONNECTION_FILE, ssh_config
 from harness.benchmark_handoff import handoff_key
+from harness.benchmark_run import completed_attempt
 from harness.remote_target import worker_command
 from harness.runtime import ROOT, read_json, require_python, write_json
 from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
@@ -421,24 +422,20 @@ def provision(lease, environment, runner):
 
 
 def run(action, environment):
-    event = environment["GITHUB_EVENT_NAME"]
-    if event == "workflow_dispatch" and environment["GITHUB_REF"] == "refs/heads/main":
+    if (environment["GITHUB_EVENT_NAME"], environment["GITHUB_REF"]) != (
+        "workflow_dispatch",
+        "refs/heads/main",
+    ):
+        raise ValueError("Dispatch benchmark provisioning and cleanup from main")
+    if action in {"verify-recovery", "recover"}:
+        run_id = environment["BENCHMARK_SOURCE_RUN_ID"]
+        attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
+        completed_attempt(environment["GITHUB_REPOSITORY"], run_id, attempt)
+        if action == "verify-recovery":
+            return
+    else:
         run_id = environment["GITHUB_RUN_ID"]
         attempt = environment["GITHUB_RUN_ATTEMPT"]
-    elif action == "teardown" and event == "workflow_run":
-        source = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
-        if (
-            source["path"] != ".github/workflows/benchmark.yml"
-            or source["head_repository"]["full_name"] != environment["GITHUB_REPOSITORY"]
-            or (source["event"], source["head_branch"], source["status"])
-            != ("workflow_dispatch", "main", "completed")
-        ):
-            raise ValueError(
-                "Cleanup requires a completed benchmark dispatched from this repository's main"
-            )
-        run_id, attempt = source["id"], source["run_attempt"]
-    else:
-        raise ValueError("Provision benchmarks by manual dispatch from main")
     label = run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
     runner = Path(environment["RUNNER_TEMP"])
     receipt = runner / RECEIPT
@@ -468,7 +465,9 @@ def run(action, environment):
 if __name__ == "__main__":
     require_python()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("record", "provision", "teardown"))
+    parser.add_argument(
+        "action", choices=("record", "provision", "teardown", "verify-recovery", "recover")
+    )
     try:
         run(parser.parse_args().action, os.environ)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
