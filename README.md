@@ -129,6 +129,14 @@ Set these repository-level values under **Settings → Secrets and variables →
 
 The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. To replace the machine, update the repository secrets and any target profile fields that changed. Requalify the new target and traffic route before comparing results. The runner records `rank_eligible: false` for prequalification runs. Qualify the shared profiles, run-validity rules, sample sizes, and scoring references on the dedicated machine before publishing rankings.
 
+#### Start and stop a Scaleway target automatically
+
+For a preprovisioned Scaleway target, set the `BENCHMARK_SCALEWAY_ZONE` and `BENCHMARK_SCALEWAY_INSTANCE_ID` repository variables. Set `BENCHMARK_SCALEWAY_SECRET_KEY` to an API key from a dedicated IAM application with `InstancesServerRead`, `InstancesServerStart`, and `InstancesServerStop` on the benchmark project. A longer expiry on this narrowly scoped key lets it serve multiple campaigns. [Scaleway permission sets](https://www.scaleway.com/en/docs/iam/policies-permissions/permission-sets/#cpu--gpu-instances)
+
+The workflow powers on the instance before the scenario jobs and powers it off afterwards, including when a scenario fails. Only those two jobs receive the Scaleway key. Workload jobs use the existing SSH credentials and benchmark endpoint. The workflow retains the selected instance ID and zone for cleanup. For a manually managed target, leave `BENCHMARK_SCALEWAY_INSTANCE_ID` unset.
+
+Use **Re-run all jobs** to start a new attempt on a managed target. After a force-cancel or failed cleanup, verify the instance state in the Scaleway console and power it off if needed. The attached volume and reserved IP continue to incur charges while the target is off. [Scaleway billing](https://www.scaleway.com/en/docs/instances/reference-content/understanding-instance-pricing/)
+
 ### Shoostr dependency
 
 Fair Benchmarks maintainer `SuppieRK` also maintains Shoostr. The adapter uses the published `shoostr-core:2026.11.29.0` release from Maven Central. Its upload handler reads the file part's `Content-Type` through Shoostr's public upload API. [Shoostr release](https://github.com/SuppieRK/Shoostr/releases/tag/2026.11.29.0-core) · [Dependency pin](java/shoostr/pom.xml)
