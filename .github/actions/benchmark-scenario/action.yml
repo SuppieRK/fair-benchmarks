@@ -1,0 +1,35 @@
+name: Measure and audit one workload
+description: Run the scenario cohort and retain the audited evidence.
+inputs:
+  scenario:
+    description: Workload to measure
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Run the scenario cohort
+      shell: bash
+      env:
+        BENCHMARK_SCENARIO: ${{ inputs.scenario }}
+      run: python -B -m harness.benchmark_actions run
+    - name: Audit evidence for private connection details
+      id: audit
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        BENCHMARK_SCENARIO: ${{ inputs.scenario }}
+      run: python -B -m harness.benchmark_actions audit
+    - name: Upload audited benchmark evidence
+      if: ${{ !cancelled() && steps.audit.outcome == 'success' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: benchmark-${{ inputs.scenario }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/cohort.json
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/generator-host.json
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/evidence/generator-host.json
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/*.log
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/evidence.tar.gz
+          ${{ runner.temp }}/benchmark-evidence/${{ inputs.scenario }}/**/evidence.tar.gz.sha256
+        if-no-files-found: warn
+        retention-days: 30

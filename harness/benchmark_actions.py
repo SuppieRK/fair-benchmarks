@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import sys
-import tarfile
 import tempfile
 from argparse import Namespace
 from pathlib import Path
@@ -227,43 +226,31 @@ def run_cohort(environment, *, results=None):
     return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
 
 
-def run_suite(environment):
+def run_action(action, environment):
     runner = Path(environment["RUNNER_TEMP"])
     settings = dict(environment)
-    if settings.pop("BENCHMARK_SCALEWAY_PROJECT_ID", ""):
+    if settings.pop("BENCHMARK_MANAGED_TARGET", "") == "true":
         settings.update(read_json(runner / CONNECTION_FILE))
-    markers = secret_markers(settings)
-    artifact = runner / "benchmark-evidence"
-    failed = False
-    for scenario in SCENARIOS:
-        print(f"::group::Benchmark {scenario}", flush=True)
-        with tempfile.TemporaryDirectory(dir=runner, prefix=f"benchmark-{scenario}.") as temporary:
-            results = Path(temporary) / "evidence"
-            try:
-                status = run_cohort({**settings, "BENCHMARK_SCENARIO": scenario}, results=results)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                print(f"{scenario} could not complete its cohort ({type(error).__name__}).")
-                status = 1
-            if (results / "cohort.json").is_file():
-                try:
-                    audit_evidence(results, markers)
-                except (OSError, ValueError, tarfile.TarError) as error:
-                    print(f"{scenario} evidence failed its connection privacy audit ({type(error).__name__}).")
-                    status = 1
-                else:
-                    artifact.mkdir(exist_ok=True)
-                    results.rename(artifact / f"benchmark-{scenario}-{settings['GITHUB_RUN_ATTEMPT']}")
-            failed |= status != 0
-        print("::endgroup::", flush=True)
-    return int(failed)
+    scenario = settings["BENCHMARK_SCENARIO"]
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown benchmark scenario {scenario}")
+    results = runner / "benchmark-evidence" / scenario
+    if action == "audit":
+        audit_evidence(results, secret_markers(settings))
+        return 0
+    if action != "run":
+        raise ValueError("Expected run or audit")
+    for name in (
+        "BENCHMARK_SSH_DESTINATION",
+        "BENCHMARK_ENDPOINT",
+        "BENCHMARK_SSH_PRIVATE_KEY",
+        "BENCHMARK_SSH_HOST_KEYS",
+        "BENCHMARK_TARGET_PROFILE",
+    ):
+        environment.pop(name, None)
+    return run_cohort(settings, results=results)
 
 
 if __name__ == "__main__":
     require_python()
-    if sys.argv[1:] == ["check-profiles"]:
-        for scenario in SCENARIOS:
-            profile_arguments(scenario, os.environ["BENCHMARK_LOAD_PROFILES"])
-    elif len(sys.argv) == 1:
-        sys.exit(run_suite(os.environ))
-    else:
-        sys.exit("Use no arguments to benchmark or check-profiles for an untimed preflight")
+    sys.exit(run_action(sys.argv[1] if len(sys.argv) == 2 else "run", os.environ))

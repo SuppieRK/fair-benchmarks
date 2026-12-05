@@ -1,0 +1,42 @@
+name: Delete the disposable benchmark target
+description: Recover the allocation scope and verify its resources have been deleted.
+inputs:
+  run-id:
+    description: Run that allocated the target
+    required: true
+  attempt:
+    description: Attempt that allocated the target
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Locate the allocation receipt
+      id: receipt
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE_RUN_ID: ${{ inputs.run-id }}
+        RECEIPT: benchmark-lease-${{ inputs.attempt }}
+      run: |
+        receipts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts" --jq '.artifacts[] | [.name, .expired] | @tsv')
+        while IFS=$'\t' read -r name expired; do
+          if [[ "$name" == "$RECEIPT" ]]; then
+            if [[ "$expired" == true ]]; then
+              echo "::error::This attempt's cleanup receipt expired. Check its resources in Scaleway."
+              exit 1
+            fi
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+        done <<< "$receipts"
+    - name: Download the allocation receipt
+      if: steps.receipt.outputs.found == 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: benchmark-lease-${{ inputs.attempt }}
+        path: ${{ runner.temp }}/benchmark-lease
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ github.token }}
+    - name: Delete and verify absence of attempt resources
+      if: steps.receipt.outputs.found == 'true'
+      shell: bash
+      run: python -B -m harness.scaleway_target teardown

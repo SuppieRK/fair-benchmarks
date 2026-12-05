@@ -5,7 +5,10 @@ repository=$1
 revision=$2
 address=$3
 client_key=$4
-checkout=/opt/fair-benchmarks
+checkout=$5
+public_port=$6
+backend_port=$7
+lease_seconds=$8
 tools=/opt/fair-benchmarks-tools
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -25,7 +28,7 @@ case "$(uname -m)" in
 esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get -q update
-apt-get -qy install --no-install-recommends git curl ca-certificates strace nftables iproute2 sudo
+apt-get -qy install --no-install-recommends git curl ca-certificates nftables iproute2 sudo
 
 python_dir="$tools/Python/3.15.2/$architecture"
 install -d "$python_dir"
@@ -50,12 +53,20 @@ printf '%s  %s\n' 57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e
 tar --no-same-owner -xzf "$temp/maven.tar.gz" -C "$tools"
 cd "$checkout"
 "$tools/venv/bin/python" -m pip install --disable-pip-version-check -r requirements-test.txt
-"$tools/venv/bin/python" -B -c 'from pathlib import Path; from harness.automation import install_java; install_java(Path("/opt/fair-benchmarks-tools/temurin-27"))'
+"$tools/venv/bin/python" -B - <<'PY'
+from pathlib import Path
+from harness.automation import install_java, install_strace
+
+tools = Path("/opt/fair-benchmarks-tools")
+install_java(tools / "temurin-27")
+install_strace(tools)
+PY
 
 cat > "$tools/benchmark-python" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 export JAVA_HOME=/opt/fair-benchmarks-tools/temurin-27
+export PILOT_DOWNLOAD_TRACE=/opt/fair-benchmarks-tools/strace/usr/bin/strace
 export PATH="$JAVA_HOME/bin:/opt/fair-benchmarks-tools/apache-maven-3.10.2/bin:/usr/bin:/bin"
 exec /opt/fair-benchmarks-tools/venv/bin/python "$@"
 WRAPPER
@@ -75,19 +86,21 @@ table ip fairbench {
         type filter hook prerouting priority raw; policy accept;
         iifname "$device" ip saddr 127.0.0.0/8 drop
         iifname "$device" ip daddr 127.0.0.0/8 drop
-        iifname "$device" ip daddr $address tcp dport 8080 ip saddr != @clients drop
+        iifname "$device" ip daddr $address tcp dport $public_port ip saddr != @clients drop
     }
     chain workload {
         type nat hook prerouting priority dstnat; policy accept;
-        iifname "$device" ip daddr $address tcp dport 8080 dnat to 127.0.0.1:18080
+        iifname "$device" ip daddr $address tcp dport $public_port dnat to 127.0.0.1:$backend_port
     }
 }
 EOF
 sysctl -w "net.ipv4.conf.$device.route_localnet=1"
 nft -f "$temp/transport.nft"
+printf '%s\n' "$lease_seconds" > /etc/fair-benchmarks/lease-seconds
 cat > /usr/local/sbin/fairbench-allow-client <<'PY'
 #!/usr/bin/python3
 from ipaddress import IPv4Address
+from pathlib import Path
 from subprocess import DEVNULL, run
 from sys import argv
 
@@ -95,8 +108,9 @@ address = IPv4Address(argv[1])
 if not address.is_global:
     raise SystemExit("Expected publicly routed SSH peer")
 nft = ["/usr/sbin/nft"]
+lease = int(Path("/etc/fair-benchmarks/lease-seconds").read_text())
 run(nft + [f"delete element ip fairbench clients {{ {address} }}"], stderr=DEVNULL, check=False)
-run(nft + [f"add element ip fairbench clients {{ {address} timeout 15m }}"], check=True)
+run(nft + [f"add element ip fairbench clients {{ {address} timeout {lease}s }}"], check=True)
 PY
 chmod 755 /usr/local/sbin/fairbench-allow-client
 printf '%s\n' 'benchmark ALL=(root) NOPASSWD: /usr/local/sbin/fairbench-allow-client' > /etc/sudoers.d/fair-benchmarks
@@ -107,11 +121,11 @@ cat > "$tools/benchmark-control" <<'CONTROL'
 #!/usr/bin/env bash
 set -euo pipefail
 read -r peer _ <<< "$SSH_CONNECTION"
+allowed=$(cat /etc/fair-benchmarks/worker-command)
 case "$SSH_ORIGINAL_COMMAND" in
-  'cd /opt/fair-benchmarks && exec /opt/fair-benchmarks-tools/benchmark-python -B -m harness.target_worker')
+  "$allowed")
     sudo -n /usr/local/sbin/fairbench-allow-client "$peer"
-    cd /opt/fair-benchmarks
-    exec /opt/fair-benchmarks-tools/benchmark-python -B -m harness.target_worker
+    exec /bin/bash -c "$allowed"
     ;;
   fair-benchmarks-preflight)
     cat /etc/fair-benchmarks/ready

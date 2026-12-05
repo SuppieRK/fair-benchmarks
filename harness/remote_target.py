@@ -54,6 +54,11 @@ def validate_http_origin(origin):
         )
 
 
+def worker_command(checkout, python):
+    worker = shlex.join((python, "-B", "-m", "harness.target_worker"))
+    return f"cd {shlex.quote(checkout)} && exec {worker}"
+
+
 @dataclass(frozen=True)
 class TargetProfile:
     ssh_destination: str
@@ -100,7 +105,6 @@ class TargetProfile:
         return profile
 
     def command(self):
-        worker = shlex.join((self.python, "-B", "-m", "harness.target_worker"))
         ssh_config = os.environ.get("BENCHMARK_SSH_CONFIG")
         command = ["ssh", "-T"]
         if ssh_config:
@@ -121,7 +125,7 @@ class TargetProfile:
             "ServerAliveCountMax=3",
             "--",
             self.ssh_destination,
-            f"cd {shlex.quote(self.checkout)} && exec {worker}",
+            worker_command(self.checkout, self.python),
         ]
 
 

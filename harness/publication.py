@@ -528,14 +528,8 @@ def build_snapshot(artifacts, release, run, scoring=None, *, publication_revisio
     }
     release.mkdir()
     scenarios = {}
-    suite = artifacts / f"benchmark-suite-{run['run_attempt']}"
     for scenario in SCENARIOS:
-        name = f"benchmark-{scenario}-{run['run_attempt']}"
-        directory = artifacts / name
-        if (suite / name).is_dir():
-            if directory.is_dir():
-                raise ValueError(f"{scenario} has duplicate uploaded cohort evidence")
-            directory = suite / name
+        directory = artifacts / f"benchmark-{scenario}-{run['run_attempt']}"
         scenarios[scenario] = (
             collect_scenario(directory, scenario, identity, release) if directory.is_dir() else None
         )

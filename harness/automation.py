@@ -133,7 +133,7 @@ def pip_install(*requirements):
     )
 
 
-def action_strace(runner):
+def install_strace(runner):
     arch, digest = STRACE_PACKAGES[platform.machine()]
     deb = runner / "strace.deb"
     home = runner / "strace"
@@ -142,7 +142,11 @@ def action_strace(runner):
     binary = home / "usr/bin/strace"
     subprocess.run([binary, "--version"], check=True)
     deb.unlink()
-    action_file("GITHUB_ENV", [f"PILOT_DOWNLOAD_TRACE={binary}"])
+    return binary
+
+
+def action_strace(runner):
+    action_file("GITHUB_ENV", [f"PILOT_DOWNLOAD_TRACE={install_strace(runner)}"])
 
 
 def test_tools():

@@ -43,7 +43,10 @@ class Provider:
         if method == "POST":
             if kind == "servers":
                 volume = self.add(
-                    "volumes", project_id=PROJECT, name=payload["volumes"]["0"]["name"]
+                    "volumes",
+                    project_id=PROJECT,
+                    name=payload["volumes"]["0"]["name"],
+                    status="available",
                 )
                 server = self.add(
                     kind,
@@ -76,9 +79,9 @@ def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(
     provider = Provider()
     provider.lost_server_response = True
     own = target.TargetLease(provider, PROJECT, LABEL)
-    other = provider.add("volumes", name="fair-benchmarks-11-220-1", project_id=PROJECT)
     with pytest.raises(OSError, match="response was lost"):
         own.create("STANDARD2-A2C-8G")
+    other = provider.add("volumes", name="fair-benchmarks-11-220-1", project_id=PROJECT)
     stopped = []
     monkeypatch.setattr(target, "set_power", lambda instance, *, running: stopped.append(running))
 
@@ -113,6 +116,43 @@ def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkey
     lease.teardown()
     assert seen
     assert provider.deleted == ["ips", "security_groups"]
+
+
+def test_teardown_waits_for_detachment_even_if_ipv4_deletion_fails(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    provider.add("ips", tags=[LABEL])
+    volume = provider.add("volumes", project_id=PROJECT, name=LABEL, status="in_use")
+    request = provider.request
+    reads = []
+
+    def pending(method, path, payload=None):
+        if method == "DELETE" and "/ips/" in path:
+            raise ScalewayError(method, 403)
+        if method == "GET" and path.endswith(volume["id"]):
+            reads.append(path)
+            if len(reads) == 2:
+                volume["status"] = "available"
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", pending)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        lease.teardown()
+    assert provider.deleted == ["volumes"]
+    assert len(reads) == 3
+
+
+def test_unrecognized_volume_blocks_new_allocation_and_cleanup_success():
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    provider.add("volumes", project_id=PROJECT, name="unrecognized")
+
+    with pytest.raises(RuntimeError, match="no existing VM, disk, or reserved IP"):
+        lease.create("STANDARD2-A2C-8G")
+    with pytest.raises(RuntimeError, match="unrecognized block volume"):
+        lease.teardown()
+    assert all(method == "GET" for method, *_ in provider.requests)
 
 
 def test_host_key_must_match_authenticated_scaleway_metadata(monkeypatch):
@@ -156,6 +196,13 @@ def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypat
         assert method == "PATCH" and path.endswith("/user_data/cloud-init")
         assert "test private client key" not in payload
         assert "test-public-key" in payload
+        files = {
+            entry["path"]: entry["content"]
+            for entry in json.loads(payload.split("\n", 1)[1])["write_files"]
+        }
+        assert files["/etc/fair-benchmarks/worker-command"].strip() == (
+            f"cd {target.CHECKOUT} && exec {target.WORKER} -B -m harness.target_worker"
+        )
         calls.append("user_data")
 
     monkeypatch.setattr(lease, "create", lambda plan: (instance, "192.0.2.10"))
@@ -195,7 +242,6 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
     }
     payload.write_text(json.dumps({"workflow_run": source}))
     seen = []
-    monkeypatch.setattr(target.TargetLease, "teardown", lambda lease: seen.append(lease.label))
     environment = {
         "GITHUB_EVENT_NAME": "workflow_run",
         "GITHUB_EVENT_PATH": str(payload),
@@ -204,9 +250,18 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
         "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
         "BENCHMARK_SCALEWAY_PROJECT_ID": PROJECT,
         "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "RUNNER_TEMP": str(tmp_path),
     }
+    receipt = tmp_path / target.RECEIPT
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
+    monkeypatch.setattr(
+        target.TargetLease,
+        "teardown",
+        lambda lease: seen.append((lease.label, lease.client.instances)),
+    )
     target.run("teardown", environment)
-    assert seen == [LABEL]
+    assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
     source["head_branch"] = "develop"
     payload.write_text(json.dumps({"workflow_run": source}))
     with pytest.raises(ValueError, match="completed benchmark"):

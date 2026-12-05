@@ -127,7 +127,7 @@ def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypat
         benchmark_actions.run_cohort(runner)
 
 
-def test_suite_uploads_audited_cohorts_and_keeps_running_after_an_audit_failure(
+def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohort(
     runner, tmp_path, monkeypatch
 ):
     settings = {
@@ -136,27 +136,21 @@ def test_suite_uploads_audited_cohorts_and_keeps_running_after_an_audit_failure(
         "BENCHMARK_SSH_PRIVATE_KEY": "ephemeral-example-private-key",
     }
     (tmp_path / benchmark_actions.CONNECTION_FILE).write_text(json.dumps(settings))
-    runner["BENCHMARK_SCALEWAY_PROJECT_ID"] = "fixture"
-    seen = []
+    runner["BENCHMARK_MANAGED_TARGET"] = "true"
 
     def cohort(env, *, results):
         assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
-        scenario = env["BENCHMARK_SCENARIO"]
-        seen.append(scenario)
-        results.mkdir()
-        (results / "cohort.json").write_text(json.dumps({"scenario": scenario}))
-        if scenario == "health":
-            (results / "generator.log").write_text(settings["BENCHMARK_ENDPOINT"])
-        return int(scenario == "json")
+        assert "BENCHMARK_SSH_PRIVATE_KEY" not in runner
+        results.mkdir(parents=True)
+        (results / "generator.log").write_text(settings["BENCHMARK_ENDPOINT"])
+        return 0
 
     monkeypatch.setattr(benchmark_actions, "run_cohort", cohort)
-    assert benchmark_actions.run_suite(runner) == 1
-    assert seen == list(SCENARIOS)
-    artifact = tmp_path / "benchmark-evidence"
-    assert sorted(path.name for path in artifact.iterdir()) == sorted(
-        f"benchmark-{scenario}-2" for scenario in SCENARIOS if scenario != "health"
-    )
-    assert not list(artifact.rglob("generator.log"))
+    assert benchmark_actions.run_action("run", runner) == 0
+    with pytest.raises(ValueError, match="private connection"):
+        benchmark_actions.run_action("audit", runner)
+    runner["BENCHMARK_SCENARIO"] = "json"
+    assert benchmark_actions.run_action("audit", runner) == 0
 
 
 @pytest.mark.parametrize(

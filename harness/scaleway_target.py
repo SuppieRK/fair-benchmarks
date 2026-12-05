@@ -15,16 +15,22 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from harness.benchmark_actions import CONNECTION_FILE, ssh_config
-from harness.runtime import ROOT, require_python, write_json
+from harness.benchmark_handoff import handoff_key
+from harness.remote_target import worker_command
+from harness.runtime import ROOT, read_json, require_python, write_json
 from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
 
 CHECKOUT = "/opt/fair-benchmarks"
 WORKER = "/opt/fair-benchmarks-tools/benchmark-python"
+PUBLIC_PORT = 8080
+BACKEND_PORT = 18080
+SESSION_LEASE = 900
 BOOTSTRAP = ROOT / ".github/scripts/bootstrap-benchmark-target.sh"
 MARKER = "/etc/fair-benchmarks/ready"
 BOOT_DISK_BYTES = 20_000_000_000
 API_TIMEOUT = 180
 BOOTSTRAP_TIMEOUT = 900
+RECEIPT = "benchmark-lease/lease.json"
 
 
 def retry(operation):
@@ -51,7 +57,7 @@ class TargetLease:
         self.project = str(UUID(project))
         self.label = label
 
-    def inventory(self, kind):
+    def inventory(self, kind, *, owned_only=True):
         storage = kind == "volumes"
         root = self.client.block if storage else self.client.instances
         filters = (
@@ -73,7 +79,7 @@ class TargetLease:
                     if kind == "ips"
                     else (item.get("name") == self.label)
                 )
-                if item.get(project_key) == self.project and owned:
+                if item.get(project_key) == self.project and (owned or not owned_only):
                     yield item
             if len(items) < 100:
                 break
@@ -83,6 +89,12 @@ class TargetLease:
         # A lost create response may still have allocated resources. Cleanup discovers
         # them by the lease label, so do not repeat non-idempotent allocation requests.
         root = self.client.instances
+        if any(
+            any(self.inventory(kind, owned_only=False)) for kind in ("servers", "ips", "volumes")
+        ):
+            raise RuntimeError(
+                "The dedicated benchmark project must have no existing VM, disk, or reserved IP in the selected zone"
+            )
         group = self.client.request(
             "POST",
             f"{root}/security_groups",
@@ -104,7 +116,7 @@ class TargetLease:
                 "dest_port_to": port,
                 "position": position,
             }
-            for position, port in enumerate((22, 8080), 1)
+            for position, port in enumerate((22, PUBLIC_PORT), 1)
         ]
         retry(
             lambda: self.client.request(
@@ -153,6 +165,9 @@ class TargetLease:
         deadline = monotonic() + API_TIMEOUT
         while monotonic() < deadline:
             try:
+                if kind == "volumes" and self.client.request("GET", path)["status"] != "available":
+                    sleep(3)
+                    continue
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:
@@ -190,16 +205,37 @@ class TargetLease:
                     retry(lambda: self.client.request("PATCH", path, {"name": self.label}))
                 attached.add(volume["id"])
             self.delete(root, "servers", server["id"])
-        for ip in list(self.inventory("ips")):
-            self.delete(root, "ips", ip["id"])
-        for volume in sorted(attached | {item["id"] for item in self.inventory("volumes")}):
-            self.delete(self.client.block, "volumes", volume)
-        for group in list(self.inventory("security_groups")):
-            self.delete(root, "security_groups", group["id"])
+        failures = []
+        for kind, location in (
+            ("ips", root),
+            ("volumes", self.client.block),
+            ("security_groups", root),
+        ):
+            try:
+                identities = {item["id"] for item in self.inventory(kind)}
+            except (OSError, ValueError) as error:
+                failures.append(error)
+                identities = set()
+            if kind == "volumes":
+                identities.update(attached)
+            for identity in sorted(identities):
+                try:
+                    self.delete(location, kind, identity)
+                except (OSError, ValueError) as error:
+                    failures.append(error)
+        if failures:
+            raise RuntimeError(
+                "Could not delete all benchmark resources. " + " ".join(map(str, failures))
+            )
         if any(
             any(self.inventory(kind)) for kind in ("servers", "ips", "volumes", "security_groups")
         ):
             raise RuntimeError("Scaleway still reports resources for this benchmark attempt")
+        for volume in self.inventory("volumes", owned_only=False):
+            if not re.fullmatch(r"fair-benchmarks-[0-9]+-[0-9]+-[0-9]+", volume["name"]):
+                raise RuntimeError(
+                    "The dedicated benchmark project contains an unrecognized block volume"
+                )
         print("Verified that the benchmark VM, boot disk, IPv4, and security group are absent.")
 
 
@@ -214,7 +250,12 @@ def cloud_init(repository, revision, address, public_key):
                 "path": "/root/bootstrap-benchmark-target.sh",
                 "permissions": "0700",
                 "content": BOOTSTRAP.read_text(encoding="utf-8"),
-            }
+            },
+            {
+                "path": "/etc/fair-benchmarks/worker-command",
+                "permissions": "0644",
+                "content": worker_command(CHECKOUT, WORKER) + "\n",
+            },
         ],
         "runcmd": [
             [
@@ -224,6 +265,10 @@ def cloud_init(repository, revision, address, public_key):
                 revision,
                 address,
                 public_key,
+                CHECKOUT,
+                str(PUBLIC_PORT),
+                str(BACKEND_PORT),
+                str(SESSION_LEASE),
             ]
         ],
     }
@@ -296,7 +341,7 @@ def provision(lease, environment, runner):
         deadline = monotonic() + BOOTSTRAP_TIMEOUT
         known_hosts = host_key(instance, address, deadline)
         settings = {
-            "BENCHMARK_ENDPOINT": f"http://{address}:8080",
+            "BENCHMARK_ENDPOINT": f"http://{address}:{PUBLIC_PORT}",
             "BENCHMARK_SSH_DESTINATION": destination,
             "BENCHMARK_SSH_PRIVATE_KEY": key.read_text(),
             "BENCHMARK_SSH_HOST_KEYS": known_hosts,
@@ -306,9 +351,9 @@ def provision(lease, environment, runner):
                     "python": WORKER,
                     "workspace_dir": "/var/tmp/fair-benchmarks",
                     "revision": revision,
-                    "backend_port": 18080,
+                    "backend_port": BACKEND_PORT,
                     "traffic_path": "Scaleway IPv4 to target loopback via nftables",
-                    "lease_seconds": 900,
+                    "lease_seconds": SESSION_LEASE,
                     "machine": {
                         "provider": "Scaleway",
                         "plan": plan,
@@ -372,12 +417,27 @@ def run(action, environment):
     else:
         raise ValueError("Provision benchmarks by manual dispatch from main")
     label = run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
-    client = Scaleway(
-        environment["BENCHMARK_SCALEWAY_ZONE"], environment["BENCHMARK_SCALEWAY_SECRET_KEY"]
-    )
-    lease = TargetLease(client, environment["BENCHMARK_SCALEWAY_PROJECT_ID"], label)
+    runner = Path(environment["RUNNER_TEMP"])
+    receipt = runner / RECEIPT
+    if action == "record":
+        handoff_key(environment)
+        receipt.parent.mkdir(exist_ok=True)
+        write_json(
+            receipt,
+            {
+                "lease": label,
+                "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
+                "project": str(UUID(environment["BENCHMARK_SCALEWAY_PROJECT_ID"])),
+            },
+        )
+        return
+    scope = read_json(receipt)
+    if scope["lease"] != label:
+        raise ValueError("The allocation receipt belongs to a different benchmark run attempt")
+    client = Scaleway(scope["zone"], environment["BENCHMARK_SCALEWAY_SECRET_KEY"])
+    lease = TargetLease(client, scope["project"], label)
     if action == "provision":
-        provision(lease, environment, Path(environment["RUNNER_TEMP"]))
+        provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
     else:
         lease.teardown()
 
@@ -385,7 +445,7 @@ def run(action, environment):
 if __name__ == "__main__":
     require_python()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("provision", "teardown"))
+    parser.add_argument("action", choices=("record", "provision", "teardown"))
     try:
         run(parser.parse_args().action, os.environ)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
