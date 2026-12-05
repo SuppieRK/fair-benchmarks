@@ -191,19 +191,21 @@ def prepare_java(adapter, workspace, dependencies_only):
             (file for file in classes.rglob("*") if file.is_file()),
         )
     flag = "-XX:+UseG1GC"
+    framework_version = read_json(graph_file)["version"]
     classpath = os.pathsep.join((str(classes), classpath_file.read_text().strip()))
     write_json(
         evidence / "runtime-profile.json",
         {
             "language": "java",
             "version": version.rstrip(),
+            "framework_version": framework_version,
             "flags": [flag],
             "spool_directory": "per launch",
         },
     )
     return PreparedAdapter(
         adapter,
-        read_json(graph_file)["version"],
+        framework_version,
         [java, flag, "-cp", classpath, "bench.adapter.Main"],
         environment,
     )
@@ -338,6 +340,11 @@ def prepare_python(adapter, workspace, dependencies_only):
         write_hash_manifest(evidence / "application-build.sha256", build, (entry,))
     write_json(
         evidence / "runtime-profile.json",
-        {"language": "python", "version": f"Python {PYTHON_VERSION}", "flags": ["-I"]},
+        {
+            "language": "python",
+            "version": f"Python {PYTHON_VERSION}",
+            "framework_version": versions[adapter.name],
+            "flags": ["-I"],
+        },
     )
     return PreparedAdapter(adapter, versions[adapter.name], [interpreter, "-I", entry], environment)

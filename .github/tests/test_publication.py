@@ -1,0 +1,277 @@
+import json
+import tarfile
+from pathlib import Path
+
+import pytest
+from publication_fixture import REPO, REVISION, RUN, evidence_tree, packed
+
+from harness import publish_results
+from harness.evidence_audit import audit_evidence, secret_markers
+from harness.peak import record_window_input
+from harness.publication import (
+    build_snapshot,
+    check_target_consistency,
+    checked_median,
+    latency_groups,
+)
+from harness.runtime import read_json, sha256_file, write_json
+
+
+@pytest.fixture
+def evidence(tmp_path):
+    return evidence_tree(tmp_path)
+
+
+def test_snapshot_keeps_attempts_and_missing_adapters_separate(tmp_path, evidence):
+    _directory, archive, _checksum = evidence
+    release = tmp_path / "release"
+    build_snapshot(tmp_path, release, RUN)
+    snapshot = read_json(release / "snapshot.json")
+    assert snapshot["conclusion"] == "failure"
+    assert snapshot["scoring"] is None
+    assert snapshot["scenarios"]["json"] is None
+    adapters = snapshot["scenarios"]["health"]["adapters"]
+    assert adapters["python/aiohttp"] == {"status": "missing", "exit_code": None}
+    result = adapters["java/javalin"]
+    assert result["asset"] == "health--java--javalin.tar.gz"
+    assert result["startup"][0]["peak_rss_kib"] == 9
+    assert result["windows"][0]["correct"] == 24
+    assert result["deployment"]["declared_machine"]["plan"] == "fixture"
+    assert result["target"]["memory_limit_bytes"] == 4 * 2**30
+    assert "interfaces" not in result["generator_host"]
+    assert result["source_sha256"] == sha256_file(archive)
+    assert result["sha256"] == sha256_file(release / result["asset"]) != result["source_sha256"]
+    with tarfile.open(release / result["asset"]) as public:
+        assert set(public.getnames()) == {
+            "measurement.json",
+            "profile.json",
+            "windows.json",
+            "target.json",
+            "generator.json",
+            "startup.json",
+            "runtime.json",
+            "deployment.json",
+            "launches.json",
+        }
+        assert "interfaces" not in json.load(public.extractfile("target.json"))
+
+
+@pytest.mark.parametrize(
+    "secret", [b"private.example", b"account@host.example", b"unexpected-key-material"]
+)
+def test_secret_audit_reads_nested_archives(tmp_path, secret):
+    markers = secret_markers(
+        {
+            "BENCHMARK_ENDPOINT": "http://private.example:8080",
+            "BENCHMARK_SSH_DESTINATION": "account@host.example",
+            "BENCHMARK_SSH_PRIVATE_KEY": "unexpected-key-material",
+        }
+    )
+    (tmp_path / "outer.tar.gz").write_bytes(
+        packed({"target.tar.gz": packed({"private.log": b"safe"})})
+    )
+    audit_evidence(tmp_path, markers)
+    (tmp_path / "outer.tar.gz").write_bytes(
+        packed({"target.tar.gz": packed({"private.log": secret})})
+    )
+    with pytest.raises(ValueError, match="private connection"):
+        audit_evidence(tmp_path, markers)
+
+
+def test_rejects_another_attempt_or_unverified_archive(tmp_path, evidence):
+    directory, _archive, checksum = evidence
+    cohort = directory / "cohort.json"
+    data = read_json(cohort)
+    write_json(cohort, {**data, "github_run_attempt": "1"})
+    with pytest.raises(ValueError, match="identity"):
+        build_snapshot(tmp_path, tmp_path / "wrong-attempt", RUN)
+    write_json(cohort, {**data, "seed": "different-seed"})
+    with pytest.raises(ValueError, match="load or seed"):
+        build_snapshot(tmp_path, tmp_path / "wrong-seed", RUN)
+    write_json(cohort, data)
+    checksum.write_text("0" * 64 + "  evidence.tar.gz")
+    with pytest.raises(ValueError, match="checksum"):
+        build_snapshot(tmp_path, tmp_path / "wrong-hash", RUN)
+
+
+def test_rejects_short_profiles_and_disagreement_with_the_measured_median(tmp_path, evidence):
+    directory, _, _ = evidence
+    data = read_json(directory / "cohort.json")
+    data["load_profile"]["warmup_seconds"] = 3
+    write_json(directory / "cohort.json", data)
+    with pytest.raises(ValueError, match="15 seconds"):
+        build_snapshot(tmp_path, tmp_path / "short-profile", RUN)
+    windows = [{"verdict": "pass", "goodput": 80}, {"verdict": "pass", "goodput": 120}]
+    assert checked_median(windows, 100) == 100
+    with pytest.raises(ValueError, match="does not match"):
+        checked_median(windows, 80)
+
+
+def test_rejects_mismatched_target_even_inside_one_scenario():
+    base = {
+        "target": {
+            "kernel": "Linux",
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 1,
+            "cpu_models": {"0": {"model name": "CPU"}},
+        },
+        "deployment": {},
+        "target_boot_sha256": "a" * 64,
+        "status": "measured",
+    }
+    scenario = {
+        "adapters": {
+            "java/javalin": {
+                "launches": [
+                    base,
+                    {**base, "target": {**base["target"], "cpu_capacity": 3}},
+                ]
+            }
+        }
+    }
+    with pytest.raises(ValueError, match="different target machines"):
+        check_target_consistency({"health": scenario})
+
+
+def test_exports_observed_latency_at_matching_scope_and_units():
+    distribution = {"measured": {"latency_histogram_us": [[200, 50], [400, 48], [1000, 2]]}}
+    expected = {"p50": 0.2, "p95": 0.4, "p99": 1, "p99.9": 1, "max": 1}
+    assert latency_groups(distribution) == {"verified HTTP responses": expected}
+    for label in ("deliveries", "valid webhook"):
+        values = {label: {"histogram_ms": [[0.2, 50], [0.4, 48], [1, 2]]}}
+        assert next(iter(latency_groups(values).values())) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("head_branch", "develop"),
+        ("event", "pull_request"),
+        ("status", "in_progress"),
+        ("path", ".github/workflows/ci.yml"),
+    ],
+)
+def test_publication_requires_completed_main_dispatch(monkeypatch, field, value):
+    monkeypatch.setattr(publish_results, "github", lambda *_: json.dumps({**RUN, field: value}))
+    with pytest.raises(ValueError, match="Benchmark workflow on main"):
+        publish_results.run_attempt(REPO, "128", "2")
+
+
+def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
+    with pytest.raises(ValueError, match="numeric"):
+        publish_results.run_attempt(REPO, "128", "two")
+    with pytest.raises(ValueError, match="develop"):
+        publish_results.main(
+            {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}
+        )
+
+
+@pytest.mark.parametrize("draft", [None, True, False])
+def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, evidence, draft):
+    seen = []
+    _, archive, _ = evidence
+    tag = "benchmark-128-2"
+    release = None
+    snapshot = None
+    if draft is not None:
+        release = {"draft": draft, "tag_name": tag, "assets": [], "immutable": not draft}
+    if draft:
+        release["assets"] = [
+            {"name": "stale.json", "id": 9, "digest": "stale", "state": "uploaded"}
+        ]
+    if draft is False:
+        output = tmp_path / "existing"
+        build_snapshot(tmp_path, output, RUN)
+        snapshot = (output / "snapshot.json").read_bytes()
+        release["assets"] = [
+            {
+                "name": file.name,
+                "id": 1,
+                "digest": f"sha256:{sha256_file(file)}",
+                "state": "uploaded",
+            }
+            for file in output.iterdir()
+        ]
+
+    def gh(*args):
+        nonlocal release, snapshot
+        seen.append(args[:2])
+        if args[:2] == ("api", "repos/org/project/actions/runs/128/attempts/2"):
+            return json.dumps(RUN)
+        if args[:2] == ("api", "--paginate"):
+            if "/actions/runs/" in args[2]:
+                return b'{"name":"benchmark-health-2","expired":false}'
+            return json.dumps(release).encode() if release else b""
+        if args[:2] == ("api", "repos/org/project/releases/assets/1"):
+            return snapshot
+        if args[:2] == ("api", "repos/org/project/immutable-releases"):
+            return b'{"enabled":true}'
+        if args[:2] == ("api", f"repos/org/project/commits/{tag}"):
+            return REVISION.encode()
+        if args[:2] == ("api", f"repos/org/project/git/matching-refs/tags/{tag}"):
+            return b"[]"
+        if args[:2] == (
+            "api",
+            "repos/org/project/contents/benchmark-releases.json?ref=benchmark-release-index",
+        ):
+            return b'{"content":"W10K","sha":"index"}'
+        if args[:3] == ("api", "--method", "DELETE"):
+            release["assets"] = []
+        if args[:2] == ("run", "download"):
+            from shutil import copytree
+
+            copytree(archive.parents[2], Path(args[args.index("--dir") + 1]) / "benchmark-health-2")
+        if args[:2] == ("release", "create"):
+            assert args[args.index("--target") + 1] == REVISION
+            release = {"draft": True, "tag_name": tag, "assets": [], "immutable": False}
+        if args[:2] == ("release", "upload"):
+            file = Path(args[3])
+            release["assets"].append(
+                {
+                    "name": file.name,
+                    "id": 1,
+                    "digest": f"sha256:{sha256_file(file)}",
+                    "state": "uploaded",
+                }
+            )
+            if file.name == "snapshot.json":
+                snapshot = file.read_bytes()
+        if args[:2] == ("release", "edit"):
+            assert args[args.index("--target") + 1] == REVISION
+            release.update(draft=False, immutable=True)
+        return b"ok"
+
+    monkeypatch.setattr(publish_results, "github", gh)
+    monkeypatch.chdir(tmp_path)
+    publish_results.main(
+        {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/develop",
+            "GITHUB_REPOSITORY": REPO,
+            "BENCHMARK_RUN_ID": "128",
+            "BENCHMARK_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": "b" * 40,
+        }
+    )
+    assert (("release", "create") in seen) == (draft is None)
+    if draft is not False:
+        assert ("release", "edit") in seen
+        assert seen.count(("release", "upload")) == 2
+    else:
+        assert ("run", "download") not in seen
+
+
+def test_replay_preserves_arguments_and_omits_the_network_origin(tmp_path):
+    endpoint = "http://private.example:8080"
+    command = ["tool", f"-Dtarget={endpoint}", "ws://private.example:8080/ws", f"{endpoint}/health"]
+    record_window_input(tmp_path, command, "seed", endpoint)
+    assert command[1].endswith(endpoint)
+    assert read_json(tmp_path / "input.json") == {
+        "seed": "seed",
+        "command": [
+            "tool",
+            "-Dtarget=${BENCHMARK_HTTP_ORIGIN}",
+            "${BENCHMARK_WS_ORIGIN}/ws",
+            "${BENCHMARK_HTTP_ORIGIN}/health",
+        ],
+    }

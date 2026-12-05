@@ -1,0 +1,40 @@
+---
+import ResultBar from "./ResultBar.astro";
+import { format } from "../lib/results.mjs";
+import { intervalText, scoreBreakdown } from "../lib/presentation.mjs";
+const { run, id, intervals = false } = Astro.props;
+const { score, maximum, workload, startup } = scoreBreakdown(run, id);
+const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", rows: startup }];
+---
+<div class:list={["score-breakdown", intervals && "score-breakdown-intervals"]}>
+  {headings.map(({ title, rows }) => (
+    <section class="breakdown-group" aria-label={title}>
+      <h3>{title}{title === "Startup" && <small>Lower is better</small>}</h3>
+      <div class="breakdown-head breakdown-grid" aria-hidden="true">
+        <span>Measure</span><span>Result</span><span>Compared with best</span><span>Points</span>
+      </div>
+      <dl class="breakdown-list">
+        {rows.map((row) => (
+          <div class="breakdown-row breakdown-grid">
+            <dt>{row.label}</dt>
+            <dd class="breakdown-result number">
+              {row.result === null ? row.status ?? "—" : <>{row.result} <small>{row.unit}</small>
+                {row.status && row.status !== "Measured" && <small class="metric-note">{row.status}</small>}
+              </>}
+            </dd>
+            <dd class="breakdown-bar"><ResultBar value={row.share} caption /></dd>
+            <dd class="breakdown-points number">
+              <span class="sr-only">Points earned </span>
+              <span>{row.points == null ? "—" : <>{format(row.points)}{row.maximum != null && <small> of {format(row.maximum)}</small>}</>}</span>
+              {intervals && row.bounds && <small class="metric-note">95% CI {intervalText(row.bounds)}</small>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  ))}
+  <p class="breakdown-total">
+    <strong>Overall score</strong>
+    {score ? <span class="number">{score.displayed.toFixed(score.precision)}{maximum != null && <small> of {format(maximum)}</small>}</span> : <span class="status">Unranked</span>}
+  </p>
+</div>

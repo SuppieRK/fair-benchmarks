@@ -1,0 +1,137 @@
+---
+import Hardware from "./Hardware.astro";
+import { assetURL, format, mib, passingStats, percentage, scaled, scenarios, websocketMetrics } from "../lib/results.mjs";
+import { intervalText, workloadStatus } from "../lib/presentation.mjs";
+
+const { run, id, workload } = Astro.props;
+const info = scenarios[workload];
+const cohort = run.scenarios[workload];
+const result = cohort?.adapters[id];
+const status = workloadStatus(run, workload, id, result);
+const stats = passingStats(result);
+const windows = result?.windows ?? [];
+const starts = result?.startup ?? [];
+const passing = windows.filter((window) => window.verdict === "pass").length;
+const generator = result?.generator_host?.architecture ? result.generator_host : cohort?.generator_host;
+const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scaled(value, divisor)} ${unit}` : "—";
+---
+<div class="workload-evidence">
+  {result?.asset ? (
+    <>
+      <p class="workload-synopsis">
+        {stats.goodput != null ? <><strong>{format(stats.goodput)} {info.unit}</strong> median across {passing} passing {passing === 1 ? "window" : "windows"}. Range {format(stats.min)}–{format(stats.max)}.</>
+          : <strong>No passing measurement window.</strong>}
+        {status === "Excluded" ? " This workload is excluded from scoring." : status !== "Measured" && ` ${status}.`}
+        {result.launch_interval && ` Launch median 95% interval ${intervalText([result.launch_interval.low, result.launch_interval.high])}.`}
+      </p>
+      <dl class="fact-grid brief-facts">
+        <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}</dd></div>
+        <div><dt>Completed correctly</dt><dd>{percentage(stats.correct_completion_share)}</dd></div>
+        <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>
+        <div><dt>Warm-up</dt><dd>{cohort.load_profile.warmup_seconds} s</dd></div>
+        <div><dt>Measurement window</dt><dd>{cohort.load_profile.seconds} s</dd></div>
+        <div><dt>Load generator</dt><dd>{result.generator ?? "Unavailable"}</dd></div>
+      </dl>
+      <div class="evidence-link">
+        <a href={assetURL(run, result.asset)}>Download scenario evidence</a>
+        <details open data-collapsed class="evidence-checksum">
+          <summary>SHA-256 checksum</summary>
+          <code class="checksum">{result.sha256}</code>
+        </details>
+      </div>
+      {workload === "websocket" && <p class="status">{websocketMetrics}</p>}
+      <details open data-collapsed class="disclosure">
+        <summary>Measurement windows <small>{passing} of {windows.length} passing</small></summary>
+        <div class="disclosure-body">
+          {windows.length ? (
+            <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} measurement results`}>
+              <table>
+                <thead><tr><th scope="col">Window</th><th scope="col">Verdict</th><th scope="col">Issued</th><th scope="col">Correct</th><th scope="col">Completion share</th><th scope="col">{info.unit}</th><th scope="col">Observed p95 (ms)</th><th scope="col">Outstanding at cutoff</th></tr></thead>
+                <tbody>
+                  {windows.map((window, index) => (
+                    <tr>
+                      <th scope="row">{window.repetition ?? index + 1}{window.launch && <small class="metric-note">Launch {window.launch}</small>}</th>
+                      <td>{window.verdict.replaceAll("_", " ")}{window.target_busy != null && window.target_busy < 0.5 && <small class="metric-note">Target CPU below 50%</small>}</td>
+                      <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
+                      <td class="number">{percentage(window.correct_completion_share)}</td>
+                      <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
+                      <td class="number">{format(window.outstanding_at_cutoff)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <p class="status">No measurement windows were recorded.</p>}
+        </div>
+      </details>
+      <details open data-collapsed class="disclosure">
+        <summary>Startup attempts <small>{starts.length} recorded</small></summary>
+        <div class="disclosure-body">
+          {starts.length ? (
+            <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} startup attempts`}>
+              <table>
+                <thead><tr><th scope="col">Attempt</th><th scope="col">Status</th><th scope="col">Ready (ms)</th><th scope="col">CPU (s)</th><th scope="col">Peak RSS (MiB)</th><th scope="col">Peak accounted RAM (MiB)</th></tr></thead>
+                <tbody>
+                  {starts.map((entry) => (
+                    <tr>
+                      <th scope="row">{entry.attempt ?? "—"}{entry.launch && <small class="metric-note">Launch {entry.launch}</small>}</th>
+                      <td>{entry.status}</td><td>{scaled(entry.readiness_elapsed_ns, 1e6)}</td>
+                      <td>{format(entry.cpu_seconds)}</td><td>{scaled(entry.peak_rss_kib, 1024)}</td><td>{mib(entry.peak_memory_bytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : <p class="status">No startup attempts were recorded.</p>}
+        </div>
+      </details>
+      <details open data-collapsed class="disclosure">
+        <summary>Window diagnostics <small>Resource use and unfinished work</small></summary>
+        <div class="disclosure-body">
+          {windows.length ? <ul class="diagnostics-list">
+            {windows.map((window, index) => (
+              <li>
+                <strong>Window {window.repetition ?? index + 1}{window.launch && ` · launch ${window.launch}`}</strong>
+                <dl class="fact-grid">
+                  <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>
+                  <div><dt>Target peak RSS</dt><dd>{withUnit(window.target_after?.peak_rss_kib, "MiB", 1024)}</dd></div>
+                  <div><dt>Generator CPU share</dt><dd>{percentage(window.generator_busy)}</dd></div>
+                  <div><dt>Generator CPU time</dt><dd>{withUnit(window.generator_cpu_seconds, "s")}</dd></div>
+                  <div><dt>Generator peak RSS</dt><dd>{withUnit(window.generator_peak_rss_kib, "MiB", 1024)}</dd></div>
+                  <div><dt>Incorrect outcomes</dt><dd>{format(window.wrong)}</dd></div>
+                  <div><dt>Correct after cutoff</dt><dd>{format(window.late_correct)}</dd></div>
+                  <div><dt>Unresolved after drain</dt><dd>{format(window.unresolved_after_drain ?? window.missing_after_drain)}</dd></div>
+                  {workload === "websocket" && <div><dt>Verified deliveries</dt><dd>{format(window.delivery?.correct)} / {format(window.delivery?.expected)}</dd></div>}
+                </dl>
+                {window.generator_limit_reasons?.length > 0 && <p class="status">Generator limits · {window.generator_limit_reasons.join(", ").replaceAll("_", " ")}</p>}
+                {Object.entries(window.latency_ms ?? {}).map(([scope, summary]) => (
+                  <p class="status">{scope} · observed closed-loop latency · {Object.entries(summary).map(([label, value]) => `${label} ${format(value)} ms`).join(" · ")}</p>
+                ))}
+              </li>
+            ))}
+          </ul> : <p class="status">No window diagnostics were recorded.</p>}
+        </div>
+      </details>
+    </>
+  ) : (
+    <p class="status">This snapshot has no published evidence for this workload.{Number.isInteger(result?.exit_code) && ` Adapter exit code ${result.exit_code}.`}</p>
+  )}
+  {result?.failure?.type && <p class="status">Failure type <code>{result.failure.type}</code>{result.failure.stage && ` · ${result.failure.stage}`}</p>}
+
+  {(result?.asset || generator?.architecture) && (
+    <details open data-collapsed class="disclosure">
+      <summary>Machines <small>Benchmark target and load generator</small></summary>
+      <div class="disclosure-body machine-grid">
+        <Hardware title="Benchmark target" host={result?.target} />
+        <Hardware title="GitHub Actions generator" host={generator} />
+        {result?.runtime && (
+          <dl class="fact-grid">
+            <div><dt>Runtime</dt><dd>{result.runtime.version ?? "Unavailable"}</dd></div>
+            <div><dt>Framework version</dt><dd>{result.runtime.framework_version ?? "Unavailable"}</dd></div>
+          </dl>
+        )}
+        {result?.target_identity_missing && <p class="status">Target identity is incomplete.</p>}
+      </div>
+    </details>
+  )}
+</div>

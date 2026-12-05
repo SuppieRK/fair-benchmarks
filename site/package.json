@@ -1,0 +1,13 @@
+{
+  "name": "fair-benchmarks-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "astro": "7.4.14"
+  }
+}

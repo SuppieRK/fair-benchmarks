@@ -1,0 +1,54 @@
+---
+import Hardware from "./Hardware.astro";
+import {
+  assetURL, duration, methodologyURL, releaseURL, repository, runURL, scenarios,
+} from "../lib/results.mjs";
+const { run } = Astro.props;
+const cohorts = Object.entries(run.scenarios).filter(([, cohort]) => cohort);
+const target = cohorts.flatMap(([, cohort]) => Object.values(cohort.adapters)).find((result) => result.target?.architecture);
+const generators = cohorts.filter(([, cohort]) => cohort.generator_host?.architecture);
+const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?.architecture)
+  .map(([id]) => scenarios[id].name);
+---
+<section class="section run-details" aria-labelledby="run-details">
+  <h2 id="run-details" tabindex="-1">Run details</h2>
+  <dl class="fact-grid">
+    <div><dt>Run duration</dt><dd>{duration(run)}</dd></div>
+    <div><dt>Measured revision</dt><dd><a href={`${repository}/commit/${run.revision}`} class="mono">{run.revision.slice(0, 12)}</a></dd></div>
+    {run.scoring?.version && <div><dt>Scoring policy</dt><dd>{run.scoring.version}</dd></div>}
+  </dl>
+  <section class="run-subsection" aria-labelledby="run-evidence">
+    <h3 id="run-evidence">Evidence</h3>
+    <ul class="actions evidence-links" role="list">
+      <li><a href={runURL(run)}>GitHub Actions run</a></li>
+      <li><a href={releaseURL(run)}>Evidence release</a></li>
+      <li><a href={assetURL(run, "snapshot.json")}>Download snapshot JSON</a></li>
+      <li><a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision</a></li>
+    </ul>
+  </section>
+  {cohorts.length > 0 && (
+    <section class="run-subsection" aria-labelledby="run-load">
+      <h3 id="run-load">Load profiles</h3>
+      <div class="scroll-table" tabindex="0" role="region" aria-label="Load profiles">
+        <table class="load-profile-table">
+          <thead><tr><th scope="col">Workload</th><th scope="col">Concurrency</th><th scope="col">Warm-up</th><th scope="col">Measurement</th><th scope="col">Launches</th><th scope="col">Windows per launch</th></tr></thead>
+          <tbody>
+            {cohorts.map(([id, { load_profile: profile }]) => (
+              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency}</td><td>{profile.warmup_seconds} s</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )}
+  <section class="run-subsection" aria-labelledby="run-machines">
+    <h3 id="run-machines">Machines</h3>
+    <div class="machine-grid">
+      <Hardware heading="h4" title="Benchmark target" host={target?.target} />
+      {generators.map(([id, cohort]) => (
+        <Hardware heading="h4" title={`${scenarios[id].name} generator`} host={cohort.generator_host} />
+      ))}
+    </div>
+    {missingGenerators.length > 0 && <p class="status">Generator inventory unavailable for {missingGenerators.join(", ")}.</p>}
+  </section>
+</section>

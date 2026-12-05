@@ -112,6 +112,8 @@ Optional `machine` fields identify the declared provider, plan, zone, or allocat
 
 After the maintainer has reviewed the Java code and authorized timed execution at the selected revision, dispatch the [Benchmark workflow](.github/workflows/benchmark.yml) from `main` and confirm the Java review input. The workflow runs one scenario at a time. Every framework in a scenario shares the same GitHub-hosted runner, workload profile, and generated seed. Each framework uses the dedicated target's entire allocation during its run.
 
+Dispatch [Publish benchmark results](.github/workflows/publish-benchmark.yml) from `develop` using the exact benchmark run ID and attempt. The protected environment holds the publication job for review. It saves the snapshot and filtered evidence in an immutable GitHub Release, then rebuilds the Astro results site. The [site guide](site/README.md) covers approval, credentials, reruns, and local preview.
+
 Keep the workflow on the repository's default branch so GitHub registers manual dispatch. The reviewed revision and the workflow changes must also be on `main` for the benchmark to run. [GitHub manual dispatch requirements](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
 
 Set these repository-level values under **Settings → Secrets and variables → Actions**.
@@ -119,9 +121,9 @@ Set these repository-level values under **Settings → Secrets and variables →
 | Setting | Value |
 | --- | --- |
 | `BENCHMARK_TARGET_PROFILE` variable | The JSON target profile above with `ssh_destination` and `benchmark_endpoint` omitted. Set `revision` to the full commit ID being dispatched. |
-| `BENCHMARK_LOAD_PROFILES` variable | A JSON object keyed by `health`, `json`, `download`, `catalog`, `webhook`, `websocket`, and `upload`. Each entry specifies `load_cpus` as a list and `concurrency`, `seconds`, `warmup_seconds`, and `repeat` as integers. Use the optional `fixture_rate` to size the prepared corpus. |
+| `BENCHMARK_LOAD_PROFILES` variable | A JSON object keyed by `health`, `json`, `download`, `catalog`, `webhook`, `websocket`, and `upload`. Each entry specifies `load_cpus` as a list and `concurrency`, `seconds`, `warmup_seconds`, and `repeat` as integers. `launches` defaults to six fresh process launches per framework, with `repeat` windows per launch. Use the optional `fixture_rate` to size the prepared corpus. Publication requires warm-up of at least 15 seconds and measured windows of at least 10 seconds. |
 | `BENCHMARK_SSH_DESTINATION` secret | The dedicated target's OpenSSH destination in `user@host` form. |
-| `BENCHMARK_ENDPOINT` secret | The credential-free HTTP origin for benchmark traffic. The origin may appear in run evidence. |
+| `BENCHMARK_ENDPOINT` secret | The credential-free HTTP origin for benchmark traffic. Replay commands record an origin placeholder. Review tool logs and archives before public release. |
 | `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
 | `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
 

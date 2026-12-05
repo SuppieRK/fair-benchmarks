@@ -18,6 +18,7 @@ PROFILE = {
     "concurrency": 32,
     "repeat": 2,
     "fixture_rate": 2500,
+    "launches": 2,
 }
 
 
@@ -97,15 +98,22 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
     assert cohort["revision"] == "a" * 40
     assert read_json(tmp_path / "benchmark-evidence/generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
-    assert len(calls) == len(cohort["adapters"]) == 6
-    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0, 0, 0, 0, 0]
-    for (command, env), adapter in zip(calls, cohort["adapters"], strict=True):
+    assert len(calls) == 2 * len(cohort["adapters"]) == 12
+    assert cohort["rounds"][0] != cohort["rounds"][1]
+    assert all(first != second for first, second in zip(*cohort["rounds"], strict=True))
+    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1] + [0] * 11
+    for (command, env), outcome in zip(calls, cohort["outcomes"], strict=True):
         assert command[2:5] == ["-m", "harness", "run"]
-        assert command[command.index("--adapter") + 1] == adapter["adapter"]
+        assert command[command.index("--adapter") + 1] == outcome["adapter"]
         assert command[command.index("--load-cpus") + 1] == "0,2"
         assert env["BENCH_HEALTH_SEED"] == cohort["seed"]
         assert not Path(env["BENCHMARK_SSH_CONFIG"]).exists()
-        log = tmp_path / "benchmark-evidence" / f"{adapter['language']}-{adapter['adapter']}.log"
+        log = (
+            tmp_path
+            / "benchmark-evidence"
+            / f"launch-{outcome['launch']}"
+            / f"{outcome['language']}-{outcome['adapter']}.log"
+        )
         assert log.read_text() == "synthetic benchmark log\n"
 
 

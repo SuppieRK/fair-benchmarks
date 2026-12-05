@@ -1,0 +1,11 @@
+---
+import Site from "../layouts/Site.astro";
+import { route } from "../lib/results.mjs";
+---
+<Site title="Page not found">
+  <div class="hero">
+    <h1>Page not found</h1>
+    <p class="lead">Check the address or return to the benchmark results.</p>
+    <a class="button" href={route()}>Browse results</a>
+  </div>
+</Site>
