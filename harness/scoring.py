@@ -12,14 +12,15 @@ def nonnegative(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def median_interval(values, alpha=0.05):
-    """Exact distribution-free confidence interval for the population median."""
+def median_interval(values, alpha=0.05, *, upper_values=None):
+    """Exact or conservative median interval from independent launch blocks."""
     ordered = sorted(values)
+    upper = sorted(upper_values) if upper_values is not None else ordered
     count = len(ordered)
     for trim in reversed(range((count + 1) // 2)):
         tail_probability = 2 * sum(math.comb(count, k) for k in range(trim + 1)) / 2**count
         if tail_probability <= alpha:
-            return {"low": ordered[trim], "high": ordered[-1 - trim], "confidence": 1 - alpha}
+            return {"low": ordered[trim], "high": upper[-1 - trim], "confidence": 1 - alpha}
     return None
 
 
@@ -52,7 +53,12 @@ def contribution(key, measurement, samples, reference, weight, formula, *, lower
         favored = reference if lower_is_better else value
         return (formula["floor"] + formula["span"] * favored / (value + reference)) * weight
 
-    interval = median_interval(samples, alpha=0.05 / (len(SCENARIOS) + len(STARTUP_FIELDS)))
+    lower, upper = zip(*samples, strict=True)
+    interval = median_interval(
+        lower,
+        alpha=0.05 / (len(SCENARIOS) + len(STARTUP_FIELDS)),
+        upper_values=upper,
+    )
     bounds = None
     if interval:
         bounds = sorted((points(interval["low"]), points(interval["high"])))
@@ -72,20 +78,20 @@ def qualified_score(results, policy):
         return None
     startup = [
         sample
-        for result in results.values()
-        for sample in result.get("startup", [])
+        for sample in results["health"].get("startup", [])
         if sample["status"] == "ready" and sample.get("attempt") == 1
     ]
     metrics = {
         "workloads": {
             key: (
                 result["median_goodput"],
-                [launch["median_goodput"] for launch in result["launches"]],
+                [launch["goodput_range"] for launch in result["launches"]],
             )
             for key, result in results.items()
         },
         "startup": {
-            key: (None, [sample.get(key) for sample in startup]) for key in policy["startup"]
+            key: (None, [(sample.get(key), sample.get(key)) for sample in startup])
+            for key in policy["startup"]
         },
     }
     parts = {}
@@ -95,7 +101,7 @@ def qualified_score(results, policy):
             reference = refs[group].get(key)
             if (
                 len(samples) < qualification["minimum_launches"]
-                or not all(map(nonnegative, samples))
+                or not all(sample and all(map(nonnegative, sample)) for sample in samples)
                 or not nonnegative(reference)
                 or reference == 0
             ):
@@ -103,7 +109,7 @@ def qualified_score(results, policy):
             parts[group].append(
                 contribution(
                     key,
-                    median(samples) if point is None else point,
+                    median(low for low, _ in samples) if point is None else point,
                     samples,
                     reference,
                     policy["shares"][group] * policy[group][key],
@@ -146,10 +152,12 @@ def snapshot_scores(snapshot):
     ):
         return {}
     adapters = next(iter(scenarios.values()))["adapters"]
+    excluded = {adapter for names in policy.get("exclusions", {}).values() for adapter in names}
     return {
         adapter: score
         for adapter in adapters
-        if (
+        if adapter not in excluded
+        and (
             score := qualified_score(
                 {key: scenario["adapters"][adapter] for key, scenario in scenarios.items()}, policy
             )

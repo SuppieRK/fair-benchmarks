@@ -119,6 +119,7 @@ const score = scoreFor(run, id);
                         <div><dt>Unresolved after drain</dt><dd>{format(window.unresolved_after_drain ?? window.missing_after_drain)}</dd></div>
                         {scenario === "websocket" && <div><dt>Verified deliveries</dt><dd>{format(window.delivery?.correct)} / {format(window.delivery?.expected)}</dd></div>}
                       </dl>
+                      {window.generator_limit_reasons?.length > 0 && <p class="status">Generator limits · {window.generator_limit_reasons.join(", ").replaceAll("_", " ")}</p>}
                       {Object.entries(window.latency_ms ?? {}).map(([scope, summary]) => (
                         <p class="status">{scope} · observed closed-loop latency · {Object.entries(summary).map(([label, value]) => `${label} ${format(value)} ms`).join(" · ")}</p>
                       ))}
@@ -128,7 +129,9 @@ const score = scoreFor(run, id);
               </details>
             )}
           </>
-        ) : <p class="panel notice">This snapshot has no published evidence for this scenario.{Number.isInteger(result?.exit_code) && ` Adapter exit code ${result.exit_code}.`}</p>}
+        ) : <><p class="panel notice">This snapshot has no published evidence for this scenario.{Number.isInteger(result?.exit_code) && ` Adapter exit code ${result.exit_code}.`}</p>
+        {cohort?.generator_host?.architecture && <Hardware title="GitHub Actions generator" host={cohort.generator_host} />}
+        </>}
         {result?.failure?.type && <p class="status">Failure type <code>{result.failure.type}</code>{result.failure.stage && ` · ${result.failure.stage}`}</p>}
       </section>
     );

@@ -5,15 +5,18 @@ import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
 const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
 
-export async function collectReleases(releases, download, requiredTag, expectedTags = []) {
+export async function collectReleases(releases, download, requiredTag, index = null) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
     throw new Error(`The published release ${requiredTag} is missing from the catalog`);
   }
-  for (const tag of expectedTags) {
+  const expected = new Map(index?.map((record) => [record.tag, record]));
+  for (const tag of expected.keys()) {
     if (!published.some((release) => release.tag_name === tag)) throw new Error(`The archived release ${tag} is missing`);
   }
-  return Promise.all(published.map(async (release) => {
+  if (index && requiredTag && !expected.has(requiredTag)) throw new Error(`The release ${requiredTag} is absent from the committed index`);
+  const selected = index ? published.filter((release) => expected.has(release.tag_name)) : published;
+  return Promise.all(selected.map(async (release) => {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
@@ -22,6 +25,10 @@ export async function collectReleases(releases, download, requiredTag, expectedT
     if (manifest.digest !== `sha256:${hash}`) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
     const run = validateSnapshot(JSON.parse(new TextDecoder().decode(Buffer.from(contents))));
     if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
+    const record = expected.get(release.tag_name);
+    if (record && (record.revision !== run.revision || record.digest !== manifest.digest)) {
+      throw new Error(`The release ${release.tag_name} differs from the committed index`);
+    }
     const assets = new Map(release.assets.map(({ name, digest }) => [name, digest]));
     for (const scenario of Object.values(run.scenarios)) {
       for (const result of Object.values(scenario?.adapters ?? {})) {
@@ -46,7 +53,10 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
   }
   const index = await get(`${root}/contents/benchmark-releases.json?ref=benchmark-release-index`, "application/vnd.github.raw+json");
   const expectedTags = await index.json();
-  if (!Array.isArray(expectedTags) || expectedTags.some((tag) => typeof tag !== "string" || !releaseTag.test(tag))) {
+  if (!Array.isArray(expectedTags) || expectedTags.some((record) => (
+    !releaseTag.test(record?.tag) || !/^[0-9a-f]{40}$/.test(record?.revision) ||
+    !/^sha256:[0-9a-f]{64}$/.test(record?.digest)
+  ))) {
     throw new Error("The published release index contains invalid tags");
   }
   const releases = [];

@@ -95,13 +95,23 @@ def verify_published(repository, release, run):
         raise ValueError("The published release does not match its evidence digests")
 
 
-def record_release(repository, tag):
+def record_release(repository, tag, run, release):
     endpoint = f"repos/{repository}/contents/{INDEX_FILE}"
     current = json.loads(github("api", f"{endpoint}?ref={INDEX_BRANCH}"))
     tags = json.loads(base64.b64decode(current["content"]))
-    if tag in tags:
+    entry = {
+        "tag": tag,
+        "revision": run["head_sha"],
+        "digest": published_assets(release)["snapshot.json"],
+    }
+    indexed = next((item for item in tags if item["tag"] == tag), None)
+    if indexed is not None:
+        if indexed != entry:
+            raise ValueError("The published snapshot differs from the committed release index")
         return
-    contents = base64.b64encode((json.dumps(sorted([*tags, tag]), indent=2) + "\n").encode())
+    contents = base64.b64encode(
+        (json.dumps(sorted([*tags, entry], key=lambda item: item["tag"]), indent=2) + "\n").encode()
+    )
     github(
         "api",
         "--method",
@@ -132,7 +142,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
     existing = find_release(repository, tag)
     if existing is not None and not existing["draft"]:
         verify_published(repository, existing, run)
-        record_release(repository, tag)
+        record_release(repository, tag, run, existing)
         print(f"Already published {tag}")
         return
     settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
@@ -189,15 +199,16 @@ def publish(repository, run_id, attempt, policy_file, revision):
                 f"Measured revision: {run['head_sha']}\n\n"
                 f"Source: https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}",
             )
+        files = sorted(release.iterdir())
+        expected = {asset.name: f"sha256:{sha256_file(asset)}" for asset in files}
         for asset in (existing or {}).get("assets", []):
-            if not (release / asset["name"]).is_file():
+            if asset["name"] not in expected:
                 github(
                     "api", "--method", "DELETE", f"repos/{repository}/releases/assets/{asset['id']}"
                 )
-        for asset in sorted(release.iterdir()):
+        for asset in files:
             github("release", "upload", tag, str(asset), "--repo", repository, "--clobber")
         draft = find_release(repository, tag)
-        expected = {asset.name: f"sha256:{sha256_file(asset)}" for asset in release.iterdir()}
         if draft is None or not draft["draft"] or published_assets(draft) != expected:
             raise ValueError("Uploaded evidence digests do not match the local snapshot")
         github(
@@ -211,8 +222,9 @@ def publish(repository, run_id, attempt, policy_file, revision):
             "--draft=false",
             "--latest=false",
         )
-        verify_published(repository, find_release(repository, tag), run)
-        record_release(repository, tag)
+        published = find_release(repository, tag)
+        verify_published(repository, published, run)
+        record_release(repository, tag, run, published)
         print(f"Published {tag}")
 
 

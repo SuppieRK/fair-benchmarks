@@ -17,7 +17,8 @@ SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
 TARGET_DOCUMENTS = {"target/host.json", "runtime-profile.json", "target/startup.ndjson"}
 GENERATOR_HOST = "generator-host.json"
-CONTROLLER_DOCUMENTS = {"profile.json", "remote-target.json", "result.json", GENERATOR_HOST}
+PROFILE_DOCUMENT = "profile.json"
+CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, "remote-target.json", "result.json", GENERATOR_HOST}
 TARGET_ARCHIVE = "remote-target.tar.gz"
 LOAD_FIELDS = ("concurrency", "seconds", "warmup_seconds", "load_cpus")
 PUBLISH_MINIMUM = {"warmup_seconds": 15, "seconds": 10}
@@ -129,6 +130,7 @@ def target_details(spool):
         documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
     return {
         "target": public_host(document(documents, "target/host.json")),
+        "target_boot_sha256": document(documents, "target/host.json").get("boot_id_sha256"),
         "runtime": take(
             document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
         ),
@@ -216,6 +218,20 @@ def sample_window(documents, sample):
     return summary
 
 
+def measured_windows(documents, result, repeat):
+    samples = result["windows"]
+    warmups = result["warmups"]
+    sequence = [f"windows/measurement-{index}/window.json" for index in range(1, len(samples) + 1)]
+    if (
+        [sample["evidence"] for sample in samples] != sequence
+        or not len(samples) <= len(warmups) <= repeat
+        or result["status"] == "measured"
+        and (len(samples) != repeat or any(sample["verdict"] != "pass" for sample in warmups))
+    ):
+        raise ValueError("Measured window sequence does not match the recorded load profile")
+    return [sample_window(documents, sample) for sample in samples]
+
+
 def checked_median(windows, reported):
     rates = [window.get("goodput") for window in windows if window["verdict"] == "pass"]
     if any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in rates):
@@ -236,18 +252,20 @@ def public_bundle(path, result, cohort):
                 "median_goodput",
                 "warmups",
                 "generator",
-                "rank_eligible",
                 "source_sha256",
             ),
         ),
-        "profile.json": take(cohort, ("scenario", "revision", "load_profile", "seed")),
+        PROFILE_DOCUMENT: take(cohort, ("scenario", "revision", "load_profile", "seed")),
         "windows.json": result["windows"],
         "target.json": result.get("target", {}),
         "generator.json": result["generator_host"],
         "startup.json": result.get("startup", []),
         "runtime.json": result.get("runtime", {}),
         "deployment.json": result["deployment"],
-        "launches.json": result["launches"],
+        "launches.json": [
+            {key: value for key, value in launch.items() if key != "target_boot_sha256"}
+            for launch in result["launches"]
+        ],
     }
     with tarfile.open(path, "w:gz") as archive:
         for name, document_data in documents.items():
@@ -266,7 +284,7 @@ def read_evidence(path, cohort):
         documents = evidence_documents(
             archive, lambda name: name in CONTROLLER_DOCUMENTS or WINDOW.fullmatch(name), spool
         )
-        profile = document(documents, "profile.json")
+        profile = document(documents, PROFILE_DOCUMENT)
         deployment = document(documents, "remote-target.json")
         result = document(documents, "result.json")
         scenario, revision = cohort["scenario"], cohort["revision"]
@@ -286,12 +304,13 @@ def read_evidence(path, cohort):
             result["status"] == "measured" and profile.get("seed") != cohort["seed"]
         ):
             raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
-        windows = [sample_window(documents, sample) for sample in result["windows"]]
+        windows = measured_windows(documents, result, load_profile["repeat"])
+        passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
         return profile["adapter"], {
             "status": result["status"],
             "failure": take(result.get("failure") or {}, ("type", "stage")),
             "median_goodput": checked_median(windows, result.get("median_goodput")),
-            "rank_eligible": profile.get("rank_eligible") is True,
+            "goodput_range": [min(passing), max(passing)] if passing else None,
             "windows": windows,
             "warmups": [sample["verdict"] for sample in result["warmups"]],
             "generator": profile.get("generator"),
@@ -310,25 +329,26 @@ def adapter_id(adapter):
 
 
 def combine_launches(launches, codes, expected_launches):
-    first = launches[0]
+    first = {key: value for key, value in launches[0].items() if key != "target_boot_sha256"}
     windows = [
-        {**window, "launch": launch["launch"]}
+        {**window, "launch": launch["launch"], "repetition": index}
         for launch in launches
-        for window in launch["windows"]
+        for index, window in enumerate(launch["windows"], start=1)
     ]
     passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
     per_launch = [
         launch["median_goodput"] for launch in launches if launch["median_goodput"] is not None
     ]
-    success = len(launches) == expected_launches == len(codes) and all(code == 0 for code in codes)
+    success = len(launches) == expected_launches and all(
+        launch["status"] == "measured" and codes.get(launch["launch"]) == 0 for launch in launches
+    )
     return {
         **first,
         "status": "measured" if success else "incomplete_launches",
-        "exit_code": 0 if success else next((code for code in codes if code), None),
+        "exit_code": 0 if success else next((code for code in codes.values() if code), None),
         "median_goodput": median(passing) if passing else None,
         "goodput_range": [min(passing), max(passing)] if passing else None,
         "launch_interval": median_interval(per_launch),
-        "rank_eligible": success and all(launch["rank_eligible"] for launch in launches),
         "windows": windows,
         "eligible_windows": success and len(windows) == len(passing),
         "startup": [
@@ -344,8 +364,10 @@ def combine_launches(launches, codes, expected_launches):
                     "status",
                     "failure",
                     "median_goodput",
+                    "goodput_range",
                     "source_sha256",
                     "target",
+                    "target_boot_sha256",
                     "deployment",
                 ),
             )
@@ -354,8 +376,7 @@ def combine_launches(launches, codes, expected_launches):
     }
 
 
-def collect_scenario(directory, scenario, identity, release):
-    cohort = read_json(directory / "cohort.json")
+def check_cohort(cohort, scenario, identity):
     if any(cohort.get(key) != value for key, value in {"scenario": scenario, **identity}.items()):
         raise ValueError(f"Cohort identity does not match the run for {scenario}")
     load_profile = cohort["load_profile"]
@@ -392,18 +413,36 @@ def collect_scenario(directory, scenario, identity, release):
         )
     ):
         raise ValueError(f"Invalid adapter roster for {scenario}")
+    return adapters, rounds, exit_codes
+
+
+def collect_launches(directory, cohort, adapters, expected_launches):
     results = {adapter: [] for adapter in adapters}
     for launch in range(1, expected_launches + 1):
         seen = set()
         for archive in sorted((directory / f"launch-{launch}").glob("*/evidence.tar.gz")):
             adapter, result = read_evidence(archive, cohort)
             if adapter not in results or adapter in seen:
-                raise ValueError(f"Unexpected or duplicate evidence for {adapter} in {scenario}")
+                raise ValueError(
+                    f"Unexpected or duplicate evidence for {adapter} in {cohort['scenario']}"
+                )
             seen.add(adapter)
             results[adapter].append({**result, "launch": launch})
+    return results
+
+
+def collect_scenario(directory, scenario, identity, release):
+    cohort = read_json(directory / "cohort.json")
+    adapters, rounds, exit_codes = check_cohort(cohort, scenario, identity)
+    expected_launches = len(rounds)
+    results = collect_launches(directory, cohort, adapters, expected_launches)
     published = {}
     for adapter, launches in results.items():
-        codes = [code for (identifier, _), code in exit_codes.items() if identifier == adapter]
+        codes = {
+            launch: code
+            for (identifier, launch), code in exit_codes.items()
+            if identifier == adapter
+        }
         if launches:
             result = combine_launches(launches, codes, expected_launches)
             asset = f"{scenario}--{adapter.replace('/', '--')}.tar.gz"
@@ -412,7 +451,7 @@ def collect_scenario(directory, scenario, identity, release):
         else:
             published[adapter] = {
                 "status": "missing",
-                "exit_code": next((code for code in codes if code), None),
+                "exit_code": next((code for code in codes.values() if code), None),
             }
     return {
         "load_profile": cohort["load_profile"],
@@ -430,15 +469,25 @@ def collect_scenario(directory, scenario, identity, release):
 
 def check_target_consistency(scenarios):
     fingerprints = set()
-    for scenario in scenarios.values():
-        if not scenario:
-            continue
-        for result in scenario["adapters"].values():
-            for launch in result.get("launches", []):
-                fingerprint = target_fingerprint(launch)
-                if fingerprint is not None:
-                    fingerprints.add(fingerprint)
-    if len(fingerprints) > 1:
+    boots = set()
+    results = (
+        result
+        for scenario in scenarios.values()
+        if scenario
+        for result in scenario["adapters"].values()
+    )
+    for result in results:
+        for launch in result.get("launches", []):
+            fingerprint = target_fingerprint(launch)
+            boot = launch.pop("target_boot_sha256", None)
+            if fingerprint is not None:
+                fingerprints.add(fingerprint)
+            if boot:
+                boots.add(boot)
+            if launch["status"] == "measured" and (fingerprint is None or not boot):
+                result["eligible_windows"] = False
+                result["target_identity_missing"] = True
+    if len(fingerprints) > 1 or len(boots) > 1:
         raise ValueError("Benchmark results report different target machines or resource limits")
     return next(iter(fingerprints), None)
 
@@ -450,12 +499,18 @@ def target_fingerprint(result):
     models = {
         json.dumps(model, sort_keys=True) for model in (target.get("cpu_models") or {}).values()
     }
+    if not models or any(
+        target.get(key) is None for key in ("cpu_capacity", "memory_limit_bytes", "kernel")
+    ):
+        return None
     return json.dumps(
         (
             sorted(models),
             target.get("cpu_capacity"),
             target.get("memory_limit_bytes"),
             target.get("kernel"),
+            target.get("architecture"),
+            target.get("filesystem"),
             result["deployment"].get("declared_machine"),
         ),
         sort_keys=True,

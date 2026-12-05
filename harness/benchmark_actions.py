@@ -110,8 +110,15 @@ def launch_schedule(adapters, launches, seed):
         adapters,
         key=lambda a: hashlib.sha256(f"{seed}:{a['language']}/{a['adapter']}".encode()).digest(),
     )
-    offsets = (index % len(order) for index in range(launches))
-    return [order[offset:] + order[:offset] for offset in offsets]
+    count = len(order)
+    # Alternate forward and backward offsets so leaders and predecessors change together.
+    positions = [
+        0,
+        *((index + 1) // 2 if index % 2 else count - index // 2 for index in range(1, count)),
+    ]
+    return [
+        [order[(position + offset) % count] for position in positions] for offset in range(launches)
+    ]
 
 
 def run_cohort(environment):

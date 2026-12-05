@@ -100,7 +100,7 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
     assert cohort["load_profile"] == PROFILE
     assert len(calls) == 2 * len(cohort["adapters"]) == 12
     assert cohort["rounds"][0] != cohort["rounds"][1]
-    assert cohort["rounds"][0][1:] == cohort["rounds"][1][:-1]
+    assert all(first != second for first, second in zip(*cohort["rounds"], strict=True))
     assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1] + [0] * 11
     for (command, env), outcome in zip(calls, cohort["outcomes"], strict=True):
         assert command[2:5] == ["-m", "harness", "run"]

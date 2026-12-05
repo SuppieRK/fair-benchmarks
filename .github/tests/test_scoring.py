@@ -29,7 +29,7 @@ def qualified_snapshot():
     result = {
         "eligible_windows": True,
         "median_goodput": 100,
-        "launches": [{"median_goodput": 100}] * 9,
+        "launches": [{"median_goodput": 100, "goodput_range": [100, 100]}] * 9,
         "startup": [{"status": "ready", "attempt": 1, **references["startup"]}] * 9,
     }
     return {
@@ -86,3 +86,15 @@ def test_confidence_interval_treats_launches_as_independent_samples():
     assert median_interval([42] * 5) is None
     assert median_interval([1, 2, 3, 4, 5, 6]) == {"low": 1, "high": 6, "confidence": 0.95}
     assert median_interval(list(range(12))) == {"low": 2, "high": 9, "confidence": 0.95}
+    assert median_interval([1] * 13, alpha=0.005, upper_values=[1] + [100] * 12) == {
+        "low": 1,
+        "high": 100,
+        "confidence": 0.995,
+    }
+
+
+def test_excludes_a_documented_unranked_adapter_even_when_its_windows_pass():
+    run = qualified_snapshot()
+    for scenario in run["scenarios"].values():
+        scenario["adapters"]["java/jooby"] = scenario["adapters"].pop("java/javalin")
+    assert snapshot_scores(run) == {}

@@ -108,7 +108,17 @@ def test_rejects_short_profiles_and_disagreement_with_the_measured_median(tmp_pa
 
 
 def test_rejects_mismatched_target_even_inside_one_scenario():
-    base = {"target": {"kernel": "Linux", "cpu_capacity": 2}, "deployment": {}}
+    base = {
+        "target": {
+            "kernel": "Linux",
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 1,
+            "cpu_models": {"0": {"model name": "CPU"}},
+        },
+        "deployment": {},
+        "target_boot_sha256": "a" * 64,
+        "status": "measured",
+    }
     scenario = {
         "adapters": {
             "java/javalin": {

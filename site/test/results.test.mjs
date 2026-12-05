@@ -30,7 +30,7 @@ function snapshot() {
     scenarios: Object.fromEntries(ids.map((id) => [id, {
       load_profile: { seconds: 2, warmup_seconds: 3, concurrency: 32 },
       adapters: Object.fromEntries(["java/javalin", "python/aiohttp"].map((adapter) => [adapter, {
-        status: "measured", rank_eligible: true, exit_code: 0, median_goodput: 100,
+        status: "measured", eligible_windows: true, exit_code: 0, median_goodput: 100,
         asset: `${id}--${adapter.replace("/", "--")}.tar.gz`, sha256: digest,
         startup: [{
           attempt: 1, status: "ready", readiness_elapsed_ns: 150_000_000,
@@ -112,7 +112,10 @@ test("reads only published benchmark releases and verifies every referenced dige
     (id) => { assert.equal(id, 1); return content; }, release.tag_name,
   ), [run]);
   await assert.rejects(collectReleases([release], () => content, "benchmark-128-7"), /missing from the catalog/);
-  await assert.rejects(collectReleases([release], () => content, null, ["benchmark-100-1"]), /archived release/);
+  const index = { tag: release.tag_name, revision, digest: `sha256:${checksum}` };
+  await assert.rejects(collectReleases([release], () => content, null, [{ ...index, tag: "benchmark-100-1" }]), /archived release/);
+  await assert.rejects(collectReleases([release], () => content, null, [{ ...index, revision: "b".repeat(40) }]), /committed index/);
+  assert.deepEqual(await collectReleases([release], () => content, null, []), []);
   await assert.rejects(collectReleases([{ ...release, immutable: false }], () => content), /mutable/);
   await assert.rejects(collectReleases([{ ...release, assets: [] }], () => content), /Invalid snapshot/);
   await assert.rejects(collectReleases([release], () => "bad"), /Snapshot checksum mismatch/);
@@ -124,7 +127,7 @@ test("reads only published benchmark releases and verifies every referenced dige
     const path = new URL(url);
     visited.push(path.searchParams.get("page") ?? path.pathname);
     assert.equal(headers.Authorization, "Bearer fixture");
-    if (path.pathname.endsWith("/contents/benchmark-releases.json")) return Response.json([release.tag_name]);
+    if (path.pathname.endsWith("/contents/benchmark-releases.json")) return Response.json([index]);
     if (path.pathname.endsWith("/assets/1")) {
       assert.equal(headers.Accept, "application/octet-stream");
       return new Response(content);
@@ -160,6 +163,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       ? { ...readSnapshots(external)[0], run_id: 129 }
       : { ...snapshot(), run_id: 129, conclusion: "failure" };
     later.scenarios.json = null;
+    later.scores = {};
     writeFileSync(input, JSON.stringify([run, later]));
     assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
     build(input);

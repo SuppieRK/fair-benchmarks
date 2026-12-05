@@ -67,6 +67,8 @@ def evidence_tree(tmp_path):
     host = {
         "architecture": "x86_64",
         "kernel": "Linux",
+        "boot_id_sha256": "a" * 64,
+        "cpu_models": {"0": {"model name": "Fixture CPU"}},
         "resource_limits": {"memory_limit_bytes": 4 * 2**30, "cpu_capacity": 2},
         "workspace_filesystem": {"type": "ext4"},
         "interfaces": {"private": "do not add to snapshot"},

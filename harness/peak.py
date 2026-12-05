@@ -721,6 +721,18 @@ def run_peak(adapter, config, workspace, session_factory):
     failure = None
     interruption_status = None
     try:
+        if external:
+            from harness.remote_target import TargetProfile
+
+            target = TargetProfile.read(config.target_profile)
+            write_json(
+                evidence / "remote-target.json",
+                {
+                    "revision": target.revision,
+                    "declared_machine": target.machine,
+                    "traffic_protocol": workload_protocol(config.scenario),
+                },
+            )
         write_json(
             evidence / "generator-host.json",
             host_inventory(workspace, config.load_cpus, role="generator"),
