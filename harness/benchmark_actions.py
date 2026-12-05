@@ -76,7 +76,32 @@ def ssh_config(directory, key, host_keys):
     return path
 
 
+def repository_secret(environment, name):
+    value = environment.pop(name, "")
+    if not value.strip():
+        raise ValueError(f"Configure the {name} repository secret")
+    return value
+
+
+def target_settings(environment):
+    try:
+        settings = json.loads(environment.pop("BENCHMARK_TARGET_PROFILE", ""))
+    except json.JSONDecodeError:
+        settings = None
+    if not isinstance(settings, dict):
+        raise ValueError("Set the BENCHMARK_TARGET_PROFILE repository variable to a JSON object")
+    return {
+        **settings,
+        "ssh_destination": repository_secret(environment, "BENCHMARK_SSH_DESTINATION").strip(),
+        "benchmark_endpoint": repository_secret(environment, "BENCHMARK_ENDPOINT").strip(),
+    }
+
+
 def run_cohort(environment):
+    # Actions expressions compare strings without regard to case.
+    dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
+    if dispatch != ("workflow_dispatch", "refs/heads/main"):
+        raise ValueError("Dispatch the benchmark manually from refs/heads/main")
     runner_details = runner_identity(environment)
     if not runner_details or runner_details["environment"] != "github-hosted":
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
@@ -84,11 +109,9 @@ def run_cohort(environment):
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
     profile, arguments = profile_arguments(scenario, environment.pop("BENCHMARK_LOAD_PROFILES"))
-    target = environment.pop("BENCHMARK_TARGET_PROFILE")
-    key = environment.pop("BENCHMARK_SSH_PRIVATE_KEY")
-    host_keys = environment.pop("BENCHMARK_SSH_HOST_KEYS")
-    if not key.strip() or not host_keys.strip():
-        raise ValueError("Configure the benchmark SSH identity and verified host keys")
+    target = target_settings(environment)
+    key = repository_secret(environment, "BENCHMARK_SSH_PRIVATE_KEY")
+    host_keys = repository_secret(environment, "BENCHMARK_SSH_HOST_KEYS")
     revision = environment["GITHUB_SHA"]
     runner = Path(environment["RUNNER_TEMP"])
     results = runner / "benchmark-evidence"
@@ -119,7 +142,8 @@ def run_cohort(environment):
     with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-tools.") as temporary:
         directory = Path(temporary)
         target_file = directory / "target.json"
-        target_file.write_text(target, encoding="utf-8")
+        target_file.touch(mode=0o600, exist_ok=False)
+        write_json(target_file, target)
         if TargetProfile.read(target_file).revision != revision:
             raise ValueError("Benchmark target revision must match the reviewed Actions revision")
         generator = install_generator(scenario, directory)

@@ -106,16 +106,20 @@ Optional `machine` fields identify the declared provider, plan, zone, or allocat
 
 After the maintainer has reviewed the Java code and authorized timed execution at the selected revision, dispatch the [Benchmark workflow](.github/workflows/benchmark.yml) from `main` and confirm the Java review input. The workflow runs one scenario at a time. Every framework in a scenario shares the same GitHub-hosted runner, workload profile, and generated seed. Each framework uses the dedicated target's entire allocation during its run.
 
-Set these variables and secrets in the GitHub Actions `benchmark` environment.
+Keep the workflow on the repository's default branch so GitHub registers manual dispatch. The reviewed revision and the workflow changes must also be on `main` for the benchmark to run. [GitHub manual dispatch requirements](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+
+Set these repository-level values under **Settings → Secrets and variables → Actions**.
 
 | Setting | Value |
 | --- | --- |
-| `BENCHMARK_TARGET_PROFILE` variable | The JSON target profile above. For this workflow, use `user@host` for `ssh_destination` and set `revision` to the full commit ID being dispatched. |
+| `BENCHMARK_TARGET_PROFILE` variable | The JSON target profile above with `ssh_destination` and `benchmark_endpoint` omitted. Set `revision` to the full commit ID being dispatched. |
 | `BENCHMARK_LOAD_PROFILES` variable | A JSON object keyed by `health`, `json`, `download`, `catalog`, `webhook`, `websocket`, and `upload`. Each entry specifies `load_cpus` as a list and `concurrency`, `seconds`, `warmup_seconds`, and `repeat` as integers. Use the optional `fixture_rate` to size the prepared corpus. |
+| `BENCHMARK_SSH_DESTINATION` secret | The dedicated target's OpenSSH destination in `user@host` form. |
+| `BENCHMARK_ENDPOINT` secret | The credential-free HTTP origin for benchmark traffic. The origin may appear in run evidence. |
 | `BENCHMARK_SSH_PRIVATE_KEY` secret | The dedicated SSH credential for the target account. |
 | `BENCHMARK_SSH_HOST_KEYS` secret | The target's independently verified OpenSSH `known_hosts` entries. |
 
-The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. Replacing the machine changes the target profile and its SSH settings. Requalify the new target and traffic route before comparing results. The runner records `rank_eligible: false` for prequalification runs. Qualify the shared profiles, run-validity rules, sample sizes, and scoring references on the dedicated machine before publishing rankings.
+The workflow uploads the cohort manifest, runner inventory, per-framework command logs, and the evidence archives and checksums written by the harness. To replace the machine, update the repository secrets and any target profile fields that changed. Requalify the new target and traffic route before comparing results. The runner records `rank_eligible: false` for prequalification runs. Qualify the shared profiles, run-validity rules, sample sizes, and scoring references on the dedicated machine before publishing rankings.
 
 ### Shoostr dependency
 

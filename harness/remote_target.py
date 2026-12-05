@@ -33,7 +33,13 @@ def validate_target_path(name, setting):
 def validate_http_origin(origin):
     if not isinstance(origin, str):
         raise ValueError("Set benchmark_endpoint to an HTTP origin")
-    endpoint = urlsplit(origin)
+    try:
+        endpoint = urlsplit(origin)
+        port = endpoint.port
+    except ValueError:
+        raise ValueError(
+            "Set benchmark_endpoint to an HTTP origin with a valid host and port"
+        ) from None
     if (
         endpoint.scheme != "http"
         or not endpoint.hostname
@@ -41,7 +47,7 @@ def validate_http_origin(origin):
         or endpoint.path
         or endpoint.query
         or endpoint.fragment
-        or endpoint.port == 0
+        or port == 0
     ):
         raise ValueError(
             "Set benchmark_endpoint to the configured HTTP origin reachable from Actions"
