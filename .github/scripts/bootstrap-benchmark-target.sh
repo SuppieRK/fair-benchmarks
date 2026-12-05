@@ -9,6 +9,7 @@ checkout=$5
 public_port=$6
 backend_port=$7
 lease_seconds=$8
+workspace=$9
 tools=/opt/fair-benchmarks-tools
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -32,7 +33,7 @@ apt-get -qy install --no-install-recommends git curl ca-certificates nftables ip
 
 python_dir="$tools/Python/3.15.2/$architecture"
 install -d "$python_dir"
-curl -fsSL --retry 3 "https://github.com/actions/python-versions/releases/download/3.15.2-40340363276/python-3.15.2-linux-24.04-$architecture.tar.gz" -o "$temp/python.tar.gz"
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 "https://github.com/actions/python-versions/releases/download/3.15.2-40340363276/python-3.15.2-linux-24.04-$architecture.tar.gz" -o "$temp/python.tar.gz"
 printf '%s  %s\n' "$python_sha" "$temp/python.tar.gz" | sha256sum --check
 tar --no-same-owner -xzf "$temp/python.tar.gz" -C "$python_dir"
 printf '%s\n' "$python_dir/lib" > /etc/ld.so.conf.d/fair-benchmark-python.conf
@@ -41,14 +42,14 @@ ldconfig
 "$python_dir/bin/python3.15" -m venv "$tools/venv"
 
 install -d -o benchmark -g benchmark -m 755 "$checkout"
-install -d -o benchmark -g benchmark -m 700 /var/tmp/fair-benchmarks /home/benchmark/.ssh
+install -d -o benchmark -g benchmark -m 700 "$workspace" /home/benchmark/.ssh
 runuser -u benchmark -- git -C "$checkout" init
 runuser -u benchmark -- git -C "$checkout" fetch --no-tags --depth=1 "https://github.com/$repository.git" "$revision"
 runuser -u benchmark -- git -C "$checkout" checkout --detach FETCH_HEAD
-test "$(runuser -u benchmark -- git -C "$checkout" rev-parse HEAD)" = "$revision"
-test -z "$(runuser -u benchmark -- git -C "$checkout" status --porcelain)"
+[[ "$(runuser -u benchmark -- git -C "$checkout" rev-parse HEAD)" == "$revision" ]]
+[[ -z "$(runuser -u benchmark -- git -C "$checkout" status --porcelain)" ]]
 
-curl -fsSL --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$temp/maven.tar.gz"
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$temp/maven.tar.gz"
 printf '%s  %s\n' 57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119 "$temp/maven.tar.gz" | sha512sum --check
 tar --no-same-owner -xzf "$temp/maven.tar.gz" -C "$tools"
 cd "$checkout"
@@ -74,7 +75,7 @@ chmod 755 "$tools/benchmark-python"
 runuser -u benchmark -- "$tools/benchmark-python" -V
 
 device=$(ip -o -4 route show default | awk '{print $5; exit}')
-test -n "$device"
+[[ -n "$device" ]]
 install -d -m 755 /etc/fair-benchmarks
 cat > "$temp/transport.nft" <<EOF
 table ip fairbench {

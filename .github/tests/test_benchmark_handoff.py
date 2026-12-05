@@ -21,7 +21,8 @@ def test_target_connection_is_encrypted_and_authentication_precedes_install(tmp_
     encrypted = tmp_path / "benchmark-handoff/connection.gpg"
     assert not connection.exists()
     ciphertext = encrypted.read_bytes()
-    assert b"192.0.2.10" not in ciphertext and b"fixture-only-key" not in ciphertext
+    assert b"192.0.2.10" not in ciphertext
+    assert b"fixture-only-key" not in ciphertext
     encrypted.write_bytes(ciphertext[:-8])
     with pytest.raises(RuntimeError, match="authenticate"):
         transfer("open", environment)

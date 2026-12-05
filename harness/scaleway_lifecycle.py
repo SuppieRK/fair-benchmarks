@@ -27,21 +27,20 @@ class Scaleway:
         self.token = token.strip()
 
     def request(self, method, path, payload=None, *, raw=False):
+        if isinstance(payload, str):
+            body, content_type = payload, "text/plain"
+        else:
+            body = json.dumps(payload) if payload is not None else None
+            content_type = "application/json"
         connection = HTTPSConnection("api.scaleway.com", timeout=10)
         try:
             connection.request(
                 method,
                 path,
-                body=payload
-                if isinstance(payload, str)
-                else json.dumps(payload)
-                if payload
-                else None,
+                body=body,
                 headers={
                     "X-Auth-Token": self.token,
-                    "Content-Type": "text/plain"
-                    if isinstance(payload, str)
-                    else "application/json",
+                    "Content-Type": content_type,
                 },
             )
             response = connection.getresponse()
@@ -50,7 +49,9 @@ class Scaleway:
                 raise OSError(f"Temporary Scaleway HTTP {response.status}")
             if not 200 <= response.status < 300:
                 raise ScalewayError(method, response.status)
-            return body if raw else json.loads(body) if body else {}
+            if raw:
+                return body
+            return json.loads(body) if body else {}
         finally:
             connection.close()
 

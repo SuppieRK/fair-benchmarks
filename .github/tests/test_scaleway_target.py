@@ -118,6 +118,21 @@ def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkey
     assert provider.deleted == ["ips", "security_groups"]
 
 
+def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    lease.create("STANDARD2-A2C-8G")
+    disk = next(iter(provider.items["volumes"].values()))
+    disk["name"] = "provider-assigned"
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+
+    lease.teardown()
+
+    requests = [method for method, path, _ in provider.requests if path.endswith(disk["id"])]
+    assert requests == ["GET", "PATCH", "GET", "DELETE", "GET"]
+    assert not provider.items["volumes"]
+
+
 def test_teardown_waits_for_detachment_even_if_ipv4_deletion_fails(monkeypatch):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
@@ -175,6 +190,31 @@ def test_host_key_must_match_authenticated_scaleway_metadata(monkeypatch):
     assert target.host_key(instance, address, target.monotonic() + 1) == known_host
 
 
+def test_host_key_waits_for_scaleway_fingerprints_before_scanning(monkeypatch):
+    instance = Provider().instance(str(UUID(int=2)))
+    replies = iter((ScalewayError("GET", 404), b"SHA256:" + b"A" * 43))
+    scans = []
+
+    def metadata(*args, **kwargs):
+        response = next(replies)
+        if isinstance(response, ScalewayError):
+            raise response
+        return response
+
+    def scan(address, fingerprints):
+        scans.append(fingerprints)
+        return f"{address} verified-key\n"
+
+    monkeypatch.setattr(instance.client, "request", metadata)
+    monkeypatch.setattr(target, "scan_host_key", scan)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    assert (
+        target.host_key(instance, "192.0.2.10", target.monotonic() + 1)
+        == "192.0.2.10 verified-key\n"
+    )
+    assert scans == [{"SHA256:" + "A" * 43}]
+
+
 def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypatch, tmp_path):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
@@ -193,7 +233,8 @@ def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypat
         return CompletedProcess(argv, 0, "a" * 40 + "\n")
 
     def cloud_config(method, path, payload):
-        assert method == "PATCH" and path.endswith("/user_data/cloud-init")
+        assert method == "PATCH"
+        assert path.endswith("/user_data/cloud-init")
         assert "test private client key" not in payload
         assert "test-public-key" in payload
         files = {
