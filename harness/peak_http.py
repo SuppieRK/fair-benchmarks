@@ -70,6 +70,19 @@ def cyclic_admissions(issued, slots):
     return (full_cycles + extras[slot] for slot in range(slots))
 
 
+def offered_upload(path, issued, workers, counts):
+    request_bytes = 0
+    for worker in range(1, workers + 1):
+        wanted = shard_admissions(issued, workers, worker)
+        rows = read_rows(path / f"{worker}.tsv")
+        for _, _, _, size, _, body_size in (row for row, admitted in zip(rows, wanted) if admitted):
+            counts[int(size)] += 1
+            request_bytes += int(body_size)
+        if any(wanted):
+            raise ValueError(f"Upload admissions exceed the fixtures for worker {worker}")
+    return request_bytes
+
+
 class HttpFixtures:
     def __init__(self, scenario, workspace, seed):
         self.scenario = scenario
@@ -111,35 +124,29 @@ class HttpFixtures:
             )
         write_rows(directory / CORPUS_FILE, records)
 
+    def offered_catalog(self, issued):
+        rows = read_rows(self.base / "measurement" / CORPUS_FILE)
+        categories, page_sizes, page_kinds = Counter(), Counter(), Counter()
+        for (query, _, kind), count in zip(rows, cyclic_admissions(issued, len(rows))):
+            if count:
+                arguments = parse_qs(urlsplit(query).query)
+                category = "absent" if kind == "absent" else arguments["category"][0]
+                categories[category] += count
+                page_sizes[int(arguments["size"][0])] += count
+                page_kinds[kind] += count
+        return {
+            "issued_by_category": dict(sorted(categories.items())),
+            "issued_by_page_size": dict(sorted(page_sizes.items())),
+            "issued_by_page_kind": dict(sorted(page_kinds.items())),
+        }
+
     def offered(self, path, issued, workers):
         if self.scenario == "catalog":
-            rows = read_rows(self.base / "measurement" / CORPUS_FILE)
-            categories, page_sizes, page_kinds = Counter(), Counter(), Counter()
-            for (query, _, kind), count in zip(rows, cyclic_admissions(issued, len(rows))):
-                if count:
-                    arguments = parse_qs(urlsplit(query).query)
-                    category = "absent" if kind == "absent" else arguments["category"][0]
-                    categories[category] += count
-                    page_sizes[int(arguments["size"][0])] += count
-                    page_kinds[kind] += count
-            return {
-                "issued_by_category": dict(sorted(categories.items())),
-                "issued_by_page_size": dict(sorted(page_sizes.items())),
-                "issued_by_page_kind": dict(sorted(page_kinds.items())),
-            }
+            return self.offered_catalog(issued)
         counts = Counter()
         request_bytes = 0
         if self.scenario == "upload":
-            for worker in range(1, workers + 1):
-                wanted = shard_admissions(issued, workers, worker)
-                rows = read_rows(path / f"{worker}.tsv")
-                for _, _, _, size, _, body_size in (
-                    row for row, admitted in zip(rows, wanted) if admitted
-                ):
-                    counts[int(size)] += 1
-                    request_bytes += int(body_size)
-                if any(wanted):
-                    raise ValueError(f"Upload admissions exceed the fixtures for worker {worker}")
+            request_bytes = offered_upload(path, issued, workers, counts)
         else:
             sizes = [int(size) for _, size, _ in read_rows(self.base / CORPUS_FILE)[:-1]]
             for size, count in zip(sizes, cyclic_admissions(issued, len(sizes))):

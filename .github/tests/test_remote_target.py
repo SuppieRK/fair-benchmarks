@@ -235,7 +235,8 @@ sys.stdout.buffer.flush()
         "WebSocket via HTTP/1.1 upgrade" if scenario == "websocket" else "HTTP/1.1"
     )
     assert record["benchmark_port"] == 9090
-    assert "ssh_destination" not in record and "benchmark_endpoint" not in record
+    assert "ssh_destination" not in record
+    assert "benchmark_endpoint" not in record
     assert record["declared_machine"] == {
         "provider": "fixture",
         "zone": "zone-a",
@@ -300,7 +301,8 @@ def test_worker_lease_preserves_process_ownership(tmp_path, monkeypatch, transit
         return child
 
     def stop(pid, signum):
-        assert pid == child.pid and signum == signal.SIGTERM
+        assert pid == child.pid
+        assert signum == signal.SIGTERM
         assert target.process is child
         if transition == "restart":
             signal.raise_signal(signal.SIGALRM)

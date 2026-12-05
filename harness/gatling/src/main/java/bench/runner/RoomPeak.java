@@ -5,6 +5,7 @@ import tools.jackson.core.StreamReadFeature;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -78,7 +79,7 @@ final class RoomPeak {
                         && pending.remove(id.asString(), publish)) {
                     slots.release();
                 }
-            } catch (JacksonException invalid) {
+            } catch (JacksonException _) {
                 // Receipt verification reports malformed acknowledgments from the retained frames.
             }
         }
@@ -181,7 +182,7 @@ final class RoomPeak {
         }
     }
 
-    public static void main(String[] args) throws Exception {
+    public static void main(String[] args) throws IOException, InterruptedException {
         Path directory = Path.of(args[0]);
         URI endpoint = URI.create(args[1]);
         int seconds = Integer.parseInt(args[2]);
@@ -198,54 +199,54 @@ final class RoomPeak {
         }
         memberships.forEach(member -> roomSizes.merge(member.room(), 1, Integer::sum));
         var fixtures = fixtures(directory, roomSizes);
-        var client = HttpClient.newHttpClient();
         var peers = new ArrayList<Peer>();
-        try {
-            for (var member : memberships) {
-                peers.add(new Peer(client, endpoint, member.peer(), true, null));
-            }
-            peers.add(new Peer(client, endpoint, "observer", false, null));
-            var publisher = new Peer(client, endpoint, "publisher", false, slots);
-            peers.add(publisher);
-            var subscriptionAcks = new ArrayList<String>();
-            for (int i = 0; i < memberships.size(); i++) {
-                subscriptionAcks.add(peers.get(i).subscribe(memberships.get(i).room()));
-            }
-            Files.write(directory.resolve("subscriptions.tsv"), subscriptionAcks, UTF_8);
-            try (var admissions = Files.newBufferedWriter(directory.resolve("admitted.tsv"), UTF_8);
-                 var outcomes = Files.newBufferedWriter(directory.resolve("send-outcomes.tsv"), UTF_8)) {
-                long start = System.nanoTime();
-                long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
-                var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
-                peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
-                Files.writeString(directory.resolve("window.tsv"),
-                        window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
-                for (var fixture : fixtures) {
-                    if (!slots.acquireBefore(window.cutoff())) {
-                        break;
-                    }
-                    long admittedAt = System.nanoTime();
-                    if (admittedAt >= window.cutoff()) {
-                        break;
-                    }
-                    slots.admit(fixture.id(), fixture.recipients(), admittedAt);
-                    admissions.write(fixture.id() + "\t" + admittedAt + "\n");
-                    var outcome = send(publisher, fixture, window);
-                    outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\n");
-                    if (!outcome.status().equals("sent")) {
-                        break;
-                    }
+        try (var client = HttpClient.newHttpClient()) {
+            try {
+                for (var member : memberships) {
+                    peers.add(new Peer(client, endpoint, member.peer(), true, null));
                 }
-                await(window.drainEnd());
+                peers.add(new Peer(client, endpoint, "observer", false, null));
+                var publisher = new Peer(client, endpoint, "publisher", false, slots);
+                peers.add(publisher);
+                var subscriptionAcks = new ArrayList<String>();
+                for (int i = 0; i < memberships.size(); i++) {
+                    subscriptionAcks.add(peers.get(i).subscribe(memberships.get(i).room()));
+                }
+                Files.write(directory.resolve("subscriptions.tsv"), subscriptionAcks, UTF_8);
+                try (var admissions = Files.newBufferedWriter(directory.resolve("admitted.tsv"), UTF_8);
+                     var outcomes = Files.newBufferedWriter(directory.resolve("send-outcomes.tsv"), UTF_8)) {
+                    long start = System.nanoTime();
+                    long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
+                    var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
+                    peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
+                    Files.writeString(directory.resolve("window.tsv"),
+                            window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
+                    var remaining = fixtures.iterator();
+                    boolean canPublish = true;
+                    while (canPublish && remaining.hasNext() && slots.acquireBefore(window.cutoff())) {
+                        long admittedAt = System.nanoTime();
+                        if (admittedAt >= window.cutoff()) {
+                            break;
+                        }
+                        var fixture = remaining.next();
+                        slots.admit(fixture.id(), fixture.recipients(), admittedAt);
+                        admissions.write(fixture.id() + "\t" + admittedAt + "\n");
+                        var outcome = send(publisher, fixture, window);
+                        outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\n");
+                        canPublish = outcome.status().equals("sent");
+                    }
+                    await(window.drainEnd());
+                }
+            } finally {
+                peers.forEach(Peer::seal);
+                peers.forEach(peer -> peer.socket.abort());
+                client.shutdownNow();
+                writeReceipts(directory, peers);
             }
-        } finally {
-            peers.forEach(Peer::seal);
-            peers.forEach(peer -> peer.socket.abort());
-            writeReceipts(directory, peers);
         }
     }
 
-    private static List<Publish> fixtures(Path directory, Map<String, Integer> roomSizes) throws Exception {
+    private static List<Publish> fixtures(Path directory, Map<String, Integer> roomSizes) throws IOException {
         var fixtures = new ArrayList<Publish>();
         var ids = new HashSet<String>();
         for (String line : Files.readAllLines(directory.resolve("corpus.tsv"), UTF_8)) {
@@ -271,7 +272,7 @@ final class RoomPeak {
         }
     }
 
-    private static void writeReceipts(Path directory, List<Peer> peers) throws Exception {
+    private static void writeReceipts(Path directory, List<Peer> peers) throws IOException {
         try (var receipts = Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8);
              var events = Files.newBufferedWriter(directory.resolve("socket-events.tsv"), UTF_8)) {
             for (var peer : peers) {

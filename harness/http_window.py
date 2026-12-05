@@ -58,6 +58,11 @@ def read_transport(report, seconds, connections):
         or sum(map(nonnegative, assigned)) != issued
     ):
         raise ValueError("zrk admissions do not reconcile across connections")
+    validate_transport_terminals(transport, assigned, issued, connections)
+    return transport
+
+
+def validate_transport_terminals(transport, assigned, issued, connections):
     terminals = []
     for phase in PHASES:
         values = transport.get(phase)
@@ -81,7 +86,6 @@ def read_transport(report, seconds, connections):
         raise ValueError("Too many outstanding HTTP requests for the connection profile")
     if transport["input_exhausted_connections"] > connections:
         raise ValueError("Invalid zrk exhausted connection count")
-    return transport
 
 
 @dataclass
@@ -244,6 +248,65 @@ def generator_utilization(transport, cpu_capacity):
     }
 
 
+def verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase):
+    for worker in range(1, workers + 1):
+        evidence = worker_verification(path, worker, latency_limits)
+        summaries = [evidence[(phase, 0)] for phase in PHASES]
+        if scenario in {"catalog", "upload"} and any(row.correct for row in evidence.values()):
+            raise ValueError("Deferred HTTP workload credited a response without a keyed receipt")
+        observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
+        observed += sum(sum(row.failures.values()) for row in evidence.values())
+        if observed > sum(issued[worker - 1 :: workers]):
+            raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
+        if scenario == "health" and any(row.payload_bytes != row.correct * 3 for row in summaries):
+            raise ValueError("Invalid verified health response size")
+        for key, metrics in evidence.items():
+            by_phase.setdefault(key, Verification()).merge(metrics)
+        expected = {phase: evidence[(phase, 0)].deferred for phase in PHASES}
+        yield from keyed_receipts(path, worker, workers, issued, expected, latency_limits)
+
+
+def verified_file_bands(by_phase, phase, scenario, counts, terminal):
+    bands = {
+        str(band): {**metrics.summary(), **{key: metrics.failures[key] for key in FAILURES}}
+        for (bucket_phase, band), metrics in sorted(by_phase.items())
+        if bucket_phase == phase and band
+    }
+    band_latency = Counter()
+    for (bucket_phase, band), metrics in by_phase.items():
+        if bucket_phase == phase and band:
+            band_latency.update(metrics.latency)
+    if scenario in {"upload", "download"} and (
+        band_latency != counts.latency
+        or any(
+            sum(band[field] for band in bands.values()) != value
+            for field, value in (
+                ("correct", counts.correct),
+                ("incorrect", counts.incorrect),
+                ("response_body_bytes", counts.response_bytes),
+                ("verified_payload_bytes", counts.payload_bytes),
+                *((key, terminal[key]) for key in FAILURES),
+            )
+        )
+    ):
+        raise ValueError(f"HTTP {phase} size-band evidence does not reconcile")
+    return bands
+
+
+def verified_phase_counts(by_phase, transport, scenario):
+    groups = {}
+    for phase in PHASES:
+        counts = by_phase[(phase, 0)]
+        terminal = transport[phase]
+        if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
+            raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+        if counts.correct + counts.incorrect != terminal["responses"]:
+            raise ValueError(f"HTTP {phase} response verification does not reconcile")
+        bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)
+        groups[phase] = {**terminal, **counts.summary(), "by_file_size_band": bands}
+    return groups
+
+
 def reconcile_http_window(
     path, report, seconds, scenario, connections, workers, verify=None, *, cpu_capacity=None
 ):
@@ -255,69 +318,18 @@ def reconcile_http_window(
     }
     by_phase = {(phase, 0): Verification() for phase in PHASES}
 
-    def receipts():
-        for worker in range(1, workers + 1):
-            evidence = worker_verification(path, worker, latency_limits)
-            summaries = [evidence[(phase, 0)] for phase in PHASES]
-            if scenario in {"catalog", "upload"} and any(row.correct for row in evidence.values()):
-                raise ValueError(
-                    "Deferred HTTP workload credited a response without a keyed receipt"
-                )
-            observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
-            observed += sum(sum(row.failures.values()) for row in evidence.values())
-            if observed > sum(issued[worker - 1 :: workers]):
-                raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
-            if scenario == "health" and any(
-                row.payload_bytes != row.correct * 3 for row in summaries
-            ):
-                raise ValueError("Invalid verified health response size")
-            for key, metrics in evidence.items():
-                by_phase.setdefault(key, Verification()).merge(metrics)
-            expected = {phase: evidence[(phase, 0)].deferred for phase in PHASES}
-            yield from keyed_receipts(path, worker, workers, issued, expected, latency_limits)
-
+    receipts = verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase)
     if verify is None:
-        if next(receipts(), None) is not None:
+        if next(receipts, None) is not None:
             raise ValueError("Unexpected deferred HTTP receipt")
     else:
-        for receipt, credited_bytes, size in verify(receipts()):
+        for receipt, credited_bytes, size in verify(receipts):
             by_phase[(receipt.phase, 0)].verify_receipt(receipt, credited_bytes)
             if size is not None:
                 band = by_phase.setdefault((receipt.phase, file_band(size)), Verification())
                 band.verify_receipt(receipt, credited_bytes)
 
-    groups = {}
-    for phase in PHASES:
-        counts = by_phase[(phase, 0)]
-        terminal = transport[phase]
-        if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
-            raise ValueError(f"HTTP {phase} response bytes do not reconcile")
-        if counts.correct + counts.incorrect != terminal["responses"]:
-            raise ValueError(f"HTTP {phase} response verification does not reconcile")
-        bands = {
-            str(band): {**metrics.summary(), **{key: metrics.failures[key] for key in FAILURES}}
-            for (bucket_phase, band), metrics in sorted(by_phase.items())
-            if bucket_phase == phase and band
-        }
-        band_latency = Counter()
-        for (bucket_phase, band), metrics in by_phase.items():
-            if bucket_phase == phase and band:
-                band_latency.update(metrics.latency)
-        if scenario in {"upload", "download"} and (
-            band_latency != counts.latency
-            or any(
-                sum(band[field] for band in bands.values()) != value
-                for field, value in (
-                    ("correct", counts.correct),
-                    ("incorrect", counts.incorrect),
-                    ("response_body_bytes", counts.response_bytes),
-                    ("verified_payload_bytes", counts.payload_bytes),
-                    *((key, terminal[key]) for key in FAILURES),
-                )
-            )
-        ):
-            raise ValueError(f"HTTP {phase} size-band evidence does not reconcile")
-        groups[phase] = {**terminal, **counts.summary(), "by_file_size_band": bands}
+    groups = verified_phase_counts(by_phase, transport, scenario)
     measured, late = (groups[phase] for phase in PHASES)
     for metrics in measured["by_file_size_band"].values():
         metrics["verified_bytes_per_second"] = metrics["verified_payload_bytes"] / seconds

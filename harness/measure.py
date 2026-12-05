@@ -499,12 +499,17 @@ def build_gatling(environment, workspace, window):
     )
 
 
+def websocket_endpoint(http_origin):
+    # The benchmark contract specifies plaintext HTTP/1.1 upgrade and synthetic data.
+    return http_origin.replace("http://", "ws://", 1)  # NOSONAR (python:S5332)
+
+
 def gatling_command(prefix, scenario, endpoint, path, rate, *, seconds=0, concurrency=None):
     is_webhook = scenario == "webhook"
     name, simulation = (
         ("webhooks", "WebhookSimulation") if is_webhook else ("websocket", "RoomFanoutSimulation")
     )
-    url = endpoint if is_webhook else endpoint.replace("http://", "ws://", 1)
+    url = endpoint if is_webhook else websocket_endpoint(endpoint)
     return [
         *prefix,
         f"-Dbench.{name}.directory={path}",

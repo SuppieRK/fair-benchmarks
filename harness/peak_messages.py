@@ -53,6 +53,7 @@ def report(groups, correct, wrong, sent, planned, seconds, *, extra=()):
     }
 
 
+RECEIVED = "received.tsv"
 WEBHOOK_COUNTS = (
     "issued",
     "correct",
@@ -79,21 +80,11 @@ def webhook_result(status, body, ok, expected):
     return "correct"
 
 
-def closed_webhook_report(directory, seconds, expected):
-    [boundary] = read_rows(directory / "window.tsv")
-    start, cutoff, drained = map(int, boundary)
-    if cutoff - start != seconds * 1_000_000_000 or drained < cutoff:
-        raise ValueError("Webhook driver did not retain the complete measurement interval")
-    admitted = {}
-    for id_, raw_time in read_rows(directory / "admitted.tsv"):
-        time = int(raw_time)
-        if id_ not in expected or id_ in admitted or not start <= time < cutoff:
-            raise ValueError(f"Unreconciled webhook admission {id_}")
-        admitted[id_] = time
+def webhook_terminals(directory, expected, admitted, drained):
     terminals = {}
     seen_terminals = set()
     unexpected = duplicate = 0
-    for id_, status, body, when, completed, _, ok in read_rows(directory / "received.tsv"):
+    for id_, status, body, when, completed, _, ok in read_rows(directory / RECEIVED):
         completed = int(completed)
         if id_ not in admitted:
             unexpected += 1
@@ -105,7 +96,10 @@ def closed_webhook_report(directory, seconds, expected):
         else:
             seen_terminals.add(id_)
             terminals[id_] = (completed, webhook_result(status, body, ok, expected[id_]))
+    return terminals, unexpected, duplicate
 
+
+def webhook_counts(expected, admitted, terminals, cutoff):
     planned = Counter(status for status, _ in expected.values())
     counts = {code: Counter(dict.fromkeys(WEBHOOK_COUNTS, 0)) for code in WEBHOOK_CLASSES}
     latencies = {code: [] for code in WEBHOOK_CLASSES}
@@ -131,6 +125,23 @@ def closed_webhook_report(directory, seconds, expected):
         label: {**measured_group(latencies[code], planned[code]), **counts[code]}
         for code, label in WEBHOOK_CLASSES.items()
     }
+    return totals, groups
+
+
+def closed_webhook_report(directory, seconds, expected):
+    [boundary] = read_rows(directory / "window.tsv")
+    start, cutoff, drained = map(int, boundary)
+    if cutoff - start != seconds * 1_000_000_000 or drained < cutoff:
+        raise ValueError("Webhook driver did not retain the complete measurement interval")
+    admitted = {}
+    for id_, raw_time in read_rows(directory / "admitted.tsv"):
+        time = int(raw_time)
+        if id_ not in expected or id_ in admitted or not start <= time < cutoff:
+            raise ValueError(f"Unreconciled webhook admission {id_}")
+        admitted[id_] = time
+    terminals, unexpected, duplicate = webhook_terminals(directory, expected, admitted, drained)
+
+    totals, groups = webhook_counts(expected, admitted, terminals, cutoff)
     p95s = [group["latency_ms"].get("p95") for group in groups.values()]
     return {
         **totals,
@@ -175,7 +186,7 @@ def webhook_report(path, seconds, *, closed=False):
     seen = set()
     starts = []
     wrong = 0
-    received = read_rows(directory / "received.tsv")
+    received = read_rows(directory / RECEIVED)
     missing = 0
     for id_, status, body, start, end, ms, ok in received:
         if id_ in seen or id_ not in expected:
@@ -228,6 +239,109 @@ def room_window_counts(issued_at, received_at, cutoff, latency_scope):
     }
 
 
+def room_send_outcomes(path, issued):
+    send_outcomes = {}
+    for id_, raw_time, status in read_rows(path / "send-outcomes.tsv"):
+        time = int(raw_time)
+        if (
+            id_ not in issued
+            or id_ in send_outcomes
+            or time < issued[id_]
+            or status not in {"sent", "failed", "timeout"}
+        ):
+            raise ValueError(f"Unreconciled WebSocket send outcome {id_}")
+        send_outcomes[id_] = (time, status)
+    return send_outcomes
+
+
+def decode_room_frame(raw):
+    try:
+        body = json.loads(
+            base64.b64decode(raw, validate=True).decode("utf-8"),
+            object_pairs_hook=unique_object,
+        )
+    except AssertionError, ValueError, RecursionError:
+        return None
+    if not isinstance(body, dict) or any(
+        isinstance(value, (dict, list)) for value in body.values()
+    ):
+        return None
+    return body
+
+
+def record_room_delivery(key, time, body, expected, wanted_deliveries, deliveries, discrepancies):
+    if key not in wanted_deliveries:
+        discrepancies["wrong_recipient"] += 1
+        return
+    if body != {**expected[key[0]], "type": "message"}:
+        discrepancies["wrong_delivery"] += 1
+        return
+    if key in deliveries:
+        discrepancies["duplicate_delivery"] += 1
+    deliveries[key] = min(time, deliveries.get(key, time))
+
+
+def record_room_ack(id_, time, body, recipients, acknowledgments, discrepancies):
+    wanted = {"type": "published", "id": id_, "recipients": recipients}
+    if type(body.get("recipients")) is not int or body != wanted:
+        discrepancies["wrong_acknowledgment"] += 1
+        return
+    if id_ in acknowledgments:
+        discrepancies["duplicate_acknowledgment"] += 1
+    acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
+
+
+def receive_room_frames(path, drain_end, issued, rooms, expected, wanted_deliveries):
+    acknowledgments = {}
+    deliveries = {}
+    discrepancies = Counter()
+    for peer, raw_time, raw in read_rows(path / RECEIVED):
+        time = int(raw_time)
+        if time >= drain_end:
+            discrepancies["after_capture"] += 1
+            continue
+        body = decode_room_frame(raw)
+        if body is None:
+            discrepancies["malformed_frame"] += 1
+            continue
+        id_ = body.get("id")
+        if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
+            discrepancies["frame_without_admission"] += 1
+            continue
+        if body.get("type") == "message":
+            record_room_delivery(
+                (id_, peer), time, body, expected, wanted_deliveries, deliveries, discrepancies
+            )
+        elif peer == "publisher":
+            record_room_ack(
+                id_, time, body, len(rooms[expected[id_]["room"]]), acknowledgments, discrepancies
+            )
+        else:
+            discrepancies["unexpected_frame"] += 1
+    return acknowledgments, deliveries, discrepancies
+
+
+def completed_publishes(acknowledgments, deliveries, rooms, expected):
+    complete = {}
+    for id_, when in acknowledgments.items():
+        recipients = rooms[expected[id_]["room"]]
+        arrivals = [deliveries.get((id_, peer)) for peer in recipients]
+        if all(time is not None for time in arrivals):
+            complete[id_] = max([when, *arrivals])
+    return complete
+
+
+def room_socket_events(path, rooms, drain_end):
+    peers = {"observer", "publisher"}.union(*rooms.values())
+    socket_events = []
+    for peer, raw_time, kind, detail in read_rows(path / "socket-events.tsv"):
+        time = int(raw_time)
+        if peer not in peers or kind not in {"close", "error"} or time >= drain_end:
+            raise ValueError("Unreconciled WebSocket socket event")
+        socket_events.append({"peer": peer, "time_ns": time, "kind": kind, "detail": detail})
+    return socket_events
+
+
 def closed_room_report(path, seconds, rooms, expected):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
@@ -240,87 +354,17 @@ def closed_room_report(path, seconds, rooms, expected):
         if id_ not in expected or id_ in issued or not start <= time < cutoff:
             raise ValueError(f"Unreconciled WebSocket admission {id_}")
         issued[id_] = time
-    send_outcomes = {}
-    for id_, raw_time, status in read_rows(path / "send-outcomes.tsv"):
-        time = int(raw_time)
-        if (
-            id_ not in issued
-            or id_ in send_outcomes
-            or time < issued[id_]
-            or status not in {"sent", "failed", "timeout"}
-        ):
-            raise ValueError(f"Unreconciled WebSocket send outcome {id_}")
-        send_outcomes[id_] = (time, status)
+    send_outcomes = room_send_outcomes(path, issued)
 
     wanted_deliveries = {
         (id_, peer): time for id_, time in issued.items() for peer in rooms[expected[id_]["room"]]
     }
-    acknowledgments = {}
-    deliveries = {}
-    discrepancies = Counter()
-    for peer, raw_time, raw in read_rows(path / "received.tsv"):
-        time = int(raw_time)
-        if time >= drain_end:
-            discrepancies["after_capture"] += 1
-            continue
-        try:
-            body = json.loads(
-                base64.b64decode(raw, validate=True).decode("utf-8"),
-                object_pairs_hook=unique_object,
-            )
-        except AssertionError, ValueError, RecursionError:
-            discrepancies["malformed_frame"] += 1
-            continue
-        if not isinstance(body, dict) or any(
-            isinstance(value, (dict, list)) for value in body.values()
-        ):
-            discrepancies["malformed_frame"] += 1
-            continue
-        id_ = body.get("id")
-        if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
-            discrepancies["frame_without_admission"] += 1
-            continue
+    acknowledgments, deliveries, discrepancies = receive_room_frames(
+        path, drain_end, issued, rooms, expected, wanted_deliveries
+    )
+    complete = completed_publishes(acknowledgments, deliveries, rooms, expected)
 
-        key = (id_, peer)
-        if body.get("type") == "message":
-            if key not in wanted_deliveries:
-                discrepancies["wrong_recipient"] += 1
-                continue
-            if body != {**expected[id_], "type": "message"}:
-                discrepancies["wrong_delivery"] += 1
-                continue
-            if key in deliveries:
-                discrepancies["duplicate_delivery"] += 1
-            deliveries[key] = min(time, deliveries.get(key, time))
-        elif peer == "publisher":
-            wanted = {
-                "type": "published",
-                "id": id_,
-                "recipients": len(rooms[expected[id_]["room"]]),
-            }
-            if type(body.get("recipients")) is not int or body != wanted:
-                discrepancies["wrong_acknowledgment"] += 1
-                continue
-            if id_ in acknowledgments:
-                discrepancies["duplicate_acknowledgment"] += 1
-            acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
-        else:
-            discrepancies["unexpected_frame"] += 1
-
-    complete = {}
-    for id_, when in acknowledgments.items():
-        recipients = rooms[expected[id_]["room"]]
-        arrivals = [deliveries.get((id_, peer)) for peer in recipients]
-        if all(time is not None for time in arrivals):
-            complete[id_] = max([when, *arrivals])
-
-    peers = {"observer", "publisher"}.union(*rooms.values())
-    socket_events = []
-    for peer, raw_time, kind, detail in read_rows(path / "socket-events.tsv"):
-        time = int(raw_time)
-        if peer not in peers or kind not in {"close", "error"} or time >= drain_end:
-            raise ValueError("Unreconciled WebSocket socket event")
-        socket_events.append({"peer": peer, "time_ns": time, "kind": kind, "detail": detail})
+    socket_events = room_socket_events(path, rooms, drain_end)
 
     publishes = room_window_counts(issued, complete, cutoff, "publish_admission_to_full_fanout")
     groups = {
@@ -424,18 +468,14 @@ def room_report(path, seconds, *, closed=False):
         ):
             raise ValueError("Invalid WebSocket fixture IDs or rooms")
         return closed_room_report(path, seconds, rooms, expected)
-    published = read_rows(path / "published.tsv")
-    peer_closes = dict(read_rows(path / "closed.tsv"))
-    sent = {id_: int(scheduled) for id_, scheduled, _ in published}
-    dispatch_times = [int(actual) / 1e6 for _, _, actual in published]
-    dispatch_lag = [
-        round(max(0, int(actual) - int(scheduled)) / 1e6, 3) for _, scheduled, actual in published
-    ]
+    return paced_room_report(path, seconds, rooms, expected)
+
+
+def paced_room_frames(path, sent, rooms, expected):
     acknowledged = {}
     deliveries = {}
-    wrong = len(published) - len(sent) + len(sent.keys() - expected.keys())
-    wrong += sum(code not in {"1000", "1001", "1011", "1013"} for code in peer_closes.values())
-    for socket, time, raw in read_rows(path / "received.tsv"):
+    wrong = 0
+    for socket, time, raw in read_rows(path / RECEIVED):
         body = json.loads(base64.b64decode(raw))
         id_ = body.get("id")
         if id_ not in sent or id_ not in expected:
@@ -457,6 +497,20 @@ def room_report(path, seconds, *, closed=False):
                 peer_deliveries[socket] = received_at
                 continue
         wrong += 1
+    return acknowledged, deliveries, wrong
+
+
+def paced_room_report(path, seconds, rooms, expected):
+    published = read_rows(path / "published.tsv")
+    peer_closes = dict(read_rows(path / "closed.tsv"))
+    sent = {id_: int(scheduled) for id_, scheduled, _ in published}
+    dispatch_times = [int(actual) / 1e6 for _, _, actual in published]
+    dispatch_lag = [
+        round(max(0, int(actual) - int(scheduled)) / 1e6, 3) for _, scheduled, actual in published
+    ]
+    acknowledged, deliveries, wrong = paced_room_frames(path, sent, rooms, expected)
+    wrong += len(published) - len(sent) + len(sent.keys() - expected.keys())
+    wrong += sum(code not in {"1000", "1001", "1011", "1013"} for code in peer_closes.values())
     complete = {
         id_: max((acknowledged[id_], *deliveries.get(id_, {}).values()))
         for id_, fixture in expected.items()

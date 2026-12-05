@@ -25,6 +25,24 @@ from harness.runtime import read_json, write_json
 CONTROL_SECONDS = 180
 
 
+def validate_http_origin(origin):
+    if not isinstance(origin, str):
+        raise ValueError("Set benchmark_endpoint to an HTTP origin")
+    endpoint = urlsplit(origin)
+    if (
+        endpoint.scheme != "http"
+        or not endpoint.hostname
+        or endpoint.username is not None
+        or endpoint.path
+        or endpoint.query
+        or endpoint.fragment
+        or endpoint.port == 0
+    ):
+        raise ValueError(
+            "Set benchmark_endpoint to the configured HTTP origin reachable from Actions"
+        )
+
+
 @dataclass(frozen=True)
 class TargetProfile:
     ssh_destination: str
@@ -73,21 +91,7 @@ class TargetProfile:
             )
         if not isinstance(profile.traffic_path, str) or not profile.traffic_path.strip():
             raise ValueError("Identify the qualified forwarding configuration in traffic_path")
-        if not isinstance(profile.benchmark_endpoint, str):
-            raise ValueError("Set benchmark_endpoint to an HTTP origin")
-        endpoint = urlsplit(profile.benchmark_endpoint)
-        if (
-            endpoint.scheme != "http"
-            or not endpoint.hostname
-            or endpoint.username is not None
-            or endpoint.path
-            or endpoint.query
-            or endpoint.fragment
-            or endpoint.port == 0
-        ):
-            raise ValueError(
-                "Set benchmark_endpoint to the configured HTTP origin reachable from Actions"
-            )
+        validate_http_origin(profile.benchmark_endpoint)
         return profile
 
     def command(self):

@@ -22,6 +22,7 @@ import static io.gatling.javaapi.http.HttpDsl.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class WebhookSimulation extends Simulation {
+    private static final String REQUEST_ID = "requestId";
     private static final String ACTUAL_STATUS = "actualStatus";
     private static final String ACTUAL_BODY = "actualBody";
     private static final String LATENCY_MILLIS = "latencyMillis";
@@ -124,7 +125,7 @@ public final class WebhookSimulation extends Simulation {
             return clean;
         }
         var fixture = fixtures.get(index);
-        admissions.println(fixture.get("requestId") + "\t" + now);
+        admissions.println(fixture.get(REQUEST_ID) + "\t" + now);
         return clean.setAll(fixture).set(ADMITTED_AT, now);
     }
 
@@ -146,7 +147,7 @@ public final class WebhookSimulation extends Simulation {
         for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
             var fields = line.split("\t", 5);
             var status = Integer.parseInt(fields[1]);
-            fixtures.add(Map.of("requestId", fields[0], "expectedStatus", status, "signature", fields[2],
+            fixtures.add(Map.of(REQUEST_ID, fields[0], "expectedStatus", status, "signature", fields[2],
                     "rawBody", fields.length == 5 ? fields[4]
                         : Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
                     "requestName", phase + (status == 200 ? "_valid" : "_invalid")));
@@ -162,13 +163,13 @@ public final class WebhookSimulation extends Simulation {
         var issuedAt = session.getLong(admissions == null ? LEGACY_DISPATCH : ADMITTED_AT);
         if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
             if (admissions != null) {
-                responses.println(session.getString("requestId") + "\t-\t\t"
+                responses.println(session.getString(REQUEST_ID) + "\t-\t\t"
                         + issuedAt + "\t" + recordedAt + "\t0\tfalse");
             }
             return session.markAsFailed();
         }
         var body = Base64.getEncoder().encodeToString(session.get(ACTUAL_BODY));
-        responses.println(session.getString("requestId") + "\t" + session.getInt(ACTUAL_STATUS) + "\t" + body
+        responses.println(session.getString(REQUEST_ID) + "\t" + session.getInt(ACTUAL_STATUS) + "\t" + body
                 + "\t" + issuedAt + "\t" + recordedAt + "\t" + session.getInt(LATENCY_MILLIS)
                 + (admissions == null ? "" : "\t" + !session.isFailed()));
         return session;

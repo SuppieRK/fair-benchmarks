@@ -135,6 +135,62 @@ class LinuxResources:
                 break
         return ancestry, None
 
+    def read_cgroup_samples(self, pid, read, values, unavailable):
+        try:
+            ancestry, reason = self.cgroup(pid)
+        except (OSError, ValueError) as error:
+            ancestry, reason = (), f"Cannot locate workload cgroup ({type(error).__name__})"
+        if ancestry:
+            values["cgroup_scope_ids"] = [
+                hashlib.sha256(str(directory).encode()).hexdigest() for directory in ancestry
+            ]
+            leaf, *ancestors = ancestry
+            for name in ("cpu.stat", "memory.events", "memory.stat"):
+                read(f"cgroup_{name}", lambda name=name: key_values(leaf / name))
+            for name in ("memory.current", "memory.peak"):
+                read(f"cgroup_{name}", lambda name=name: int((leaf / name).read_text()))
+            for name in ("io.stat", "cpu.pressure", "memory.pressure", "io.pressure"):
+                read(f"cgroup_{name}", lambda name=name: (leaf / name).read_text().strip())
+            for level, ancestor in enumerate(ancestors, 1):
+                for name in ("cpu.stat", "memory.events"):
+                    read(
+                        f"ancestor_{level}_{name}",
+                        lambda ancestor=ancestor, name=name: key_values(ancestor / name),
+                    )
+        else:
+            unavailable["cgroup"] = reason
+
+    @staticmethod
+    def read_workload_samples(pid, start_time_ticks, read, values):
+        def identified_process():
+            if start_time_ticks is None:
+                raise ProcessLookupError("Workload process identity could not be read")
+            sample = process_resources(pid)
+            if sample["start_time_ticks"] != start_time_ticks:
+                raise ProcessLookupError("Workload process identity changed")
+            return sample
+
+        read("workload_process", identified_process)
+
+        def observed_session():
+            others = {}
+            for member in session_members(pid):
+                if member == pid:
+                    continue
+                key = f"session_member_{member}"
+                read(key, lambda member=member: process_resources(member))
+                if key in values:
+                    others[member] = values.pop(key)
+            samples = [values["workload_process"], *others.values()]
+            return {
+                "members": others,
+                "live_cpu_seconds": sum(row["cpu_seconds"] for row in samples),
+                "live_rss_kib_sum": sum(row["rss_kib"] for row in samples),
+            }
+
+        if "workload_process" in values:
+            read("workload_session", observed_session)
+
     def snapshot(self, pid, start_time_ticks):
         unavailable = {"per_process_network": "Only namespace-wide network counters are sampled"}
         values = {}
@@ -167,57 +223,13 @@ class LinuxResources:
         read("interface_counters", lambda: interface_counters(network.parent))
         read("network_namespace_id", lambda: (network.parent / "ns/net").stat().st_ino)
         for name in ("cpu", "memory", "io"):
-            read(f"host_{name}_pressure", lambda: (PROC / "pressure" / name).read_text().strip())
-        try:
-            ancestry, reason = self.cgroup(pid)
-        except (OSError, ValueError) as error:
-            ancestry, reason = (), f"Cannot locate workload cgroup ({type(error).__name__})"
-        if ancestry:
-            values["cgroup_scope_ids"] = [
-                hashlib.sha256(str(directory).encode()).hexdigest() for directory in ancestry
-            ]
-            leaf, *ancestors = ancestry
-            for name in ("cpu.stat", "memory.events", "memory.stat"):
-                read(f"cgroup_{name}", lambda: key_values(leaf / name))
-            for name in ("memory.current", "memory.peak"):
-                read(f"cgroup_{name}", lambda: int((leaf / name).read_text()))
-            for name in ("io.stat", "cpu.pressure", "memory.pressure", "io.pressure"):
-                read(f"cgroup_{name}", lambda: (leaf / name).read_text().strip())
-            for level, ancestor in enumerate(ancestors, 1):
-                for name in ("cpu.stat", "memory.events"):
-                    read(f"ancestor_{level}_{name}", lambda: key_values(ancestor / name))
-        else:
-            unavailable["cgroup"] = reason
+            read(
+                f"host_{name}_pressure",
+                lambda name=name: (PROC / "pressure" / name).read_text().strip(),
+            )
+        self.read_cgroup_samples(pid, read, values, unavailable)
         if pid is not None:
-
-            def identified_process():
-                if start_time_ticks is None:
-                    raise ProcessLookupError("Workload process identity could not be read")
-                sample = process_resources(pid)
-                if sample["start_time_ticks"] != start_time_ticks:
-                    raise ProcessLookupError("Workload process identity changed")
-                return sample
-
-            read("workload_process", identified_process)
-
-            def observed_session():
-                others = {}
-                for member in session_members(pid):
-                    if member == pid:
-                        continue
-                    key = f"session_member_{member}"
-                    read(key, lambda: process_resources(member))
-                    if key in values:
-                        others[member] = values.pop(key)
-                samples = [values["workload_process"], *others.values()]
-                return {
-                    "members": others,
-                    "live_cpu_seconds": sum(row["cpu_seconds"] for row in samples),
-                    "live_rss_kib_sum": sum(row["rss_kib"] for row in samples),
-                }
-
-            if "workload_process" in values:
-                read("workload_session", observed_session)
+            self.read_workload_samples(pid, start_time_ticks, read, values)
         return {"values": values, "unavailable": unavailable}
 
 

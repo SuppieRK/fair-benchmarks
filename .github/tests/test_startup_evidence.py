@@ -85,9 +85,8 @@ def test_startup_records_both_response_stages_and_does_not_yield_after_failure(
         assert observed == ["conformance", "yield", "postflight"]
     else:
         expected = ValueError if response == "truncated" else AssertionError
-        with pytest.raises(expected):
-            with session.running("health", seed="1" * 32):
-                pytest.fail("The target passed readiness with an incorrect response")
+        with pytest.raises(expected), session.running("health", seed="1" * 32):
+            pass
         assert observed == []
 
     assert session.target.process is None
@@ -97,14 +96,16 @@ def test_startup_records_both_response_stages_and_does_not_yield_after_failure(
     ]
     assert len(rows) == (2 if response == "correct" else 1)
     for first in rows:
-        assert first["schema"] == 2 and first["clock"] == "CLOCK_MONOTONIC"
+        assert first["schema"] == 2
+        assert first["clock"] == "CLOCK_MONOTONIC"
         if response == "slow_health":
             assert first["health_ns"] is first["health_elapsed_ns"] is None
         else:
             assert first["launch_ns"] <= first["health_ns"]
             assert first["health_elapsed_ns"] == first["health_ns"] - first["launch_ns"]
         request = first["representative_request"]
-        assert request["method"] == "POST" and request["path"] == "/events"
+        assert request["method"] == "POST"
+        assert request["path"] == "/events"
         assert request["expected_status"] == 200
         assert request["expected_json"] == event_receipt(
             json.loads(bytes.fromhex(request["body_hex"]))["events"]
@@ -121,7 +122,8 @@ def test_startup_records_both_response_stages_and_does_not_yield_after_failure(
                 <= resources["sample_started_ns"]
                 <= resources["sample_finished_ns"]
             )
-            assert resources["cpu_seconds"] >= 0 and resources["peak_rss_kib"] > 0
+            assert resources["cpu_seconds"] >= 0
+            assert resources["peak_rss_kib"] > 0
             assert first["resource_scope"] == "adapter PID and its threads"
         else:
             assert first["status"] == "failed"

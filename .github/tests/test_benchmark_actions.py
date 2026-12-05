@@ -62,7 +62,8 @@ def test_scenario_runs_full_cohort_with_one_profile_and_no_credentials_in_enviro
 
     def benchmark(command, *, env, stdout, stderr, check):
         calls.append((command, env))
-        assert not check and stderr == benchmark_actions.subprocess.STDOUT
+        assert not check
+        assert stderr == benchmark_actions.subprocess.STDOUT
         stdout.write(b"synthetic benchmark log\n")
         assert {
             "BENCHMARK_TARGET_PROFILE",

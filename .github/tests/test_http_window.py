@@ -345,8 +345,9 @@ def test_rejects_malformed_health_bytes_and_unresolved_dispositions(tmp_path):
 
 
 def test_outstanding_work_cannot_exceed_connections_with_admissions(tmp_path):
+    evidence = transport(3, [2, 0], 0, drain=2)
     with pytest.raises(ValueError, match="outstanding HTTP requests"):
-        reconcile_http_window(tmp_path, transport(3, [2, 0], 0, drain=2), 3, "health", 2, 1)
+        reconcile_http_window(tmp_path, evidence, 3, "health", 2, 1)
 
 
 def test_verified_response_latency_cannot_exceed_its_phase_boundaries(tmp_path):
@@ -357,5 +358,6 @@ def test_verified_response_latency_cannot_exceed_its_phase_boundaries(tmp_path):
             ("drain", 0, 0, 0, 0, 0, 0, "", ""),
         ],
     )
+    evidence = transport(3, [1], 1)
     with pytest.raises(ValueError, match="latency exceeds the measured boundary"):
-        reconcile_http_window(tmp_path, transport(3, [1], 1), 3, "health", 1, 1)
+        reconcile_http_window(tmp_path, evidence, 3, "health", 1, 1)

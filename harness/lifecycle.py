@@ -167,13 +167,7 @@ class Target:
     def request(self, method, path, body=None, headers=(), **options):
         return request(self.port, method, path, body, headers, **options)
 
-    def launch(self, *, events=None):
-        if self.process is not None:
-            raise RuntimeError("Adapter is already running")
-        self.uploads.mkdir(parents=True, exist_ok=True)
-        self.spool.mkdir(exist_ok=True)
-        self.home.mkdir(exist_ok=True)
-        self.fixture_snapshot = snapshot_fixtures(self.fixtures)
+    def launch_settings(self):
         with closing(socket.socket()) as listener:
             if self.bind_port:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -197,6 +191,16 @@ class Target:
             command.insert(1, f"-Djava.io.tmpdir={self.spool}")
         if self.cpus:
             command[:0] = ["taskset", "-c", ",".join(map(str, sorted(self.cpus)))]
+        return environment, command
+
+    def launch(self, *, events=None):
+        if self.process is not None:
+            raise RuntimeError("Adapter is already running")
+        self.uploads.mkdir(parents=True, exist_ok=True)
+        self.spool.mkdir(exist_ok=True)
+        self.home.mkdir(exist_ok=True)
+        self.fixture_snapshot = snapshot_fixtures(self.fixtures)
+        environment, command = self.launch_settings()
         if self.resource_timeline:
             self.resource_timeline.mark("startup", sample=False)
         self.startup_attempt += 1
@@ -209,31 +213,7 @@ class Target:
         stage = "launch"
         try:
             try:
-                with process_transition(CHILD_SIGNALS):
-                    with (self.context / "adapter.log").open("ab") as log:
-                        startup.launch_ns = time.monotonic_ns()
-                        startup.deadline_ns = startup.launch_ns + STARTUP_TIMEOUT_NS
-                        process = subprocess.Popen(
-                            [*self.trace, *command],
-                            env=environment,
-                            stdin=subprocess.DEVNULL,
-                            stdout=log,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                        )
-                        self.process = (
-                            ObservedChild(
-                                process,
-                                lambda details: self.resource_timeline.mark(
-                                    "target-exit", details=details
-                                ),
-                            )
-                            if self.resource_timeline
-                            else process
-                        )
-                        startup.pid = self.pid
-                        if self.resource_timeline:
-                            self.resource_timeline.mark("target-launch", pid=self.pid, sample=False)
+                self.start_process(startup, environment, command)
                 stage = "health"
                 startup.health_ns = self.wait_for_health(startup.deadline_ns)
                 if events is not None:
@@ -284,6 +264,31 @@ class Target:
             self.stop()
             raise
         return startup
+
+    def start_process(self, startup, environment, command):
+        log_path = self.context / "adapter.log"
+        with process_transition(CHILD_SIGNALS), log_path.open("ab") as log:
+            startup.launch_ns = time.monotonic_ns()
+            startup.deadline_ns = startup.launch_ns + STARTUP_TIMEOUT_NS
+            process = subprocess.Popen(
+                [*self.trace, *command],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            self.process = (
+                ObservedChild(
+                    process,
+                    lambda details: self.resource_timeline.mark("target-exit", details=details),
+                )
+                if self.resource_timeline
+                else process
+            )
+            startup.pid = self.pid
+            if self.resource_timeline:
+                self.resource_timeline.mark("target-launch", pid=self.pid, sample=False)
 
     def wait_for_health(self, deadline_ns):
         last_error = "no reply"

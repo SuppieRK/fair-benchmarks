@@ -95,16 +95,16 @@ class LocalTargetSession:
         for name, size, digest in receipts:
             path = self.target.uploads / f"{name}.bin"
             try:
-                assert (
-                    path.is_file() and not path.is_symlink() and path.stat().st_size == int(size)
-                ), f"Upload {name} has no complete stored file"
-                assert sha256_file(path) == digest, f"Stored upload {name} has incorrect bytes"
+                if not path.is_file() or path.is_symlink() or path.stat().st_size != int(size):
+                    failures[name] = f"Upload {name} has no complete stored file"
+                    continue
+                if sha256_file(path) != digest:
+                    failures[name] = f"Stored upload {name} has incorrect bytes"
+                    continue
                 stat = path.stat()
-                assert (stat.st_dev, stat.st_ino) not in staged, (
-                    f"Upload {name} still links to spool"
-                )
-            except AssertionError as error:
-                failures[name] = str(error)
+                if (stat.st_dev, stat.st_ino) in staged:
+                    failures[name] = f"Upload {name} still links to spool"
+                    continue
             except FileNotFoundError:
                 failures[name] = f"Stored upload {name} disappeared during verification"
             else:

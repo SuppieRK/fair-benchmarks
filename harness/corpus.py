@@ -225,6 +225,15 @@ def bounded_rows(seed, count, centers):
         yield from list(plan(stream, padded, padded, 0, centers, 2))[:size]
 
 
+def rejected_webhook_indices(rows, count, inline):
+    if inline:
+        return {
+            min(range(start, start + 5), key=lambda index: rows[index].random[29])
+            for start in range(0, count - 4, 5)
+        }
+    return set(sorted(range(count), key=lambda index: rows[index].random[29])[: count // 5])
+
+
 def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
     requests = directory / "requests"
     directory.mkdir(parents=True, exist_ok=True)
@@ -235,13 +244,7 @@ def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
         if inline
         else list(plan(seed, count, count, offset, WEBHOOK, 2))[:count]
     )
-    if inline:
-        rejected = {
-            min(range(start, start + 5), key=lambda index: rows[index].random[29])
-            for start in range(0, count - 4, 5)
-        }
-    else:
-        rejected = set(sorted(range(count), key=lambda index: rows[index].random[29])[: count // 5])
+    rejected = rejected_webhook_indices(rows, count, inline)
     records = []
     for index, row in enumerate(rows):
         r = row.random

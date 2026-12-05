@@ -241,11 +241,14 @@ def test_background_sampler_failure_is_retained_and_reaches_runner(tmp_path, mon
     def fail_periodic(*args):
         raise PermissionError("fixture periodic telemetry failure")
 
-    with pytest.raises(RuntimeError, match="fixture periodic telemetry failure"):
+    def record_until_periodic_failure():
         with timeline.recording():
             monkeypatch.setattr(timeline.resources, "snapshot", fail_periodic)
             assert timeline.stopped.wait(1)
             monkeypatch.setattr(timeline.resources, "snapshot", collect)
+
+    with pytest.raises(RuntimeError, match="fixture periodic telemetry failure"):
+        record_until_periodic_failure()
     assert events(path)[-1]["details"]["sampler_failure"]["type"] == "PermissionError"
 
 
@@ -277,8 +280,9 @@ def test_launch_interrupt_records_owned_pid_before_reaping(tmp_path, monkeypatch
     command = [sys.executable, "-c", "import time; time.sleep(10)"]
     if role == "generator":
         path = tmp_path / "generator-resources.ndjson"
+        session = fake_target()
         with pytest.raises(KeyboardInterrupt):
-            peak.run_generator(fake_target(), command, tmp_path / "generator.log", 3, (0,))
+            peak.run_generator(session, command, tmp_path / "generator.log", 3, (0,))
         launched, exit_phase = "measurement", "exit"
     else:
         fixtures = tmp_path / "fixtures"

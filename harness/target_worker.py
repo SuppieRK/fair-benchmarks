@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,10 +20,12 @@ from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
 
 FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
-TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")
+# A shared path keeps different checkout and workspace configurations mutually exclusive.
+# The opened inode is validated before use and is never read, written, or removed.
+TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")  # NOSONAR (python:S5443)
 
 
-class TargetInterrupted(KeyboardInterrupt):
+class TargetInterrupted(Exception):
     pass
 
 
@@ -46,11 +49,22 @@ def upload_receipts(request):
     return receipts
 
 
+def execute_target_operation(session, command, request):
+    if command == "verify_uploads":
+        return session.verify_uploads(upload_receipts(request))
+    if command == "sample":
+        if "phase" not in request:
+            return session.sample()
+        phase = request["phase"]
+        if not isinstance(phase, str) or phase not in WINDOW_BOUNDARIES:
+            raise ValueError("Invalid resource sampling phase")
+        return session.sample(phase)
+    if command == "warm_download_cache":
+        return session.warm_download_cache()
+    raise ValueError(f"Unknown target operation: {command}")
+
+
 def serve_target(session, reader, output):
-    operations = {
-        "sample": session.sample,
-        "warm_download_cache": session.warm_download_cache,
-    }
     send(output, {"ready": True})
     for line in reader:
         request = json.loads(line)
@@ -58,17 +72,7 @@ def serve_target(session, reader, output):
         if command == "stop":
             return
         try:
-            if command == "verify_uploads":
-                result = session.verify_uploads(upload_receipts(request))
-            elif command == "sample" and "phase" in request:
-                phase = request["phase"]
-                if not isinstance(phase, str) or phase not in WINDOW_BOUNDARIES:
-                    raise ValueError("Invalid resource sampling phase")
-                result = session.sample(phase)
-            elif command in operations:
-                result = operations[command]()
-            else:
-                raise ValueError(f"Unknown target operation: {command}")
+            result = execute_target_operation(session, command, request)
         except FAILURES as error:
             send(output, {"error": str(error) or type(error).__name__})
         else:
@@ -100,6 +104,11 @@ def target_archive(request, reader, output):
     error_message = None
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
     with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise ValueError(
+                "The benchmark target lock must be a regular file owned by the target account"
+            )
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -124,9 +133,10 @@ def target_archive(request, reader, output):
                         serve_target(session, reader, output)
                     finally:
                         protect_cleanup()
-            except (*FAILURES, KeyboardInterrupt) as error:
+            except (*FAILURES, KeyboardInterrupt, TargetInterrupted) as error:
                 error_message = str(error) or type(error).__name__
-                (evidence / "target-failure.txt").write_text(error_message + "\n")
+                failure_path = evidence / "target-failure.txt"
+                failure_path.write_text(error_message + "\n")
             finally:
                 protect_cleanup()
             archive = bundle(workspace, evidence, compresslevel=1)

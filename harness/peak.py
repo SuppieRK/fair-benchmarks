@@ -27,6 +27,7 @@ from harness.measure import (
     build_gatling,
     bundle,
     gatling_command,
+    websocket_endpoint,
 )
 from harness.peak_http import HttpFixtures, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
@@ -125,6 +126,37 @@ def timestamp():
     return clock_anchor()
 
 
+def target_clock_bounds(start, end, snapshot):
+    bounds = {
+        "controller_before": start,
+        "controller_after": end,
+        "target_monotonic_ns": snapshot["monotonic_ns"]
+        if "monotonic_after_ns" in snapshot
+        else None,
+        "target_monotonic_after_ns": snapshot.get("monotonic_after_ns"),
+        "target_utc_ns": snapshot.get("utc_ns"),
+    }
+    if "monotonic_after_ns" in snapshot:
+        bounds["target_minus_controller_monotonic_bounds_ns"] = (
+            snapshot["monotonic_after_ns"] - end["monotonic_ns"],
+            snapshot["monotonic_ns"] - start["monotonic_ns"],
+        )
+    remote_utc = snapshot.get("utc_ns")
+    if remote_utc is not None and "monotonic_after_ns" in snapshot:
+        uncertainty = sum(
+            anchor["monotonic_after_ns"] - anchor["monotonic_ns"]
+            for anchor in (start, end, snapshot)
+        )
+        bounds["target_minus_controller_utc_bounds_ns"] = (
+            remote_utc - end["utc_ns"] - uncertainty,
+            remote_utc - start["utc_ns"] + uncertainty,
+        )
+        bounds["clock_alignment_assumption"] = (
+            "Clock rates and wall offsets were stable during this control exchange"
+        )
+    return bounds
+
+
 def run_generator(session, command, log, timeout, cpus):
     session.ready()
     phase = "warmup" if log.parent.name.startswith("warmup") else "measurement"
@@ -134,7 +166,7 @@ def run_generator(session, command, log, timeout, cpus):
         start = timestamp()
         try:
             snapshot = session.sample(f"{phase}-{boundary}")
-        except (*RUN_FAILURES, KeyboardInterrupt) as error:
+        except (*RUN_FAILURES, KeyboardInterrupt, BenchmarkInterrupted) as error:
             target_clock[boundary] = {
                 "controller_before": start,
                 "controller_after": timestamp(),
@@ -142,33 +174,7 @@ def run_generator(session, command, log, timeout, cpus):
             }
             raise
         end = timestamp()
-        target_clock[boundary] = {
-            "controller_before": start,
-            "controller_after": end,
-            "target_monotonic_ns": snapshot["monotonic_ns"]
-            if "monotonic_after_ns" in snapshot
-            else None,
-            "target_monotonic_after_ns": snapshot.get("monotonic_after_ns"),
-            "target_utc_ns": snapshot.get("utc_ns"),
-        }
-        if "monotonic_after_ns" in snapshot:
-            target_clock[boundary]["target_minus_controller_monotonic_bounds_ns"] = (
-                snapshot["monotonic_after_ns"] - end["monotonic_ns"],
-                snapshot["monotonic_ns"] - start["monotonic_ns"],
-            )
-        remote_utc = snapshot.get("utc_ns")
-        if remote_utc is not None and "monotonic_after_ns" in snapshot:
-            uncertainty = sum(
-                anchor["monotonic_after_ns"] - anchor["monotonic_ns"]
-                for anchor in (start, end, snapshot)
-            )
-            target_clock[boundary]["target_minus_controller_utc_bounds_ns"] = (
-                remote_utc - end["utc_ns"] - uncertainty,
-                remote_utc - start["utc_ns"] + uncertainty,
-            )
-            target_clock[boundary]["clock_alignment_assumption"] = (
-                "Clock rates and wall offsets were stable during this control exchange"
-            )
+        target_clock[boundary] = target_clock_bounds(start, end, snapshot)
         return snapshot
 
     started = timestamp()
@@ -183,9 +189,9 @@ def run_generator(session, command, log, timeout, cpus):
             result = launch_generator(command, log, timeout, timeline, phase)
             finished = result["observed_exit"]
         after = sample_target("end")
-    except (KeyboardInterrupt, *RUN_FAILURES):
+    except (KeyboardInterrupt, BenchmarkInterrupted, *RUN_FAILURES):
         if start_sampled and "end" not in target_clock:
-            with suppress(*RUN_FAILURES, KeyboardInterrupt):
+            with suppress(*RUN_FAILURES, KeyboardInterrupt, BenchmarkInterrupted):
                 sample_target("end")
         raise
     finally:
@@ -322,7 +328,7 @@ class MessageWindows:
                 *self.prefix,
                 "bench.runner.RoomPeak",
                 path,
-                endpoint.replace("http://", "ws://", 1) + "/ws",
+                websocket_endpoint(endpoint) + "/ws",
                 str(seconds),
                 str(config.concurrency),
             ]
@@ -456,22 +462,7 @@ class ZrkWindows:
                 verify if config.scenario in {"upload", "catalog"} else None,
                 cpu_capacity=self.cpu_capacity,
             )
-            issued = details["issued_by_connection"]
-            if config.scenario == "json":
-                details["input"] = offered_json(path / "corpus", issued, self.threads)
-                for group in details["groups"].values():
-                    group["verified_events"] = (
-                        group["correct"] * details["input"]["events_per_batch"]
-                    )
-            elif self.fixtures:
-                details["input"] = self.fixtures.offered(path, issued, self.threads)
-                if config.scenario in {"upload", "download"}:
-                    details["file_admissions_by_size_band"] = file_admissions(
-                        details, details["input"]["by_file_size_band"]
-                    )
-                if config.scenario == "catalog":
-                    for phase, count in read_json(path / "catalog-records.json").items():
-                        details["groups"][phase]["verified_records"] = count
+            self.record_offered_inputs(path, details)
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,
@@ -497,6 +488,22 @@ class ZrkWindows:
         finally:
             if self.fixtures:
                 self.fixtures.release_inputs(path)
+
+    def record_offered_inputs(self, path, details):
+        issued = details["issued_by_connection"]
+        if self.config.scenario == "json":
+            details["input"] = offered_json(path / "corpus", issued, self.threads)
+            for group in details["groups"].values():
+                group["verified_events"] = group["correct"] * details["input"]["events_per_batch"]
+        elif self.fixtures:
+            details["input"] = self.fixtures.offered(path, issued, self.threads)
+            if self.config.scenario in {"upload", "download"}:
+                details["file_admissions_by_size_band"] = file_admissions(
+                    details, details["input"]["by_file_size_band"]
+                )
+            if self.config.scenario == "catalog":
+                for phase, count in read_json(path / "catalog-records.json").items():
+                    details["groups"][phase]["verified_records"] = count
 
 
 def classify_capacity(window):
@@ -572,7 +579,7 @@ def record_download_cache(session, path):
         write_json(path / "download-cache.json", {**details, "start": started, "end": timestamp()})
 
 
-class BenchmarkInterrupted(KeyboardInterrupt):
+class BenchmarkInterrupted(Exception):
     def __init__(self, signum):
         self.signum = signum
         super().__init__(f"Benchmark interrupted by {signal.Signals(signum).name}")
@@ -608,21 +615,68 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
     """Run the benchmark and retain run evidence through controller interruption."""
     try:
         return run_peak(adapter, config, workspace, session_factory)
-    except KeyboardInterrupt as error:
+    except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         exit_code, failure = interruption_outcome(error)
         evidence = workspace / "evidence"
-        if evidence.is_dir() and not (workspace / "evidence.tar.gz.sha256").is_file():
+        checksum = workspace / "evidence.tar.gz.sha256"
+        if evidence.is_dir() and not checksum.is_file():
             with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
                 result_path = evidence / "result.json"
-                outcome = (
-                    read_json(result_path)
-                    if result_path.exists()
-                    else {"warmups": [], "windows": [], "median_goodput": None}
-                )
+                outcome = {"warmups": [], "windows": [], "median_goodput": None}
+                if result_path.exists():
+                    outcome = read_json(result_path)
                 outcome.update(status="interrupted", failure=failure)
                 write_json(result_path, outcome)
                 bundle(workspace, evidence, compresslevel=1)
         return exit_code
+
+
+def run_windows(config, windows, session, driver, warmup_seconds, measurements, warmups):
+    with session.running(config.scenario, seed=driver.seed) as endpoint:
+        for attempt in range(1, config.repeat + 1):
+            path = windows / f"measurement-{attempt}"
+            warmup_path = windows / f"warmup-{attempt}"
+            measurement = prepare_window(driver, endpoint, path, config.seconds)
+            prepared_warmup = prepare_window(driver, endpoint, warmup_path, warmup_seconds)
+            if config.scenario == "download":
+                record_download_cache(session, warmup_path)
+            warmup = record_window(driver, session, prepared_warmup)
+            warmups.append(
+                {
+                    "evidence": f"windows/{warmup_path.name}/window.json",
+                    "verdict": warmup["verdict"],
+                }
+            )
+            if warmup["verdict"] != "pass":
+                break
+            if config.scenario == "download":
+                record_download_cache(session, path)
+            window = record_window(driver, session, measurement)
+            measurements.append(
+                {
+                    "evidence": f"windows/{path.name}/window.json",
+                    "verdict": window["verdict"],
+                    "goodput": window["goodput"],
+                }
+            )
+            if window["verdict"] == "execution_failed":
+                break
+
+
+def run_status(measurements, warmups, valid, failure, interruption_status):
+    verdicts = {window["verdict"] for window in measurements}
+
+    if interruption_status is not None:
+        status = "interrupted"
+    elif failure is not None or "execution_failed" in verdicts:
+        status = "execution_failed"
+    elif any(warmup["verdict"] != "pass" for warmup in warmups):
+        status = "warmup_failed"
+    elif "verification_failed" in verdicts:
+        status = "verification_failed"
+    else:
+        status = "measured" if valid else "inconclusive"
+    return status
 
 
 def run_peak(adapter, config, workspace, session_factory):
@@ -680,54 +734,16 @@ def run_peak(adapter, config, workspace, session_factory):
             session = RemoteTargetSession(
                 adapter, workspace, config.target_profile, load_cpus=config.load_cpus
             )
-        with session.running(config.scenario, seed=driver.seed) as endpoint:
-            for attempt in range(1, config.repeat + 1):
-                path = windows / f"measurement-{attempt}"
-                warmup_path = windows / f"warmup-{attempt}"
-                measurement = prepare_window(driver, endpoint, path, config.seconds)
-                prepared_warmup = prepare_window(driver, endpoint, warmup_path, warmup_seconds)
-                if config.scenario == "download":
-                    record_download_cache(session, warmup_path)
-                warmup = record_window(driver, session, prepared_warmup)
-                warmups.append(
-                    {
-                        "evidence": f"windows/{warmup_path.name}/window.json",
-                        "verdict": warmup["verdict"],
-                    }
-                )
-                if warmup["verdict"] != "pass":
-                    break
-                if config.scenario == "download":
-                    record_download_cache(session, path)
-                window = record_window(driver, session, measurement)
-                measurements.append(
-                    {
-                        "evidence": f"windows/{path.name}/window.json",
-                        "verdict": window["verdict"],
-                        "goodput": window["goodput"],
-                    }
-                )
-                if window["verdict"] == "execution_failed":
-                    break
-    except KeyboardInterrupt as error:
+        run_windows(config, windows, session, driver, warmup_seconds, measurements, warmups)
+    except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         interruption_status, failure = interruption_outcome(error)
     except RUN_FAILURES as error:
         failure = failure_details(error)
 
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
-        verdicts = {window["verdict"] for window in measurements}
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
-        if interruption_status is not None:
-            status = "interrupted"
-        elif failure is not None or "execution_failed" in verdicts:
-            status = "execution_failed"
-        elif any(warmup["verdict"] != "pass" for warmup in warmups):
-            status = "warmup_failed"
-        elif "verification_failed" in verdicts:
-            status = "verification_failed"
-        else:
-            status = "measured" if valid else "inconclusive"
+        status = run_status(measurements, warmups, valid, failure, interruption_status)
         outcome = {
             "status": status,
             "warmups": warmups,

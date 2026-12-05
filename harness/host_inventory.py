@@ -11,7 +11,9 @@ from time import monotonic_ns, time_ns
 PROC = Path("/proc")
 SYS = Path("/sys")
 MACHINE_FIELDS = ("allocation", "plan", "provider", "zone")
-CGROUP_LIMIT_FILES = ("cpu.max", "memory.max", "memory.high", "memory.swap.max")
+CPU_MAX = "cpu.max"
+MEMORY_MAX = "memory.max"
+CGROUP_LIMIT_FILES = (CPU_MAX, MEMORY_MAX, "memory.high", "memory.swap.max")
 
 
 @dataclass(frozen=True)
@@ -107,7 +109,7 @@ def visible_cgroup(entries, mounts):
 
 
 def cgroup_limit(name, value, level):
-    if name == "cpu.max":
+    if name == CPU_MAX:
         quota, period = value.split()
         quota_us = None if quota == "max" else int(quota)
         period_us = int(period)
@@ -120,7 +122,7 @@ def cgroup_limit(name, value, level):
     return {"level": level, "bytes": limit}
 
 
-def resource_limits(cpus, *, proc=PROC, mounts=None):
+def memory_limits(proc):
     memory_unavailable = {}
     memory_read_failure = None
     try:
@@ -138,22 +140,13 @@ def resource_limits(cpus, *, proc=PROC, mounts=None):
             memory_bytes[name] = int(memory[field].split()[0]) * 1024
         except KeyError, IndexError, ValueError:
             memory_bytes[name] = None
-            memory_unavailable[name] = (
-                memory_read_failure or f"No usable {field} value in /proc/meminfo"
-            )
-    machine_memory = memory_bytes["machine_memory_bytes"]
-    controls = {name: [] for name in CGROUP_LIMIT_FILES}
-    placement = {"cpuset.cpus.effective": None, "cpuset.mems.effective": None}
-    missing = {}
+            missing_field = f"No usable {field} value in /proc/meminfo"
+            memory_unavailable[name] = memory_read_failure or missing_field
+    return memory_bytes, memory_unavailable
+
+
+def cgroup_membership(proc, mounts):
     legacy = set()
-
-    def control_text(directory, name):
-        try:
-            return optional_text(directory / name)
-        except OSError as error:
-            missing[name] = f"Cannot read cgroup setting ({type(error).__name__})"
-            return None
-
     try:
         entries = [line.split(":", 2) for line in (proc / "self/cgroup").read_text().splitlines()]
         legacy = {"cpu", "memory"}.intersection(
@@ -163,8 +156,36 @@ def resource_limits(cpus, *, proc=PROC, mounts=None):
             entries, mounts if mounts is not None else mount_inventory(proc)
         )
     except (OSError, ValueError) as error:
-        match = None
-        visibility = f"Cgroup membership inspection failed ({type(error).__name__})"
+        return None, legacy, f"Cgroup membership inspection failed ({type(error).__name__})"
+    return match, legacy, visibility
+
+
+def read_cgroup_limits(group, mount_point, controls, control_text, missing):
+    for level, directory in enumerate((group, *group.parents)):
+        for name in controls:
+            value = control_text(directory, name)
+            if value:
+                try:
+                    controls[name].append(cgroup_limit(name, value, level))
+                except ValueError:
+                    missing[name] = "Cgroup setting did not contain a valid limit"
+        if directory == mount_point:
+            break
+
+
+def cgroup_limits(proc, mounts):
+    controls = {name: [] for name in CGROUP_LIMIT_FILES}
+    placement = {"cpuset.cpus.effective": None, "cpuset.mems.effective": None}
+    missing = {}
+
+    def control_text(directory, name):
+        try:
+            return optional_text(directory / name)
+        except OSError as error:
+            missing[name] = f"Cannot read cgroup setting ({type(error).__name__})"
+            return None
+
+    match, legacy, visibility = cgroup_membership(proc, mounts)
     if match:
         mount, group = match
         for name in placement:
@@ -172,36 +193,34 @@ def resource_limits(cpus, *, proc=PROC, mounts=None):
         mount_type = control_text(mount.point, "cgroup.type")
         if mount.root != PurePosixPath("/") or mount_type is not None or "cgroup.type" in missing:
             visibility = "Cgroup ancestry above the mounted subtree is unavailable"
-        for level, directory in enumerate((group, *group.parents)):
-            for name in controls:
-                value = control_text(directory, name)
-                if value:
-                    try:
-                        controls[name].append(cgroup_limit(name, value, level))
-                    except ValueError:
-                        missing[name] = "Cgroup setting did not contain a valid limit"
-            if directory == mount.point:
-                break
+        read_cgroup_limits(group, mount.point, controls, control_text, missing)
     for controller in sorted(legacy):
         missing[f"{controller}.max"] = "Limit is managed by a legacy cgroup controller"
+    return controls, placement, missing, visibility
+
+
+def resource_limits(cpus, *, proc=PROC, mounts=None):
+    memory_bytes, memory_unavailable = memory_limits(proc)
+    machine_memory = memory_bytes["machine_memory_bytes"]
+    controls, placement, missing, visibility = cgroup_limits(proc, mounts)
     observed_cpu = min(
         (
             item["quota_us"] / item["period_us"]
-            for item in controls["cpu.max"]
+            for item in controls[CPU_MAX]
             if item["quota_us"] is not None
         ),
         default=None,
     )
     observed_ram = min(
-        (item["bytes"] for item in controls["memory.max"] if item["bytes"] is not None),
+        (item["bytes"] for item in controls[MEMORY_MAX] if item["bytes"] is not None),
         default=None,
     )
     cpu_ceiling = len(cpus) if observed_cpu is None else min(len(cpus), observed_cpu)
     ram_ceiling = machine_memory
     if machine_memory is not None and observed_ram is not None:
         ram_ceiling = min(machine_memory, observed_ram)
-    cpu_visible = visibility is None and "cpu.max" not in missing
-    ram_visible = visibility is None and "memory.max" not in missing
+    cpu_visible = visibility is None and CPU_MAX not in missing
+    ram_visible = visibility is None and MEMORY_MAX not in missing
     for name, value in {**placement, **controls}.items():
         if not value:
             missing.setdefault(name, visibility or "Controller setting is absent or disabled")
@@ -265,13 +284,16 @@ def network_interfaces(observe):
     interfaces = {}
     for entry in sorted((SYS / "class/net").iterdir()):
         interface_type = observe(
-            f"interfaces.{entry.name}.type", lambda: optional_text(entry / "type")
+            f"interfaces.{entry.name}.type", lambda entry=entry: optional_text(entry / "type")
         )
         interfaces[entry.name] = {
             "operstate": observe(
-                f"interfaces.{entry.name}.operstate", lambda: optional_text(entry / "operstate")
+                f"interfaces.{entry.name}.operstate",
+                lambda entry=entry: optional_text(entry / "operstate"),
             ),
-            "mtu": observe(f"interfaces.{entry.name}.mtu", lambda: optional_text(entry / "mtu")),
+            "mtu": observe(
+                f"interfaces.{entry.name}.mtu", lambda entry=entry: optional_text(entry / "mtu")
+            ),
             "loopback": interface_type == "772" if interface_type is not None else None,
         }
     return interfaces
@@ -339,6 +361,25 @@ def external_deployment(scenario, machine, traffic_path):
     }
 
 
+def reported_os(observe, unavailable):
+    os_release = observe("os", platform.freedesktop_os_release) or {}
+    os_fields = {key: os_release.get(key) for key in ("ID", "VERSION_ID", "PRETTY_NAME")}
+    for name, value in os_fields.items():
+        if value is None:
+            unavailable[f"os.{name}"] = "Field was not provided by os-release"
+    return os_fields
+
+
+def reported_runner(role, environment, unavailable):
+    environment = os.environ if environment is None else environment
+    runner = runner_identity(environment) if role == "generator" else None
+    if runner:
+        for name, value in runner.items():
+            if value is None:
+                unavailable[f"github_actions.{name}"] = "Field was not exposed to the job"
+    return runner
+
+
 def host_inventory(workspace, cpus, *, role, environment=None):
     info = os.uname()
     affinity = sorted(os.sched_getaffinity(0))
@@ -358,11 +399,7 @@ def host_inventory(workspace, cpus, *, role, environment=None):
     clock_start = monotonic_ns()
     wall = time_ns()
     clock_end = monotonic_ns()
-    os_release = observe("os", platform.freedesktop_os_release) or {}
-    os_fields = {key: os_release.get(key) for key in ("ID", "VERSION_ID", "PRETTY_NAME")}
-    for name, value in os_fields.items():
-        if value is None:
-            unavailable[f"os.{name}"] = "Field was not provided by os-release"
+    os_fields = reported_os(observe, unavailable)
     models = observe("cpu_models", lambda: cpu_models(PROC, set(cpus)))
     filesystem = observe("workspace_filesystem", lambda: workspace_filesystem(workspace, mounts))
     if filesystem and filesystem["type"] is None:
@@ -374,18 +411,16 @@ def host_inventory(workspace, cpus, *, role, environment=None):
     cores = observe("guest_cores", lambda: cpu_topology(cpus))
     siblings = {
         cpu: {
-            name: observe(f"cpu_siblings.{cpu}.{name}", lambda: scoped_siblings(cpu, name, cpus))
+            name: observe(
+                f"cpu_siblings.{cpu}.{name}",
+                lambda cpu=cpu, name=name: scoped_siblings(cpu, name, cpus),
+            )
             for name in ("core", "package")
         }
         for cpu in cpus
     }
     interfaces = observe("interfaces", lambda: network_interfaces(observe))
-    environment = os.environ if environment is None else environment
-    runner = runner_identity(environment) if role == "generator" else None
-    if runner:
-        for name, value in runner.items():
-            if value is None:
-                unavailable[f"github_actions.{name}"] = "Field was not exposed to the job"
+    runner = reported_runner(role, environment, unavailable)
     return {
         "schema": 1,
         "role": role,
