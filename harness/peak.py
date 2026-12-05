@@ -20,11 +20,10 @@ from harness.measure import (
     bundle,
     checked_count,
     gatling_command,
-    generator_java,
 )
 from harness.peak_http import HttpFixtures
 from harness.peak_messages import prepare_messages, room_report, webhook_report
-from harness.runtime import ROOT, logged_run, read_json, write_json
+from harness.runtime import ROOT, read_json, write_json
 from harness.target_session import LocalTargetSession, check_cpu_cores
 
 RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
@@ -186,24 +185,8 @@ class MessageWindows:
         )
         affinity = ("taskset", "-c", ",".join(map(str, config.load_cpus)))
         evidence = workspace / "evidence"
-        if config.scenario == "webhook":
-            self.version = "Gatling 3.16.1"
-            self.prefix = (*affinity, *build_gatling(os.environ, workspace, evidence))
-        else:
-            java, found = generator_java(os.environ)
-            self.version = "JDK WebSocket client"
-            (evidence / "websocket-java-version.txt").write_text(found)
-            classes = workspace / "websocket-classes"
-            logged_run(
-                [
-                    java.with_name("javac"),
-                    "-d",
-                    classes,
-                    ROOT / "harness/gatling/src/main/java/bench/runner/RoomPeak.java",
-                ],
-                evidence / "websocket-build.log",
-            )
-            self.prefix = (*affinity, java, "-cp", classes, "bench.runner.RoomPeak")
+        self.version = "Gatling 3.16.1" if config.scenario == "webhook" else "JDK WebSocket client"
+        self.prefix = (*affinity, *build_gatling(os.environ, workspace, evidence))
 
     def prepare(self, endpoint, path, seconds):
         config = self.config
@@ -227,9 +210,9 @@ class MessageWindows:
         else:
             command = [
                 *self.prefix,
+                "bench.runner.RoomPeak",
                 path,
                 endpoint.replace("http://", "ws://", 1) + "/ws",
-                str(input_rate),
                 str(seconds),
                 str(config.concurrency),
             ]
@@ -395,7 +378,7 @@ def classify_capacity(window):
         return "failed"
     if window.get("incomplete_workload_mix"):
         return "incomplete_workload_mix"
-    if window["correct"] == 0:
+    if window.get("verified_deliveries_per_second", window["correct"]) == 0:
         return "no_completions"
     return "pass"
 

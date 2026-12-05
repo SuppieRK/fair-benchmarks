@@ -6,7 +6,7 @@ import json
 from collections import Counter
 
 from harness.corpus import CORPUS_FILE, read_rows, webhook_corpus, websocket_corpus
-from harness.http import assert_json
+from harness.http import assert_json, unique_object
 from harness.measure import latency
 
 
@@ -23,13 +23,15 @@ def prepare_messages(scenario, path, seed, *, run_seed, rate, seconds):
         websocket_corpus(path, seed, rate, warmup=0, seconds=seconds)
 
 
-def measured_group(values, planned):
+def latency_distribution(values):
     return {
-        "planned": planned,
-        "correct": len(values),
         "latency_ms": latency(values) if values else {},
         "histogram_ms": sorted(Counter(values).items()),
     }
+
+
+def measured_group(values, planned):
+    return {"planned": planned, "correct": len(values), **latency_distribution(values)}
 
 
 def report(groups, correct, wrong, sent, planned, seconds, *, extra=()):
@@ -206,21 +208,223 @@ def webhook_report(path, seconds, *, closed=False):
     )
 
 
+def room_window_counts(issued_at, received_at, cutoff, latency_scope):
+    recorded = [
+        round((time - issued_at[key]) / 1e6, 3)
+        for key, time in received_at.items()
+        if time < cutoff
+    ]
+    expected = len(issued_at)
+    correct = len(recorded)
+    return {
+        **latency_distribution(recorded),
+        "latency_scope": latency_scope,
+        "expected": expected,
+        "correct": correct,
+        "correct_completion_share": correct / expected if expected else None,
+        "outstanding_at_cutoff": expected - correct,
+        "late_correct": len(received_at) - correct,
+        "missing_after_drain": expected - len(received_at),
+    }
+
+
+def closed_room_report(path, seconds, rooms, expected):
+    [boundary] = read_rows(path / "window.tsv")
+    start, cutoff, drain_end = map(int, boundary)
+    if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
+        raise ValueError("Invalid WebSocket cutoff or receive drain")
+
+    issued = {}
+    for id_, raw_time in read_rows(path / "admitted.tsv"):
+        time = int(raw_time)
+        if id_ not in expected or id_ in issued or not start <= time < cutoff:
+            raise ValueError(f"Unreconciled WebSocket admission {id_}")
+        issued[id_] = time
+    send_outcomes = {}
+    for id_, raw_time, status in read_rows(path / "send-outcomes.tsv"):
+        time = int(raw_time)
+        if (
+            id_ not in issued
+            or id_ in send_outcomes
+            or time < issued[id_]
+            or status not in {"sent", "failed", "timeout"}
+        ):
+            raise ValueError(f"Unreconciled WebSocket send outcome {id_}")
+        send_outcomes[id_] = (time, status)
+
+    wanted_deliveries = {
+        (id_, peer): time for id_, time in issued.items() for peer in rooms[expected[id_]["room"]]
+    }
+    acknowledgments = {}
+    deliveries = {}
+    discrepancies = Counter()
+    for peer, raw_time, raw in read_rows(path / "received.tsv"):
+        time = int(raw_time)
+        if time >= drain_end:
+            discrepancies["after_capture"] += 1
+            continue
+        try:
+            body = json.loads(
+                base64.b64decode(raw, validate=True).decode("utf-8"),
+                object_pairs_hook=unique_object,
+            )
+        except AssertionError, ValueError, RecursionError:
+            discrepancies["malformed_frame"] += 1
+            continue
+        if not isinstance(body, dict) or any(
+            isinstance(value, (dict, list)) for value in body.values()
+        ):
+            discrepancies["malformed_frame"] += 1
+            continue
+        id_ = body.get("id")
+        if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
+            discrepancies["frame_without_admission"] += 1
+            continue
+
+        key = (id_, peer)
+        if body.get("type") == "message":
+            if key not in wanted_deliveries:
+                discrepancies["wrong_recipient"] += 1
+                continue
+            if body != {**expected[id_], "type": "message"}:
+                discrepancies["wrong_delivery"] += 1
+                continue
+            if key in deliveries:
+                discrepancies["duplicate_delivery"] += 1
+            deliveries[key] = min(time, deliveries.get(key, time))
+        elif peer == "publisher":
+            wanted = {
+                "type": "published",
+                "id": id_,
+                "recipients": len(rooms[expected[id_]["room"]]),
+            }
+            if type(body.get("recipients")) is not int or body != wanted:
+                discrepancies["wrong_acknowledgment"] += 1
+                continue
+            if id_ in acknowledgments:
+                discrepancies["duplicate_acknowledgment"] += 1
+            acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
+        else:
+            discrepancies["unexpected_frame"] += 1
+
+    complete = {}
+    for id_, when in acknowledgments.items():
+        recipients = rooms[expected[id_]["room"]]
+        arrivals = [deliveries.get((id_, peer)) for peer in recipients]
+        if all(time is not None for time in arrivals):
+            complete[id_] = max([when, *arrivals])
+
+    peers = {"observer", "publisher"}.union(*rooms.values())
+    socket_events = []
+    for peer, raw_time, kind, detail in read_rows(path / "socket-events.tsv"):
+        time = int(raw_time)
+        if peer not in peers or kind not in {"close", "error"} or time >= drain_end:
+            raise ValueError("Unreconciled WebSocket socket event")
+        socket_events.append({"peer": peer, "time_ns": time, "kind": kind, "detail": detail})
+
+    publishes = room_window_counts(issued, complete, cutoff, "publish_admission_to_full_fanout")
+    groups = {
+        "publishes": publishes,
+        "acknowledgments": room_window_counts(
+            issued, acknowledgments, cutoff, "publish_admission_to_publisher_acknowledgment"
+        ),
+        "deliveries": room_window_counts(
+            wanted_deliveries, deliveries, cutoff, "publish_admission_to_complete_subscriber_frame"
+        ),
+    }
+    if any(
+        discrepancies[field]
+        for field in ("frame_without_admission", "duplicate_acknowledgment", "duplicate_delivery")
+    ):
+        for group in groups.values():
+            group["correct_completion_share"] = None
+    delivered = groups["deliveries"]
+    local_outcomes = Counter(status for _, status in send_outcomes.values())
+    unresolved_sends = len(issued) - len(send_outcomes)
+    duration = (cutoff - start) / 1e9
+    return {
+        "issued": len(issued),
+        "correct": publishes["correct"],
+        "reported_completions": publishes["correct"],
+        "correct_completion_share": publishes["correct_completion_share"],
+        "outstanding_at_cutoff": publishes["outstanding_at_cutoff"],
+        "late_correct": publishes["late_correct"],
+        "missing_after_drain": publishes["missing_after_drain"],
+        "issued_by_room": dict(Counter(expected[id_]["room"] for id_ in issued)),
+        "issued_payload_bytes": sum(len(expected[id_]["payload"]) for id_ in issued),
+        "wrong": sum(discrepancies.values()),
+        "frame_discrepancies": dict(discrepancies),
+        "p95_ms": delivered["latency_ms"].get("p95"),
+        "latency_scope": delivered["latency_scope"],
+        "measured_seconds": duration,
+        "window": {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain_end},
+        "groups": groups,
+        "goodput_unit": "verified_subscriber_deliveries/s",
+        "verified_deliveries_per_second": delivered["correct"] / duration,
+        "local_send_outcomes": {
+            "sent": local_outcomes["sent"],
+            "failed": local_outcomes["failed"],
+            "timeout": local_outcomes["timeout"],
+            "outstanding_at_cutoff": len(issued)
+            - sum(time < cutoff for time, _ in send_outcomes.values()),
+            "unresolved": unresolved_sends,
+        },
+        "socket_events": socket_events,
+        "target_overload": any(
+            event["kind"] == "close" and event["detail"] == "1013" for event in socket_events
+        ),
+        "errors": {
+            "local_send_failures": local_outcomes["failed"],
+            "local_send_timeouts": local_outcomes["timeout"],
+            "unresolved_local_sends": unresolved_sends,
+            "missing_after_drain": publishes["missing_after_drain"],
+            "peer_events": len(socket_events),
+        },
+        "corpus_exhausted": len(issued) == len(expected),
+    }
+
+
 def room_report(path, seconds, *, closed=False):
-    alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
-    rooms = {alpha: {"a", "b"}, beta: {"c"}, empty: set()}
+    [(alpha, beta, empty)] = read_rows(path / "rooms.tsv")
+    memberships = (("a", alpha), ("b", alpha), ("c", beta))
+    rooms = {room: set() for room in (alpha, beta, empty)}
+    if len(rooms) != 3:
+        raise ValueError("Expected three distinct WebSocket room names")
+    for peer, room in memberships:
+        rooms[room].add(peer)
     subscriptions = [
-        (socket, json.loads(base64.b64decode(raw)))
+        (
+            socket,
+            json.loads(
+                base64.b64decode(raw, validate=True).decode("utf-8"),
+                object_pairs_hook=unique_object,
+            ),
+        )
         for socket, raw in read_rows(path / "subscriptions.tsv")
     ]
     assert subscriptions == [
-        (peer, {"type": "subscribed", "room": room})
-        for peer, room in (("a", alpha), ("b", alpha), ("c", beta))
+        (peer, {"type": "subscribed", "room": room}) for peer, room in memberships
     ], "Room subscription acknowledgments differ from the profile"
-    expected = {id_: json.loads(body) for _, id_, _, body in read_rows(path / CORPUS_FILE)}
+    fixtures = read_rows(path / CORPUS_FILE)
+    expected = {
+        id_: json.loads(body, object_pairs_hook=unique_object) for _, id_, _, body in fixtures
+    }
+    if closed:
+        if len(expected) != len(fixtures) or any(
+            not isinstance(body, dict)
+            or set(body) != {"type", "id", "room", "payload"}
+            or body["type"] != "publish"
+            or body["id"] != id_
+            or body["room"] != room
+            or room not in rooms
+            or not isinstance(body["payload"], str)
+            for _, id_, room, _ in fixtures
+            for body in (expected[id_],)
+        ):
+            raise ValueError("Invalid WebSocket fixture IDs or rooms")
+        return closed_room_report(path, seconds, rooms, expected)
     published = read_rows(path / "published.tsv")
     peer_closes = dict(read_rows(path / "closed.tsv"))
-    deadline = int((path / "deadline-ns").read_text()) if closed else None
     sent = {id_: int(scheduled) for id_, scheduled, _ in published}
     dispatch_times = [int(actual) / 1e6 for _, _, actual in published]
     dispatch_lag = [
@@ -257,17 +461,12 @@ def room_report(path, seconds, *, closed=False):
         for id_, fixture in expected.items()
         if id_ in acknowledged and len(deliveries.get(id_, ())) == len(rooms[fixture["room"]])
     }
-    correct = sum(deadline is None or received_at <= deadline for received_at in complete.values())
-    acks = [
-        round(max(0, arrived - sent[id_]) / 1e6, 3)
-        for id_, arrived in acknowledged.items()
-        if deadline is None or arrived <= deadline
-    ]
+    correct = len(complete)
+    acks = [round(max(0, arrived - sent[id_]) / 1e6, 3) for id_, arrived in acknowledged.items()]
     received = [
         round(max(0, arrived - sent[id_]) / 1e6, 3)
         for id_, group in deliveries.items()
         for arrived in group.values()
-        if deadline is None or arrived <= deadline
     ]
     planned = sum(len(rooms[fixture["room"]]) for fixture in expected.values())
     groups = {
@@ -287,6 +486,6 @@ def room_report(path, seconds, *, closed=False):
             ("peer_close_codes", peer_closes),
             ("target_overload", "1013" in peer_closes.values()),
             ("errors", {"missing_after_drain": len(sent) - len(complete)}),
-            ("corpus_exhausted", closed and len(sent) >= len(expected)),
+            ("corpus_exhausted", False),
         ),
     )

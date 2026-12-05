@@ -572,3 +572,149 @@ def test_json_shards_have_disjoint_receipts_and_the_same_mean_payload(tmp_path):
             assert key not in receipts
             assert key == sum(event["id"] for event in json.loads(body)["events"])
             receipts.add(key)
+
+
+def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
+    start, cutoff, drain_end = 1_000_000_000, 3_000_000_000, 4_000_000_000
+    write_rows(tmp_path / "rooms.tsv", [("alpha", "beta", "empty")])
+    write_rows(
+        tmp_path / "subscriptions.tsv",
+        [
+            (peer, encoded({"type": "subscribed", "room": room}))
+            for peer, room in (("a", "alpha"), ("b", "alpha"), ("c", "beta"))
+        ],
+    )
+    fixtures = {
+        id_: {"type": "publish", "room": room, "id": id_, "payload": id_}
+        for id_, room in (
+            ("boundary", "beta"),
+            ("partial", "alpha"),
+            ("failed", "beta"),
+            ("empty", "empty"),
+            ("timed-out", "beta"),
+            ("unissued", "alpha"),
+        )
+    }
+
+    def ack(id_, recipients, when):
+        return (
+            "publisher",
+            when,
+            encoded({"type": "published", "id": id_, "recipients": recipients}),
+        )
+
+    def delivery(id_, who, when):
+        return who, when, encoded({**fixtures[id_], "type": "message"})
+
+    write_rows(
+        tmp_path / "corpus.tsv",
+        [("measured", id_, body["room"], json.dumps(body)) for id_, body in fixtures.items()],
+    )
+    write_rows(tmp_path / "window.tsv", [(start, cutoff, drain_end)])
+    write_rows(tmp_path / "admitted.tsv", [(key, start) for key in fixtures if key != "unissued"])
+    write_rows(
+        tmp_path / "send-outcomes.tsv",
+        [
+            ("boundary", start + 10, "sent"),
+            ("partial", start + 20, "sent"),
+            ("failed", start + 30, "failed"),
+            ("empty", start + 40, "sent"),
+            ("timed-out", cutoff + 11, "timeout"),
+        ],
+    )
+    write_rows(tmp_path / "socket-events.tsv", [("a", drain_end - 1, "close", "1013")])
+    receipts = [
+        ack("boundary", 1, cutoff - 2),
+        ack("partial", 2, cutoff - 2),
+        ack("empty", 0, cutoff - 1),
+        ack("timed-out", 1, cutoff + 1),
+        delivery("boundary", "c", cutoff),
+        delivery("partial", "a", cutoff - 1),
+        delivery("timed-out", "c", cutoff + 2),
+    ]
+    write_rows(tmp_path / "received.tsv", receipts)
+    report = room_report(tmp_path, 2, closed=True)
+    assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain_end}
+    assert (report["issued"], report["correct"], report["late_correct"]) == (5, 1, 2)
+    assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (4, 2)
+    assert report["correct_completion_share"] == 0.2
+    assert report["target_overload"]
+    assert report["groups"]["acknowledgments"]["correct"] == 3
+    deliveries = report["groups"]["deliveries"]
+    assert (deliveries["expected"], deliveries["correct"], deliveries["late_correct"]) == (5, 1, 2)
+    assert (deliveries["outstanding_at_cutoff"], deliveries["missing_after_drain"]) == (4, 2)
+    assert deliveries["correct_completion_share"] == 0.2
+    assert report["verified_deliveries_per_second"] == 0.5
+    assert report["goodput_unit"] == "verified_subscriber_deliveries/s"
+    assert report["local_send_outcomes"] == {
+        "sent": 3,
+        "failed": 1,
+        "timeout": 1,
+        "outstanding_at_cutoff": 1,
+        "unresolved": 0,
+    }
+    excessive_nesting = '{"id":"failed","recipients":' + "[" * 100_000 + "1" + "]" * 100_000 + "}"
+    write_rows(
+        tmp_path / "received.tsv",
+        [
+            delivery("partial", "a", cutoff + 2),
+            *receipts,
+            delivery("partial", "b", drain_end),
+            delivery("partial", "observer", cutoff + 1),
+            ack("failed", True, cutoff - 1),
+            ack("unissued", 2, cutoff - 1),
+            ack("failed", 1, start),
+            ("publisher", cutoff + 3, "not base64"),
+            ("publisher", cutoff + 3, base64.b64encode(excessive_nesting.encode()).decode()),
+        ],
+    )
+    report = room_report(tmp_path, 2, closed=True)
+    assert report["correct_completion_share"] is None
+    assert report["groups"]["deliveries"]["correct_completion_share"] is None
+    assert report["groups"]["deliveries"]["correct"] == 1
+    assert report["frame_discrepancies"] == {
+        "duplicate_delivery": 1,
+        "after_capture": 1,
+        "wrong_recipient": 1,
+        "wrong_acknowledgment": 1,
+        "frame_without_admission": 2,
+        "malformed_frame": 2,
+    }
+    assert report["wrong"] == 8
+
+    write_rows(tmp_path / "admitted.tsv", [("boundary", cutoff)])
+    with pytest.raises(ValueError, match="Unreconciled WebSocket admission"):
+        room_report(tmp_path, 2, closed=True)
+
+
+def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path, monkeypatch):
+    monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
+    monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java", "-cp", "message-drivers"))
+    monkeypatch.setattr(peak, "prepare_messages", lambda *_args, **_kwargs: None)
+    config = SimpleNamespace(scenario="websocket", load_cpus=(2,), concurrency=11, fixture_rate=80)
+    driver = peak.MessageWindows(config, tmp_path)
+    path = tmp_path / "measurement-1"
+    assert driver.prepare("http://target.example:8080", path, 4) == [
+        "taskset",
+        "-c",
+        "2",
+        "java",
+        "-cp",
+        "message-drivers",
+        "bench.runner.RoomPeak",
+        path,
+        "ws://target.example:8080/ws",
+        "4",
+        "11",
+    ]
+
+
+def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
+    window = {"generator_busy": 0.1, "wrong": 0, "correct": 0, "reported_completions": 0}
+    assert classify_capacity({**window, "verified_deliveries_per_second": 2.5}) == "pass"
+    assert (
+        classify_capacity(
+            {**window, "correct": 1, "reported_completions": 1, "verified_deliveries_per_second": 0}
+        )
+        == "no_completions"
+    )
