@@ -23,7 +23,7 @@ from harness.verify import SCENARIOS
 FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 # A shared path keeps different checkout and workspace configurations mutually exclusive.
 # The opened inode is validated before use and is never read, written, or removed.
-TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")  # NOSONAR (python:S5443)
+TARGET_LOCK = Path("/tmp/fair-benchmarks-target.lock")  # NOSONAR(S5443)
 
 
 class TargetInterrupted(Exception):

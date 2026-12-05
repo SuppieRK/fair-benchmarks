@@ -25,6 +25,11 @@ from harness.runtime import read_json, write_json
 CONTROL_SECONDS = 180
 
 
+def validate_target_path(name, setting):
+    if not isinstance(setting, str) or not PurePosixPath(setting).is_absolute() or "\0" in setting:
+        raise ValueError(f"Set {name} to an absolute path on the target machine")
+
+
 def validate_http_origin(origin):
     if not isinstance(origin, str):
         raise ValueError("Set benchmark_endpoint to an HTTP origin")
@@ -68,13 +73,7 @@ class TargetProfile:
         profile = cls(**value)
         machine_labels(profile.machine)
         for key in ("checkout", "python", "workspace_dir"):
-            setting = getattr(profile, key)
-            if (
-                not isinstance(setting, str)
-                or not PurePosixPath(setting).is_absolute()
-                or "\0" in setting
-            ):
-                raise ValueError(f"Set {key} to an absolute path on the target machine")
+            validate_target_path(key, getattr(profile, key))
         if not isinstance(profile.ssh_destination, str) or not re.fullmatch(
             r"[A-Za-z0-9][A-Za-z0-9_.@:-]*", profile.ssh_destination
         ):

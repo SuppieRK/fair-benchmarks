@@ -307,6 +307,18 @@ def verified_phase_counts(by_phase, transport, scenario):
     return groups
 
 
+def verify_deferred_receipts(receipts, verify, by_phase):
+    if verify is None:
+        if next(receipts, None) is not None:
+            raise ValueError("Unexpected deferred HTTP receipt")
+        return
+    for receipt, credited_bytes, size in verify(receipts):
+        by_phase[(receipt.phase, 0)].verify_receipt(receipt, credited_bytes)
+        if size is not None:
+            band = by_phase.setdefault((receipt.phase, file_band(size)), Verification())
+            band.verify_receipt(receipt, credited_bytes)
+
+
 def reconcile_http_window(
     path, report, seconds, scenario, connections, workers, verify=None, *, cpu_capacity=None
 ):
@@ -319,15 +331,7 @@ def reconcile_http_window(
     by_phase = {(phase, 0): Verification() for phase in PHASES}
 
     receipts = verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase)
-    if verify is None:
-        if next(receipts, None) is not None:
-            raise ValueError("Unexpected deferred HTTP receipt")
-    else:
-        for receipt, credited_bytes, size in verify(receipts):
-            by_phase[(receipt.phase, 0)].verify_receipt(receipt, credited_bytes)
-            if size is not None:
-                band = by_phase.setdefault((receipt.phase, file_band(size)), Verification())
-                band.verify_receipt(receipt, credited_bytes)
+    verify_deferred_receipts(receipts, verify, by_phase)
 
     groups = verified_phase_counts(by_phase, transport, scenario)
     measured, late = (groups[phase] for phase in PHASES)
