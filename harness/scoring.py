@@ -143,19 +143,24 @@ def qualified_score(results, policy):
     }
 
 
+def bounded_samples(durations, limits):
+    low, high = limits
+    return (
+        isinstance(durations, list)
+        and len(durations) == 5
+        and all(nonnegative(duration) and low <= duration <= high for duration in durations)
+    )
+
+
 def bounded_reference(readings, bounds):
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
         return False
-    for phase in readings.values():
-        if not isinstance(phase, dict) or set(phase) != set(bounds):
-            return False
-        for name, durations in phase.items():
-            low, high = bounds[name]
-            if not isinstance(durations, list) or len(durations) != 5:
-                return False
-            if not all(nonnegative(duration) and low <= duration <= high for duration in durations):
-                return False
-    return True
+    return all(
+        isinstance(phase, dict)
+        and set(phase) == set(bounds)
+        and all(bounded_samples(durations, bounds[name]) for name, durations in phase.items())
+        for phase in readings.values()
+    )
 
 
 def valid_reference_bounds(bounds):

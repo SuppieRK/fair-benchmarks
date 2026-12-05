@@ -34,6 +34,8 @@ DEFAULT_LAUNCHES = 9
 METHODOLOGY_VERSION = 2
 CHECKPOINT_TIMEOUT = 240
 COHORT_BUDGET = 170 * 60
+COHORT_FILE = "cohort.json"
+GENERATOR_INVENTORY = "generator-host.json"
 ARTIFACT_CREDENTIALS = ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL", "ACTIONS_RESULTS_URL")
 
 
@@ -115,13 +117,13 @@ def launch_schedule(adapters, launches, seed):
 
 
 def checkpoint_launch(results, output, cohort, markers, credentials):
-    files = [results / "cohort.json", results / "generator-host.json"]
+    files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
     files.extend(sorted(output.glob("*.log")))
     for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
         files.extend(sorted(output.glob(f"*/{name}")))
     audit_evidence(output, markers)
-    audit_evidence(results / "cohort.json", markers)
-    audit_evidence(results / "generator-host.json", markers)
+    audit_evidence(results / COHORT_FILE, markers)
+    audit_evidence(results / GENERATOR_INVENTORY, markers)
     artifact = f"benchmark-{cohort['scenario']}-{cohort['github_run_attempt']}-{output.name}"
     subprocess.run(
         [
@@ -183,7 +185,7 @@ def run_cohort(environment, *, results=None, credentials=None):
         "rounds": rounds,
         "outcomes": [],
     }
-    manifest = results / "cohort.json"
+    manifest = results / COHORT_FILE
     with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-tools.") as temporary:
         directory = Path(temporary)
         target_profile, target_file, ssh_path, markers = configure_target(
@@ -200,7 +202,7 @@ def run_cohort(environment, *, results=None, credentials=None):
         results.mkdir(parents=True, exist_ok=True)
         write_json(manifest, cohort)
         write_json(
-            results / "generator-host.json",
+            results / GENERATOR_INVENTORY,
             host_inventory(
                 results, profile["load_cpus"], role="generator", environment=environment
             ),

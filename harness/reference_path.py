@@ -25,6 +25,7 @@ class ReferenceHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, _format, *_args):
+        # The control protocol uses stdout. Suppress the reference HTTP access log.
         pass
 
 

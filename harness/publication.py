@@ -635,6 +635,39 @@ def verified_server_release(scenarios, roster):
     }
 
 
+def add_server_version(snapshot, scenarios, rosters, main_sequence):
+    harness_revisions = {
+        scenario["harness_revision"] for scenario in scenarios.values() if scenario
+    }
+    if harness_revisions != {None}:
+        if len(harness_revisions) != 1:
+            raise ValueError("Cohorts used different measurement harness revisions")
+        harness_revision = harness_revisions.pop()
+        if not isinstance(harness_revision, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", harness_revision
+        ):
+            raise ValueError("Invalid measurement harness revision")
+        required_rosters = {
+            tuple(scenario.get("server_roster") or ())
+            for scenario in scenarios.values()
+            if scenario
+        }
+        if len(required_rosters) != 1:
+            raise ValueError("Cohorts used different server rosters")
+        required = list(required_rosters.pop())
+        if len(set(required)) != len(required) or not rosters.issubset(
+            {frozenset({server}) for server in required}
+        ):
+            raise ValueError("Invalid server roster in measurement evidence")
+        snapshot.update(
+            schema=2,
+            server=verified_server_release(scenarios, rosters.pop()),
+            harness_revision=harness_revision,
+            main_sequence=main_sequence,
+            server_roster=required,
+        )
+
+
 def build_snapshot(
     artifacts, release, run, scoring=None, *, publication_revision=None, main_sequence=None
 ):
@@ -679,36 +712,7 @@ def build_snapshot(
         "methodology_sha256": methodology_sha256,
         "scenarios": scenarios,
     }
-    harness_revisions = {
-        scenario["harness_revision"] for scenario in scenarios.values() if scenario
-    }
-    if harness_revisions != {None}:
-        if len(harness_revisions) != 1:
-            raise ValueError("Cohorts used different measurement harness revisions")
-        harness_revision = harness_revisions.pop()
-        if not isinstance(harness_revision, str) or not re.fullmatch(
-            r"[a-f0-9]{64}", harness_revision
-        ):
-            raise ValueError("Invalid measurement harness revision")
-        required_rosters = {
-            tuple(scenario.get("server_roster") or ())
-            for scenario in scenarios.values()
-            if scenario
-        }
-        if len(required_rosters) != 1:
-            raise ValueError("Cohorts used different server rosters")
-        required = list(required_rosters.pop())
-        if len(set(required)) != len(required) or not rosters.issubset(
-            {frozenset({server}) for server in required}
-        ):
-            raise ValueError("Invalid server roster in measurement evidence")
-        snapshot.update(
-            schema=2,
-            server=verified_server_release(scenarios, rosters.pop()),
-            harness_revision=harness_revision,
-            main_sequence=main_sequence,
-            server_roster=required,
-        )
+    add_server_version(snapshot, scenarios, rosters, main_sequence)
     snapshot["scores"] = snapshot_scores(snapshot)
     if snapshot["schema"] == 2:
         snapshot["comparison_id"] = comparison_identity(snapshot, scoring)

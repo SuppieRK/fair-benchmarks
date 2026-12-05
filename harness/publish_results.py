@@ -157,14 +157,19 @@ def restore_checkpoints(artifacts, attempt):
             launch = checkpoint.name.removeprefix(f"{name}-")
             completed = destination / launch
             uploaded = checkpoint / launch
-            if completed.exists():
-                for path in uploaded.rglob("*"):
-                    if path.is_file():
-                        part = completed / path.relative_to(uploaded)
-                        if not part.is_file() or sha256_file(part) != sha256_file(path):
-                            raise ValueError(f"Conflicting evidence for {name}/{launch}")
-                continue
-            shutil.move(uploaded, completed)
+            restore_launch(uploaded, completed)
+
+
+def restore_launch(uploaded, completed):
+    if not completed.exists():
+        shutil.move(uploaded, completed)
+        return
+    for path in uploaded.rglob("*"):
+        if not path.is_file():
+            continue
+        part = completed / path.relative_to(uploaded)
+        if not part.is_file() or sha256_file(part) != sha256_file(path):
+            raise ValueError(f"Conflicting evidence for {completed.parent.name}/{completed.name}")
 
 
 def main_sequence(revision):
@@ -176,20 +181,7 @@ def main_sequence(revision):
     return len(history) - history.index(revision)
 
 
-def publish(repository, run_id, attempt, policy_file, revision):
-    run = run_attempt(repository, run_id, attempt)
-    tag = f"benchmark-{run_id}-{attempt}"
-    existing = find_release(repository, tag)
-    ensure_release_index(repository, revision)
-    if existing is not None and not existing["draft"]:
-        verify_published(repository, existing, run)
-        record_release(repository, tag, run, existing)
-        print(f"Already published {tag}")
-        return
-    settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
-    if settings.get("enabled") is not True:
-        raise ValueError("Enable immutable releases before publishing benchmark results")
-    verify_tag_if_present(repository, tag, run["head_sha"])
+def evidence_artifacts(repository, run_id, attempt):
     artifact_lines = github(
         "api",
         "--paginate",
@@ -208,6 +200,46 @@ def publish(repository, run_id, attempt, policy_file, revision):
         raise ValueError(
             f"No usable evidence remains for run {run_id}, attempt {attempt}. Artifacts expire after 30 days."
         )
+    return matching
+
+
+def prepare_release(artifacts, release, run, scoring, revision, attempt):
+    restore_checkpoints(artifacts, attempt)
+    build_snapshot(
+        artifacts,
+        release,
+        run,
+        scoring,
+        publication_revision=revision,
+        main_sequence=main_sequence(run["head_sha"])
+        if any(
+            read_json(manifest).get("harness_revision")
+            for manifest in artifacts.glob("benchmark-*/cohort.json")
+        )
+        else None,
+    )
+    snapshot = read_json(release / SNAPSHOT)
+    if snapshot["schema"] == 2 and snapshot["harness_revision"] != measurement_revision(
+        run["head_sha"]
+    ):
+        raise ValueError("The reported harness revision does not match the measured Git tree")
+
+
+def publish(repository, run_id, attempt, policy_file, revision):
+    run = run_attempt(repository, run_id, attempt)
+    tag = f"benchmark-{run_id}-{attempt}"
+    existing = find_release(repository, tag)
+    ensure_release_index(repository, revision)
+    if existing is not None and not existing["draft"]:
+        verify_published(repository, existing, run)
+        record_release(repository, tag, run, existing)
+        print(f"Already published {tag}")
+        return
+    settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
+    if settings.get("enabled") is not True:
+        raise ValueError("Enable immutable releases before publishing benchmark results")
+    verify_tag_if_present(repository, tag, run["head_sha"])
+    matching = evidence_artifacts(repository, run_id, attempt)
     scoring = read_json(policy_file) if policy_file.is_file() else None
     with TemporaryDirectory(prefix="benchmark-publication-") as directory:
         artifacts = Path(directory) / "artifacts"
@@ -222,25 +254,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
             str(artifacts),
             *(option for asset in matching for option in ("--pattern", asset["name"])),
         )
-        restore_checkpoints(artifacts, attempt)
-        build_snapshot(
-            artifacts,
-            release,
-            run,
-            scoring,
-            publication_revision=revision,
-            main_sequence=main_sequence(run["head_sha"])
-            if any(
-                read_json(manifest).get("harness_revision")
-                for manifest in artifacts.glob("benchmark-*/cohort.json")
-            )
-            else None,
-        )
-        snapshot = read_json(release / SNAPSHOT)
-        if snapshot["schema"] == 2 and snapshot["harness_revision"] != measurement_revision(
-            run["head_sha"]
-        ):
-            raise ValueError("The reported harness revision does not match the measured Git tree")
+        prepare_release(artifacts, release, run, scoring, revision, attempt)
         if existing is None:
             github(
                 "release",

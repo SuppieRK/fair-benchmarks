@@ -1,6 +1,10 @@
 const { spawn } = require("node:child_process");
+const { isAbsolute } = require("node:path");
 
-const controller = spawn("python", ["-B", "-m", "harness.benchmark_actions", "run"], {
+const python = process.env.BENCHMARK_PYTHON;
+if (!python || !isAbsolute(python)) throw new Error("Missing the pinned Python executable");
+
+const controller = spawn(python, ["-B", "-m", "harness.benchmark_actions", "run"], {
   stdio: "inherit",
 });
 controller.on("error", (error) => {

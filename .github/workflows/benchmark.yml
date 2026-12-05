@@ -101,6 +101,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: benchmark-python
         with:
           python-version-file: .python-version
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -128,6 +129,7 @@ jobs:
           ssh-host-keys: ${{ needs.allocate.result == 'skipped' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         env:
           BENCHMARK_SERVER: ${{ inputs.server }}
+          BENCHMARK_PYTHON: ${{ steps.benchmark-python.outputs.python-path }}
           BENCHMARK_RUNNER_LABEL: ubuntu-24.04
           BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
