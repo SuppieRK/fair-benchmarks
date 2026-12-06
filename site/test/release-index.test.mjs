@@ -99,3 +99,17 @@ test("retries throttling and stops immediately on permission denial", async () =
   }), /403/);
   assert.equal(calls, 1);
 });
+
+test("waits until the primary limit resets before retrying the index", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  let calls = 0;
+  const fetched = fetchCatalog("org/repo", "", "", async () => ++calls === 1
+    ? new Response("", { status: 403, headers: { "X-RateLimit-Reset": "12", "X-RateLimit-Remaining": "0" } })
+    : Response.json([]));
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(1_999);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await fetched, []);
+  assert.equal(calls, 3);
+});

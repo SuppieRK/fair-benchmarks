@@ -136,7 +136,7 @@ function githubReader(token, request) {
       if (allowMissing && response.status === 404) return null;
       if (response.ok) return response;
       const delay = await rateLimitDelay(response, attempt);
-      if (delay === null || attempt >= 3 || delay > 300_000) {
+      if (delay === null || attempt >= 3) {
         throw new Error(`GitHub Releases returned HTTP ${response.status}`);
       }
       resumeAt = Math.max(resumeAt, Date.now() + delay);
