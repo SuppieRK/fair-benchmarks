@@ -353,40 +353,51 @@ public final class Workloads {
         var digest = MessageDigest.getInstance("SHA-256");
         long count;
         var spool = Path.of(System.getenv("BENCH_SPOOL_DIR"));
-        Path staged = null;
-        Throwable primary = null;
-        try {
-            try (input) {
-                staged = Files.createTempFile(spool, "bench-upload-", ".part");
-                try (var output = new DigestOutputStream(Files.newOutputStream(staged), digest)) {
-                    count = copyUpload(input, output);
-                }
-            }
-            try {
-                Files.createLink(stored, staged);
-            } catch (FileAlreadyExistsException _) {
-                throw new Rejection(409, "document_exists");
-            }
-        } catch (IOException | RuntimeException | Error failure) {
-            primary = failure;
-            throw failure;
-        } finally {
-            if (staged != null) {
-                discardStage(staged, primary);
-            }
+        try (var stage = new UploadStage()) {
+            count = stage.write(spool, input, digest);
+            stage.publish(stored);
         }
         return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
     }
 
-    private static void discardStage(Path staged, Throwable primary) {
-        try {
-            Files.deleteIfExists(staged);
-        } catch (IOException failure) {
-            if (primary == null) {
+    /** Owns the staging name even if writing the file or closing either stream fails. */
+    private static final class UploadStage implements AutoCloseable {
+        private Path path;
+        private boolean published;
+
+        long write(Path spool, InputStream input, MessageDigest digest) throws IOException {
+            try (input; var output = openOutput(spool, digest)) {
+                return copyUpload(input, output);
+            }
+        }
+
+        private DigestOutputStream openOutput(Path spool, MessageDigest digest) throws IOException {
+            path = Files.createTempFile(spool, "bench-upload-", ".part");
+            return new DigestOutputStream(Files.newOutputStream(path), digest);
+        }
+
+        void publish(Path stored) throws IOException {
+            try {
+                Files.createLink(stored, path);
+                published = true;
+            } catch (FileAlreadyExistsException _) {
+                throw new Rejection(409, "document_exists");
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (path == null) {
+                return;
+            }
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException failure) {
+                if (!published) {
+                    throw failure;
+                }
                 System.getLogger(Workloads.class.getName()).log(System.Logger.Level.WARNING,
                         "Could not remove the staging name after publishing an upload", failure);
-            } else {
-                primary.addSuppressed(failure);
             }
         }
     }
