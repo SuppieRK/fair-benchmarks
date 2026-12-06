@@ -27,6 +27,7 @@ from harness.runtime import (
 from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     check_contract,
+    check_cycle,
     execute_target_operation,
     target_ready,
 )
@@ -138,7 +139,9 @@ def serve_prepared_builds(request, reader, output):
 def target_archive(request, reader, output):
     check_revision(request)
     scenario = request["scenario"]
-    if scenario not in SCENARIOS:
+    if scenario == "cycle":
+        check_cycle(request)
+    elif scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
     check_port(request)
     lease = request["lease_seconds"]

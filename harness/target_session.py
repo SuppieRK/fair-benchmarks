@@ -1,7 +1,9 @@
 """Own target-side setup, checks, and resource samples for the timed runner."""
 
 import os
-from contextlib import contextmanager
+import shutil
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from pathlib import Path
 from time import monotonic_ns
 
 from harness.corpus import CORPUS_FILE, catalog_fixture, file_corpus, read_rows
@@ -17,12 +19,18 @@ from harness.measure import open_upload_writers
 from harness.peak_messages import signing_key
 from harness.probes import complete_routes
 from harness.resource_timeline import ResourceTimeline, clock_anchor
-from harness.runtime import Adapter, sha256_file, source_hashes, write_json
-from harness.verify import conformance, prepare_download_paths, verification_target
+from harness.runtime import Adapter, reuse_prepared_build, sha256_file, source_hashes, write_json
+from harness.verify import (
+    SCENARIOS,
+    conformance,
+    prepare_download_paths,
+    run_checks,
+    verification_target,
+)
 
 
 class LocalTargetSession:
-    def __init__(self, adapter, workspace, cpus, *, load_cpus, bind_port=0):
+    def __init__(self, adapter, workspace, cpus, *, load_cpus, bind_port=0, prepared=None):
         effective = cpus or tuple(sorted(os.sched_getaffinity(0)))
         context = workspace / "evidence/target"
         context.mkdir(parents=True)
@@ -35,7 +43,11 @@ class LocalTargetSession:
         fixtures = workspace / "fixtures"
         prepare_fixtures(fixtures)
         self.target = Target(
-            adapter.prepare(workspace), context, fixtures, cpus=cpus, bind_port=bind_port
+            prepared or adapter.prepare(workspace),
+            context,
+            fixtures,
+            cpus=cpus,
+            bind_port=bind_port,
         )
         source_hashes(adapter, context / "source.sha256")
 
@@ -70,6 +82,53 @@ class LocalTargetSession:
                     complete_routes(self.target)
             finally:
                 self.target.resource_timeline = None
+
+    @contextmanager
+    def running_cycle(self, seeds, launch):
+        target = self.target
+        fixtures = target.fixtures
+        (fixtures / "catalog.json").write_bytes(wire(catalog_fixture(seeds["catalog"])))
+        (fixtures / "signing-key").write_bytes(signing_key(seeds["webhook"]))
+        file_corpus(
+            target.context / "download", seeds["download"], 128, 128, 0, served=fixtures / "files"
+        )
+
+        if launch in (0, 1):
+            # The upload durability check restarts its own server. Keep that startup and
+            # its stored files outside the measured process's context.
+            preflight = verification_target(
+                target.adapter,
+                fixtures.parent / "check-fixtures",
+                target.context.parent / "conformance",
+            )
+            with preflight.running():
+                with (
+                    (preflight.context / "test.log").open("w") as log,
+                    redirect_stdout(log),
+                    redirect_stderr(log),
+                ):
+                    status = run_checks(("startup", *SCENARIOS), target=preflight, report=True)
+                if status:
+                    raise ValueError("Whole-server conformance failed; see conformance/test.log")
+                complete_routes(preflight)
+            audit = verification_target(
+                target.adapter,
+                fixtures.parent / "audit-fixtures",
+                target.context.parent / "download-audit",
+                audit=True,
+            )
+            if audit.trace:
+                with audit.running():
+                    conformance(audit, "download")
+        with ResourceTimeline(target.context / "target-resources.ndjson").recording() as timeline:
+            target.resource_timeline = timeline
+            try:
+                with target.running(startup_seed=seeds["json"]):
+                    complete_routes(target, startup=True)
+                    yield
+                    complete_routes(target)
+            finally:
+                target.resource_timeline = None
 
     def ready(self):
         expect_health(self.target.request("GET", "/health"))
@@ -152,6 +211,28 @@ class LocalTargetSession:
 @contextmanager
 def external_session(request, workspace):
     adapter = Adapter(request["language"], request["adapter"])
+    if request["scenario"] == "cycle":
+        descriptor = request["prepared_build"]
+        directory = (
+            Path(request["workspace_dir"])
+            / descriptor["build_id"]
+            / adapter.language
+            / adapter.name
+        )
+        prepared = reuse_prepared_build(adapter, directory, descriptor)
+        shutil.copytree(directory / "evidence", workspace / "evidence", dirs_exist_ok=True)
+        session = LocalTargetSession(
+            adapter,
+            workspace,
+            (),
+            load_cpus=(),
+            bind_port=request["backend_port"],
+            prepared=prepared,
+        )
+        with session.running_cycle(request["seeds"], request["launch"]):
+            yield session
+        reuse_prepared_build(adapter, directory, descriptor)
+        return
     session = LocalTargetSession(
         adapter, workspace, (), load_cpus=(), bind_port=request["backend_port"]
     )
