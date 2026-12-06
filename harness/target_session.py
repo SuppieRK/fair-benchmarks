@@ -131,7 +131,11 @@ class LocalTargetSession:
 
         @contextmanager
         def phase(name):
-            span = {"name": name, "started_utc_ns": time_ns()}
+            span = {
+                "name": name,
+                "started_utc_ns": time_ns(),
+                "started_monotonic_ns": monotonic_ns(),
+            }
             cycle["phases"].append(span)
             try:
                 yield span
@@ -140,6 +144,7 @@ class LocalTargetSession:
                 span["status"] = "failed"
                 raise
             finally:
+                span["finished_monotonic_ns"] = monotonic_ns()
                 span["finished_utc_ns"] = time_ns()
                 write_json(target.context / "cycle.json", cycle)
 

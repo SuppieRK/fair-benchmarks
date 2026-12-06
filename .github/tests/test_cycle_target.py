@@ -171,7 +171,8 @@ def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, m
             ("startup", "failed"),
         ]
         for phase in cycle["phases"]:
-            assert phase["finished_utc_ns"] >= phase["started_utc_ns"] > 0
+            assert min(phase["started_utc_ns"], phase["finished_utc_ns"]) > 0
+            assert phase["finished_monotonic_ns"] >= phase["started_monotonic_ns"] > 0
 
     public = runtime.read_json(tmp_path / "evidence/remote-target.json")
     assert public["order"] == list(SCENARIOS)
