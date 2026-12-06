@@ -34,8 +34,8 @@ from harness.http_window import (
     keyed_receipts,
     minimum_http_request_bytes,
     read_transport,
-    verify_response_bytes,
     shard_slot,
+    verify_response_bytes,
 )
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.message_templates import prepare_templates

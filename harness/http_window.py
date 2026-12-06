@@ -29,7 +29,9 @@ class TrafficEvidenceError(ValueError):
 
 
 def minimum_http_request_bytes(body_bytes, issued):
-    return body_bytes + issued * len(b"GET / HTTP/1.1\r\nHost:x\r\nAccept-Encoding:identity\r\n\r\n")
+    return body_bytes + issued * len(
+        b"GET / HTTP/1.1\r\nHost:x\r\nAccept-Encoding:identity\r\n\r\n"
+    )
 
 
 def nonnegative(value):
@@ -309,7 +311,8 @@ def verify_worker_admissions(evidence, scenario, worker, workers, issued):
         for row in summaries
     ):
         raise TrafficEvidenceError(
-            "response_body_mismatch", "Invalid verified health response size"
+            "response_body_mismatch",
+            "Invalid verified health response size: response bytes do not reconcile",
         )
 
 
