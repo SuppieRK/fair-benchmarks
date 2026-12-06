@@ -144,7 +144,7 @@ export function complete(run) {
 }
 
 export function latestServerRuns(runs) {
-  const versions = runs.filter((run) => run.schema === 2 && complete(run)).toSorted(
+  const versions = runs.filter((run) => run.schema === 2 && !run.withdrawal && complete(run)).toSorted(
     (a, b) => b.main_sequence - a.main_sequence || b.run_id - a.run_id || b.attempt - a.attempt,
   );
   const latest = new Map();
@@ -154,31 +154,38 @@ export function latestServerRuns(runs) {
   return [...latest.values()];
 }
 
-export function qualifiedBoards(runs) {
+function qualifiedBoard(id, group) {
+  const candidates = latestServerRuns(group);
+  const first = candidates[0];
+  if (!first) return null;
+  const versions = candidates.filter((run) =>
+    run.harness_revision === first.harness_revision && first.server_roster.includes(run.server.id),
+  );
+  const origins = new Map(versions.map((run) => [run.server.id, run]));
+  const allScenarios = Object.fromEntries(Object.keys(scenarios).map((scenario) => [
+    scenario,
+    { adapters: Object.fromEntries(versions.map((run) => [
+      run.server.id, run.scenarios[scenario].adapters[run.server.id],
+    ])) },
+  ]));
+  const scores = Object.assign({}, ...versions.map((run) => run.scores));
+  return { id, origins, run: { ...first, scenarios: allScenarios, scores } };
+}
+
+export function comparisonGroups(runs) {
   const groups = Map.groupBy(
     runs.filter((run) => run.schema === 2 && run.comparison_id &&
       complete(run) && scoreFor(run, run.server.id)),
     (run) => run.comparison_id,
   );
-  const boards = [];
-  for (const [id, group] of groups) {
-    const candidates = latestServerRuns(group);
-    const first = candidates[0];
-    const versions = candidates.filter((run) =>
-      run.harness_revision === first.harness_revision && first.server_roster.includes(run.server.id),
-    );
-    const origins = new Map(versions.map((run) => [run.server.id, run]));
-    const allScenarios = Object.fromEntries(Object.keys(scenarios).map((scenario) => [
-      scenario,
-      { adapters: Object.fromEntries(versions.map((run) => [
-        run.server.id, run.scenarios[scenario].adapters[run.server.id],
-      ])) },
-    ]));
-    const scores = Object.assign({}, ...versions.map((run) => run.scores));
-    if (!Object.keys(scores).length) continue;
-    boards.push({ id, origins, run: { ...first, scenarios: allScenarios, scores } });
-  }
-  return boards.sort((a, b) => b.run.main_sequence - a.run.main_sequence || b.run.run_id - a.run.run_id);
+  return Array.from(groups, ([id, group]) => ({
+    id, board: qualifiedBoard(id, group), withdrawn: group.filter((run) => run.withdrawal),
+  }));
+}
+
+export function qualifiedBoards(runs) {
+  return comparisonGroups(runs).map((group) => group.board).filter(Boolean)
+    .sort((a, b) => b.run.main_sequence - a.run.main_sequence || b.run.run_id - a.run.run_id);
 }
 
 export function startupFor(result) {
