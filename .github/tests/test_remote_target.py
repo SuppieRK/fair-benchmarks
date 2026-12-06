@@ -87,11 +87,27 @@ def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
 
 
 @pytest.mark.parametrize(
-    "outcome", ("success", "corrupt", "disconnect", "startup_failure", "expired", "late_sample")
+    "outcome",
+    (
+        "success",
+        "corrupt",
+        "disconnect",
+        "startup_failure",
+        "expired",
+        "setup_expired",
+        "late_sample",
+    ),
 )
 def test_remote_session_sends_checks_and_retains_target_archive(tmp_path, monkeypatch, outcome):
     path = tmp_path / "target.json"
-    write_json(path, {**PROFILE, "machine": {"provider": "fixture", "zone": "zone-a"}})
+    write_json(
+        path,
+        {
+            **PROFILE,
+            "lease_seconds": 1 if outcome == "setup_expired" else 900,
+            "machine": {"provider": "fixture", "zone": "zone-a"},
+        },
+    )
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     worker = """
@@ -107,7 +123,7 @@ def receive(command, **fields):
 outcome = sys.argv[1]
 scenario = 'websocket' if outcome == 'startup_failure' else 'upload'
 start = receive('start', language='python', adapter='aiohttp', scenario=scenario,
-                seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=900)
+                seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=1 if outcome == 'setup_expired' else 900)
 assert re.fullmatch('[a-f0-9]{32}', start['run_id'])
 assert 'target_cpus' not in start and 'load_cpus' not in start
 assert start['machine'] == {'provider': 'fixture', 'zone': 'zone-a'}
@@ -123,6 +139,13 @@ with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
 data = buffer.getvalue()
+if outcome == 'setup_expired':
+    import time
+    time.sleep(1.2)
+    result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
+    sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
+    sys.stdout.buffer.flush()
+    sys.exit(0)
 if outcome == 'disconnect':
     sys.exit(1)
 if outcome == 'startup_failure':
@@ -218,10 +241,11 @@ sys.stdout.buffer.flush()
             "disconnect": "connection ended",
             "startup_failure": "port already in use",
             "expired": "target lease expired",
+            "setup_expired": "target lease expired",
         }
         with pytest.raises(ValueError, match=expected[outcome]):
             run()
-        if outcome == "expired":
+        if outcome in {"expired", "setup_expired"}:
             with tarfile.open(archive) as packed:
                 assert (
                     json.loads(packed.extractfile("evidence/target/host.json").read())["role"]

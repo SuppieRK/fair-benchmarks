@@ -331,7 +331,8 @@ class RemoteTargetSession(RemoteOperations):
             if "archive" not in reply and "error" not in reply:
                 raise error from None
         else:
-            timeout = self.profile.lease_seconds if operation == "start" else CONTROL_SECONDS
+            # A startup lease expiry still produces an archive after target cleanup.
+            timeout = CONTROL_SECONDS + (self.profile.lease_seconds if operation == "start" else 0)
             reply = self.channel.reply(timeout)
         if "archive" in reply:
             self.control_finished = True
