@@ -1,5 +1,7 @@
 """Exercise selection without creating a full contributor repository."""
 
+import pytest
+
 from harness.automation import adapter_matrix
 
 
@@ -37,3 +39,11 @@ def test_java_common_pom_selects_java_adapters_without_becoming_one(tmp_path):
     aiohttp = {"language": "python", "adapter": "aiohttp"}
     assert adapter_matrix(tmp_path) == {"include": [javalin, aiohttp]}
     assert adapter_matrix(tmp_path, ["java/common/pom.xml"]) == {"include": [javalin]}
+
+
+def test_control_id_is_reserved_for_the_frozen_reference(tmp_path):
+    directory = tmp_path / "python/aiohttp-control"
+    directory.mkdir(parents=True)
+    (directory / "requirements.txt").touch()
+    with pytest.raises(ValueError, match="reserved"):
+        adapter_matrix(tmp_path)

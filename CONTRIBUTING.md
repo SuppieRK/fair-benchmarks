@@ -1,6 +1,6 @@
 # Contributing
 
-Add the framework under its language directory and use that language's pinned runtime profile. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared pytest-bdd checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
+Add the framework under its language directory and use that language's pinned runtime profile. The identifier `python/aiohttp-control` is reserved for the frozen workload control. A submission implements all seven scenarios. The [benchmark API](#benchmark-api) and [shared pytest-bdd checks](harness/conformance/) define the requests, responses, and edge cases for every adapter.
 
 ## Add a submission
 

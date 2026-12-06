@@ -19,6 +19,7 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 from harness.runtime import (
+    CONTROL_ADAPTER,
     JAVA_VERSION,
     MANIFESTS,
     ROOT,
@@ -339,6 +340,8 @@ def adapter_matrix(root, changed=None):
         for path in (root / language).glob(f"*/{manifest}")
         if path.is_file() and (language, path.parent.name) != SHARED_JAVA_MODULE
     }
+    if ("python", CONTROL_ADAPTER) in adapters:
+        raise ValueError(f"python/{CONTROL_ADAPTER} is reserved for the frozen workload control")
     selected = set()
     for path in changed or ():
         parts = path.split("/")

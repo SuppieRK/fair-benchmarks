@@ -40,6 +40,20 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         </details>
       </div>
       {workload === "websocket" && <p class="status">{websocketMetrics}</p>}
+      {Object.keys(cohort?.anchor ?? {}).length > 0 && (
+        <details open data-collapsed class="disclosure">
+          <summary>Workload control <small>Before and after the candidate launches</small></summary>
+          <dl class="fact-grid disclosure-body">
+            {["before", "after"].map((phase) => {
+              const control = cohort.anchor[phase];
+              return <div><dt>{phase === "before" ? "Before" : "After"}</dt><dd>
+                {control?.status === "measured" ? `${format(control.goodput)} ${info.unit}` :
+                  (control?.status ?? "missing").replaceAll("_", " ")}
+              </dd></div>;
+            })}
+          </dl>
+        </details>
+      )}
       <details open data-collapsed class="disclosure">
         <summary>Measurement windows <small>{passing} of {windows.length} passing</small></summary>
         <div class="disclosure-body">
