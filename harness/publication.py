@@ -520,21 +520,28 @@ def collect_anchor(directory, cohort, candidates):
         if phase not in {"before", "after"}:
             raise ValueError("Unexpected anchor phase")
         archives = list((directory / f"anchor-{phase}").glob("*/evidence.tar.gz"))
-        if code != 0 or len(archives) != 1:
+        if len(archives) > 1:
+            raise ValueError(f"Duplicate evidence for the {phase} anchor")
+        phases[phase] = {"status": "missing", "exit_code": code}
+        if not archives:
             continue
         identifier, record = read_evidence(archives[0], cohort)
-        if (
-            identifier != "python/aiohttp"
-            or record["status"] != "measured"
-            or record.get("target_boot_sha256") is None
+        fingerprint = target_fingerprint(record)
+        status = record["status"]
+        if identifier != "python/aiohttp":
+            status = "wrong_anchor"
+        elif (
+            not fingerprint
+            or targets != {fingerprint}
+            or not record.get("target_boot_sha256")
             or boots != {record["target_boot_sha256"]}
-            or not target_fingerprint(record)
-            or targets != {target_fingerprint(record)}
-            or len(record["windows"]) != cohort["load_profile"]["repeat"]
-            or any(window["verdict"] != "pass" for window in record["windows"])
         ):
-            continue
+            status = "target_mismatch"
+        elif code or any(window["verdict"] != "pass" for window in record["windows"]):
+            status = "failed"
         phases[phase] = {
+            "status": status,
+            "exit_code": code,
             "id": identifier,
             "goodput": record["median_goodput"],
             **take(record, ("build_sha256", "dependencies_sha256", "source_sha256")),

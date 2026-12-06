@@ -258,6 +258,9 @@ def run_cohort(environment, *, results=None, credentials=None):
         write_json(manifest, cohort)
 
         def run_anchor(phase):
+            started = monotonic()
+            if started + launch_budget + 120 >= deadline:
+                raise TimeoutError("Insufficient job time for the anchor and final path check")
             output = results / f"anchor-{phase}"
             output.mkdir()
             cohort["anchor_exit_codes"][phase] = launch_adapter(
@@ -269,11 +272,16 @@ def run_cohort(environment, *, results=None, credentials=None):
                 child_environment,
             )
             write_json(manifest, cohort)
+            if credentials:
+                checkpoint_launch(results, output, cohort, markers, credentials)
+            return monotonic() - started
 
         cohort["anchor_exit_codes"] = {}
-        run_anchor("before")
+        anchor_budget = max(launch_budget, run_anchor("before"))
+        candidate_budget = launch_budget
         for number, order in enumerate(rounds, start=1):
-            if monotonic() + launch_budget >= deadline:
+            started = monotonic()
+            if started + candidate_budget + anchor_budget + 120 >= deadline:
                 raise TimeoutError(
                     "Insufficient job time for another launch and audited checkpoint"
                 )
@@ -287,6 +295,7 @@ def run_cohort(environment, *, results=None, credentials=None):
                 write_json(manifest, cohort)
             if credentials:
                 checkpoint_launch(results, output, cohort, markers, credentials)
+            candidate_budget = max(candidate_budget, monotonic() - started)
         run_anchor("after")
         cohort["reference_path"]["after"] = check_reference_path(
             target_profile, environment=child_environment

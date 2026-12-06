@@ -192,7 +192,11 @@ def qualified_anchor(records, qualification, workload):
         return False
     rates = []
     for record in records.values():
-        if not record or any(record.get(key) != value for key, value in identity.items()):
+        if (
+            not record
+            or record.get("status") != "measured"
+            or any(record.get(key) != value for key, value in identity.items())
+        ):
             return False
         rate = record.get("goodput")
         if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
@@ -269,15 +273,25 @@ def matching_qualification(snapshot, policy):
 def comparison_identity(snapshot, policy):
     if policy is None or matching_qualification(snapshot, policy) is None:
         return None
-    qualification = dict(policy["qualification"])
-    for gate in (
-        "reference_duration_ns",
-        "anchor_goodput",
-        "anchor_max_relative_drift",
-        "methodology_sha256",
-    ):
-        qualification.pop(gate, None)
-    comparison = {**policy, "qualification": qualification}
+    qualification = policy["qualification"]
+    comparison = {
+        key: policy[key]
+        for key in ("methodology_version", "formula", "precision", "shares", "workloads", "startup")
+    }
+    comparison.update(
+        comparison_epoch=policy.get("comparison_epoch", 1),
+        qualification={
+            key: qualification[key]
+            for key in (
+                "harness_revision",
+                "target_fingerprint",
+                "load_profiles",
+                "runner_profiles",
+                "references",
+                "anchor_build",
+            )
+        },
+    )
     content = json.dumps(comparison, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(content.encode()).hexdigest()
 

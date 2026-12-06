@@ -43,6 +43,40 @@ def test_publication_reads_the_measured_commits_input_policy(tmp_path):
     assert benchmark_identity.measurement_revision("HEAD", root=tmp_path) == expected
 
 
+def test_manifest_excludes_transport_and_hashes_measurement_changes(tmp_path):
+    import json
+
+    def commit():
+        subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-qm",
+                "change",
+            ],
+            cwd=tmp_path,
+            check=True,
+        )
+        return benchmark_identity.measurement_revision("HEAD", root=tmp_path)
+
+    subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
+    (tmp_path / "harness").mkdir()
+    manifest = tmp_path / "harness/measurement-inputs.json"
+    manifest.write_text(json.dumps({"inputs": ["harness"], "excluded": ["harness/provider.py"]}))
+    policy = tmp_path / "harness/contract.py"
+    policy.write_text("fixed")
+    original = commit()
+    (tmp_path / "harness/provider.py").write_text("different machine")
+    assert commit() == original
+    policy.write_text("changed measurement")
+    assert commit() != original
+
+
 def test_rejects_an_incompatible_target_before_workload():
     check_contract({"contract_version": 1})
     for version in (None, True, 2):

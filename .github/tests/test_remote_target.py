@@ -169,12 +169,12 @@ sys.stdout.buffer.flush()
         original_reply = remote_target.ControlChannel.reply
         reads = 0
 
-        def delayed_sample(channel):
+        def delayed_sample(channel, timeout=remote_target.CONTROL_SECONDS):
             nonlocal reads
             reads += 1
             if reads == 2:
                 raise TimeoutError("fixture sample lost its initial wait")
-            return original_reply(channel)
+            return original_reply(channel, timeout)
 
         monkeypatch.setattr(remote_target.ControlChannel, "reply", delayed_sample)
     adapter = SimpleNamespace(language="python", name="aiohttp")

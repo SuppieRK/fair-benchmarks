@@ -377,7 +377,8 @@ def test_publisher_verifies_control_build_boot_and_workload_from_evidence(tmp_pa
     build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
     snapshot = read_json(tmp_path / "release/snapshot.json")
     controls = snapshot["scenarios"]["health"]["anchor"]
-    assert set(controls) == {"before"}
+    assert controls["after"]["status"] == "wrong_anchor"
+    assert controls["before"]["status"] == "measured"
     assert controls["before"]["goodput"] == 12
     assert controls["before"]["build_sha256"] == snapshot["server"]["build_sha256"]
 

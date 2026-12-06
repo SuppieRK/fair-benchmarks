@@ -143,7 +143,7 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
             },
         }
         result["anchor"] = {
-            phase: {**qualification["anchor_build"], "goodput": 100}
+            phase: {**qualification["anchor_build"], "goodput": 100, "status": "measured"}
             for phase in ("before", "after")
         }
         result["reference_path"] = {

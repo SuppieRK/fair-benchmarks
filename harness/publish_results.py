@@ -172,6 +172,14 @@ def verify_tag_if_present(repository, tag, revision):
             raise ValueError("The existing release tag points to another revision")
 
 
+def checkpoint_order(path):
+    if path.name.endswith("-anchor-before"):
+        return (0, 0)
+    if path.name.endswith("-anchor-after"):
+        return (2, 0)
+    return (1, int(path.name.rsplit("-", 1)[-1]))
+
+
 def restore_checkpoints(artifacts, attempt):
     for scenario in SCENARIOS:
         name = f"benchmark-{scenario}-{attempt}"
@@ -179,10 +187,10 @@ def restore_checkpoints(artifacts, attempt):
         checkpoints = sorted(
             (
                 path
-                for path in artifacts.glob(f"{name}-launch-*")
-                if re.fullmatch(rf"{name}-launch-[1-9]\d*", path.name)
+                for path in artifacts.glob(f"{name}-*")
+                if re.fullmatch(rf"{name}-(?:launch-[1-9]\d*|anchor-(?:before|after))", path.name)
             ),
-            key=lambda path: int(path.name.rsplit("-", 1)[-1]),
+            key=checkpoint_order,
         )
         if not checkpoints:
             continue
@@ -227,7 +235,7 @@ def evidence_artifacts(repository, run_id, attempt):
         ".artifacts[] | {name, expired} | @json",
     )
     names = "|".join(SCENARIOS)
-    evidence_name = re.compile(rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*)?")
+    evidence_name = re.compile(rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*|-anchor-(?:before|after))?")
     matching = [
         asset
         for line in artifact_lines.splitlines()
