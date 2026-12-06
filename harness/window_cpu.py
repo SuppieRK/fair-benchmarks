@@ -187,24 +187,30 @@ def measured_cpu_share(
     }
 
 
+def within_traffic_interval(point, start, end):
+    begin = point.get("clock", {}).get("monotonic_ns")
+    finish = point.get("sample_finished_monotonic_ns")
+    return type(begin) is int and type(finish) is int and start <= begin <= finish <= end
+
+
 def traffic_edges(points, interval, *, cpu_width=None, process=None):
     """Select ordered interior samples spanning most of the native traffic interval."""
     if interval is None:
         return None
     start, end = interval
-    selected = []
-    for point in points:
-        begin = point.get("clock", {}).get("monotonic_ns")
-        finish = point.get("sample_finished_monotonic_ns")
-        if type(begin) is int and type(finish) is int and start <= begin <= finish <= end:
-            if process is not None and any(
-                point["process"].get(k) != process[k] for k in ("pid", "start_time_ticks")
-            ):
-                return None
-            if selected and begin <= selected[-1]["sample_finished_monotonic_ns"]:
-                return None
-            selected.append(point)
+    selected = [point for point in points if within_traffic_interval(point, start, end)]
     if len(selected) < 2:
+        return None
+    if any(
+        b["clock"]["monotonic_ns"] <= a["sample_finished_monotonic_ns"]
+        for a, b in zip(selected, selected[1:])
+    ):
+        return None
+    if process is not None and any(
+        point["process"].get(k) != process[k]
+        for point in selected
+        for k in ("pid", "start_time_ticks")
+    ):
         return None
     if cpu_width is not None and not physical_cpu_series(
         [cpu_reading(p) for p in selected], cpu_width
