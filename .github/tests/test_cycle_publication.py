@@ -221,6 +221,44 @@ def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatc
     assert snapshot["scores"] == {}
 
 
+def test_disconnect_after_warmup_preserves_earlier_checkpoints(tmp_path, monkeypatch):
+    def disconnect(i, scenario, entries, prefix):
+        if i != 2:
+            return
+        launch = entries["launch.json"]
+        first = launch["order"][0]
+        failure = {"type": "OSError", "stage": first}
+        launch.update(exit_code=1, failure=failure)
+        launch["phases"]["probes"] = {}
+        launch["phases"]["workloads"] = {first: launch["phases"]["workloads"][first]}
+        entries.pop("remote-target.tar.gz", None)
+        started = scenario == first
+        windows = prefix + "windows/"
+        for path in list(entries):
+            if path.startswith(windows) and not (
+                started and path.startswith(windows + "warmup-1/")
+            ):
+                del entries[path]
+        result = entries[prefix + "result.json"]
+        result.update(
+            status="execution_failed" if started else "not_run",
+            windows=[],
+            median_goodput=None,
+            warmups=result["warmups"] if started else [],
+            failure=failure if started else None,
+        )
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, through=2, contract=6, edit=disconnect)
+    assert set(snapshot["scenarios"]) == set(SCENARIOS)
+    for scenario in snapshot["scenarios"].values():
+        result = scenario["adapters"][SERVER]
+        assert [(w["launch"], w["verdict"]) for w in result["windows"]] == [(1, "pass")]
+        assert result["launches"][1]["median_goodput"] is None
+        assert not result["eligible_windows"]
+    assert snapshot["scores"] == {}
+
+
 @pytest.mark.parametrize(
     "reason", ["wrong_process", "missing_postflight", "wrong_seed", "missing_phase"]
 )

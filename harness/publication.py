@@ -653,8 +653,8 @@ def check_window_boundaries(workload, target):
                 window.get(key),
                 exchanges.get(edge) if isinstance(exchanges, dict) else None,
                 f"{phase}-{edge}",
-                target["target_timeline"],
-                target["target"].get("cpu_ids"),
+                target.get("target_timeline", ()),
+                target.get("target", {}).get("cpu_ids"),
             ):
                 workload[prefix + "boundary-failure"] = f"target_{edge}_sample_mismatch"
                 break
