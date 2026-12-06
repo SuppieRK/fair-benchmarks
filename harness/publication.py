@@ -86,6 +86,7 @@ TARGET_DOCUMENTS = {
     "runtime-artifacts.txt",
 }
 GENERATOR_DOCUMENT = "generator.json"
+NATIVE_GENERATOR_DOCUMENT = "generator-build.json"
 GENERATOR_HOST = "generator-host.json"
 PROFILE_DOCUMENT = "profile.json"
 REMOTE_TARGET = "remote-target.json"
@@ -632,6 +633,23 @@ def native_target_steal(context, window, interval, summary):
     return shares
 
 
+def native_generator_cpu(documents, prefix, profile, invocation, interval, *, current):
+    timeline = public_timeline(documents.get(prefix + "generator-resources.ndjson", b""))
+    capacity = document(documents, GENERATOR_HOST).get("resource_limits", {}).get("cpu_capacity")
+    width = len(profile.get("load_cpus", ()))
+    if not nonnegative(capacity) or not 0 < capacity <= width:
+        return None
+    process = invocation.get("process") if current else None
+    if current and not (
+        isinstance(process, dict)
+        and all(type(process.get(k)) is int and process[k] > 0 for k in ("pid", "start_time_ticks"))
+    ):
+        return None
+    return traffic_cpu_share(
+        timeline, interval, capacity, include_tick_error=current, cpu_width=width, process=process
+    )
+
+
 def native_resource_shares(documents, name, window, context, invocation, summary):
     prefix = name.removesuffix("window.json")
     native = window.get("window") or {}
@@ -651,48 +669,41 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     if profile.get("scenario") in ("webhook", "websocket"):
         invocation_flags.add("generator_limited")
         summary["generator_invocation_busy"] = summary.get("generator_busy")
-        timeline = public_timeline(documents.get(prefix + "generator-resources.ndjson", b""))
-        capacity = (
-            document(documents, GENERATOR_HOST).get("resource_limits", {}).get("cpu_capacity")
+        generator_interval = (native["start_ns"], native["cutoff_ns"]) if interval else None
+        summary["generator_busy"] = native_generator_cpu(
+            documents, prefix, profile, invocation, generator_interval, current=current
         )
-        summary["generator_busy"] = None
-        process = invocation.get("process") if current else None
-        identified = isinstance(process, dict) and all(
-            type(process.get(k)) is int and process[k] > 0 for k in ("pid", "start_time_ticks")
-        )
-        if (
-            nonnegative(capacity)
-            and 0 < capacity <= len(profile["load_cpus"])
-            and (not current or identified)
-        ):
-            summary["generator_busy"] = traffic_cpu_share(
-                timeline,
-                (native["start_ns"], native["cutoff_ns"]) if interval else None,
-                capacity,
-                include_tick_error=context.get("target_contract_version", 0) >= 6,
-                cpu_width=len(profile["load_cpus"]),
-                process=process,
-            )
     summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
     summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
     return shares
 
 
-def public_window(documents, name, window, cpu_context):
-    summary = take(window, WINDOW_FIELDS)
+def summarize_window_cpu(documents, name, window, cpu_context, summary):
     if cpu_context is not None:
         invocation = document(
             documents, name.removesuffix("window.json") + "generator-invocation.json"
         )
+        current = (cpu_context.get("target_contract_version") or 0) >= 6
         summary["measured_target_cpu"] = measured_cpu_share(
             window.get("window") or {},
             invocation,
             cpu_context.get("target_timeline", []),
             cpu_context.get("target") or {},
             window.get("measured_seconds"),
-            strict=(cpu_context.get("target_contract_version") or 0) >= 6,
-            require_exchanges=(cpu_context.get("target_contract_version") or 0) >= 6,
+            strict=current,
+            require_exchanges=current,
         )
+    shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
+    if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5, 6):
+        summary["target_invocation_steal_by_cpu"] = shares
+        shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
+    summary["target_steal_by_cpu"] = shares
+    summary["target_steal_share"] = max(shares.values()) if shares else None
+
+
+def public_window(documents, name, window, cpu_context):
+    summary = take(window, WINDOW_FIELDS)
+    summarize_window_cpu(documents, name, window, cpu_context, summary)
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
         traffic = window.get(field)
         if isinstance(traffic, dict):
@@ -701,12 +712,6 @@ def public_window(documents, name, window, cpu_context):
                 for key, value in take(traffic, ("upload", "download")).items()
                 if type(value) is int and value >= 0
             }
-    shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
-    if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5, 6):
-        summary["target_invocation_steal_by_cpu"] = shares
-        shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
-    summary["target_steal_by_cpu"] = shares
-    summary["target_steal_share"] = max(shares.values()) if shares else None
     groups = window.get("groups", {})
     acks = groups.get("acknowledgments", {}).get("correct")
     if type(acks) is int and acks >= 0:
@@ -1348,7 +1353,7 @@ def cycle_document(name):
         and parts[1] in SCENARIOS
         and (
             workload_document(parts[2])
-            or parts[2] in {"generator-build.json", GENERATOR_DOCUMENT}
+            or parts[2] in {NATIVE_GENERATOR_DOCUMENT, GENERATOR_DOCUMENT}
             or re.fullmatch(
                 r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
                 r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.(?:window|drain)\.tsv|(?:measurement/)?window\.tsv)",
@@ -1375,7 +1380,7 @@ def cycle_generator(workload, scenario, zrk_pins):
             *(digest for _, digest in build["jars"]),
         ]
     else:
-        record = document(workload, "generator-build.json")
+        record = document(workload, NATIVE_GENERATOR_DOCUMENT)
         if (
             record.get("zrk") != document(workload, PROFILE_DOCUMENT).get("generator")
             or any(
@@ -1512,11 +1517,32 @@ def capacity_matches(prefix, profile, arm, transport, workers, *, strict):
     return True
 
 
+def verify_native_http_load(transport, arm, profile, prefix):
+    if not all(transport["issued_by_connection"]):
+        raise TrafficEvidenceError("inactive_http_connection", "Missing HTTP connection admissions")
+    load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
+    if not load["qualified"]:
+        raise TrafficEvidenceError(
+            "insufficient_client_load", "HTTP connections did not sustain the declared load"
+        )
+    if arm.get("client_load") != load:
+        raise TrafficEvidenceError(
+            "http_occupancy_mismatch", "HTTP occupancy differs from native evidence"
+        )
+    if profile["scenario"] in {"health", "json", "download"}:
+        verify_request_bytes(
+            profile["scenario"],
+            transport["issued_by_connection"],
+            transport["admitted_request_bytes"],
+            seed=window_seed(profile["seed"], Path(prefix)),
+        )
+
+
 def native_http_window(workload, prefix, arm, profile):
     report = document(workload, prefix + "zrk.json")
     transport = read_transport(report, arm["measured_seconds"], arm["concurrency"])
     if (
-        transport["schema"] != document(workload, "generator-build.json").get("window_schema")
+        transport["schema"] != document(workload, NATIVE_GENERATOR_DOCUMENT).get("window_schema")
         or not transport["drain_complete"]
         or transport["issued"] != arm.get("issued")
         or transport["measured"]["responses"] != arm["goodput_count"]
@@ -1531,26 +1557,7 @@ def native_http_window(workload, prefix, arm, profile):
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
     strict = document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6
     if strict:
-        if not all(transport["issued_by_connection"]):
-            raise TrafficEvidenceError(
-                "inactive_http_connection", "Missing HTTP connection admissions"
-            )
-        load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
-        if not load["qualified"]:
-            raise TrafficEvidenceError(
-                "insufficient_client_load", "HTTP connections did not sustain the declared load"
-            )
-        if arm.get("client_load") != load:
-            raise TrafficEvidenceError(
-                "http_occupancy_mismatch", "HTTP occupancy differs from native evidence"
-            )
-        if profile["scenario"] in {"health", "json", "download"}:
-            verify_request_bytes(
-                profile["scenario"],
-                transport["issued_by_connection"],
-                transport["admitted_request_bytes"],
-                seed=window_seed(profile["seed"], Path(prefix)),
-            )
+        verify_native_http_load(transport, arm, profile, prefix)
     if not capacity_matches(prefix, profile, arm, transport, workers, strict=strict):
         return None
     if workers != profile.get("workers") or not native_generator_matches(
@@ -2110,6 +2117,19 @@ def verified_generator_status(status, target, generator_boot, cohort, same_gener
     return status
 
 
+def record_window_failure(result, error):
+    name = error.window
+    result["window_failure"] = {"window": name, "reason": error.code}
+    if result["windows"]:
+        baseline = result["windows"][0]
+        failed = baseline.get("concurrency_probe") if "probe" in name else baseline
+        if failed is not None:
+            failed["warmup_verdict" if "warmup" in name else "verdict"] = error.code
+            failed.pop("goodput_ratio", None)
+    if result["status"] == "measured":
+        result["status"] = error.code
+
+
 def verify_workload_phases(result, workload, process, probe, phases):
     try:
         phases["windows"] = cycle_window_phases(
@@ -2117,16 +2137,7 @@ def verify_workload_phases(result, workload, process, probe, phases):
         )
     except TrafficEvidenceError as error:
         phases["windows"] = None
-        name = error.window
-        result["window_failure"] = {"window": name, "reason": error.code}
-        if result["windows"]:
-            baseline = result["windows"][0]
-            failed = baseline.get("concurrency_probe") if "probe" in name else baseline
-            if failed is not None:
-                failed["warmup_verdict" if "warmup" in name else "verdict"] = error.code
-                failed.pop("goodput_ratio", None)
-        if result["status"] == "measured":
-            result["status"] = error.code
+        record_window_failure(result, error)
     result["phases"] = phases
     if result["status"] == "measured" and not all(phases.values()):
         result["status"] = "cycle_evidence_unverified"
@@ -2264,16 +2275,21 @@ def publish_cycle_control(directory, release, scenario, control, code, launches,
     return before
 
 
-def collect_cycle(directory, identity, release, *, complete=False):
+def cycle_metadata(directory, identity):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
+    proof_digest = {}
     if cohort.get("target_contract_version", 0) >= 6:
         proof = (
             directory.parent
             / f"benchmark-driver-{identity['github_run_attempt']}"
             / GENERATOR_DOCUMENT
         )
-        cohort["_driver_build"] = read_json(proof).get("build") if proof.is_file() else None
+        cohort["_driver_build"] = None
+        if proof.is_file():
+            data = proof.read_bytes()
+            cohort["_driver_build"] = json.loads(data).get("build")
+            proof_digest["jvm_generator_sha256"] = hashlib.sha256(data).hexdigest()
         references = cohort.get("reference_path")
         cohort["reference_path"] = (
             {
@@ -2283,6 +2299,11 @@ def collect_cycle(directory, identity, release, *, complete=False):
             if isinstance(references, dict)
             else {}
         )
+    return cohort, server, proof_digest
+
+
+def collect_cycle(directory, identity, release, *, complete=False):
+    cohort, server, proof_digest = cycle_metadata(directory, identity)
     bundles = {}
     if cohort.get("target_contract_version") in (3, 4, 5, 6):
         bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
@@ -2348,11 +2369,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
         }
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
-        **(
-            {"jvm_generator_sha256": sha256_file(proof)}
-            if cohort.get("target_contract_version", 0) >= 6 and proof.is_file()
-            else {}
-        ),
+        **proof_digest,
         **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
         "phases": cycle_schedule_phases(cohort, records),

@@ -487,12 +487,16 @@ def require_complete_checkpoints(artifacts, run, attempt):
                 f"Successful measurement is missing checkpoint {stage} in attempt {attempt}"
             )
     cohort = validate_checkpoint_manifests(artifacts, prefix)
+    require_build_artifacts(artifacts, attempt, cohort.get("target_contract_version", 2))
+
+
+def require_build_artifacts(artifacts, attempt, contract):
     if (
-        cohort.get("target_contract_version", 2) >= 6
+        contract >= 6
         and not (artifacts / f"benchmark-driver-{attempt}" / "generator.json").is_file()
     ):
         raise ValueError("Successful measurement is missing the JVM driver build manifest")
-    if cohort.get("target_contract_version", 2) >= 3:
+    if contract >= 3:
         for role in ("candidate", "control"):
             if not (artifacts / f"benchmark-bundles-{attempt}" / f"{role}.tar.gz").is_file():
                 raise ValueError(f"Successful measurement is missing the {role} bundle")

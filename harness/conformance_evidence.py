@@ -82,7 +82,7 @@ def verified_reads(raw):
     previous = -1
     names = []
     for row, minimum in zip(rows, (66661, 66661, 66661, 15013, 15013), strict=True):
-        match = re.fullmatch(r"(dl-[0-9a-f]{20}\.bin)\t([0-9]+)\t([0-9]+)", row)
+        match = re.fullmatch(r"(dl-[0-9a-f]{20}\.bin)\t(\d+)\t(\d+)", row)
         if not match or int(match[2]) <= previous or int(match[3]) < minimum:
             return False
         previous = int(match[2])
