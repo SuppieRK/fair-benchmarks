@@ -51,12 +51,14 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 ### JSON ingestion (`POST /events`)
 
 - Require `application/json` and enforce the 128 KiB raw body limit while collecting the entire body.
+- Reject a leading UTF-8 byte order mark with `400 invalid_batch`.
 - Decode all eight events into the shared typed model. Validate each event and compute the receipt from the decoded values.
 - Serialize the receipt through the configured JSON response API.
 
 ### Multipart upload (`POST /uploads`)
 
 - Require `multipart/form-data`. Use the native parser and accept one `documentId` text field and one `file` part of type `application/octet-stream`, in either order.
+- Reject a missing or incorrect file-part media type with `400 invalid_upload` and leave the upload directory unchanged. The shared upload suite checks both cases.
 - Consume the complete HTTP body. Limit the file to 16 MiB and the body to 16 MiB + 16 KiB.
 - Hash and write the file in one pass with a 64 KiB buffer. Close and publish it before returning `201` with `id`, `bytes`, and `sha256`.
 - Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Clean up incomplete uploads.
@@ -77,6 +79,7 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 
 - Require `application/json`, at most 32 KiB of raw body data, and exactly one `X-Benchmark-Signature` containing `sha256=` followed by 64 lowercase hex digits.
 - Verify HMAC-SHA-256 over the exact body bytes and compare decoded digests in constant time. Decode and validate the typed event after authentication.
+- A correctly signed body with a leading UTF-8 byte order mark returns `400 invalid_event`. A signature computed without the mark returns `403 invalid_signature` when the request includes it.
 - Return `200` with `accepted` and `eventId` for a valid event. Return `403 invalid_signature` for failed authentication.
 
 ### WebSocket rooms (`GET /ws`)

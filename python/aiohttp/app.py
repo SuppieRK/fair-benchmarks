@@ -118,7 +118,7 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def decode_batch(body: bytes) -> tuple[Event, ...]:
-    batch = json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique_object)
+    batch = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
     if not isinstance(batch, dict) or batch.keys() != {"events"}:
         raise ValueError("Invalid batch fields")
     events = batch["events"]
@@ -231,7 +231,7 @@ async def webhook(key: bytes, request: web.Request) -> web.Response:
 
     try:
         event = WebhookEvent.from_json(
-            json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique_object)
+            json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
         )
     except ValueError, RecursionError:
         return web.json_response({"error": "invalid_event"}, status=400, headers=NO_STORE)
