@@ -14,6 +14,12 @@ from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.verify import SCENARIOS
 
 REVISION = "a" * 40
+JDK_BUILD = "27.0.1.1+4"
+JAVA_VERSION_OUTPUT = (
+    'openjdk version "27.0.1.1" 2026-10-30\n'
+    "OpenJDK Runtime Environment Temurin-27.0.1.1+4 (build 27.0.1.1+4)\n"
+    "OpenJDK 64-Bit Server VM Temurin-27.0.1.1+4 (build 27.0.1.1+4, mixed mode, sharing)"
+)
 RUN = {
     "id": 128,
     "run_attempt": 2,
@@ -31,12 +37,12 @@ ADAPTER = {"language": "java", "adapter": "javalin"}
 REPO = "org/project"
 
 
-def packed(entries):
+def packed(entries, prefix="evidence/"):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
         for name, value in entries.items():
             contents = value if isinstance(value, bytes) else json.dumps(value).encode()
-            info = tarfile.TarInfo(f"evidence/{name}")
+            info = tarfile.TarInfo(f"{prefix}{name}")
             info.size = len(contents)
             archive.addfile(info, io.BytesIO(contents))
     return buffer.getvalue()
@@ -252,7 +258,33 @@ def native_window(scenario, sample, at):
     return files
 
 
-def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
+def bundle_fixture(directory, adapter, role):
+    directory.mkdir(exist_ok=True)
+    metadata = {}
+    files = {"LICENSE": b"license"}
+    if role == "candidate":
+        files.update({"app.jar": b"candidate", "lib/dep.jar": b"dep"})
+        metadata.update(classpath=["app.jar", "lib/dep.jar"], java_runtime_version=JDK_BUILD)
+    else:
+        wheel = "aiohttp-7.0.0-cp315-cp315-linux_x86_64.whl"
+        files.update(
+            {"app.py": b"control", "requirements.lock": b"lock", f"wheels/{wheel}": b"wheel"}
+        )
+        row = f"{hashlib.sha256(b'wheel').hexdigest()}  {wheel}\n"
+        metadata["wheelhouse_sha256"] = hashlib.sha256(row.encode()).hexdigest()
+    manifest = {
+        "schema": 1,
+        "server": adapter,
+        "version": "7.0.0",
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+        **metadata,
+    }
+    path = directory / f"{role}.tar.gz"
+    path.write_bytes(packed({"manifest.json": manifest, **files}, prefix=""))
+    return {"bundle_bytes": path.stat().st_size, "bundle_sha256": sha256_file(path)}, manifest
+
+
+def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False):
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
     target = unpack(source["remote-target.tar.gz"])
@@ -306,6 +338,28 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
         "launches": [],
         "reference_path": {"before": reference, "after": reference},
     }
+    manifests = {}
+    if bundles:
+        cohort["target_contract_version"] = 3
+        cohort["jdk_build"] = JDK_BUILD
+        cohort["jdk_release"] = {
+            "build": JDK_BUILD,
+            "major": 27,
+            "packages": {
+                arch: {"url": "https://example.org/jdk.tar.gz", "sha256": "f" * 64}
+                for arch in ("x86_64", "aarch64")
+            },
+        }
+        target["runtime-jdk.json"] = {
+            "build": JDK_BUILD,
+            "architecture": host["architecture"],
+            "archive_sha256": "f" * 64,
+        }
+        for role, adapter in (("candidate", SERVER), ("control", CONTROL_ID)):
+            descriptor, manifests[adapter] = bundle_fixture(
+                root / "benchmark-bundles-2", adapter, role
+            )
+            cohort["prepared_builds"][adapter] = {**builds, **descriptor}
     phases = {
         "stage": phase_span(0, 1),
         "prepare": phase_span(1, 2),
@@ -356,6 +410,20 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 )
             ],
         }
+        deployment = {**json.loads(source["remote-target.json"]), "run_id": run_id}
+        if bundles:
+            prepared = cohort["prepared_builds"][adapter]
+            package = {key: prepared[key] for key in ("bundle_bytes", "bundle_sha256")}
+            deployment.update(contract_version=3, **package)
+            target["target/cycle.json"].update(contract_version=3, **package)
+            target["bundle.json"] = {"package_sha256": package["bundle_sha256"]}
+            if i and isinstance(target["runtime-profile.json"], bytes):
+                target["runtime-profile.json"] = {
+                    **json.loads(target["runtime-profile.json"]),
+                    "version": JAVA_VERSION_OUTPUT,
+                }
+            if i == 0:
+                target["bundle.json"]["wheelhouse_sha256"] = manifests[adapter]["wheelhouse_sha256"]
         entries = {
             "launch.json": {
                 **launch,
@@ -368,7 +436,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 },
             },
             "generator-host.json": host,
-            "remote-target.json": {**json.loads(source["remote-target.json"]), "run_id": run_id},
+            "remote-target.json": deployment,
             "remote-target.tar.gz": packed(target),
         }
         for scenario in order:
@@ -379,7 +447,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             if scenario in ("webhook", "websocket"):
                 entries[prefix + "generator.json"] = {
                     "build": {
-                        "java": "fixture JDK",
+                        "java": JAVA_VERSION_OUTPUT if bundles else "fixture JDK",
                         "sources": {"pom.xml": "a" * 64},
                         "classes": {"bench/runner/RoomPeak.class": "b" * 64},
                         "jars": [["fixture.jar", "c" * 64]],

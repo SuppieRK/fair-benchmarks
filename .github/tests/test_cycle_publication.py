@@ -403,3 +403,112 @@ def test_cycle_rejects_incomplete_http_and_warmup_support(tmp_path, monkeypatch,
 
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
     assert not snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+
+
+def test_measured_revision_cannot_downgrade_to_legacy_evidence(tmp_path):
+    cycle_artifacts(tmp_path, through=0)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="target contract"):
+        build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
+
+
+def test_release_retains_exact_candidate_and_control_packages(tmp_path):
+    cycle_artifacts(tmp_path, bundles=True, through=1)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    release = tmp_path / "release"
+    build_snapshot(tmp_path, release, {**RUN, "target_contract_version": 3}, main_sequence=5)
+    snapshot = read_json(release / "snapshot.json")
+    for role, record in snapshot["bundles"].items():
+        original = tmp_path / "benchmark-bundles-2" / f"{role}.tar.gz"
+        assert (release / record["asset"]).read_bytes() == original.read_bytes()
+        assert record["sha256"] == sha256_file(original)
+        assert record["bytes"] == original.stat().st_size
+    assert set(snapshot["bundles"]) == {"candidate", "control"}
+    anchor = snapshot["scenarios"]["health"]["anchor"]["before"]
+    assert anchor["wheelhouse_sha256"] == snapshot["bundles"]["control"]["wheelhouse_sha256"]
+    assert anchor["bundle_sha256"] == snapshot["bundles"]["control"]["sha256"]
+
+
+@pytest.mark.parametrize("change", ["target", "deployment", "wheelhouse", "swapped", "missing"])
+def test_measured_launch_must_identify_the_exact_published_bundle(tmp_path, change):
+    def edit(i, key, entries, prefix):
+        if i or key != "health":
+            return
+        if change == "deployment":
+            entries["remote-target.json"]["bundle_sha256"] = "0" * 64
+        if change in {"target", "wheelhouse"}:
+            target = unpack(entries["remote-target.tar.gz"])
+            name, field = (
+                ("bundle.json", "wheelhouse_sha256")
+                if change == "wheelhouse"
+                else ("target/cycle.json", "bundle_sha256")
+            )
+            target[name] = {**json.loads(target[name]), field: "0" * 64}
+            entries["remote-target.tar.gz"] = packed(target)
+
+    cycle_artifacts(tmp_path, bundles=True, through=0, edit=edit)
+    directory = tmp_path / "benchmark-bundles-2"
+    if change == "swapped":
+        (directory / "candidate.tar.gz").write_bytes((directory / "control.tar.gz").read_bytes())
+    if change == "missing":
+        (directory / "candidate.tar.gz").unlink()
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="bundle|package"):
+        build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
+
+
+def test_qualified_v3_measurement_survives_only_a_cleanup_failure(tmp_path):
+    cycle_artifacts(tmp_path, bundles=True)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    release = tmp_path / "release"
+    outcomes = {"measurement": "success", "cleanup": "failure"}
+    build_snapshot(
+        tmp_path,
+        release,
+        {**RUN, "target_contract_version": 3, "outcomes": outcomes},
+        read_json(Path("site/scoring.json")),
+        main_sequence=5,
+    )
+    snapshot = read_json(release / "snapshot.json")
+    qualify_snapshot(snapshot)
+    snapshot["conclusion"] = "failure"
+    qualification = snapshot["scoring"]["qualification"]
+    assert snapshot_scores(snapshot) == {}
+    qualification["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"]["control"][
+        "wheelhouse_sha256"
+    ]
+    assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
+    snapshot["outcomes"]["measurement"] = "failure"
+    assert snapshot_scores(snapshot) == {}
+
+
+def test_release_confirms_the_jdk_archive_used_in_this_attempt(tmp_path):
+    def edit(i, key, entries, prefix):
+        if i == 1 and key == "health":
+            target = unpack(entries["remote-target.tar.gz"])
+            target["runtime-jdk.json"] = {
+                **json.loads(target["runtime-jdk.json"]),
+                "archive_sha256": "0" * 64,
+            }
+            entries["remote-target.tar.gz"] = packed(target)
+
+    cycle_artifacts(tmp_path, bundles=True, through=1, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="JDK"):
+        build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
+
+
+def test_v3_probe_warmup_cannot_overlap_primary_measurements(tmp_path):
+    def edit(i, key, entries, prefix):
+        if i == 2 and key == "health":
+            entries[prefix + "windows/warmup-probe-1/phase.json"] = entries[
+                prefix + "windows/measurement-1/phase.json"
+            ]
+
+    cycle_artifacts(tmp_path, bundles=True, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
+    result = read_json(tmp_path / "release/snapshot.json")["scenarios"]["health"]["adapters"][
+        SERVER
+    ]
+    assert not result["eligible_windows"]

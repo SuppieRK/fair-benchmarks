@@ -15,6 +15,8 @@ const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?
   <h2 id="run-details" tabindex="-1">Run details</h2>
   <dl class="fact-grid">
     <div><dt>Run duration</dt><dd>{duration(run)}</dd></div>
+    {run.outcomes && <div><dt>Measurement</dt><dd>{run.outcomes.measurement}</dd></div>}
+    {run.outcomes && <div><dt>Target cleanup</dt><dd>{run.outcomes.cleanup}</dd></div>}
     <div><dt>Measured revision</dt><dd><a href={`${repository}/commit/${run.revision}`} class="mono">{run.revision.slice(0, 12)}</a></dd></div>
     {run.scoring?.version && <div><dt>Scoring policy</dt><dd>{run.scoring.version}</dd></div>}
   </dl>
@@ -25,6 +27,11 @@ const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?
       {run.methodology_version === 7 && <li><a href={jobTimingsURL(run)}>Target boot and power-off step timestamps (JSON)</a></li>}
       <li><a href={releaseURL(run)}>Evidence release</a></li>
       <li><a href={assetURL(run, "snapshot.json")}>Download snapshot JSON</a></li>
+      {Object.entries(run.bundles ?? {}).map(([role, bundle]) => (
+        <li><a href={assetURL(run, bundle.asset)}>Download {role} bundle ({bundle.server} {bundle.version})</a>
+          {bundle.wheelhouse_sha256 && <span class="mono"> · Wheelhouse SHA-256 {bundle.wheelhouse_sha256}</span>}
+        </li>
+      ))}
       <li><a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision</a></li>
     </ul>
   </section>

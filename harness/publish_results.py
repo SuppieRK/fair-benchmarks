@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from harness.benchmark_identity import measurement_revision
+from harness.benchmark_identity import measured_target_contract, measurement_revision
 from harness.benchmark_run import completed_attempt, github
 from harness.publication import SNAPSHOT, build_snapshot
 from harness.runtime import read_json, sha256_file
@@ -30,6 +30,34 @@ INDEX_IDENTITY = {
 
 def run_attempt(repository, run_id, attempt):
     return completed_attempt(repository, run_id, attempt, request=github)
+
+
+def attempt_outcomes(repository, run_id, attempt):
+    lines = github(
+        "api",
+        "--paginate",
+        f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        "--jq",
+        ".jobs[] | {name, conclusion, steps: [.steps[]? | {name, conclusion}]} | @json",
+    )
+    jobs = {job["name"]: job for job in map(json.loads, lines.splitlines())}
+    benchmark = jobs.get("Benchmark one server", {})
+    steps = {step["name"]: step["conclusion"] for step in benchmark.get("steps", [])}
+    cleanup = (
+        steps.pop("Power off the persistent target or delete disposable resources", "unknown"),
+        jobs.get("Verify the benchmark target is released", {}).get("conclusion", "unknown"),
+    )
+    cleanup_outcome = next(
+        (status for status in cleanup if status not in {"success", "skipped"}),
+        "success" if "success" in cleanup else "skipped",
+    )
+    measurement = steps.get("Measure and checkpoint all seven workloads", "unknown")
+    if measurement == "success":
+        failures = [status for status in steps.values() if status not in {"success", "skipped"}]
+        if not failures and benchmark.get("conclusion") != "success" and cleanup[0] != "failure":
+            failures.append(benchmark.get("conclusion") or "unknown")
+        measurement = next(iter(failures), measurement)
+    return {"measurement": measurement, "cleanup": cleanup_outcome}
 
 
 def find_release(repository, tag):
@@ -74,13 +102,34 @@ def verify_published(repository, release, run):
         snapshot["revision"],
     ) != (run["id"], run["run_attempt"], run["head_sha"]):
         raise ValueError("The published snapshot does not match the benchmark run")
-    expected = {
-        result["asset"]: f"sha256:{result['sha256']}"
+    if (run.get("target_contract_version") == 3) != (
+        snapshot.get("cycle", {}).get("target_contract_version") == 3
+    ):
+        raise ValueError("Published target contract differs from the measured Git tree")
+    results = [
+        record
         for scenario in snapshot["scenarios"].values()
         if scenario
-        for result in (*scenario["adapters"].values(), *(scenario.get("anchor") or {}).values())
-        if "asset" in result
+        for record in (*scenario["adapters"].values(), *(scenario.get("anchor") or {}).values())
+    ]
+    expected = {
+        record["asset"]: f"sha256:{record['sha256']}" for record in results if "asset" in record
     }
+    bundles = snapshot.get("bundles") or {}
+    if (
+        run.get("target_contract_version") == 3
+        and any(
+            record.get("status") == "measured"
+            or any(launch["status"] == "measured" for launch in record.get("launches", []))
+            for record in results
+        )
+        and set(bundles) != {"candidate", "control"}
+    ):
+        raise ValueError("Published measured attempt lacks its candidate or control bundle")
+    for role, bundle in bundles.items():
+        if role not in {"candidate", "control"} or bundle["asset"] != f"{role}.tar.gz":
+            raise ValueError("Invalid bundle name in release manifest")
+        expected[bundle["asset"]] = f"sha256:{bundle['sha256']}"
     expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
     if published_assets(release) != expected:
         raise ValueError("The published release does not match its evidence digests")
@@ -352,7 +401,7 @@ def evidence_artifacts(repository, run_id, attempt):
     names = "|".join(SCENARIOS)
     evidence_name = re.compile(
         rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*|-anchor-(?:before|after))?"
-        rf"|benchmark-cycle-{attempt}-(?:control|launch-[1-6]|manifest)"
+        rf"|benchmark-cycle-{attempt}-(?:control|launch-[1-6]|manifest)|benchmark-bundles-{attempt}"
     )
     matching = [
         asset
@@ -390,6 +439,7 @@ def prepare_release(artifacts, release, run, scoring, revision, attempt):
 
 def publish(repository, run_id, attempt, policy_file, revision):
     run = run_attempt(repository, run_id, attempt)
+    run["target_contract_version"] = measured_target_contract(run["head_sha"])
     tag = f"benchmark-{run_id}-{attempt}"
     existing = find_release(repository, tag)
     if existing is not None and not existing["draft"]:
@@ -401,6 +451,8 @@ def publish(repository, run_id, attempt, policy_file, revision):
     if settings.get("enabled") is not True:
         raise ValueError("Enable immutable releases before publishing benchmark results")
     verify_tag_if_present(repository, tag, run["head_sha"])
+    if run["target_contract_version"] == 3:
+        run["outcomes"] = attempt_outcomes(repository, run_id, attempt)
     matching = evidence_artifacts(repository, run_id, attempt)
     scoring = read_json(policy_file) if policy_file.is_file() else None
     with TemporaryDirectory(prefix="benchmark-publication-") as directory:

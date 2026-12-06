@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import shutil
@@ -230,6 +231,7 @@ def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
 def test_release_retry_reuses_draft_or_completed_release(
     monkeypatch, tmp_path, evidence, draft, cycle
 ):
+    monkeypatch.setattr(publish_results, "measured_target_contract", lambda revision: 2)
     seen = []
     _, archive, _ = evidence
     cycle_paths = []
@@ -951,3 +953,86 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
     _, result = read_evidence(archive, cohort)
     assert result["windows"][0]["verdict"] == expected
     assert result["median_goodput"] == (100 if expected == "pass" else None)
+
+
+@pytest.mark.parametrize(
+    ("cycle", "teardown", "retry", "audit", "expected"),
+    [
+        ("success", "failure", "success", "success", ("success", "failure")),
+        ("success", "success", "failure", "success", ("success", "failure")),
+        ("failure", "success", "success", "success", ("failure", "success")),
+        ("success", "skipped", "skipped", "success", ("success", "skipped")),
+        ("success", "failure", "failure", "failure", ("failure", "failure")),
+    ],
+)
+def test_attempt_outcomes_distinguish_measurement_from_cleanup(
+    monkeypatch, cycle, teardown, retry, audit, expected
+):
+    jobs = [
+        {
+            "name": "Benchmark one server",
+            "conclusion": "failure" if "failure" in (cycle, teardown, audit) else "success",
+            "steps": [
+                {"name": "Measure and checkpoint all seven workloads", "conclusion": cycle},
+                {
+                    "name": "Power off the persistent target or delete disposable resources",
+                    "conclusion": teardown,
+                },
+                {"name": "Audit the manifest after an interrupted controller", "conclusion": audit},
+            ],
+        },
+        {"name": "Verify the benchmark target is released", "conclusion": retry},
+    ]
+
+    def request(*args):
+        assert args[2] == "repos/org/project/actions/runs/128/attempts/2/jobs?per_page=100"
+        return "\n".join(map(json.dumps, jobs))
+
+    monkeypatch.setattr(publish_results, "github", request)
+    assert publish_results.attempt_outcomes(REPO, "128", "2") == dict(
+        zip(("measurement", "cleanup"), expected, strict=True)
+    )
+
+
+def test_immutable_release_retry_rechecks_candidate_and_control_assets(monkeypatch):
+    snapshot = {
+        "schema": 2,
+        "run_id": RUN["id"],
+        "attempt": RUN["run_attempt"],
+        "revision": REVISION,
+        "cycle": {"target_contract_version": 3},
+        "scenarios": {"health": {"adapters": {"java/javalin": {"status": "measured"}}}},
+        "bundles": {
+            name: {"asset": f"{name}.tar.gz", "sha256": digit * 64}
+            for name, digit in (("candidate", "0"), ("control", "1"))
+        },
+    }
+    manifest = json.dumps(snapshot).encode()
+    assets = [
+        {
+            "id": 8,
+            "name": "snapshot.json",
+            "state": "uploaded",
+            "digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+        },
+        *(
+            {"name": v["asset"], "state": "uploaded", "digest": "sha256:" + v["sha256"]}
+            for v in snapshot["bundles"].values()
+        ),
+    ]
+    release = {"tag_name": "benchmark-128-2", "immutable": True, "assets": assets}
+
+    def request(*args):
+        return manifest if "/releases/assets/" in args[1] else REVISION.encode()
+
+    monkeypatch.setattr(publish_results, "github", request)
+    run = {**RUN, "target_contract_version": 3}
+    publish_results.verify_published(REPO, release, run)
+    assets.pop()
+    with pytest.raises(ValueError, match="evidence digests"):
+        publish_results.verify_published(REPO, release, run)
+    del snapshot["bundles"]["control"]
+    manifest = json.dumps(snapshot).encode()
+    assets[0]["digest"] = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    with pytest.raises(ValueError, match="bundle"):
+        publish_results.verify_published(REPO, release, run)

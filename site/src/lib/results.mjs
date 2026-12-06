@@ -93,6 +93,24 @@ function validateScenario(id, scenario) {
   for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
 }
 
+function validateBundles(run) {
+  const digest = /^[a-f0-9]{64}$/;
+  if (!object(run.bundles)) throw new Error("Missing bundle evidence");
+  const measured = Object.values(run.scenarios).some((scenario) => [
+    ...Object.values(scenario?.adapters ?? {}), ...Object.values(scenario?.anchor ?? {}),
+  ].some((result) => result.status === "measured" || result.launches?.some((launch) => launch.status === "measured")));
+  if (measured && (!run.bundles.candidate || !run.bundles.control)) throw new Error("Missing measured bundle");
+  for (const [role, bundle] of Object.entries(run.bundles)) {
+    const server = role === "candidate" ? run.server.id : "python/aiohttp-control";
+    if (!["candidate", "control"].includes(role) || !object(bundle) || bundle.asset !== `${role}.tar.gz` ||
+      bundle.server !== server || typeof bundle.version !== "string" || !bundle.version ||
+      !Number.isSafeInteger(bundle.bytes) || bundle.bytes <= 0 || !digest.test(bundle.sha256) ||
+      (server.startsWith("python/") && !digest.test(bundle.wheelhouse_sha256))) {
+      throw new Error("Invalid benchmark bundle");
+    }
+  }
+}
+
 export function validateSnapshot(run) {
   const ids = Object.keys(scenarios);
   if (
@@ -125,6 +143,7 @@ export function validateSnapshot(run) {
       adaptersFor(run).length !== 1 || adaptersFor(run)[0] !== server.id
     ) throw new Error("Invalid benchmark server release identity");
   }
+  if (run.cycle?.target_contract_version === 3) validateBundles(run);
   validateScores(run);
   return run;
 }
@@ -136,7 +155,11 @@ export function adaptersFor(run) {
 }
 
 export function complete(run) {
-  return run.conclusion === "success" && adaptersFor(run).every(
+  const succeeded = run.cycle?.target_contract_version === 3
+    ? run.outcomes?.measurement === "success" && (run.conclusion === "success" ||
+      (run.conclusion === "failure" && run.outcomes.cleanup === "failure"))
+    : run.conclusion === "success";
+  return succeeded && adaptersFor(run).every(
     (adapter) => Object.keys(scenarios).every(
       (scenario) => run.scenarios[scenario]?.adapters[adapter]?.status === "measured",
     ),
