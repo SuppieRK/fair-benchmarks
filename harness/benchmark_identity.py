@@ -32,6 +32,45 @@ def measured_policy(revision, root):
     )
 
 
+def measured_zrk_pins(revision, *, root=ROOT):
+    """Read the recorded release inputs as data, without importing measured code."""
+
+    def blob(path):
+        return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=root)
+
+    def constants(path, names):
+        return {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in ast.parse(blob(path)).body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in names
+        }
+
+    fields = {
+        "ZRK_REVISION": "revision",
+        "ZRK_SOURCE": "source",
+        "ZIG_VERSION": "zig_version",
+        "ZIG_SHA256": "zig_archive_sha256",
+        "DEPENDENCY_MANIFEST_SHA256": "dependency_manifest_sha256",
+        "TARGET": "target",
+        "OPTIMIZATION": "optimization",
+    }
+    values = constants("harness/zrk_build.py", {*fields, "BINARY_SHA256"})
+    pins = {field: values[name] for name, field in fields.items()}
+    if "BINARY_SHA256" in values:  # Older builders recorded the compiled hash without fixing it.
+        pins["binary_sha256"] = values["BINARY_SHA256"]
+    version = constants("harness/measure.py", {"ZRK_VERSION"})["ZRK_VERSION"]
+    return {
+        **pins,
+        "zrk": f"zrk {version}",
+        "strip": True,
+        "patch_sha256": hashlib.sha256(
+            blob("harness/third_party/zrk/closed-window.patch")
+        ).hexdigest(),
+    }
+
+
 def measured_target_contract(revision, *, root=ROOT):
     path = "harness/target_contract.py"
     if not subprocess.check_output(["git", "ls-tree", revision, "--", path], cwd=root):

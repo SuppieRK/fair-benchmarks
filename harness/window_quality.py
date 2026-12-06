@@ -12,6 +12,7 @@ PLATEAU_MINIMUM_SECONDS = 30
 STEAL_SHARE_LIMIT = 0.05
 TRANSFER_SECONDS = 5
 TRANSFER_STREAMS = 4
+TRANSFER_BLOCK_BYTES = 2 * 1024**2
 V3_DIRECTIONS = {
     "json": ("upload", "download"),
     "upload": ("upload", "download"),
@@ -65,13 +66,18 @@ def http_transfer_bytes(requests, request_bytes, responses, response_bytes):
 def transfer_rate(phase, direction, minimum_seconds):
     transfer = phase.get("transfer") if isinstance(phase, dict) else None
     reading = transfer.get(direction) if isinstance(transfer, dict) else None
-    if not isinstance(reading, dict) or reading.get("streams") != TRANSFER_STREAMS:
+    if (
+        not isinstance(reading, dict)
+        or type(reading.get("streams")) is not int
+        or reading["streams"] != TRANSFER_STREAMS
+    ):
         return None
     count = reading.get("verified_bytes")
     elapsed = reading.get("elapsed_ns")
     if (
         type(count) is int
         and count > 0
+        and count % TRANSFER_BLOCK_BYTES == 0
         and type(elapsed) is int
         and elapsed >= minimum_seconds * 10**9
     ):

@@ -11,6 +11,43 @@ class CpuReading(NamedTuple):
     ticks_per_second: int
 
 
+def clock_drift_ns(elapsed_ns):
+    """Allow up to 1,000 ppm of relative rate error between the two monotonic clocks."""
+    return (elapsed_ns + 999) // 1000
+
+
+class ClockBounds(NamedTuple):
+    before: int
+    after: int
+    lower: int
+    upper: int
+
+
+def exchange_bounds(exchange, boundary):
+    bounds = exchange.get("target_minus_controller_monotonic_bounds_ns")
+    if (
+        not isinstance(bounds, list)
+        or len(bounds) != 2
+        or not all(type(ns) is int for ns in bounds)
+        or bounds[0] > bounds[1]
+    ):
+        return None
+    if "controller_before" not in exchange and "controller_after" not in exchange:
+        return ClockBounds(boundary, boundary, *bounds)
+    before = exchange.get("controller_before", {}).get("monotonic_ns")
+    after = exchange.get("controller_after", {}).get("monotonic_ns")
+    remote = exchange.get("target_monotonic_ns")
+    remote_after = exchange.get("target_monotonic_after_ns")
+    if (
+        not all(type(t) is int for t in (before, after, remote, remote_after))
+        or before > after
+        or remote_after < remote
+        or bounds != [remote_after - after, remote - before]
+    ):
+        return None
+    return ClockBounds(before, after, *bounds)
+
+
 def target_interval(native, invocation, seconds):
     start, cutoff = native.get("start_ns"), native.get("cutoff_ns")
     invoked = invocation.get("start", {}).get("monotonic_ns")
@@ -19,25 +56,24 @@ def target_interval(native, invocation, seconds):
         return None
     if not invoked <= start < cutoff <= exited or cutoff - start != seconds * 10**9:
         return None
-    offsets = []
-    for edge in ("start", "end"):
-        bounds = (
-            invocation.get("target_roundtrips", {})
-            .get(edge, {})
-            .get("target_minus_controller_monotonic_bounds_ns")
-        )
-        if (
-            not isinstance(bounds, list)
-            or len(bounds) != 2
-            or not all(type(ns) is int for ns in bounds)
-            or bounds[0] > bounds[1]
-        ):
-            return None
-        offsets.append(bounds)
-    if max(lo for lo, _ in offsets) > min(hi for _, hi in offsets):
+    phases = invocation.get("target_roundtrips", {})
+    first = exchange_bounds(phases.get("start", {}), invoked)
+    last = exchange_bounds(phases.get("end", {}), exited)
+    if not first or not last or first.after > invoked or last.before < exited:
         return None
-    # Cover the uncertainty of both SSH clock exchanges, including possible drift.
-    return start + max(hi for _, hi in offsets), cutoff + min(lo for lo, _ in offsets)
+    budget = clock_drift_ns(last.after - first.before)
+    if first.lower > last.upper + budget or last.lower > first.upper + budget:
+        return None
+    # Intersect the expanded offset bounds from both exchanges at each boundary.
+    inner_start = start + min(
+        first.upper + clock_drift_ns(start - first.before),
+        last.upper + clock_drift_ns(last.after - start),
+    )
+    inner_end = cutoff + max(
+        first.lower - clock_drift_ns(cutoff - first.before),
+        last.lower - clock_drift_ns(last.after - cutoff),
+    )
+    return (inner_start, inner_end) if inner_start < inner_end else None
 
 
 def interior_readings(timeline, interval):

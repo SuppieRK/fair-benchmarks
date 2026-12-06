@@ -11,13 +11,13 @@ from threading import Thread
 from time import monotonic_ns
 from urllib.parse import urlsplit
 
-from harness.window_quality import TRANSFER_SECONDS, TRANSFER_STREAMS
+from harness.window_quality import TRANSFER_BLOCK_BYTES, TRANSFER_SECONDS, TRANSFER_STREAMS
 
 PAYLOADS = {"/reference/small": b"x" * 32, "/reference/bulk": b"x" * (64 * 1024)}
 
 
 TRANSFER_PATH = "/reference/transfer"
-TRANSFER_BODY = shake_128(b"benchmark path control v1").digest(2 * 1024**2)
+TRANSFER_BODY = shake_128(b"benchmark path control v1").digest(TRANSFER_BLOCK_BYTES)
 
 
 class ReferenceHandler(BaseHTTPRequestHandler):

@@ -21,6 +21,8 @@ from harness.runtime import read_json, sha256_file, write_json
 from harness.scoring import snapshot_scores
 from harness.verify import SCENARIOS
 
+pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
+
 
 def publish_cycle(tmp_path, monkeypatch, **kwargs):
     cycle_artifacts(tmp_path, **kwargs)
@@ -92,10 +94,10 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
     def edit(i, key, entries, prefix):
         window = entries[prefix + WINDOW]
         if key == "health" and 1 <= i <= flagged:
-            window["http_message_bytes"]["upload"] = 900_000
+            window["http_message_bytes"]["upload"] = 450 * 1024**2
             entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"][
                 "admitted_request_bytes"
-            ] = 900_000
+            ] = 450 * 1024**2
             window["measurement_cpu_share_upper_bound"] = window["generator_busy"] = 0.95
             entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"]["cpu_cutoff"][
                 "process_ns"
@@ -125,7 +127,9 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
     assert bool(snapshot_scores(snapshot)) is eligible
 
 
-@pytest.mark.parametrize("change", ["status", "elapsed", "request", "response", "timestamps"])
+@pytest.mark.parametrize(
+    "change", ["status", "elapsed", "request", "response", "timestamps", "rss"]
+)
 def test_failed_readiness_evidence_cannot_score(tmp_path, monkeypatch, change):
     def edit(i, key, entries, prefix):
         if i != 1 or key != "health":
@@ -138,6 +142,8 @@ def test_failed_readiness_evidence_cannot_score(tmp_path, monkeypatch, change):
             record["readiness_elapsed_ns"] = 0
         elif change == "request":
             record.setdefault("representative_request", {})["body_hex"] = "7b7d"
+        elif change == "rss":
+            record["resources"].update(rss_kib=32_768, peak_rss_kib=0)
         elif change == "response":
             record.setdefault("representative_response", {}).update(
                 body_bytes=2, body_prefix_hex="7b7d"
@@ -892,3 +898,47 @@ def test_verified_drain_response_does_not_change_scored_http_goodput_or_p95(tmp_
     assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
     probe = snapshot["scenarios"]["health"]["adapters"][SERVER]["windows"][1]["concurrency_probe"]
     assert (probe["correct"], probe["late_correct"], probe["p95_ms"]) == (1000, 1, 0.01)
+
+
+def test_consistent_zrk_substitution_cannot_qualify(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if key not in ("webhook", "websocket"):
+            entries[prefix + "generator-build.json"]["binary_sha256"] = "9" * 64
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert not snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+    assert snapshot_scores(snapshot) == {}
+
+
+@pytest.mark.parametrize("ppm", [-40, 40])
+def test_clock_rate_drift_can_qualify_but_mismatched_reference_kernel_cannot(
+    tmp_path, monkeypatch, ppm
+):
+    def edit(i, key, entries, prefix):
+        if i != 1 or key != "health":
+            return
+        invocation = entries[prefix + "windows/measurement-1/generator-invocation.json"]
+        for edge in ("start", "end"):
+            t = invocation[edge]["monotonic_ns"]
+            offset = ppm * (t - invocation["start"]["monotonic_ns"]) // 1_000_000
+            invocation["target_roundtrips"][edge] = {
+                "controller_before": {"monotonic_ns": t},
+                "controller_after": {"monotonic_ns": t},
+                "target_monotonic_ns": t + offset,
+                "target_monotonic_after_ns": t + offset,
+                "target_minus_controller_monotonic_bounds_ns": [offset, offset],
+            }
+
+    monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
+    monkeypatch.setitem(RUN, "target_contract_version", 4)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=4, edit=edit)
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    assert snapshot_scores(snapshot)
+    for scenario in snapshot["scenarios"].values():
+        for phase in scenario["reference_path"].values():
+            phase["target_environment"]["kernel"] = "different-kernel"
+    assert snapshot_scores(snapshot) == {}

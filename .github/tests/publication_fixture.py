@@ -25,6 +25,21 @@ from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.verify import SCENARIOS
 
 REVISION = "a" * 40
+# The synthetic measured commit's zrk-build inputs are independent of the checkout.
+ZRK_BUILD = {
+    "zrk": "zrk 3.0.5",
+    "source": "https://github.com/zoxy-io/zrk.git",
+    "revision": "a" * 40,
+    "target": "x86_64-linux-musl",
+    "optimization": "ReleaseFast",
+    "strip": True,
+    "zig_version": "0.17.1",
+    "zig_archive_sha256": "d" * 64,
+    "dependency_manifest_sha256": "e" * 64,
+    "binary_sha256": "b" * 64,
+    "patch_sha256": "c" * 64,
+    "window_schema": 3,
+}
 JDK_BUILD = "27.0.1.1+4"
 JAVA_VERSION_OUTPUT = (
     'openjdk version "27.0.1.1" 2026-10-30\n'
@@ -597,14 +612,14 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         "generator_cpu": [10] * 5,
         "target_cpu": {"0": [10] * 5, "1": [10] * 5},
         "transfer": {
-            key: {"verified_bytes": amount, "elapsed_ns": 5_000_000_000, "streams": 4}
-            for key, amount in (("upload", 500_000), ("download", 500_000_000))
+            key: {"verified_bytes": 240 * 1024**2, "elapsed_ns": 5_000_000_000, "streams": 4}
+            for key in ("upload", "download")
         },
     }
     if contract >= 4:
         reference["generator_cpu"] = {str(cpu): [10] * 5 for cpu in (0, 1)}
     if bundles:
-        reference["target_environment"] = {"kernel": "fixture-kernel", "packages_sha256": "d" * 64}
+        reference["target_environment"] = {"kernel": host["kernel"], "packages_sha256": "d" * 64}
     profile = {
         "concurrency": 4,
         "seconds": 10,
@@ -750,7 +765,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "body_prefix_hex": body.hex(),
             },
         )
-        record["resources"].update(sample_started_ns=begin + 10, sample_finished_ns=begin + 11)
+        record["resources"].update(
+            rss_kib=8, sample_started_ns=begin + 10, sample_finished_ns=begin + 11
+        )
         for span in target["target/cycle.json"]["phases"]:
             if span["name"] in ("postflight", "shutdown"):
                 for key in ("started_monotonic_ns", "finished_monotonic_ns"):
@@ -806,20 +823,14 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                     }
                 }
             else:
-                entries[prefix + "generator-build.json"] = {
-                    "zrk": "zrk",
-                    "revision": "a" * 40,
-                    "binary_sha256": "b" * 64,
-                    "patch_sha256": "c" * 64,
-                    "window_schema": 3,
-                }
+                entries[prefix + "generator-build.json"] = ZRK_BUILD.copy()
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
                 "fixture_rate": 1 if scenario == "health" else 8,
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(
-                    scenario, "zrk"
+                    scenario, ZRK_BUILD["zrk"]
                 ),
                 "workers": None if scenario in ("webhook", "websocket") else 2,
                 "seconds": seconds,

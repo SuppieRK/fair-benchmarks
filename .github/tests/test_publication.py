@@ -19,6 +19,8 @@ from harness.publication import (
 )
 from harness.runtime import read_json, sha256_file, write_json
 
+pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
+
 
 @pytest.fixture
 def evidence(tmp_path):
@@ -564,7 +566,7 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction, versi
                 for key in ("upload", "download")
             }
         }
-        for phase, rate in (("before", 2_000), ("after", 1_000))
+        for phase, rate in (("before", 4 * 1024**2), ("after", 2 * 1024**2))
     }
     window = {
         "verdict": "pass",
@@ -572,10 +574,10 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction, versi
         "target_steal_share": 0.0,
         field: {"upload": 10, "download": 20},
     }
-    window[field][direction] = 7_999
+    window[field][direction] = 16 * 1024**2 - 1
     qualify_window(window, scenario, reference, version)
     assert window["verdict"] == "pass"
-    window[field][direction] = 8_000
+    window[field][direction] = 16 * 1024**2
     qualify_window(window, scenario, reference, version)
     assert window["verdict"] == "network_limited"
     assert window["network_share"][direction] == 0.8
@@ -592,7 +594,7 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction, versi
 def test_message_and_health_path_limits_apply_only_to_new_runs(scenario, direction):
     from harness.window_quality import qualify_window
 
-    sample = {"streams": 4, "verified_bytes": 15_000, "elapsed_ns": 15_000_000_000}
+    sample = {"streams": 4, "verified_bytes": 30 * 1024**2, "elapsed_ns": 15_000_000_000}
     phase = {"transfer": dict.fromkeys(("upload", "download"), sample)}
     refs = dict.fromkeys(("before", "after"), phase)
     window = {"verdict": "pass", "measured_seconds": 1, "target_steal_share": 0.0}
@@ -601,7 +603,7 @@ def test_message_and_health_path_limits_apply_only_to_new_runs(scenario, directi
     qualify_window(window, scenario, refs, 4)
     assert window["verdict"] == "network_evidence_missing"
     window.update(verdict="pass", estimated_transfer_bytes={"upload": 1, "download": 1})
-    window["estimated_transfer_bytes"][direction] = 800
+    window["estimated_transfer_bytes"][direction] = 2 * 1024**2
     qualify_window(window, scenario, refs, 4)
     assert window["verdict"] == "network_limited"
     sample["elapsed_ns"] -= 1
@@ -623,7 +625,7 @@ def test_message_and_health_path_limits_apply_only_to_new_runs(scenario, directi
 def test_candidate_must_demonstrate_rtt_headroom_and_target_load(scenario, cycles, busy, expected):
     from harness.window_quality import qualify_window
 
-    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    sample = {"streams": 4, "verified_bytes": 240 * 1024**2, "elapsed_ns": 15_000_000_000}
     refs = {
         phase: {"small": [ms * 1_000_000] * 5, "transfer": {"upload": sample, "download": sample}}
         for phase, ms in (("before", 60), ("after", 100))
@@ -649,7 +651,7 @@ def test_candidate_must_demonstrate_rtt_headroom_and_target_load(scenario, cycle
 def test_candidate_cpu_floor_is_frozen_per_workload_and_controls_still_require_rtt_headroom():
     from harness.window_quality import qualify_window
 
-    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    sample = {"streams": 4, "verified_bytes": 240 * 1024**2, "elapsed_ns": 15_000_000_000}
     refs = dict.fromkeys(
         ("before", "after"),
         {"small": [80_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), sample)},
@@ -765,7 +767,7 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
     directory = health.rename(tmp_path / "benchmark-json-2")
     cohort = read_json(directory / "cohort.json")
     transfer = {
-        direction: {"streams": 4, "verified_bytes": 30_000, "elapsed_ns": 30_000_000_000}
+        direction: {"streams": 4, "verified_bytes": 30 * 1024**2, "elapsed_ns": 30_000_000_000}
         for direction in ("upload", "download")
     }
     cohort.update(
@@ -784,7 +786,7 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
     entries["profile.json"] = {**json.loads(entries["profile.json"]), "scenario": "json"}
     original_result = json.loads(entries["result.json"])
     original_window = json.loads(entries[WINDOW])
-    for number, (goodput, size) in enumerate(((12, 4_000), (32, 8_100)), 1):
+    for number, (goodput, size) in enumerate(((12, 4 * 1024**2), (32, 9 * 1024**2)), 1):
         archive = directory / f"launch-{number}" / original.parent.name / original.name
         archive.parent.mkdir(parents=True, exist_ok=True)
         entries["result.json"] = {
@@ -866,10 +868,10 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
     if version == 5 and not all_missing:
         assert result["windows"][0]["target_busy"] == 0.4
     if excluded == "network_limited":
-        assert second["network_share"]["upload"] == 0.81
+        assert second["network_share"]["upload"] == 0.9
     if version == 5:
         assert second["capacity_flags"] == [excluded]
-    assert second["estimated_transfer_bytes"] == {"upload": 8100, "download": 20}
+    assert second["estimated_transfer_bytes"] == {"upload": 9 * 1024**2, "download": 20}
 
 
 def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path):
@@ -909,7 +911,7 @@ def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path)
 def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_count, probe_verdict, expected):
     from harness.window_quality import qualify_window
 
-    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    sample = {"streams": 4, "verified_bytes": 240 * 1024**2, "elapsed_ns": 15_000_000_000}
     refs = dict.fromkeys(
         ("before", "after"),
         {"small": [1_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), sample)},
@@ -956,7 +958,7 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
     cohort = read_json(directory / "cohort.json")
     cohort["methodology_version"] = 6
     cohort["load_profile"]["seconds"] = 30
-    transfer = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    transfer = {"streams": 4, "verified_bytes": 240 * 1024**2, "elapsed_ns": 15_000_000_000}
     cohort["reference_path"] = dict.fromkeys(
         ("before", "after"),
         {"small": [1_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), transfer)},

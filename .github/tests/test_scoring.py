@@ -158,7 +158,7 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
                 "bulk": [20] * 5,
                 "target_cpu": {"0": [2] * 5, "2": [2] * 5},
                 "transfer": {
-                    key: {"streams": 4, "verified_bytes": 100, "elapsed_ns": 30_000_000_000}
+                    key: {"streams": 4, "verified_bytes": 2 * 1024**2, "elapsed_ns": 30_000_000_000}
                     for key in ("upload", "download")
                 },
                 "generator_cpu": [2] * 5,

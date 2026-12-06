@@ -51,3 +51,37 @@ def test_published_message_cpu_respects_the_generator_quota(capacity, expected):
     context = {"target_contract_version": 3, "target_timeline": [], "target": {}}
     result = public_window(documents, prefix + "window.json", window, context)
     assert result["generator_busy"] == expected
+
+
+@pytest.mark.parametrize("ppm", [-40, 40, -2_000, 2_000])
+def test_native_clock_bounds_allow_rate_drift_in_either_direction(ppm):
+    from harness.window_cpu import target_interval
+
+    end = 10 * 10**9
+    start, cutoff = 10**9, end - 10**9
+    invocation = {
+        "start": {"monotonic_ns": 0},
+        "end": {"monotonic_ns": end},
+        "target_roundtrips": {},
+    }
+    for edge, t in (("start", 0), ("end", end)):
+        offset = ppm * t // 1_000_000
+        invocation["target_roundtrips"][edge] = {
+            "controller_before": {"monotonic_ns": t},
+            "controller_after": {"monotonic_ns": t},
+            "target_monotonic_ns": t + offset,
+            "target_monotonic_after_ns": t + offset,
+            "target_minus_controller_monotonic_bounds_ns": [offset, offset],
+        }
+    native = {"start_ns": start, "cutoff_ns": cutoff}
+    interval = target_interval(native, invocation, 8)
+    if abs(ppm) > 1_000:
+        assert interval is None
+    else:
+        assert (
+            start + ppm * start // 1_000_000
+            <= interval[0]
+            < interval[1]
+            <= cutoff + ppm * cutoff // 1_000_000
+        )
+        assert interval[1] - interval[0] >= 7_997_000_000

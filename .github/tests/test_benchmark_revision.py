@@ -217,3 +217,31 @@ def test_external_cli_assembles_only_complete_target_inputs(tmp_path, monkeypatc
         "temurin-release.json",
     ]
     assert read_json(out / "temurin-release.json") == release
+
+
+def test_zrk_pins_come_from_the_measured_commit(tmp_path):
+    module = tmp_path / "harness"
+    source = module / "zrk_build.py"
+    patch = module / "third_party/zrk/closed-window.patch"
+    patch.parent.mkdir(parents=True)
+    source.write_text(
+        "ZRK_REVISION = 'measured-revision'\nZRK_SOURCE = 'measured-source'\n"
+        "DEPENDENCY_MANIFEST_SHA256 = 'dependencies'\nZIG_VERSION = 'compiler'\n"
+        "ZIG_SHA256 = 'compiler-archive'\nTARGET = 'target'\nOPTIMIZATION = 'mode'\n"
+        "BINARY_SHA256 = 'measured-binary'\nraise AssertionError('must never execute')\n"
+    )
+    (module / "measure.py").write_text("ZRK_VERSION = 'measured-version'")
+    patch.write_bytes(b"measured patch")
+    for args in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "measured"],
+    ):
+        subprocess.run(["git", *args], cwd=tmp_path, check=True)
+    source.write_text("raise AssertionError('publisher checkout')")
+    patch.write_bytes(b"new patch")
+    pins = benchmark_identity.measured_zrk_pins("HEAD", root=tmp_path)
+    assert pins["binary_sha256"] == "measured-binary"
+    assert pins["revision"] == "measured-revision"
+    assert pins["zrk"] == "zrk measured-version"
+    assert pins["patch_sha256"] == hashlib.sha256(b"measured patch").hexdigest()

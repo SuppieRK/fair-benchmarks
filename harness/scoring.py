@@ -145,6 +145,10 @@ def cycle_score(results, startup, policy):
     }
 
 
+def valid_startup_rss(current, peak):
+    return type(current) is int and type(peak) is int and 0 < current <= peak
+
+
 def qualified_score(results, policy):
     if any(result.get("eligible_windows") is not True for result in results.values()):
         return None
@@ -156,6 +160,9 @@ def qualified_score(results, policy):
         and (
             "peak_rss_kib" not in policy["startup"]
             or sample.get("resource_scope") == "adapter PID and its threads"
+            and valid_startup_rss(
+                sample.get("rss_kib", sample.get("peak_rss_kib")), sample.get("peak_rss_kib")
+            )
         )
     ]
     if policy["methodology_version"] == 7:
@@ -261,7 +268,8 @@ def bounded_reference_phase(phase, bounds, cpus, methodology_version, generator_
     )
 
 
-def stable_target_environment(reference):
+def stable_target_environment(scenario):
+    reference = scenario.get("reference_path") or {}
     readings = [
         (reference.get(phase) or {}).get("target_environment") for phase in ("before", "after")
     ]
@@ -269,7 +277,13 @@ def stable_target_environment(reference):
     return (
         isinstance(before, dict)
         and before == after
-        and bool(before.get("kernel"))
+        and isinstance(before.get("kernel"), str)
+        and bool(before["kernel"])
+        and bool(scenario.get("adapters"))
+        and all(
+            before["kernel"] == (adapter.get("target") or {}).get("kernel")
+            for adapter in scenario["adapters"].values()
+        )
         and isinstance(before.get("packages_sha256"), str)
         and bool(SHA256.fullmatch(before["packages_sha256"]))
     )
@@ -362,8 +376,7 @@ def matches_measurement_policy(snapshot, qualification):
     ):
         return False
     if snapshot.get("cycle", {}).get("target_contract_version") in (3, 4, 5) and not all(
-        stable_target_environment((scenario or {}).get("reference_path") or {})
-        for scenario in snapshot["scenarios"].values()
+        stable_target_environment(scenario or {}) for scenario in snapshot["scenarios"].values()
     ):
         return False
     if snapshot["methodology_version"] == 7:

@@ -5,6 +5,8 @@ from test_cycle_publication import publish_cycle
 from harness.message_templates import LEGACY_RECIPE as MESSAGE_RECIPE
 from harness.scoring import snapshot_scores
 
+pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
+
 
 @pytest.mark.parametrize("scenario", ["webhook", "websocket"])
 def test_excess_simultaneous_admissions_invalidate_native_evidence(tmp_path, monkeypatch, scenario):

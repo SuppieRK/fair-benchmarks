@@ -34,7 +34,8 @@ def test_reference_uses_each_workloads_selected_generator_cpus():
         "target_cpu": {"0": samples},
         "generator_cpu": {"0": samples, "2": [9] * 5},
         "transfer": dict.fromkeys(
-            ("upload", "download"), {"streams": 4, "verified_bytes": 123, "elapsed_ns": 5 * 10**9}
+            ("upload", "download"),
+            {"streams": 4, "verified_bytes": 8 * 1024**2, "elapsed_ns": 5 * 10**9},
         ),
     }
     scenario = {
@@ -183,3 +184,14 @@ def test_fixture_exhaustion_preserves_its_diagnosis():
     verdict = cycle_window_verdict({"verdict": "generator_limited", "corpus_exhausted": True})
     assert verdict == "fixture_exhausted"
     assert "fixture_exhausted" in cycle_qualification([{"launch": 1, "verdict": verdict}])["flags"]
+
+
+@pytest.mark.parametrize("verified", [0, 1, (240 * 1024**2) + 1, 2 * 1024**2, 240 * 1024**2])
+def test_reference_transfer_counts_only_complete_exchanges(verified):
+    from harness.window_quality import transfer_rate
+
+    phase = {
+        "transfer": {"upload": {"verified_bytes": verified, "streams": 4, "elapsed_ns": 5 * 10**9}}
+    }
+    expected = verified / 5 if verified in (2 * 1024**2, 240 * 1024**2) else None
+    assert transfer_rate(phase, "upload", 5) == expected

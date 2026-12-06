@@ -12,6 +12,7 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness import http_templates
+from harness.benchmark_identity import measured_zrk_pins
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
@@ -30,9 +31,21 @@ from harness.peak_http import fixture_capacity
 from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
-from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
+from harness.scoring import (
+    comparison_identity,
+    median_interval,
+    nonnegative,
+    snapshot_scores,
+    valid_startup_rss,
+)
 from harness.verify import SCENARIOS
-from harness.window_cpu import measured_cpu_share, target_interval, traffic_cpu_share, traffic_edges
+from harness.window_cpu import (
+    clock_drift_ns,
+    measured_cpu_share,
+    target_interval,
+    traffic_cpu_share,
+    traffic_edges,
+)
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
     PLATEAU_MINIMUM_SECONDS,
@@ -204,7 +217,8 @@ def startup_attempts(documents):
                 ),
             ),
             **take(
-                record.get("resources") or {}, ("cpu_seconds", "peak_rss_kib", "peak_memory_bytes")
+                record.get("resources") or {},
+                ("cpu_seconds", "rss_kib", "peak_rss_kib", "peak_memory_bytes"),
             ),
         }
         for record in records
@@ -308,12 +322,15 @@ def startup_elapsed(record, phase):
 def verified_startup(record, cycle, seed, contract):
     """Derive readiness only from the verified probe of the measured process."""
     try:
+        resources = record["resources"]
         if (
             record["attempt"] != 1
             or record["status"] != "ready"
             or record.get("failure") is not None
             or record["clock"] != "CLOCK_MONOTONIC"
             or record["readiness_probe"] != "events"
+            or not valid_startup_rss(resources.get("rss_kib"), resources.get("peak_rss_kib"))
+            or not nonnegative(resources.get("cpu_seconds"))
             or record["pid"] != record["resources"]["pid"]
             or record["pid"] != cycle["pid"]
             or not startup_receipt_matches(record, seed, contract)
@@ -1187,7 +1204,7 @@ def cycle_document(name):
     )
 
 
-def cycle_generator(workload, scenario):
+def cycle_generator(workload, scenario, zrk_pins):
     if scenario in ("webhook", "websocket"):
         record = document(workload, GENERATOR_DOCUMENT)
         build = record.get("build", {})
@@ -1204,8 +1221,12 @@ def cycle_generator(workload, scenario):
         record = document(workload, "generator-build.json")
         if (
             record.get("zrk") != document(workload, PROFILE_DOCUMENT).get("generator")
-            or not record.get("zrk")
-            or record.get("window_schema") != 3
+            or any(
+                type(record.get(key)) is not type(pin) or record[key] != pin
+                for key, pin in zrk_pins.items()
+            )
+            or type(record.get("window_schema")) is not int
+            or record["window_schema"] != 3
             or not re.fullmatch(r"[a-f0-9]{40}", record.get("revision", ""))
         ):
             return None
@@ -1505,7 +1526,8 @@ def target_window_end(window, lower, upper):
     seconds = window.get("measured_seconds")
     if not nonnegative(seconds) or not lower <= clocks[0] <= clocks[-1] <= upper:
         return None
-    if clocks[3] - clocks[2] < seconds * 10**9:
+    duration_ns = seconds * 10**9
+    if clocks[3] - clocks[2] < duration_ns - clock_drift_ns(duration_ns):
         return None
     return clocks[-1]
 
@@ -1651,9 +1673,9 @@ def cycle_workload_status(result, target, prepared, generator_boot, workload_hos
     return status
 
 
-def matching_cycle_generator(workload, scenario, generators, jdk_build=None):
+def matching_cycle_generator(workload, scenario, generators, zrk_pins, jdk_build=None):
     try:
-        build = cycle_generator(workload, scenario)
+        build = cycle_generator(workload, scenario, zrk_pins)
         if jdk_build and scenario in ("webhook", "websocket"):
             version = document(workload, GENERATOR_DOCUMENT).get("build", {}).get("java")
             if not isinstance(version, str) or runtime_build(version) != jdk_build:
@@ -1782,7 +1804,7 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
     return session, workloads, probes
 
 
-def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
+def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles, zrk_pins):
     documents, target, digest = verified_documents(
         path,
         cycle_document,
@@ -1830,7 +1852,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             arm["load_profile"]["load_cpus"],
         )
         same_generator = matching_cycle_generator(
-            workload, scenario, generators, cohort.get("jdk_build")
+            workload, scenario, generators, zrk_pins, cohort.get("jdk_build")
         )
         workload_phase = workload_phases[scenario]
         result["phases"] = {
@@ -1895,6 +1917,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
     records = {}
     processes = set()
     generators = {}
+    zrk_pins = measured_zrk_pins(identity["revision"])
     schedule = cohort["launches"]
     codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
     public_schedule = []
@@ -1904,7 +1927,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
         failure = public_failure(launch.get("failure"))
         if path.is_file():
             records[number], archived_failure = read_cycle_launch(
-                path, cohort, launch, server, host, processes, generators, bundles
+                path, cohort, launch, server, host, processes, generators, bundles, zrk_pins
             )
             failure = failure or archived_failure
         entry = take(launch, ("launch", "order", "exit_code"))
