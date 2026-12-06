@@ -58,6 +58,8 @@ def test_control_id_is_reserved_for_the_frozen_reference(tmp_path):
         ("harness/third_party/zrk/closed-window.patch", True),
         ("harness/measure.py", True),
         ("harness/zrk_build.py", True),
+        ("harness/http_templates.py", True),
+        ("harness/workloads/upload.lua", True),
         ("site/src/pages/index.astro", False),
     ],
 )

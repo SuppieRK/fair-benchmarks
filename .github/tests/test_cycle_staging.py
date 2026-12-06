@@ -47,7 +47,7 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
         if scenario == "upload":
             assert any(name.endswith(".multipart") for name in checksums)
         elif scenario == "json":
-            assert "json-input/measurement-1/1.tsv" in checksums
+            assert "json-input/measurement-1/corpus.tsv" in checksums
         elif scenario in {"catalog", "download"}:
             assert any("generator-fixtures/" in name for name in checksums)
 
@@ -62,9 +62,9 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
             target = endpoint.replace("http://", "ws://") if scenario == "websocket" else endpoint
             assert target in " ".join(replay.command)
             if scenario == "json":
-                assert (Path(replay.command[-2]) / "1.tsv").is_file()
+                assert Path(replay.command[-3]).is_file()
             if scenario == "upload":
-                assert (Path(replay.command[-3]) / "1/corpus.tsv").is_file()
+                assert Path(replay.command[-3]).is_file()
             if scenario in {"catalog", "download"}:
                 assert Path(replay.command[-3]).is_file()
             if scenario == "webhook":
@@ -80,6 +80,29 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
             assert not list(replay.path.rglob("*.tsv"))
             assert (replay.path / manifest.name).read_bytes() == manifest.read_bytes()
         assert all(sha256_file(workspace / name) == digest for name, digest in checksums.items())
+
+
+def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    profiles = {
+        name: {"warmup_seconds": 10, "later_warmup_seconds": 5} for name in cycle_inputs.SCENARIOS
+    }
+    # A recorded order with health always first never stages a ten-second catalog warm-up.
+    monkeypatch.setattr(
+        cycle_inputs, "cycle_order", lambda *_: ["health", *sorted(set(profiles) - {"health"})]
+    )
+    visits = []
+
+    def record(name, _profile, seconds, doubled):
+        visits.append((name, seconds, doubled))
+        return 1
+
+    monkeypatch.setattr(cycle_inputs, "staged_bytes", record)
+    monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
+    cycle_inputs.check_fixture_disk(tmp_path, profiles)
+    assert visits.count(("catalog", 10, False)) == 1
+    assert visits.count(("health", 10, False)) == 2
 
 
 def test_v7_corpus_capacity_allows_explicit_profile_overrides():

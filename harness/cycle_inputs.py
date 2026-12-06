@@ -4,13 +4,15 @@ import hashlib
 import os
 import shutil
 from argparse import Namespace
-from math import ceil
 from pathlib import Path
 from random import Random
 
 from harness.automation import install_java
-from harness.corpus import EVENTS, FILES, ROOMS, WEBHOOK, fixed_seed
+from harness.corpus import ROOMS, WEBHOOK, fixed_seed
+from harness.http_templates import staged_http_bytes
 from harness.measure import build_gatling, gatling_prefix, generator_java, websocket_endpoint
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import TEMPLATE_COUNT
 from harness.peak import (
     MessageWindows,
     PreparedWindow,
@@ -19,7 +21,6 @@ from harness.peak import (
     record_window_input,
     timestamp,
 )
-from harness.peak_http import shard_sizes
 from harness.runtime import ROOT, read_json, sha256_file, write_hash_manifest, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk, checked_zrk
@@ -58,37 +59,47 @@ def window_plan(profile, launch, position):
 def staged_bytes(scenario, profile, seconds, doubled):
     nominal = cycle_fixture_rate(scenario, profile) * seconds
     if scenario in ("json", "upload"):
-        connections = profile["concurrency"] * (2 if doubled else 1)
-        workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-        sizes = shard_sizes(
-            nominal, connections, workers, profile.get("fixture_rows_per_connection", 0)
-        )
-        if scenario == "upload":
-            # Round each shard to full 128-row corpus blocks plus the sentinel.
-            return sum(ceil(count / 128) * 129 for count in sizes) * (
-                sum(FILES) // len(FILES) + 8192
-            )
-        return sum(sizes) * (max(EVENTS) + 1024)
+        return staged_http_bytes(scenario)
     if scenario in ("webhook", "websocket"):
         sizes = WEBHOOK if scenario == "webhook" else ROOMS
-        return (nominal + 128) * (max(sizes) + 1024)
+        rows = TEMPLATE_COUNT if profile.get("fixture_recipe") == MESSAGE_RECIPE else nominal + 128
+        return rows * (max(sizes) + 1024)
     # Catalog's two query sets and the 129 download files have fixed sizes.
     return 32 * 1024**2 if scenario in ("catalog", "download") else 0
 
 
+def cycle_seeds(runner):
+    master = os.environ.get("BENCHMARK_COMPARISON_SEED")
+    if not master:
+        # Exploratory runs also need one order across the preflight and staging processes.
+        path = runner / "benchmark-comparison-seed"
+        if not path.exists():
+            path.write_text(fixed_seed("comparison"))
+        master = path.read_text().strip()
+    master = fixed_seed("comparison", master)
+    return {
+        label: hashlib.sha256(f"{master}/{label}".encode()).hexdigest()[:32]
+        for label in (*SCENARIOS, "order")
+    }
+
+
+def staged_schedule(profiles, order_seed):
+    variants = set()
+    for launch in range(CANDIDATE_LAUNCHES + 1):
+        for position, scenario in enumerate(cycle_order(order_seed, launch)):
+            if scenario in profiles:
+                variants.update(
+                    (scenario, *spec) for spec in window_plan(profiles[scenario], launch, position)
+                )
+    return sorted(variants)
+
+
 def check_fixture_disk(runner, profiles):
-    required = 0
-    for scenario, profile in profiles.items():
-        # Include every possible shuffled workload position before reserving the VM.
-        variants = {
-            spec
-            for launch in (0, 1, 2)
-            for position in (0, 1)
-            for spec in window_plan(profile, launch, position)
-        }
-        required += sum(
-            staged_bytes(scenario, profile, seconds, doubled) for _, seconds, doubled in variants
-        )
+    schedule = staged_schedule(profiles, cycle_seeds(runner)["order"])
+    required = sum(
+        staged_bytes(scenario, profiles[scenario], seconds, doubled)
+        for scenario, _, seconds, doubled in schedule
+    )
     available = shutil.disk_usage(runner).free
     if available < required:
         raise ValueError(
@@ -175,19 +186,9 @@ def stage_inputs(runner, profiles, identity):
     root = runner / "benchmark-stage"
     root.mkdir(mode=0o700)
     tools = cycle_tools(runner)
-    master = fixed_seed("comparison", os.environ.get("BENCHMARK_COMPARISON_SEED"))
-    seeds = {
-        label: hashlib.sha256(f"{master}/{label}".encode()).hexdigest()[:32]
-        for label in (*SCENARIOS, "order")
-    }
+    seeds = cycle_seeds(runner)
     order_seed = seeds.pop("order")
-    variants = set()
-    for launch in range(CANDIDATE_LAUNCHES + 1):
-        for position, scenario in enumerate(cycle_order(order_seed, launch)):
-            variants.update(
-                (scenario, *spec) for spec in window_plan(profiles[scenario], launch, position)
-            )
-    for scenario, name, seconds, doubled in sorted(variants):
+    for scenario, name, seconds, doubled in staged_schedule(profiles, order_seed):
         workspace = root / stage_key(scenario, name, seconds)
         evidence = workspace / "evidence"
         evidence.mkdir(parents=True)

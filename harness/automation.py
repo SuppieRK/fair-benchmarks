@@ -343,7 +343,20 @@ def action_selection():
         raise ValueError("Expected a pinned SonarQube scan action in ci.yml")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     native = paths is None or any(
-        path in {"harness/zrk_build.py", "harness/measure.py", CI_WORKFLOW}
+        path
+        in {
+            "harness/zrk_build.py",
+            "harness/measure.py",
+            "harness/corpus.py",
+            "harness/cycle_inputs.py",
+            "harness/peak.py",
+            "harness/peak_http.py",
+            "harness/http_templates.py",
+            "harness/http_window.py",
+            ".github/scripts/check-http-generator.py",
+            CI_WORKFLOW,
+        }
+        or path.startswith("harness/workloads/")
         or path.startswith("harness/third_party/zrk/")
         for path in paths
     )

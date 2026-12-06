@@ -16,8 +16,8 @@ from threading import current_thread, main_thread
 from time import monotonic
 from urllib.parse import urlsplit
 
-from harness.corpus import CORPUS_FILE, fixed_seed
 from harness import http_templates
+from harness.corpus import CORPUS_FILE, fixed_seed
 from harness.host_inventory import (
     check_cpu_cores,
     host_inventory,
@@ -34,8 +34,9 @@ from harness.measure import (
     gatling_command,
     websocket_endpoint,
 )
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import prepare_templates
 from harness.peak_http import HttpFixtures, offered_json
-from harness.message_templates import RECIPE as MESSAGE_RECIPE, prepare_templates
 from harness.peak_messages import prepare_messages, room_report, signing_key, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
@@ -322,9 +323,13 @@ class MessageWindows:
         group_size = 8 if config.scenario == "websocket" else 5
         input_rate = ceil(fixture_rate(config) / group_size) * group_size
         if getattr(config, "fixture_recipe", None) == MESSAGE_RECIPE:
-            prepare_templates(config.scenario, path, seed, signing_key(self.seed), config.concurrency)
+            prepare_templates(
+                config.scenario, path, seed, signing_key(self.seed), config.concurrency
+            )
         else:
-            prepare_messages(config.scenario, path, seed, run_seed=self.seed, rate=input_rate, seconds=seconds)
+            prepare_messages(
+                config.scenario, path, seed, run_seed=self.seed, rate=input_rate, seconds=seconds
+            )
         if config.scenario == "webhook":
             command = gatling_command(
                 self.prefix,
@@ -414,7 +419,6 @@ class ZrkWindows:
         path.mkdir()
         seed = window_seed(self.seed, path)
         threads = self.threads
-        fixture_count = fixture_rate(config) * seconds
         args = ()
         if config.scenario in {"json", "upload"}:
             if self.connections > http_templates.MAX_CONNECTIONS:
@@ -436,7 +440,7 @@ class ZrkWindows:
             write_hash_manifest(path / "corpus.sha256", corpus, corpus.iterdir())
             args = (corpus / CORPUS_FILE, http_templates.RECIPE, seed)
         elif self.fixtures:
-            args = self.fixtures.arguments(path, seed, fixture_count, self.connections, threads)
+            args = self.fixtures.arguments(path, seed)
         url = f"{endpoint}/{LOAD[config.scenario][0]}"
         command = [
             *self.prefix,
@@ -842,6 +846,8 @@ def run_peak(adapter, config, workspace, session_factory):
     }
     if not external:
         profile["traffic_path"] = "loopback"
+    if config.scenario in {"json", "upload"}:
+        profile["fixture_recipe"] = http_templates.RECIPE
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
     measurements, warmups, probes = [], [], []

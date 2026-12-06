@@ -33,7 +33,9 @@ from harness.host_inventory import (
     runner_identity,
     select_guest_cpus,
 )
-from harness.peak_http import rows_per_connection
+from harness.http_templates import MAX_CONNECTIONS
+from harness.http_templates import RECIPE as HTTP_RECIPE
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -121,13 +123,14 @@ def cycle_profile(scenario, profile):
     selected.pop("load_cores", None)
     selected["fixture_rate"] = cycle_fixture_rate(scenario, selected)
     if scenario in ("json", "upload"):
-        # Qualification can raise this floor after observing the busiest lane.
-        selected.setdefault(
-            "fixture_rows_per_connection",
-            rows_per_connection(
-                selected["fixture_rate"] * selected["seconds"], selected["concurrency"]
-            ),
-        )
+        if selected["concurrency"] * 2 > MAX_CONNECTIONS:
+            raise ValueError(
+                f"{scenario} exceeds the recipe connection limit at double concurrency"
+            )
+        selected.pop("fixture_rows_per_connection", None)
+        selected["fixture_recipe"] = HTTP_RECIPE
+    if scenario in ("webhook", "websocket"):
+        selected["fixture_recipe"] = MESSAGE_RECIPE
     return {**selected, "load_cpus": cpus}
 
 

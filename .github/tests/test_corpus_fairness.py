@@ -2,20 +2,24 @@
 
 import json
 
-from harness.peak import sharded_events
+from harness.http_templates import TEMPLATES, json_templates
 from harness.peak_http import HttpFixtures
 from harness.peak_messages import webhook_counts
 
 
 def test_each_json_block_has_unique_sizes_and_the_fixed_average(tmp_path):
-    sharded_events(tmp_path / "events", "01" * 16, [1024])
-    rows = (tmp_path / "events/1.tsv").read_bytes().splitlines()
-    receipts = [json.loads(row.split(b"\t")[1])["idSum"] for row in rows]
-    assert len(set(receipts)) == 1024
-    for start in range(0, 1024, 256):
-        sizes = [len(row.split(b"\t")[0]) for row in rows[start : start + 256]]
-        assert len(set(sizes)) == 256
-        assert sum(sizes) == 5490 * 256
+    directory = tmp_path / "events"
+    json_templates(directory, "01" * 16)
+    rows = (directory / "corpus.tsv").read_bytes().splitlines()
+    assert len(rows) == TEMPLATES
+    for start in range(0, TEMPLATES, 8):
+        pairs = [row.split(b"\t") for row in rows[start : start + 8]]
+        sizes = [len(body) for body, _ in pairs]
+        assert len(set(sizes)) == 8
+        assert sum(sizes) == 5490 * 8
+        for body, answer in pairs:
+            events = json.loads(body)["events"]
+            assert json.loads(answer)["idSum"] == sum(event["id"] for event in events)
 
 
 def test_catalog_warms_a_different_set_of_queries(tmp_path):
@@ -23,7 +27,7 @@ def test_catalog_warms_a_different_set_of_queries(tmp_path):
     driver = HttpFixtures("catalog", tmp_path, "01" * 16)
 
     def queries(phase):
-        requests, _, _ = driver.arguments(tmp_path / phase, None, 100, 4, 2)
+        requests, _, _ = driver.arguments(tmp_path / phase, None)
         return set(requests.read_text().splitlines())
 
     warm = queries("warmup-probe-1")

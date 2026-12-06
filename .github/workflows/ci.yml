@@ -345,6 +345,19 @@ jobs:
       - name: Compile the patched source, run native tests and verify the release binary
         shell: bash
         run: python -B -m harness.zrk_build --test --out "$RUNNER_TEMP/native-zrk"
+      - name: Exercise the HTTP generator at 16 and 32 connections
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: |
+          python -m pip install --require-hashes -r requirements-test.txt
+          python .github/scripts/check-http-generator.py "$RUNNER_TEMP/native-zrk/zrk" "$RUNNER_TEMP/http-generator.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: http-generator-capacity
+          path: ${{ runner.temp }}/http-generator.json
+          if-no-files-found: warn
 
   sonar:
     name: SonarQube Cloud

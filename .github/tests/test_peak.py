@@ -13,7 +13,7 @@ from harness import peak
 from harness.__main__ import arguments
 from harness.__main__ import main as harness_main
 from harness.corpus import CORPUS_FILE, read_rows, write_rows
-from harness.peak import classify_capacity, sharded_events
+from harness.peak import classify_capacity
 from harness.peak_messages import room_report, webhook_report
 from harness.runtime import write_json
 
@@ -499,21 +499,6 @@ def test_room_reconciliation_requires_each_recipient_and_catches_leaks(tmp_path)
         tmp_path,
     )
     assert (summary["goodput_count"], summary["goodput"]) == (2, 1)
-
-
-def test_json_shards_have_disjoint_receipts_and_the_same_mean_payload(tmp_path):
-    shards = tmp_path / "shards"
-    sharded_events(shards, "0123456789abcdef0123456789abcdef", (256, 256))
-    receipts = set()
-    for path in sorted(shards.glob("*.tsv")):
-        rows = [line.split(b"\t") for line in path.read_bytes().splitlines()]
-        assert len(rows) == 256
-        assert sum(len(body) for body, _ in rows) == 256 * 5490
-        for body, receipt in rows:
-            key = json.loads(receipt)["idSum"]
-            assert key not in receipts
-            assert key == sum(event["id"] for event in json.loads(body)["events"])
-            receipts.add(key)
 
 
 def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):

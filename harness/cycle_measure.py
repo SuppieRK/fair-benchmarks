@@ -62,11 +62,7 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "load_cpus": load["load_cpus"],
         "concurrency": load["concurrency"],
         "fixture_rate": cycle_fixture_rate(scenario, load),
-        **(
-            {"fixture_rows_per_connection": load["fixture_rows_per_connection"]}
-            if "fixture_rows_per_connection" in load
-            else {}
-        ),
+        **({"fixture_recipe": load["fixture_recipe"]} if "fixture_recipe" in load else {}),
         "seconds": specs[1][1],
         "warmup_seconds": specs[0][1],
         "repetitions": 1,

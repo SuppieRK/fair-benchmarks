@@ -1,5 +1,26 @@
 local workers = {}
 local window
+local seedA, seedB
+
+-- A decimal ID reserves its residue modulo eight for the event's position.
+-- Lua numbers represent each intermediate exactly across the 32-bit sequence range.
+local function eventValues(connection, sequence)
+    local modulus = 134217728
+    local low = sequence % modulus
+    local high = math.floor(sequence / modulus)
+    local first = 1000000001 + 8 * ((low * 65537 + connection + seedA) % modulus)
+    local second = 1000000002 + 8 * ((high * 65536 + connection + seedB) % modulus)
+    local duration = 10000 + ((sequence % 50000) * 251 + connection + seedB) % 50000
+    return first, second, duration
+end
+
+local function eventFragments(request)
+    local _, first = assert(request:find('"id":1000000001', 1, true))
+    local _, duration = assert(request:find('"durationMs":10000', first, true))
+    local _, second = assert(request:find('"id":1000000002', duration, true))
+    return {request:sub(1, first - 10), request:sub(first + 1, duration - 5),
+        request:sub(duration + 1, second - 10), request:sub(second + 1)}
+end
 local keys = {accepted = true, clicks = true, durationMsTotal = true, idSum = true, noteBytes = true}
 
 -- Every permitted key contains only ASCII letters. Decode only escapes that can name one.
@@ -62,14 +83,20 @@ function init(args)
     end
     corpus = {}
     local path = assert(args[1], "pass the JSON corpus path after the URL")
+    if args[2] == "seeded-http-v1" then
+        local seed = assert(args[3])
+        seedA, seedB = tonumber(seed:sub(1, 8), 16), tonumber(seed:sub(9, 16), 16)
+    end
     sharded = args[2] == "sharded"
     if sharded then
         path = path .. "/" .. workerId .. ".tsv"
     end
     for line in io.lines(path) do
         local body, expected = line:match("^([^\t]+)\t([^\t]+)$")
+        local request = wrk.format("POST", nil, {["Content-Type"] = "application/json", ["Accept-Encoding"] = "identity"}, body)
         table.insert(corpus, {
-            request = wrk.format("POST", nil, {["Content-Type"] = "application/json", ["Accept-Encoding"] = "identity"}, body),
+            request = not seedA and request or nil,
+            fragments = seedA and eventFragments(request) or nil,
             body_bytes = #body,
             answer = assert(parseAnswer(expected), "malformed expected JSON answer")
         })
@@ -83,6 +110,12 @@ end
 -- The closed-window hook maps each connection and sequence to a request fixture.
 -- The legacy hook correlates ordered replies or unique receipt IDs.
 function request(connection, sequence)
+    if seedA then
+        if sequence > 4294967295 then return nil end
+        local f = corpus[window.cyclic_slot(connection, sequence, #corpus)].fragments
+        local first, second, duration = eventValues(connection, sequence)
+        return f[1] .. first .. f[2] .. duration .. f[3] .. second .. f[4]
+    end
     if window then
         local fixture = corpus[window:shard_slot(connection, sequence)]
         return fixture and fixture.request
@@ -97,9 +130,16 @@ end
 
 function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
     if window then
-        local fixture = corpus[window:shard_slot(connection, sequence)]
+        local slot = seedA and window.cyclic_slot(connection, sequence, #corpus) or window:shard_slot(connection, sequence)
+        local fixture = corpus[slot]
+        local actual = parseAnswer(body)
+        if seedA and actual then
+            local first, second, duration = eventValues(connection, sequence)
+            actual.idSum = actual.idSum - first - second + 2000000003
+            actual.durationMsTotal = actual.durationMsTotal - duration + 10000
+        end
         local valid = status == 200 and fixture and window.headers(headers, duplicates, "application/json")
-            and matches(parseAnswer(body), fixture.answer)
+            and matches(actual, fixture.answer)
         window:record(phase, valid, latency_ns, #body, nil, fixture and fixture.body_bytes)
         return
     end

@@ -122,7 +122,7 @@ def test_upload_fixture_headroom_uses_the_busiest_connection_and_reports_unused_
     ]
 
 
-def test_fixture_disk_preflight_rejects_an_oversized_qualified_shard(tmp_path):
+def test_fixture_disk_preflight_uses_the_bounded_pool(tmp_path, monkeypatch):
     from harness.cycle_inputs import check_fixture_disk
 
     profile = {
@@ -133,6 +133,10 @@ def test_fixture_disk_preflight_rejects_an_oversized_qualified_shard(tmp_path):
         "later_warmup_seconds": 5,
         "fixture_rows_per_connection": 10**8,
     }
+    check_fixture_disk(tmp_path, {"upload": profile})
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=1024))
     with pytest.raises(ValueError, match="fixture disk"):
         check_fixture_disk(tmp_path, {"upload": profile})
 
