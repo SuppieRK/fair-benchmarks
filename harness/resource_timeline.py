@@ -36,6 +36,16 @@ def clock_anchor():
     return {"monotonic_ns": before, "utc_ns": wall, "monotonic_after_ns": monotonic_ns()}
 
 
+@contextmanager
+def phase(spans, name):
+    record = {"start": clock_anchor()}
+    spans[name] = record
+    try:
+        yield
+    finally:
+        record["end"] = clock_anchor()
+
+
 def host_cpu_ticks():
     return {
         name: list(map(int, ticks))

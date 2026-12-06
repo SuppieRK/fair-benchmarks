@@ -490,12 +490,16 @@ def build_gatling(environment, workspace, window):
         runner,
         (file for file in classes.rglob("*") if file.is_file()),
     )
+    return gatling_prefix(java, (classes, *jars))
+
+
+def gatling_prefix(java, classpath):
     return (
-        java,
+        str(java),
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--enable-native-access=ALL-UNNAMED",
         "-cp",
-        os.pathsep.join((str(classes), *jars)),
+        os.pathsep.join(map(str, classpath)),
     )
 
 

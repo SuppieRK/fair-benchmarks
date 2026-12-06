@@ -374,6 +374,8 @@ def persistent_target(monkeypatch, tmp_path):
             powers.append(payload["action"])
             server["state"] = {"poweron": "running", "poweroff": "stopped"}[payload["action"]]
         elif path.endswith("/rules"):
+            if method == "GET":
+                return {"rules": rules[-1] if rules else []}
             rules.append(payload["rules"])
         elif method == "GET":
             return {"security_group": group} if path.endswith(group["id"]) else {"server": server}
@@ -474,3 +476,16 @@ def test_stale_instance_settings_cannot_claim_a_machine(persistent_target, chang
     with pytest.raises(ValueError, match="persistent"):
         target.run("provision", env)
     assert powers == [] and rules == [] and LABEL not in server["tags"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_unowned_persistent_target_is_verified_without_mutation(persistent_target, running):
+    env, server, _, powers, rules = persistent_target
+    if running:
+        server["state"] = "running"
+    else:
+        rules.append([{"direction": "inbound", "action": "accept"}])
+    with pytest.raises(ValueError, match="stopped|ingress"):
+        target.run("teardown", env)
+    assert powers == []
+    assert len(rules) == (0 if running else 1)

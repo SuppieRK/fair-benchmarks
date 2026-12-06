@@ -1,6 +1,5 @@
 """Measure one fresh external process across the seven staged workloads."""
 
-from contextlib import contextmanager
 
 from harness.cycle_inputs import cycle_fixture_rate, window_plan
 from harness.host_inventory import host_inventory, workload_protocol
@@ -13,10 +12,10 @@ from harness.peak import (
     record_download_cache,
     record_window,
     run_status,
-    timestamp,
 )
 from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.remote_target import RemoteTargetSession
+from harness.resource_timeline import phase
 from harness.runtime import write_json
 
 
@@ -45,15 +44,6 @@ def cycle_window_verdict(window):
             flags.append(remaining)
         return "pass"
     return remaining
-
-
-@contextmanager
-def phase(spans, name):
-    spans[name] = {"start": timestamp()}
-    try:
-        yield
-    finally:
-        spans[name]["end"] = timestamp()
 
 
 def workload_profile(adapter, scenario, load, seed, specs):

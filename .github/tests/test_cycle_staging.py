@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 from harness import cycle_inputs, peak
-from harness.runtime import read_json, sha256_file
+from harness.runtime import read_json, sha256_file, write_json
 
 
 def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path, monkeypatch):
@@ -109,10 +109,12 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
         (classes / "Runner.class").write_bytes(b"compiled")
         classpath = os.pathsep.join(map(str, jars))
         (directory / "build/gatling-classpath").write_text(classpath)
-        return ["/tools/java", "-cp", str(classes) + os.pathsep + classpath]
+        return cycle_inputs.gatling_prefix("/tools/java", (classes, *jars))
 
     monkeypatch.setattr(cycle_inputs, "build_gatling", build)
     cold = cycle_inputs.gatling_command_prefix(gatling, "/tools")
+    metadata = gatling / "generator.json"
+    write_json(metadata, {**read_json(metadata), "flags": ["-Xmx8m"]})
     warm = cycle_inputs.gatling_command_prefix(gatling, "/tools")
     assert cold == warm
     assert cold[-1].split(os.pathsep)[1:] == list(map(str, jars))

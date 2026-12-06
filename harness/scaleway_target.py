@@ -574,11 +574,21 @@ class PersistentTarget:
                 monotonic() + API_TIMEOUT,
             )
 
+    def verify_off(self, server):
+        if server["state"] != "stopped":
+            raise ValueError("The persistent instance has not stopped")
+        rules = f"{self.client.instances}/security_groups/{self.group(server)}/rules"
+        if retry(self.client.request, "GET", rules)["rules"]:
+            raise ValueError("The persistent target still has custom ingress rules")
+
     def teardown(self):
         server = self.server()
         owners = self.owners(server)
+        if not owners:
+            self.verify_off(server)
+            return
         if self.lease.label not in owners:
-            print("No persistent target lease belongs to this attempt.")
+            print("A different attempt owns this persistent target.")
             return
         if owners != [self.lease.label]:
             raise ValueError("The persistent target has conflicting attempt leases")
@@ -590,6 +600,7 @@ class PersistentTarget:
             f"{self.client.instances}/security_groups/{group}/rules",
             {"rules": []},
         )
+        self.verify_off(self.server())
         self.tags([tag for tag in server["tags"] if tag != self.lease.label])
         print("Verified the persistent instance is stopped and revoked runner ingress.")
 

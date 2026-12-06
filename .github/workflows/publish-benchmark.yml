@@ -25,7 +25,6 @@ jobs:
     name: Request reviewed publication
     if: >-
       github.event_name == 'workflow_run' &&
-      contains(fromJSON('["success","failure","cancelled"]'), github.event.workflow_run.conclusion) &&
       github.event.workflow_run.event == 'workflow_dispatch' &&
       github.event.workflow_run.path == '.github/workflows/benchmark.yml' &&
       github.event.workflow_run.head_repository.full_name == github.repository

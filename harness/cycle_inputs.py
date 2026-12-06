@@ -8,7 +8,7 @@ from random import Random
 
 from harness.automation import install_java
 from harness.corpus import fixed_seed
-from harness.measure import build_gatling, generator_java, websocket_endpoint
+from harness.measure import build_gatling, gatling_prefix, generator_java, websocket_endpoint
 from harness.peak import (
     MessageWindows,
     PreparedWindow,
@@ -85,7 +85,7 @@ def gatling_command_prefix(directory, java_home):
             record = None
         if record and record["classes"] and restored.get("build") == record:
             jars = [repository / name for name, _ in record["jars"]]
-            return [str(java), *restored["flags"], os.pathsep.join(map(str, (classes, *jars)))]
+            return list(gatling_prefix(java, (classes, *jars)))
         # Recompilation uses the same local Maven repository. Do not silently bless
         # changed JARs when the compiler can still read them.
         for name, digest in restored.get("build", {}).get("jars", []):
@@ -95,7 +95,7 @@ def gatling_command_prefix(directory, java_home):
     shutil.rmtree(directory / "build", ignore_errors=True)
     command = list(map(str, build_gatling(environment, directory, directory)))
     record = build_record()
-    write_json(metadata, {"flags": command[1:-1], "build": record})
+    write_json(metadata, {"build": record})
     return command
 
 
