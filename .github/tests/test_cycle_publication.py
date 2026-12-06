@@ -125,6 +125,36 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
     assert bool(snapshot_scores(snapshot)) is eligible
 
 
+@pytest.mark.parametrize("change", ["status", "elapsed", "request", "response", "timestamps"])
+def test_failed_readiness_evidence_cannot_score(tmp_path, monkeypatch, change):
+    def edit(i, key, entries, prefix):
+        if i != 1 or key != "health":
+            return
+        target = unpack(entries["remote-target.tar.gz"])
+        record = json.loads(target["target/startup.ndjson"])
+        if change == "status":
+            record.setdefault("representative_response", {})["status"] = 503
+        elif change == "elapsed":
+            record["readiness_elapsed_ns"] = 0
+        elif change == "request":
+            record.setdefault("representative_request", {})["body_hex"] = "7b7d"
+        elif change == "response":
+            record.setdefault("representative_response", {}).update(
+                body_bytes=2, body_prefix_hex="7b7d"
+            )
+        else:
+            record["ready_ns"] = 0
+        target["target/startup.ndjson"] = record
+        entries["remote-target.tar.gz"] = packed(target)
+
+    monkeypatch.setitem(RUN, "target_contract_version", 4)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=4)
+    assert not snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+    qualify_snapshot(snapshot)
+    assert not snapshot_scores(snapshot)
+    assert snapshot["scenarios"]["health"]["adapters"][SERVER]["asset"]
+
+
 def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatch):
     snapshot = publish_cycle(tmp_path, monkeypatch, through=2)
     result = snapshot["scenarios"]["health"]["adapters"][SERVER]

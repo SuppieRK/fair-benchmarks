@@ -11,6 +11,7 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
+from harness.http import Response
 from harness.http_window import (
     PHASES,
     Verification,
@@ -19,6 +20,7 @@ from harness.http_window import (
     worker_phase_rows,
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
+from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.peak_http import fixture_capacity
 from harness.receipt_replay import latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
@@ -244,7 +246,68 @@ def public_sample(record):
     }
 
 
-def target_details(spool, *, cycle=False):
+def verified_startup(record, cycle, seed):
+    """Derive readiness only from the verified probe of the measured process."""
+    try:
+        if (
+            record["attempt"] != 1
+            or record["status"] != "ready"
+            or record.get("failure") is not None
+        ):
+            return None
+        resources = record["resources"]
+        if record["pid"] != resources["pid"] or record["pid"] != cycle["pid"]:
+            return None
+        payload, expected = startup_events(seed, 1)
+        if record["representative_request"] != {
+            "method": "POST",
+            "path": "/events",
+            "content_type": "application/json",
+            "body_hex": payload.hex(),
+            "expected_status": 200,
+            "expected_json": expected,
+        }:
+            return None
+        response = record["representative_response"]
+        body = bytes.fromhex(response["body_prefix_hex"])
+        if len(body) != response["body_bytes"]:
+            return None
+        Response(response["status"], response["headers"], body).expect_json(200, expected)
+        [phase] = [p for p in cycle["phases"] if p["name"] == "startup"]
+        launch, health, ready, deadline = (
+            record[k] for k in ("launch_ns", "health_ns", "representative_ns", "deadline_ns")
+        )
+        times = [
+            phase["started_monotonic_ns"],
+            launch,
+            health,
+            ready,
+            resources["sample_started_ns"],
+            resources["sample_finished_ns"],
+            phase["finished_monotonic_ns"],
+        ]
+        if (
+            not all(type(t) is int and t >= 0 for t in times)
+            or times != sorted(times)
+            or ready == launch
+            or deadline != launch + STARTUP_TIMEOUT_NS
+            or ready > deadline
+            or record["clock"] != "CLOCK_MONOTONIC"
+            or record["readiness_probe"] != "events"
+            or record["ready_ns"] != ready
+            or record["health_elapsed_ns"] != health - launch
+            or any(
+                record[k] != ready - launch
+                for k in ("readiness_elapsed_ns", "representative_elapsed_ns")
+            )
+        ):
+            return None
+        return ready - launch
+    except AssertionError, KeyError, TypeError, ValueError, AttributeError, RecursionError:
+        return None
+
+
+def target_details(spool, *, cycle=False, startup_seed=None):
     if spool.tell() == 0:
         return {}
     spool.seek(0)
@@ -259,16 +322,20 @@ def target_details(spool, *, cycle=False):
     build = documents.get("application-build.sha256")
     dependencies = documents.get("runtime-artifacts.txt")
     details = {}
+    attempts = startup_attempts(documents)
     if cycle:
         records = [json.loads(line) for line in documents.get(TARGET_STARTUP, b"").splitlines()]
         startup = records[0] if len(records) == 1 else {}
         resource = startup.get("resources") or {}
-        if (
-            startup.get("attempt") == 1
-            and startup.get("status") == "ready"
-            and startup.get("pid") == resource.get("pid")
-        ):
+        details["_cycle"] = document(documents, "target/cycle.json")
+        readiness = verified_startup(startup, details["_cycle"], startup_seed)
+        if readiness is not None:
+            attempts[0]["readiness_elapsed_ns"] = readiness
             details["_process"] = take(resource, ("pid", "start_time_ticks"))
+        else:
+            for attempt in attempts:
+                if attempt["status"] == "ready":
+                    attempt.update(status="unverified", readiness_elapsed_ns=None)
         package = document(documents, "bundle.json")
         if package:
             details["bundle_sha256"] = package.get("package_sha256")
@@ -277,7 +344,6 @@ def target_details(spool, *, cycle=False):
             details["jdk"] = take(
                 document(documents, RUNTIME_JDK), ("build", "architecture", "archive_sha256")
             )
-        details["_cycle"] = document(documents, "target/cycle.json")
     return {
         **details,
         "build_sha256": hashlib.sha256(build).hexdigest() if build else None,
@@ -287,7 +353,7 @@ def target_details(spool, *, cycle=False):
         "runtime": take(
             document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
         ),
-        "startup": startup_attempts(documents),
+        "startup": attempts,
         "target_timeline": public_timeline(documents.get(TARGET_TIMELINE, b"")),
     }
 
@@ -670,13 +736,13 @@ def workload_document(name):
     )
 
 
-def verified_documents(path, selected, *, cycle=False):
+def verified_documents(path, selected, *, cycle=False, startup_seed=None):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(archive, selected, spool)
-        details = target_details(spool, cycle=cycle)
+        details = target_details(spool, cycle=cycle, startup_seed=startup_seed)
     if cycle:
         documents.update(native_replays(path, documents))
     return documents, details, checksum[0]
@@ -1576,7 +1642,9 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
 
 
 def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
-    documents, target, digest = verified_documents(path, cycle_document, cycle=True)
+    documents, target, digest = verified_documents(
+        path, cycle_document, cycle=True, startup_seed=cohort["seeds"]["json"]
+    )
     metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
     number = launch["launch"]
     control = number == 0

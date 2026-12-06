@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from harness.corpus import CORPUS_FILE, catalog_corpus, catalog_fixture, read_rows
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, shard_slot
+from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
 from harness.peak_messages import prepare_messages, room_report, webhook_report
@@ -585,6 +586,43 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 )
             ],
         }
+        record = target["target/startup.ndjson"]
+        phase = next(p for p in target["target/cycle.json"]["phases"] if p["name"] == "startup")
+        begin = phase["started_monotonic_ns"]
+        phase["finished_monotonic_ns"] = begin + 12
+        preflight = next(
+            p for p in target["target/cycle.json"]["phases"] if p["name"] == "preflight"
+        )
+        preflight.update(started_monotonic_ns=begin + 13, finished_monotonic_ns=begin + 14)
+        payload, expected = startup_events(cohort["seeds"]["json"], 1)
+        body = json.dumps(expected).encode()
+        record.update(
+            clock="CLOCK_MONOTONIC",
+            launch_ns=begin,
+            health_ns=begin + 5,
+            health_elapsed_ns=5,
+            representative_ns=begin + 10,
+            representative_elapsed_ns=10,
+            ready_ns=begin + 10,
+            readiness_elapsed_ns=10,
+            readiness_probe="events",
+            deadline_ns=begin + STARTUP_TIMEOUT_NS,
+            representative_request={
+                "method": "POST",
+                "path": "/events",
+                "content_type": "application/json",
+                "body_hex": payload.hex(),
+                "expected_status": 200,
+                "expected_json": expected,
+            },
+            representative_response={
+                "status": 200,
+                "headers": [["Content-Type", "application/json"], ["Cache-Control", "no-store"]],
+                "body_bytes": len(body),
+                "body_prefix_hex": body.hex(),
+            },
+        )
+        record["resources"].update(sample_started_ns=begin + 10, sample_finished_ns=begin + 11)
         for span in target["target/cycle.json"]["phases"]:
             if span["name"] in ("postflight", "shutdown"):
                 for key in ("started_monotonic_ns", "finished_monotonic_ns"):

@@ -82,6 +82,11 @@ def process_resources(pid):
         raise ProcessLookupError(f"Workload process {pid} has no live resource readings") from error
 
 
+def startup_events(seed, attempt):
+    batch = generated_events(Random(f"benchmark-startup:{seed}:{attempt}"))
+    return wire({"events": batch}), event_receipt(batch)
+
+
 @dataclass
 class Startup:
     readiness_probe: str
@@ -216,9 +221,7 @@ class Target:
             self.resource_timeline.mark("startup", sample=False)
         self.startup_attempt += 1
         if self.startup_seed is not None:
-            seed = f"benchmark-startup:{self.startup_seed}:{self.startup_attempt}"
-            batch = generated_events(Random(seed))
-            events = (wire({"events": batch}), event_receipt(batch))
+            events = startup_events(self.startup_seed, self.startup_attempt)
         scope = "tracer PID" if self.trace else "adapter PID and its threads"
         startup = Startup("events" if events is not None else "health", scope, self.startup_attempt)
         stage = "launch"
@@ -239,6 +242,11 @@ class Target:
                     )
                     startup.representative_response = {
                         "status": response.status,
+                        "headers": [
+                            (k, v)
+                            for k, v in response.headers
+                            if k.lower() in {"content-type", "cache-control", "content-encoding"}
+                        ],
                         "body_bytes": len(response.body),
                         "body_prefix_hex": response.body[:1024].hex(),
                     }
