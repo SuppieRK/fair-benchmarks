@@ -29,7 +29,10 @@ def transport(seconds, issued, measured, *, drain=0, read_errors=0, complete=Tru
         "errors": {"connect": 0},
         "workload": {"thread_share": 0.1},
         "closed_window": {
-            "schema": 2,
+            "schema": 3,
+            "admitted_request_bytes": 71 * sum(issued),
+            "measured_response_bytes": 149 * measured + measured_bytes,
+            "drain_response_bytes": 149 * drain + drain_bytes,
             "start_ns": start,
             "cutoff_ns": cutoff,
             "drain_end_ns": cutoff + 1_000_000_000,
@@ -112,6 +115,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             assert result["goodput"] is None
         else:
             assert result["verdict"] == "pass"
+            assert result["http_message_bytes"] == {"upload": 6 * 71, "download": 6 * 152}
             assert result["goodput"] == 6 / seconds
             assert result["p95_ms"] == 1
     assert calls == ["-d3s", "-d4s"]
@@ -158,10 +162,11 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
             ],
         )
         (path / "worker-1.receipts").write_bytes(b"0\t1\tmeasured\t12000\t" + payload + b"\0")
-        write_json(
-            path / peak.ZRK_REPORT,
-            transport(4, [2], 1, read_errors=1, body_bytes=(len(payload), 0)),
+        report = transport(4, [2], 1, read_errors=1, body_bytes=(len(payload), 0))
+        report["closed_window"]["admitted_request_bytes"] += sum(
+            int(row.split("\t")[-1]) for row in rows[:2]
         )
+        write_json(path / peak.ZRK_REPORT, report)
         expected.append((name, int(size), digest))
         verified_body_bytes.update(upload=int(body_size), download=len(payload))
         return generator_observation()
@@ -204,9 +209,9 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         for group in result["file_admissions_by_size_band"].values()
     )
     assert result["verified_bytes"] == expected[0][1]
-    assert result["estimated_transfer_bytes"] == {
-        "upload": result["input"]["request_body_bytes"] + 2 * 256,
-        "download": verified_body_bytes["download"] + 256,
+    assert result["http_message_bytes"] == {
+        "upload": result["input"]["request_body_bytes"] + 2 * 71,
+        "download": verified_body_bytes["download"] + 149,
     }
     assert result["verified_body_bytes"] == verified_body_bytes
     assert sum(group["issued"] for group in result["input"]["by_file_size_band"].values()) == 2

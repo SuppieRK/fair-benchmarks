@@ -38,7 +38,7 @@ def build_identity(binary):
         "target": TARGET,
         "optimization": OPTIMIZATION,
         "binary_sha256": sha256_file(binary),
-        "window_schema": 2,
+        "window_schema": 3,
     }
 
 

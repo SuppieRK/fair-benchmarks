@@ -41,7 +41,7 @@ def cyclic_slot(connection, sequence, count):
 
 def read_transport(report, seconds, connections):
     transport = report.get("closed_window") if isinstance(report, dict) else None
-    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 2:
+    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 3:
         raise ValueError("Missing supported zrk closed-window evidence")
     start, cutoff, drain_end = (
         nonnegative(transport.get(key)) for key in ("start_ns", "cutoff_ns", "drain_end_ns")
@@ -59,6 +59,9 @@ def read_transport(report, seconds, connections):
     ):
         raise ValueError("zrk admissions do not reconcile across connections")
     validate_transport_terminals(transport, assigned, issued, connections)
+    request_bytes = nonnegative(transport.get("admitted_request_bytes"))
+    if request_bytes < issued or bool(request_bytes) != bool(issued):
+        raise ValueError("Invalid zrk admitted HTTP message bytes")
     return transport
 
 
@@ -323,6 +326,11 @@ def verified_phase_counts(by_phase, transport, scenario):
         terminal = transport[phase]
         if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
             raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+        wire_bytes = nonnegative(transport.get(f"{phase}_response_bytes"))
+        if wire_bytes < counts.response_bytes + terminal["responses"] or bool(wire_bytes) != bool(
+            terminal["responses"]
+        ):
+            raise ValueError(f"Invalid zrk {phase} HTTP message bytes")
         if counts.correct + counts.incorrect != terminal["responses"]:
             raise ValueError(f"HTTP {phase} response verification does not reconcile")
         bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)
@@ -386,6 +394,10 @@ def reconcile_http_window(
         **generator_utilization(transport, cpu_capacity or workers),
         "measured_seconds": seconds,
         "verified_body_bytes": verified_body_bytes,
+        "http_message_bytes": {
+            "upload": transport["admitted_request_bytes"],
+            "download": transport["measured_response_bytes"],
+        },
         "issued": transport["issued"],
         "issued_by_connection": issued,
         "reported_completions": measured["responses"],
