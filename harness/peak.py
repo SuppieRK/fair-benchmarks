@@ -110,9 +110,10 @@ def launch_generator(command, log, timeout, timeline, phase):
                 )
                 process = ObservedChild(child, lambda usage: timeline.mark("exit", details=usage))
                 timeline.mark(phase, pid=process.pid, sample=False)
+                identity = {"pid": process.pid, "start_time_ticks": timeline.start_time_ticks}
             timeline.capture_boundary()
             process.wait(timeout)
-            return process.exit_usage
+            return {**process.exit_usage, "process": identity}
         finally:
             if process is not None and process.returncode is None:
                 with process_transition(CHILD_SIGNALS):
@@ -179,6 +180,7 @@ def run_generator(session: TargetSession, command, log, timeout, cpus):
     started = timestamp()
     finished = None
     start_sampled = False
+    result = {}
     timeline = ResourceTimeline(
         log.parent / "generator-resources.ndjson", interval=0.25, allocated_cpus=cpus
     )
@@ -205,6 +207,7 @@ def run_generator(session: TargetSession, command, log, timeout, cpus):
                     "start": started,
                     "end": finished or timestamp(),
                     "target_roundtrips": target_clock,
+                    "process": result.get("process"),
                 },
             )
     elapsed = (finished["monotonic_ns"] - started["monotonic_ns"]) / 1e9

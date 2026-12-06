@@ -241,7 +241,15 @@ def phase_span(start, end):
     }
 
 
-def resource_samples(start, end):
+def observed_exchange(at):
+    return {
+        "controller_before": {"monotonic_ns": at - 1}, "controller_after": {"monotonic_ns": at + 1},
+        "target_monotonic_ns": at, "target_monotonic_after_ns": at,
+        "target_minus_controller_monotonic_bounds_ns": [-1, 1],
+    }
+
+
+def resource_samples(start, end, process=None):
     return b"".join(
         json.dumps(
             {
@@ -250,7 +258,7 @@ def resource_samples(start, end):
                 "clock_ticks_per_second": 100,
                 "phase": "measurement-start",
                 "values": {
-                    "workload_process": {"cpu_seconds": tick / 10},
+                    "workload_process": {**(process or {}), "cpu_seconds": tick / 10},
                     "host_cpu_ticks": {
                         cpu: [tick * 100, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
                     },
@@ -505,9 +513,14 @@ def native_window(scenario, sample, at, name, seed, contract=2):
     invocation["target_roundtrips"] = dict.fromkeys(
         ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
     )
+    process = {"pid": 9000 + at, "start_time_ticks": at * 100}
+    if contract >= 6:
+        invocation.update(process=process, target_roundtrips={
+            "start": observed_exchange(start - 2), "end": observed_exchange(drain + 2),
+        })
     files = {
         "generator-invocation.json": invocation,
-        "generator-resources.ndjson": resource_samples(at, end),
+        "generator-resources.ndjson": resource_samples(at, end, process),
     }
 
     if scenario in ("webhook", "websocket"):
@@ -651,6 +664,33 @@ def bundle_fixture(directory, adapter, role):
     return {"bundle_bytes": path.stat().st_size, "bundle_sha256": sha256_file(path)}, manifest
 
 
+def reference_fixture(base, reference):
+    start = base * 10**9
+    reference = {**reference, "target_boot_sha256": "a" * 64}
+    cursor = start + 1_000_000
+
+    def sample_stage(values):
+        nonlocal cursor
+        begin = cursor
+        warmup = values[0]
+        cursor += sum(values) + warmup + 120_000
+        return {"start_ns": begin, "end_ns": cursor, "warmup_ns": warmup}
+
+    reference["target_cpu_stages"] = {key: sample_stage(values) for key, values in reference["target_cpu"].items()}
+    reference["target_request"] = {"start_ns": start, "end_ns": cursor + 1_000_000}
+    cursor += 2_000_000
+    reference["payload_stages"] = {key: sample_stage(reference[key]) for key in ("small", "bulk")}
+    transfers = {}
+    for key, reading in reference["transfer"].items():
+        begin = cursor + 50_000_000
+        end = begin + reading["elapsed_ns"]
+        transfers[key] = {**reading, "warmup_start_ns": cursor, "start_ns": begin, "end_ns": end}
+        cursor = end
+    reference["transfer"] = transfers
+    reference["generator_cpu_stages"] = {key: sample_stage(values) for key, values in reference["generator_cpu"].items()}
+    return reference
+
+
 def cycle_artifacts(
     root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None, manifest=False
 ):
@@ -688,6 +728,9 @@ def cycle_artifacts(
     }
     if contract >= 4:
         reference["generator_cpu"] = {str(cpu): [10] * 5 for cpu in (0, 1)}
+    if contract >= 6:
+        reference.update(bulk=[1_000_000] * 5, generator_cpu={str(i): [8_000_000] * 5 for i in (0, 1)},
+                         target_cpu={str(i): [8_000_000] * 5 for i in (0, 1)})
     if bundles:
         reference["target_environment"] = {"kernel": host["kernel"], "packages_sha256": "d" * 64}
     profile = {
@@ -764,17 +807,7 @@ def cycle_artifacts(
         if contract >= 6:
             for side, base in (("before", 2), ("after", start + 361)):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
-                cohort["reference_path"][side] = {
-                    **reference,
-                    "transfer": {
-                        key: {
-                            **v,
-                            "start_ns": (base + n * 5) * 10**9,
-                            "end_ns": (base + n * 5 + 5) * 10**9,
-                        }
-                        for n, (key, v) in enumerate(reference["transfer"].items())
-                    },
-                }
+                cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
         probe_starts = {}
         if bundles and i in (2, 5):
@@ -813,6 +846,11 @@ def cycle_artifacts(
                 )
             ],
         }
+        if contract >= 6:
+            for span in target["target/cycle.json"]["phases"]:
+                if span["name"] not in ("postflight", "shutdown"):
+                    for key in ("started_monotonic_ns", "finished_monotonic_ns"):
+                        span[key] += start * 10**9
         record = target["target/startup.ndjson"]
         phase = next(p for p in target["target/cycle.json"]["phases"] if p["name"] == "startup")
         begin = phase["started_monotonic_ns"]
@@ -868,7 +906,7 @@ def cycle_artifacts(
         for span in target["target/cycle.json"]["phases"]:
             if span["name"] in ("postflight", "shutdown"):
                 for key in ("started_monotonic_ns", "finished_monotonic_ns"):
-                    span[key] += (start + 400) * 10**9
+                    span[key] += (start + (357 if contract >= 6 else 400)) * 10**9
         deployment = {**json.loads(source["remote-target.json"]), "run_id": run_id}
         if bundles:
             prepared = cohort["prepared_builds"][adapter]
@@ -1043,9 +1081,9 @@ def qualify_snapshot(snapshot):
         },
         "reference_duration_ns": {
             "small": [99_999, 100_001],
-            "bulk": [999, 1001],
-            "target_cpu": [9, 11],
-            "generator_cpu": [9, 11],
+            "bulk": [999_999, 1_000_001] if contract >= 6 else [999, 1001],
+            "target_cpu": [7_999_999, 8_000_001] if contract >= 6 else [9, 11],
+            "generator_cpu": [7_999_999, 8_000_001] if contract >= 6 else [9, 11],
         },
         "references": {
             "workloads": {k: fixture_goodput(k, contract) for k in SCENARIOS},

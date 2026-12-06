@@ -84,6 +84,7 @@ def transfer_sample(origin, direction, seconds):
             stack.enter_context(closing(HTTPConnection(origin.hostname, origin.port, timeout=10)))
             for _ in range(TRANSFER_STREAMS)
         ]
+        warmup = monotonic_ns()
         list(pool.map(exchange, connections))
         started = monotonic_ns()
         cutoff = started + seconds * 1e9
@@ -100,6 +101,7 @@ def transfer_sample(origin, direction, seconds):
         return {
             "streams": TRANSFER_STREAMS,
             "verified_bytes": verified,
+            "warmup_start_ns": warmup,
             "start_ns": started,
             "end_ns": ended,
             "elapsed_ns": ended - started,
@@ -108,10 +110,11 @@ def transfer_sample(origin, direction, seconds):
 
 def sample_reference(endpoint, *, transfer_seconds=TRANSFER_SECONDS):
     origin = urlsplit(endpoint)
-    samples = {}
+    samples = {"payload_stages": {}}
     with closing(HTTPConnection(origin.hostname, origin.port, timeout=5)) as connection:
         for path, expected in PAYLOADS.items():
             durations = []
+            begin = monotonic_ns()
             for _ in range(6):
                 started = monotonic_ns()
                 connection.request("GET", path)
@@ -121,7 +124,13 @@ def sample_reference(endpoint, *, transfer_seconds=TRANSFER_SECONDS):
                         "Reference endpoint returned unexpected benchmark control data"
                     )
                 durations.append(monotonic_ns() - started)
-            samples[path.rsplit("/", 1)[-1]] = durations[1:]
+            name = path.rsplit("/", 1)[-1]
+            samples[name] = durations[1:]
+            samples["payload_stages"][name] = {
+                "start_ns": begin,
+                "end_ns": monotonic_ns(),
+                "warmup_ns": durations[0],
+            }
     samples["transfer"] = {
         direction: transfer_sample(origin, direction, transfer_seconds)
         for direction in ("upload", "download")
@@ -135,6 +144,7 @@ def cpu_reference():
     source = bytearray(b"z") * (4 * 1024**2)
     destination = bytearray(len(source))
     durations = []
+    begin = monotonic_ns()
     for _ in range(6):
         started = monotonic_ns()
         decoded = json.loads(json.dumps(records, separators=(",", ":")))
@@ -142,16 +152,16 @@ def cpu_reference():
         durations.append(monotonic_ns() - started)
         if decoded != records or destination != source:
             raise ValueError("Invalid local compute reference")
-    return durations[1:]
+    return durations[1:], {"start_ns": begin, "end_ns": monotonic_ns(), "warmup_ns": durations[0]}
 
 
 def target_cpu_reference():
     affinity = os.sched_getaffinity(0)
     try:
-        samples = {}
+        samples, stages = {}, {}
         for cpu in sorted(affinity):
             os.sched_setaffinity(0, {cpu})
-            samples[str(cpu)] = cpu_reference()
-        return samples
+            samples[str(cpu)], stages[str(cpu)] = cpu_reference()
+        return samples, stages
     finally:
         os.sched_setaffinity(0, affinity)

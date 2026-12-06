@@ -195,3 +195,21 @@ def test_reference_transfer_counts_only_complete_exchanges(verified):
     }
     expected = verified / 5 if verified in (2 * 1024**2, 240 * 1024**2) else None
     assert transfer_rate(phase, "upload", 5) == expected
+
+
+def test_steal_interval_cannot_claim_more_ticks_than_one_cpu_can_accumulate():
+    from harness.window_quality import bounded_steal
+
+    def row(tick, iowait):
+        return {"cpu0": [tick, 0, 0, 0, iowait, 0, 0, 0]}
+
+    points = [row(100, 10), row(150, 10), row(1050, 9), row(1100, 9)]
+    times = [
+        (0, 1),
+        (500_000_000, 500_000_001),
+        (9_500_000_000, 9_500_000_001),
+        (10**10, 10**10 + 1),
+    ]
+    assert bounded_steal([0], *points, sampling=(times, 100)) == {"lower": 0, "upper": 0}
+    points[-1] = row(10_000_000, 9)
+    assert bounded_steal([0], *points, sampling=(times, 100)) is None

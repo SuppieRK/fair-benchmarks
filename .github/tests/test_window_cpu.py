@@ -123,8 +123,11 @@ def test_qualification_includes_generator_tick_uncertainty():
     ],
 )
 def test_native_cpu_series_respects_two_allowed_cores_under_a_one_core_quota(cpu, hz, valid):
+    from publication_fixture import observed_exchange
+
     from harness.publication import public_sample, public_window
 
+    identity = {"pid": 33, "start_time_ticks": 22}
     times = (100_000_000, 200_000_000, 300_000_000, 9_900_000_000)
     samples = [
         {
@@ -132,7 +135,7 @@ def test_native_cpu_series_respects_two_allowed_cores_under_a_one_core_quota(cpu
             "clock": {"monotonic_ns": time},
             "sample_finished_monotonic_ns": time,
             "clock_ticks_per_second": hz if i == 1 else 100,
-            "values": {"workload_process": {"cpu_seconds": cpu[i]}},
+            "values": {"workload_process": {**identity, "cpu_seconds": cpu[i]}},
         }
         for i, time in enumerate(times)
     ]
@@ -145,9 +148,11 @@ def test_native_cpu_series_respects_two_allowed_cores_under_a_one_core_quota(cpu
             {
                 "start": {"monotonic_ns": 0},
                 "end": {"monotonic_ns": end},
-                "target_roundtrips": dict.fromkeys(
-                    ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
-                ),
+                "process": identity,
+                "target_roundtrips": {
+                    "start": observed_exchange(-2),
+                    "end": observed_exchange(end + 2),
+                },
             }
         ),
         prefix + "generator-resources.ndjson": b"\n".join(json.dumps(s).encode() for s in samples),
@@ -161,3 +166,37 @@ def test_native_cpu_series_respects_two_allowed_cores_under_a_one_core_quota(cpu
     result = public_window(documents, prefix + "window.json", window, context)
     assert (result["generator_busy"] is not None) == valid
     assert (result["measured_target_cpu"] is not None) == valid
+
+
+def test_contract_six_requires_observed_clock_exchanges():
+    from harness.window_cpu import target_interval
+
+    invocation = {
+        "start": {"monotonic_ns": 0},
+        "end": {"monotonic_ns": 10**10},
+        "target_roundtrips": dict.fromkeys(
+            ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
+        ),
+    }
+    native = {"start_ns": 0, "cutoff_ns": 10**10}
+    assert target_interval(native, invocation, 10) is not None
+    assert target_interval(native, invocation, 10, require_exchanges=True) is None
+
+
+def test_fractional_quota_cannot_hide_work_on_two_cores_at_traffic_edges():
+    from harness.window_cpu import traffic_cpu_share
+
+    points = [
+        {
+            "clock": {"monotonic_ns": ns},
+            "sample_finished_monotonic_ns": ns,
+            "clock_ticks_per_second": 100,
+            "process": {"cpu_seconds": cpu, "pid": 19, "start_time_ticks": 21},
+        }
+        for ns, cpu in [(500_000_000, 10), (9_500_000_000, 12.6)]
+    ]
+    identity = {"pid": 19, "start_time_ticks": 21}
+    # 2.6 CPU seconds observed + 2.0 on the uncovered edges, over 5 CPU seconds of budget.
+    assert 0.92 < traffic_cpu_share(points, (0, 10**10), 0.5, cpu_width=2, process=identity) < 0.93
+    points[-1]["process"]["start_time_ticks"] = 35
+    assert traffic_cpu_share(points, (0, 10**10), 0.5, cpu_width=2, process=identity) is None

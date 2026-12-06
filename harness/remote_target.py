@@ -7,7 +7,7 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from time import monotonic
+from time import monotonic, monotonic_ns
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -43,6 +43,7 @@ def check_reference_path(profile, *, environment):
     ) as process:
         channel = ControlChannel(process)
         try:
+            begin = monotonic_ns()
             channel.send(
                 "reference",
                 contract_version=TARGET_CONTRACT_VERSION,
@@ -50,6 +51,7 @@ def check_reference_path(profile, *, environment):
                 revision=profile.revision,
             )
             reply = channel.reply()
+            received = monotonic_ns()
             if reply.get("ready") is not True:
                 raise ValueError("External benchmark reference endpoint did not become ready")
             check_contract(reply)
@@ -66,9 +68,14 @@ def check_reference_path(profile, *, environment):
                 samples = sample_reference(
                     profile.benchmark_endpoint, transfer_seconds=TRANSFER_SECONDS
                 )
+                cpu, stages = target_cpu_reference()
                 samples.update(
                     target_cpu=reply["target_cpu"],
-                    generator_cpu=target_cpu_reference(),
+                    target_cpu_stages=reply["target_cpu_stages"],
+                    target_request={"start_ns": begin, "end_ns": received},
+                    target_boot_sha256=reply["target_boot_sha256"],
+                    generator_cpu=cpu,
+                    generator_cpu_stages=stages,
                     target_environment=reply["target_environment"],
                 )
             finally:

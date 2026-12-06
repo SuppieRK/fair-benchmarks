@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from harness.bundle_transfer import archive_path, receive_bundles
-from harness.host_inventory import external_deployment, target_environment
+from harness.host_inventory import boot_digest, external_deployment, target_environment
 from harness.measure import bundle
 from harness.reference_path import reference_server, target_cpu_reference
 from harness.runtime import (
@@ -271,12 +271,15 @@ def main(reader, output):
             if managed_ubuntu() and not isolated_workspace():
                 check_updates()
             with target_lock(), reference_server(check_port(request)):
+                cpu, stages = target_cpu_reference()
                 send(
                     output,
                     {
                         "ready": True,
                         "contract_version": TARGET_CONTRACT_VERSION,
-                        "target_cpu": target_cpu_reference(),
+                        "target_cpu": cpu,
+                        "target_cpu_stages": stages,
+                        "target_boot_sha256": boot_digest(),
                         "target_environment": target_environment()
                         if managed_ubuntu()
                         else {"profile": "generic-linux"},

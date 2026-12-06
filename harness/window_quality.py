@@ -133,7 +133,7 @@ def steal_shares(before, after):
     return shares
 
 
-def bounded_steal(cpus, before, first, last, after):
+def bounded_steal(cpus, before, first, last, after, *, sampling=None):
     """Bound the worst core's native-window steal with interior and enclosing samples."""
     bounds = []
     for cpu in cpus or ():
@@ -142,6 +142,14 @@ def bounded_steal(cpus, before, first, last, after):
         spans = [cpu_tick_span(start, end) for start, end in zip(samples, samples[1:])]
         if None in spans:
             return None
+        if sampling is not None:
+            times, hz = sampling
+            # Eight independently quantized USER_HZ fields cover one CPU.
+            if any(
+                total > (right[1] - left[0]) * hz / 1e9 + 8
+                for (total, _), left, right in zip(spans, times, times[1:])
+            ):
+                return None
         outer = sum(total for total, _ in spans)
         inner = spans[1][0]
         if inner <= 0 or outer < inner:
@@ -375,14 +383,14 @@ def cycle_qualification(windows):
     if exhausted:
         flags.append("fixture_exhausted")
     if [w["launch"] for w in windows] != list(range(1, 7)) or any(
-        w["verdict"] != "pass" for w in windows
+        w["verdict"] != "pass" or w.get("warmup_verdict", "pass") != "pass" for w in windows
     ):
         flags.append("incomplete_baseline_evidence")
         return summary
     summarize_baseline_capacity(windows, summary)
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(
-        probe and probe.get("verdict") == "pass" and probe.get("capacity_flags") == []
+        probe and probe.get("verdict") == "pass" and probe.get("warmup_verdict", "pass") == "pass" and probe.get("capacity_flags") == []
         for probe in probes
     ):
         flags.append("concurrency_probe_inconclusive")

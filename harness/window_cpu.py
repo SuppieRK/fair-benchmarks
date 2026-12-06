@@ -23,7 +23,9 @@ class ClockBounds(NamedTuple):
     upper: int
 
 
-def exchange_bounds(exchange, boundary):
+def exchange_bounds(exchange, boundary, require_exchanges):
+    if not isinstance(exchange, dict):
+        return None
     bounds = exchange.get("target_minus_controller_monotonic_bounds_ns")
     if (
         not isinstance(bounds, list)
@@ -33,7 +35,11 @@ def exchange_bounds(exchange, boundary):
     ):
         return None
     if "controller_before" not in exchange and "controller_after" not in exchange:
-        return ClockBounds(boundary, boundary, *bounds)
+        return None if require_exchanges else ClockBounds(boundary, boundary, *bounds)
+    if not all(
+        isinstance(exchange.get(k), dict) for k in ("controller_before", "controller_after")
+    ):
+        return None
     before = exchange.get("controller_before", {}).get("monotonic_ns")
     after = exchange.get("controller_after", {}).get("monotonic_ns")
     remote = exchange.get("target_monotonic_ns")
@@ -48,7 +54,7 @@ def exchange_bounds(exchange, boundary):
     return ClockBounds(before, after, *bounds)
 
 
-def target_interval(native, invocation, seconds):
+def target_interval(native, invocation, seconds, *, require_exchanges=False):
     start, cutoff = native.get("start_ns"), native.get("cutoff_ns")
     invoked = invocation.get("start", {}).get("monotonic_ns")
     exited = invocation.get("end", {}).get("monotonic_ns")
@@ -57,8 +63,10 @@ def target_interval(native, invocation, seconds):
     if not invoked <= start < cutoff <= exited or cutoff - start != seconds * 10**9:
         return None
     phases = invocation.get("target_roundtrips", {})
-    first = exchange_bounds(phases.get("start", {}), invoked)
-    last = exchange_bounds(phases.get("end", {}), exited)
+    if not isinstance(phases, dict):
+        return None
+    first = exchange_bounds(phases.get("start", {}), invoked, require_exchanges)
+    last = exchange_bounds(phases.get("end", {}), exited, require_exchanges)
     if not first or not last or first.after > invoked or last.before < exited:
         return None
     budget = clock_drift_ns(last.after - first.before)
@@ -139,7 +147,9 @@ def interior_readings(timeline, interval, strict):
     return readings
 
 
-def measured_cpu_share(native, invocation, timeline, target, seconds, *, strict=True):
+def measured_cpu_share(
+    native, invocation, timeline, target, seconds, *, strict=True, require_exchanges=False
+):
     capacity = target.get("cpu_capacity")
     cpus = target.get("cpu_ids")
     if not isinstance(cpus, list) or not all(type(cpu) is int and cpu >= 0 for cpu in cpus):
@@ -154,7 +164,7 @@ def measured_cpu_share(native, invocation, timeline, target, seconds, *, strict=
         or seconds <= 0
     ):
         return None
-    interval = target_interval(native, invocation, seconds)
+    interval = target_interval(native, invocation, seconds, require_exchanges=require_exchanges)
     if interval is None:
         return None
     readings = interior_readings(timeline, interval, strict)
@@ -177,7 +187,7 @@ def measured_cpu_share(native, invocation, timeline, target, seconds, *, strict=
     }
 
 
-def traffic_edges(points, interval, *, cpu_width=None):
+def traffic_edges(points, interval, *, cpu_width=None, process=None):
     """Select ordered interior samples spanning most of the native traffic interval."""
     if interval is None:
         return None
@@ -187,6 +197,10 @@ def traffic_edges(points, interval, *, cpu_width=None):
         begin = point.get("clock", {}).get("monotonic_ns")
         finish = point.get("sample_finished_monotonic_ns")
         if type(begin) is int and type(finish) is int and start <= begin <= finish <= end:
+            if process is not None and any(
+                point["process"].get(k) != process[k] for k in ("pid", "start_time_ticks")
+            ):
+                return None
             if selected and begin <= selected[-1]["sample_finished_monotonic_ns"]:
                 return None
             selected.append(point)
@@ -203,11 +217,13 @@ def traffic_edges(points, interval, *, cpu_width=None):
     return first, last, covered
 
 
-def traffic_cpu_share(points, interval, cores, *, include_tick_error=True, cpu_width=None):
+def traffic_cpu_share(
+    points, interval, cores, *, include_tick_error=True, cpu_width=None, process=None
+):
     if cores <= 0:
         return None
     width = (cpu_width or ceil(cores)) if include_tick_error else None
-    edges = traffic_edges(points, interval, cpu_width=width)
+    edges = traffic_edges(points, interval, cpu_width=width, process=process)
     if not edges:
         return None
     first, last, covered = edges
@@ -219,4 +235,7 @@ def traffic_cpu_share(points, interval, cores, *, include_tick_error=True, cpu_w
     if include_tick_error:
         rounding = 2 / first["clock_ticks_per_second"]
     duration = interval[1] - interval[0]
-    return min(1.0, ((b - a + rounding) * 1e9 / cores + duration - covered) / duration)
+    edge_width = width if include_tick_error else cores
+    return min(
+        1.0, ((b - a + rounding) * 1e9 + edge_width * (duration - covered)) / (duration * cores)
+    )

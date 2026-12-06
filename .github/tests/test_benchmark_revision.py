@@ -107,6 +107,7 @@ def test_reference_endpoint_samples_the_public_http_contract():
     for reading in transfers.values():
         assert reading["verified_bytes"] > 0
         assert reading["elapsed_ns"] >= 100_000_000
+    assert set(samples.pop("payload_stages")) == {"small", "bulk"}
     assert set(samples) == {"small", "bulk"}
     assert all(len(values) == 5 and min(values) > 0 for values in samples.values())
 

@@ -17,6 +17,11 @@ MEMORY_MAX = "memory.max"
 CGROUP_LIMIT_FILES = (CPU_MAX, MEMORY_MAX, "memory.high", "memory.swap.max")
 
 
+def boot_digest():
+    boot = optional_text(PROC / "sys/kernel/random/boot_id")
+    return hashlib.sha256(boot.encode()).hexdigest() if boot else None
+
+
 def target_environment():
     rows = subprocess.check_output(
         ["dpkg-query", "-W", "-f", r"${db:Status-Status} ${Package} ${Architecture} ${Version}\n"],
@@ -478,7 +483,7 @@ def host_inventory(workspace, cpus, *, role, environment=None):
     filesystem = observe("workspace_filesystem", lambda: workspace_filesystem(workspace, mounts))
     if filesystem and filesystem["type"] is None:
         unavailable["workspace_filesystem.type"] = "No matching mount visible for the workspace"
-    boot_id = observe("boot_id_sha256", lambda: optional_text(PROC / "sys/kernel/random/boot_id"))
+    boot = observe("boot_id_sha256", boot_digest)
     online_cpus = observe(
         "online_cpu_list", lambda: optional_text(SYS / "devices/system/cpu/online")
     )
@@ -498,7 +503,7 @@ def host_inventory(workspace, cpus, *, role, environment=None):
         "architecture": info.machine,
         "os": os_fields,
         "harness_python": platform.python_version(),
-        "boot_id_sha256": hashlib.sha256(boot_id.encode()).hexdigest() if boot_id else None,
+        "boot_id_sha256": boot,
         "clock_anchor": {
             "monotonic_before_ns": clock_start,
             "utc_ns": wall,

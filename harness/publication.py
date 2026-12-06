@@ -13,6 +13,7 @@ from tempfile import TemporaryFile
 
 from harness import http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
+from harness.calibration_evidence import calibration_fits
 from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_fixture_rate, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
@@ -288,7 +289,7 @@ def public_timeline(data):
 
 
 def public_sample(record):
-    fields = ("cpu_seconds", "rss_kib", "peak_rss_kib")
+    fields = ("pid", "start_time_ticks", "cpu_seconds", "rss_kib", "peak_rss_kib")
     values = record.get("values", {})
     process = take(values.get("workload_process", {}), fields)
     return {
@@ -572,6 +573,26 @@ def native_cpu_ticks(point, timeline, cpus):
     return {f"cpu{cpu}": ticks for cpu, ticks in zip(cpus, zip(*columns, strict=True), strict=True)}
 
 
+def steal_sample_times(window, edges):
+    if not edges:
+        return None
+    first, last, _ = edges
+    hz = first.get("clock_ticks_per_second")
+    before, after = (window.get(key) or {} for key in ("target_before", "target_after"))
+    times = [
+        (before.get("resource_read_started_ns"), before.get("monotonic_after_ns")),
+        (first["clock"]["monotonic_ns"], first["sample_finished_monotonic_ns"]),
+        (last["clock"]["monotonic_ns"], last["sample_finished_monotonic_ns"]),
+        (after.get("resource_read_started_ns"), after.get("monotonic_after_ns")),
+    ]
+    if (type(hz) is not int or hz <= 0 or last.get("clock_ticks_per_second") != hz
+        or any(type(t) is not int for pair in times for t in pair)
+        or any(start > end for start, end in times)
+        or any(a[0] > b[1] for a, b in zip(times, times[1:]))):
+        return None
+    return times, hz
+
+
 def native_target_steal(context, window, interval, summary):
     timeline = context.get("target_timeline", [])
     edges = traffic_edges(timeline, interval)
@@ -585,12 +606,17 @@ def native_target_steal(context, window, interval, summary):
             {"allocated_cpus": cpus, "host_cpu_ticks": last},
         )
     if context.get("target_contract_version", 0) >= 4:
+        sampling = steal_sample_times(window, edges)
+        if context["target_contract_version"] >= 6 and not sampling:
+            summary["target_steal_bounds"] = None
+            return shares
         summary["target_steal_bounds"] = bounded_steal(
             context.get("target", {}).get("cpu_ids"),
             window.get("target_before", {}).get("host_cpu_ticks"),
             first,
             last,
             window.get("target_after", {}).get("host_cpu_ticks"),
+            sampling=sampling if context["target_contract_version"] >= 6 else None,
         )
     return shares
 
@@ -599,7 +625,8 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     prefix = name.removesuffix("window.json")
     native = window.get("window") or {}
     seconds = window.get("measured_seconds")
-    interval = target_interval(native, invocation, seconds)
+    current = context.get("target_contract_version", 0) >= 6
+    interval = target_interval(native, invocation, seconds, require_exchanges=current)
     shares = native_target_steal(context, window, interval, summary)
     profile = document(documents, PROFILE_DOCUMENT)
     if context.get("target_contract_version", 0) >= 4 and profile.get("scenario") == "websocket":
@@ -618,13 +645,18 @@ def native_resource_shares(documents, name, window, context, invocation, summary
             document(documents, GENERATOR_HOST).get("resource_limits", {}).get("cpu_capacity")
         )
         summary["generator_busy"] = None
-        if nonnegative(capacity) and 0 < capacity <= len(profile["load_cpus"]):
+        process = invocation.get("process") if current else None
+        identified = isinstance(process, dict) and all(
+            type(process.get(k)) is int and process[k] > 0 for k in ("pid", "start_time_ticks")
+        )
+        if nonnegative(capacity) and 0 < capacity <= len(profile["load_cpus"]) and (not current or identified):
             summary["generator_busy"] = traffic_cpu_share(
                 timeline,
                 (native["start_ns"], native["cutoff_ns"]) if interval else None,
                 capacity,
                 include_tick_error=context.get("target_contract_version", 0) >= 6,
                 cpu_width=len(profile["load_cpus"]),
+                process=process,
             )
     summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
     summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
@@ -644,6 +676,7 @@ def public_window(documents, name, window, cpu_context):
             cpu_context.get("target") or {},
             window.get("measured_seconds"),
             strict=(cpu_context.get("target_contract_version") or 0) >= 6,
+            require_exchanges=(cpu_context.get("target_contract_version") or 0) >= 6,
         )
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
         traffic = window.get(field)
@@ -2079,9 +2112,23 @@ def publish_run_bundles(directory, release, server, builds):
     return bundles
 
 
+def check_target_lifetime(records, shutdown_by_boot):
+    launch = next((row for row in records.values() if row["phases"]["target"]), None)
+    if launch is None:
+        return
+    phases = launch["phases"]["target"]
+    boot = launch["target_boot_sha256"]
+    previous_end = shutdown_by_boot.get(boot, 0)
+    if phases["startup"]["started_monotonic_ns"] < previous_end:
+        for row in records.values():
+            row["status"] = "target_lifetime_overlap"
+    shutdown_by_boot[boot] = max(previous_end, phases["shutdown"]["finished_monotonic_ns"])
+
+
 def read_cycle_records(directory, cohort, server, host, bundles):
     records = {}
     processes = set()
+    shutdown_by_boot = {}
     generators = {}
     zrk_pins = measured_zrk_pins(cohort["revision"])
     schedule = cohort["launches"]
@@ -2094,6 +2141,8 @@ def read_cycle_records(directory, cohort, server, host, bundles):
             records[number], archived_failure = read_cycle_launch(
                 path, cohort, launch, server, host, processes, generators, bundles, zrk_pins
             )
+            if cohort.get("target_contract_version", 0) >= 6:
+                check_target_lifetime(records[number], shutdown_by_boot)
             failure = failure or archived_failure
         entry = take(launch, ("launch", "order", "exit_code"))
         if failure:
@@ -2238,11 +2287,11 @@ def collect_cycle(directory, identity, release, *, complete=False):
         **take(cohort, ("target_contract_version", "jdk_build")),
         **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
-        "phases": cycle_schedule_phases(cohort),
+        "phases": cycle_schedule_phases(cohort, records),
     }
 
 
-def cycle_schedule_phases(cohort):
+def cycle_schedule_phases(cohort, records):
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
     phase_names = (
         "stage",
@@ -2253,31 +2302,16 @@ def cycle_schedule_phases(cohort):
     )
     phases = ordered_phases(cohort.get("phases", {}), phase_names)
     if cohort.get("target_contract_version", 0) >= 6:
+        launches = [row for workloads in records.values() for row in workloads.values()]
+        boots = {launch.get("target_boot_sha256") for launch in launches}
+        lifetimes = [launch["phases"]["target"] for launch in launches if launch["phases"]["target"]]
         for side in ("before", "after"):
             name = f"reference_{side}"
             reference = cohort.get("reference_path", {}).get(side, {})
-            if not calibration_fits(phases[name], reference):
+            boot = reference.get("target_boot_sha256")
+            if not isinstance(boot, str) or not SHA256.fullmatch(boot) or boots != {boot} or not calibration_fits(phases[name], reference, lifetimes, side):
                 phases[name] = None
     return phases
-
-
-def calibration_fits(phase, reference):
-    transfers = reference.get("transfer") if isinstance(reference, dict) else None
-    if not phase or not isinstance(transfers, dict):
-        return False
-    previous = phase["start"]["monotonic_ns"]
-    for direction in ("upload", "download"):
-        transfer = transfers.get(direction)
-        if not isinstance(transfer, dict):
-            return False
-        start, end = transfer.get("start_ns"), transfer.get("end_ns")
-        if type(start) is not int or type(end) is not int or not previous <= start < end:
-            return False
-        elapsed = transfer.get("elapsed_ns")
-        if type(elapsed) is not int or elapsed != end - start:
-            return False
-        previous = end
-    return previous <= phase["end"]["monotonic_ns"]
 
 
 def check_target_consistency(scenarios):

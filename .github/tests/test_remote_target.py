@@ -428,6 +428,9 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
         profile, environment={"BENCHMARK_REFERENCE_CPUS": json.dumps(selected)}
     )
     assert durations == [5]
+    assert len(data.pop("target_boot_sha256")) == 64
+    for key in ("payload_stages", "target_cpu_stages", "generator_cpu_stages", "target_request"):
+        assert data.pop(key)
     snapshot = data.pop("target_environment")
     if managed:
         assert snapshot == {"kernel": "fixture-kernel", "packages_sha256": "a" * 64}
