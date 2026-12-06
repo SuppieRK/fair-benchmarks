@@ -7,8 +7,10 @@ import tarfile
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from harness import http_templates
+from harness.benchmark_identity import measured_zrk_pins
 from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, plan, read_rows
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
@@ -61,6 +63,15 @@ RUN = {
 WINDOW = "windows/measurement-1/window.json"
 ADAPTER = {"language": "java", "adapter": "javalin"}
 REPO = "org/project"
+
+
+def measured_fixture_tree():
+    return patch(
+        "harness.publication.measured_zrk_pins",
+        side_effect=lambda revision: (
+            ZRK_BUILD if revision == REVISION else measured_zrk_pins(revision)
+        ),
+    )
 
 
 def packed(entries, prefix="evidence/"):
@@ -963,7 +974,7 @@ def qualify_snapshot(snapshot):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as temporary:
+    with TemporaryDirectory() as temporary, measured_fixture_tree():
         root = Path(temporary)
         evidence_tree(root)
         build_snapshot(root, root / "release", RUN)
