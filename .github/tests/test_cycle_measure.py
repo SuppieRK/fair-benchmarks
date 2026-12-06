@@ -9,7 +9,7 @@ import pytest
         ({}, "pass"),
         ({"wrong": 1}, "verification_failed"),
         ({"errors": {"capture_errors": 1}}, "failed"),
-        ({"corpus_exhausted": True}, "generator_limited"),
+        ({"corpus_exhausted": True}, "fixture_exhausted"),
         ({"target_steal_share": None}, "target_steal_unavailable"),
         ({"generator_limit_reasons": ["cpu_limits_unavailable"]}, "generator_limited"),
         ({"exit_code": 1}, "execution_failed"),

@@ -22,13 +22,13 @@ RESULT_DOCUMENT = "result.json"
 
 def cycle_window_verdict(window):
     """Preserve hard failures even when CPU saturation was the first legacy verdict."""
-    if window.get("corpus_exhausted"):
-        return "fixture_exhausted"
     observed = window["verdict"]
     if observed not in {"generator_limited", "target_cpu_steal"}:
         return observed
     flags = window.setdefault("diagnostic_flags", [])
     flags.append(observed)
+    if window.get("corpus_exhausted"):
+        return "fixture_exhausted"
     remaining = classify_capacity(
         {
             **window,
