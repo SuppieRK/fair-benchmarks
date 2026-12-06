@@ -453,3 +453,66 @@ def test_recovered_checkpoint_requires_identical_fallback_evidence(tmp_path):
     archive.write_bytes(b"conflicting evidence")
     with pytest.raises(ValueError, match="Conflicting evidence for benchmark-health-2/launch-1"):
         publish_results.restore_checkpoints(tmp_path, "2")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "direction"),
+    [
+        ("upload", "upload"),
+        ("download", "download"),
+        ("catalog", "download"),
+        ("json", "upload"),
+        ("json", "download"),
+    ],
+)
+def test_window_at_directional_path_limit_is_excluded(scenario, direction):
+    from harness.window_quality import qualify_window
+
+    reference = {
+        phase: {
+            "transfer": {
+                key: {"verified_bytes": rate * 30, "elapsed_ns": 30_000_000_000}
+                for key in ("upload", "download")
+            }
+        }
+        for phase, rate in (("before", 2_000), ("after", 1_000))
+    }
+    window = {
+        "verdict": "pass",
+        "measured_seconds": 10,
+        "target_steal_share": 0.0,
+        "verified_body_bytes": {"upload": 10, "download": 20},
+    }
+    window["verified_body_bytes"][direction] = 7_999
+    qualify_window(window, scenario, reference)
+    assert window["verdict"] == "pass"
+    window["verified_body_bytes"][direction] = 8_000
+    qualify_window(window, scenario, reference)
+    assert window["verdict"] == "network_limited"
+    assert window["network_share"][direction] == 0.8
+    window["verdict"] = "verification_failed"
+    qualify_window(window, scenario, reference)
+    assert window["verdict"] == "verification_failed"
+    window["verdict"] = "pass"
+    qualify_window(window, scenario, {"before": reference["before"]})
+    assert window["verdict"] == "network_evidence_missing"
+
+
+def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
+    from harness.window_quality import qualify_window, steal_shares
+
+    before = {"cpus": [0, 2], "host_cpu_ticks": {"cpu0": [0] * 10, "cpu2": [0] * 10}}
+    after = {
+        "cpus": [0, 2],
+        "host_cpu_ticks": {
+            "cpu0": [0, 0, 0, 100, 0, 0, 0, 0, 0, 0],
+            "cpu2": [90, 0, 0, 5, 0, 0, 0, 5, 85, 0],
+        },
+    }
+    shares = steal_shares(before, after)
+    assert shares == {"cpu0": 0.0, "cpu2": 0.05}
+    window = {"verdict": "pass", "target_steal_share": max(shares.values())}
+    qualify_window(window, "health", {})
+    assert window["verdict"] == "target_cpu_steal"
+    del after["host_cpu_ticks"]["cpu2"]
+    assert steal_shares(before, after) is None

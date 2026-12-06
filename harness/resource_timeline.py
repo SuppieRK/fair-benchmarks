@@ -274,6 +274,7 @@ class ResourceTimeline:
             + "\n"
         )
         self.file.flush()
+        return resources.get("values", {})
 
     def mark(self, phase, *, pid=None, details=None, sample=True):
         with self.lock:
@@ -288,7 +289,7 @@ class ResourceTimeline:
                         self.start_time_ticks = int(process_fields(pid)[19])
                     except OSError, IndexError, ValueError:
                         pass
-            self._append("phase", details or {}, sample=sample)
+            return self._append("phase", details or {}, sample=sample)
 
     def capture_boundary(self):
         with self.lock:

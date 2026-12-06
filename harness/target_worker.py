@@ -15,7 +15,7 @@ from pathlib import Path
 
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
-from harness.reference_path import cpu_reference, reference_server
+from harness.reference_path import reference_server, target_cpu_reference
 from harness.runtime import ROOT, require_python, sha256_file, write_json
 from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
@@ -170,7 +170,7 @@ def main(reader, output):
                     {
                         "ready": True,
                         "contract_version": TARGET_CONTRACT_VERSION,
-                        "target_cpu": cpu_reference(),
+                        "target_cpu": target_cpu_reference(),
                     },
                 )
                 if json.loads(reader.readline()) != {"command": "stop"}:

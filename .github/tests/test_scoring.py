@@ -42,7 +42,7 @@ def qualified_snapshot():
     }
     return {
         "scoring": policy,
-        "methodology_version": 2,
+        "methodology_version": policy["methodology_version"],
         "methodology_sha256": "a" * 64,
         "target_fingerprint": "dedicated-machine",
         "scenarios": {
@@ -144,6 +144,7 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
                 "image_version": "new",
             },
         }
+        result["adapters"]["java/javalin"]["target"] = {"cpu_ids": [0, 2]}
         result["anchor"] = {
             phase: {**qualification["anchor_build"], "goodput": 100, "status": "measured"}
             for phase in ("before", "after")
@@ -152,7 +153,11 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
             phase: {
                 "small": [10] * 5,
                 "bulk": [20] * 5,
-                "target_cpu": [2] * 5,
+                "target_cpu": {"0": [2] * 5, "2": [2] * 5},
+                "transfer": {
+                    key: {"verified_bytes": 100, "elapsed_ns": 30_000_000_000}
+                    for key in ("upload", "download")
+                },
                 "generator_cpu": [2] * 5,
             }
             for phase in ("before", "after")
@@ -177,5 +182,8 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 115
     assert snapshot_scores(run) == {}
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 100
-    run["scenarios"]["health"]["reference_path"]["after"]["target_cpu"] = [4] * 5
+    target = run["scenarios"]["health"]["reference_path"]["after"]["target_cpu"]
+    target["2"] = [4] * 5
+    assert snapshot_scores(run) == {}
+    del target["2"]
     assert snapshot_scores(run) == {}

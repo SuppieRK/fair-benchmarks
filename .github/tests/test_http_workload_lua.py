@@ -101,6 +101,9 @@ response(200, json, wrong, 2, 0, "drain", 20000, false)
     )
     assert evidence == {"measured": ["1", "0", "0"], "drain": ["0", "1", "0"]}
 
+    counters = {row[0]: row[-1] for row in read_rows(tmp_path / "worker-1.window.tsv")}
+    assert counters == {"measured": str(len(rows[2][0])), "drain": "0"}
+
 
 def test_download_compares_the_bytes_and_required_length(tmp_path, replay):
     files = tmp_path / "files"
@@ -170,7 +173,7 @@ response(201, json, '{"id":"third","bytes":5,"sha256":"digest"}', 0, 1, "measure
         "sharded",
     )
     assert evidence == {"measured": ["0", "0", "1"], "drain": ["0", "0", "0"]}
-    assert "read_errors=1" in [fields[-1] for fields in read_rows(tmp_path / "worker-1.window.tsv")]
+    assert "read_errors=1" in [fields[-2] for fields in read_rows(tmp_path / "worker-1.window.tsv")]
     assert (tmp_path / "worker-1.receipts").read_bytes() == (
         b'0\t1\tmeasured\t12000\t{"id":"third","bytes":5,"sha256":"digest"}\0'
     )

@@ -35,7 +35,7 @@ from harness.zrk_build import build_zrk
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = 2
+METHODOLOGY_VERSION = 3
 
 
 def load_cpu_ids(profile, scenario):

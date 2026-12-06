@@ -125,8 +125,9 @@ class LocalTargetSession:
                 f"Adapter exited before resource sampling with code {process.returncode}"
             )
         pid = process.pid
+        ticks = {}
         if phase and self.target.resource_timeline:
-            self.target.resource_timeline.mark(phase, pid=pid)
+            ticks = self.target.resource_timeline.mark(phase, pid=pid).get("host_cpu_ticks", {})
         before = monotonic_ns()
         try:
             resources = process_resources(pid)
@@ -137,6 +138,7 @@ class LocalTargetSession:
         return {
             **resources,
             "cpus": cpus,
+            "host_cpu_ticks": {f"cpu{i}": ticks[f"cpu{i}"] for i in cpus if f"cpu{i}" in ticks},
             "cpu_capacity": self.limits["cpu_capacity"],
             "resource_read_started_ns": before,
             **clock_anchor(),

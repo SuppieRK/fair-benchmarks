@@ -70,6 +70,7 @@ function init(args)
         local body, expected = line:match("^([^\t]+)\t([^\t]+)$")
         table.insert(corpus, {
             request = wrk.format("POST", nil, {["Content-Type"] = "application/json", ["Accept-Encoding"] = "identity"}, body),
+            body_bytes = #body,
             answer = assert(parseAnswer(expected), "malformed expected JSON answer")
         })
     end
@@ -99,7 +100,7 @@ function response(status, headers, body, connection, sequence, phase, latency_ns
         local fixture = corpus[window:shard_slot(connection, sequence)]
         local valid = status == 200 and fixture and window.headers(headers, duplicates, "application/json")
             and matches(parseAnswer(body), fixture.answer)
-        window:record(phase, valid, latency_ns, #body)
+        window:record(phase, valid, latency_ns, #body, nil, fixture and fixture.body_bytes)
         return
     end
     local contentType, cacheControl, encoding

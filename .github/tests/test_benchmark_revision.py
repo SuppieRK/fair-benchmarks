@@ -96,7 +96,12 @@ def test_rejects_an_incompatible_target_before_workload():
 
 def test_reference_endpoint_samples_the_public_http_contract():
     with reference_server(0) as port:
-        samples = sample_reference(f"http://127.0.0.1:{port}")
+        samples = sample_reference(f"http://127.0.0.1:{port}", transfer_seconds=0.1)
+    transfers = samples.pop("transfer")
+    assert set(transfers) == {"upload", "download"}
+    for reading in transfers.values():
+        assert reading["verified_bytes"] > 0
+        assert reading["elapsed_ns"] >= 100_000_000
     assert set(samples) == {"small", "bulk"}
     assert all(len(values) == 5 and min(values) > 0 for values in samples.values())
 

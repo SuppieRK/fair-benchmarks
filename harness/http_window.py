@@ -95,6 +95,7 @@ class Verification:
     deferred: int = 0
     response_bytes: int = 0
     payload_bytes: int = 0
+    request_bytes: int = 0
     latency: Counter = field(default_factory=Counter)
     failures: Counter = field(default_factory=Counter)
 
@@ -120,7 +121,17 @@ class Verification:
             if outcome not in FAILURES or not count or outcome in failures:
                 raise ValueError("Invalid HTTP size-band failure evidence")
             failures[outcome] = count
-        return cls(correct, incorrect, deferred, response_bytes, payload_bytes, latency, failures)
+        request_bytes = nonnegative(int(fields[7])) if len(fields) == 8 else 0
+        return cls(
+            correct,
+            incorrect,
+            deferred,
+            response_bytes,
+            payload_bytes,
+            request_bytes,
+            latency,
+            failures,
+        )
 
     def merge(self, other):
         self.correct += other.correct
@@ -128,6 +139,7 @@ class Verification:
         self.deferred += other.deferred
         self.response_bytes += other.response_bytes
         self.payload_bytes += other.payload_bytes
+        self.request_bytes += other.request_bytes
         self.latency.update(other.latency)
         self.failures.update(other.failures)
 
@@ -154,6 +166,7 @@ class Verification:
             "incorrect": self.incorrect,
             "response_body_bytes": self.response_bytes,
             "verified_payload_bytes": self.payload_bytes,
+            "verified_request_bytes": self.request_bytes,
             "latency_samples": self.correct,
             "latency_histogram_us": histogram,
             "p95_ms": p95,
@@ -174,7 +187,12 @@ def worker_verification(path, worker, latency_limits):
     for phase, band, *fields in read_rows(path / f"worker-{worker}.window.tsv"):
         band = nonnegative(int(band))
         key = (phase, band)
-        if phase not in PHASES or band > len(FILE_BOUNDS) + 1 or key in reports or len(fields) != 7:
+        if (
+            phase not in PHASES
+            or band > len(FILE_BOUNDS) + 1
+            or key in reports
+            or len(fields) not in (7, 8)
+        ):
             raise ValueError(f"Invalid HTTP verification row for worker {worker}")
         value = Verification.from_row(fields)
         if any(bucket * 10000 > latency_limits[phase] for bucket in value.latency):
@@ -351,9 +369,18 @@ def reconcile_http_window(
     worker_failures = transport["watchdog_unavailable"]
     if nonnegative(launched) > connections or any(issued[launched:]):
         raise ValueError("Invalid zrk connection launch count")
+    verified_body_bytes = {"download": measured["verified_payload_bytes"]}
+    if scenario == "upload":
+        verified_body_bytes = {
+            "upload": measured["verified_payload_bytes"],
+            "download": measured["response_body_bytes"],
+        }
+    elif scenario == "json":
+        verified_body_bytes["upload"] = measured["verified_request_bytes"]
     return {
         **generator_utilization(transport, cpu_capacity or workers),
         "measured_seconds": seconds,
+        "verified_body_bytes": verified_body_bytes,
         "issued": transport["issued"],
         "issued_by_connection": issued,
         "reported_completions": measured["responses"],

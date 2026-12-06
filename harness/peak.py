@@ -40,6 +40,7 @@ from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
 from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
+from harness.window_quality import STEAL_SHARE_LIMIT, steal_shares
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
@@ -267,6 +268,8 @@ def finish_window(summary, path):
         target_busy = (after["cpu_seconds"] - before["cpu_seconds"]) / (
             target_elapsed * after["cpu_capacity"]
         )
+    shares = steal_shares(before, after)
+    summary["target_steal_share"] = max(shares.values()) if shares else None
     summary["target_busy"] = target_busy
     summary["target_sample_seconds"] = target_elapsed
     goodput_count = summary.setdefault("goodput_count", summary["correct"])
@@ -563,6 +566,8 @@ def classify_capacity(window):
         return "incomplete_workload_mix"
     if window.get("goodput_count", window["correct"]) == 0:
         return "no_completions"
+    if (window.get("target_steal_share") or 0) >= STEAL_SHARE_LIMIT:
+        return "target_cpu_steal"
     return "pass"
 
 

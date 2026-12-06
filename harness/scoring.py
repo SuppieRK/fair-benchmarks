@@ -8,6 +8,7 @@ from statistics import median
 
 from harness.runtime import CONTROL_ID
 from harness.verify import SCENARIOS
+from harness.window_quality import transfer_rate
 
 LEGACY_STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
 STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_rss_kib"}
@@ -155,15 +156,31 @@ def bounded_samples(durations, limits):
     )
 
 
-def bounded_reference(readings, bounds):
+def bounded_reference_phase(phase, bounds, cpus):
+    if not isinstance(phase, dict):
+        return False
+    if cpus is None:  # Frozen methodology 2 used one target CPU observation.
+        return set(phase) == set(bounds) and all(
+            bounded_samples(phase[name], limits) for name, limits in bounds.items()
+        )
+    cores = phase.get("target_cpu")
+    return (
+        bool(cpus)
+        and isinstance(cores, dict)
+        and set(cores) == {str(cpu) for cpu in cpus}
+        and all(bounded_samples(samples, bounds["target_cpu"]) for samples in cores.values())
+        and all(
+            bounded_samples(phase.get(name), bounds[name])
+            for name in ("small", "bulk", "generator_cpu")
+        )
+        and all(transfer_rate(phase, direction) for direction in ("upload", "download"))
+    )
+
+
+def bounded_reference(readings, bounds, cpus=None):
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
         return False
-    return all(
-        isinstance(phase, dict)
-        and set(phase) == set(bounds)
-        and all(bounded_samples(durations, bounds[name]) for name, durations in phase.items())
-        for phase in readings.values()
-    )
+    return all(bounded_reference_phase(phase, bounds, cpus) for phase in readings.values())
 
 
 def valid_band(limits):
@@ -247,12 +264,16 @@ def qualified_environment(snapshot, qualification):
             return False
         profile = dict(scenario["load_profile"])
         profile["load_cores"] = len(profile.pop("load_cpus"))
+        cpus = None
+        if snapshot["methodology_version"] >= 3:
+            candidate = next(iter(scenario["adapters"].values()))
+            cpus = (candidate.get("target") or {}).get("cpu_ids") or []
         if (
             profile != expected_profiles.get(workload)
             or not expected_runner.get(workload)
             or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
             or not qualified_anchor(scenario.get("anchor"), qualification, workload)
-            or not bounded_reference(scenario.get("reference_path"), bounds)
+            or not bounded_reference(scenario.get("reference_path"), bounds, cpus)
         ):
             return False
     return True

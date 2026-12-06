@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import shlex
 import signal
 import socket
@@ -356,10 +357,12 @@ def test_external_adapter_runs_reference_through_versioned_target_worker(tmp_pat
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     worker = """
+import os
 import sys
 from pathlib import Path
 from harness import target_worker
 
+os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
 target_worker.TARGET_LOCK = Path(sys.argv[1])
 target_worker.check_revision = lambda request: None
 target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
@@ -372,6 +375,14 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     profile = TargetProfile(
         **{**PROFILE, "backend_port": port, "benchmark_endpoint": f"http://127.0.0.1:{port}"},
     )
+    sample = remote_target.sample_reference
+    monkeypatch.setattr(
+        remote_target, "sample_reference", lambda endpoint: sample(endpoint, transfer_seconds=0.1)
+    )
     data = remote_target.check_reference_path(profile, environment={})
-    assert set(data) == {"small", "bulk", "target_cpu", "generator_cpu"}
+    target = data.pop("target_cpu")
+    assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())
+    assert set(data.pop("transfer")) == {"upload", "download"}
+    assert set(data) == {"small", "bulk", "generator_cpu"}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in data.values())

@@ -13,6 +13,7 @@ from tempfile import TemporaryFile
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
+from harness.window_quality import qualify_window, steal_shares
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
@@ -56,6 +57,7 @@ WINDOW_FIELDS = (
     "generator_cpu_seconds",
     "generator_peak_rss_kib",
     "target_busy",
+    "verified_body_bytes",
     "generator_limit_reasons",
 )
 
@@ -241,6 +243,9 @@ def sample_window(documents, sample):
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
     summary = take(window, WINDOW_FIELDS)
+    shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
+    summary["target_steal_by_cpu"] = shares
+    summary["target_steal_share"] = max(shares.values()) if shares else None
     groups = window.get("groups", {})
     summary["latency_ms"] = latency_groups(groups)
     summary["latency_histograms"] = {
@@ -369,11 +374,16 @@ def read_evidence(path, cohort):
         ):
             raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
         windows = measured_windows(documents, result, load_profile["repeat"])
+        checked_median(windows, result.get("median_goodput"))
+        if cohort["methodology_version"] >= 3:
+            for window in windows:
+                window["measurement_verdict"] = window["verdict"]
+                qualify_window(window, scenario, cohort.get("reference_path"))
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
         return profile["adapter"], {
             "status": result["status"],
             "failure": take(result.get("failure") or {}, ("type", "stage")),
-            "median_goodput": checked_median(windows, result.get("median_goodput")),
+            "median_goodput": median(passing) if passing else None,
             "goodput_range": [min(passing), max(passing)] if passing else None,
             "windows": windows,
             "warmups": [sample["verdict"] for sample in result["warmups"]],
