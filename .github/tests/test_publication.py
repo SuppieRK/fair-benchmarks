@@ -616,6 +616,35 @@ def test_candidate_cpu_floor_is_frozen_per_workload_and_controls_still_require_r
     assert stolen["capacity_flags"] == ["target_cpu_steal", "rtt_limited", "target_not_saturated"]
 
 
+def test_cpu_quota_can_be_consumed_on_two_cores_at_the_edges():
+    from harness.window_cpu import measured_cpu_share
+
+    ns = 10**9
+    native = {"start_ns": 0, "cutoff_ns": 10 * ns}
+    invocation = {
+        "start": {"monotonic_ns": 0},
+        "end": {"monotonic_ns": 10 * ns},
+        "target_roundtrips": dict.fromkeys(
+            ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
+        ),
+    }
+    timeline = [
+        {
+            "clock": {"monotonic_ns": at},
+            "sample_finished_monotonic_ns": at,
+            "phase": "measurement-start",
+            "process": {"cpu_seconds": cpu},
+            "clock_ticks_per_second": 100,
+        }
+        for at, cpu in ((25_000_000, 0), (10 * ns - 25_000_000, 6.92))
+    ]
+    bounds = measured_cpu_share(
+        native, invocation, timeline, {"cpu_capacity": 1, "cpu_ids": [0, 1]}, 10
+    )
+    assert bounds["lower"] == pytest.approx(0.69)
+    assert bounds["upper"] == pytest.approx(0.704)
+
+
 def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     from harness.window_quality import qualify_window, steal_shares
 

@@ -236,6 +236,7 @@ def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
         ("seconds", 1),
         ("minimum_target_busy", 0),
         ("minimum_target_busy", True),
+        ("minimum_target_busy", 1.0),
         ("minimum_target_busy", 1.01),
     ],
 )

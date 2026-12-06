@@ -61,11 +61,16 @@ def interior_readings(timeline, interval):
             yield CpuReading(start, finish, cpu, hz)
 
 
-def measured_cpu_share(native, invocation, timeline, capacity, seconds):
+def measured_cpu_share(native, invocation, timeline, target, seconds):
+    capacity = target.get("cpu_capacity")
+    cpus = target.get("cpu_ids")
+    if not isinstance(cpus, list) or not all(type(cpu) is int and cpu >= 0 for cpu in cpus):
+        return None
+    width = len(set(cpus))
     if (
         type(capacity) not in (float, int)
         or not isfinite(capacity)
-        or capacity <= 0
+        or not 0 < capacity <= width
         or type(seconds) not in (int, float)
         or not isfinite(seconds)
         or seconds <= 0
@@ -89,12 +94,12 @@ def measured_cpu_share(native, invocation, timeline, capacity, seconds):
     cpu = last.cpu_seconds - first.cpu_seconds
     # /proc reports user and system times in integer ticks.
     rounding = 2 / first.ticks_per_second
-    if cpu - rounding > capacity * (last.finished_ns - first.started_ns) / 1e9:
+    if cpu - rounding > width * (last.finished_ns - first.started_ns) / 1e9:
         return None
     budget = capacity * seconds
     return {
-        "lower": max(0, (cpu - rounding) / budget),
-        "upper": min(1, (cpu + rounding) / budget + (seconds - covered) / seconds),
+        "lower": min(1, max(0, (cpu - rounding) / budget)),
+        "upper": min(1, (cpu + rounding + width * (seconds - covered)) / budget),
         "target_interval_ns": interval,
         "sample_count": len(readings),
         "covered_seconds": covered,

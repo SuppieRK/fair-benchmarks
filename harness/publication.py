@@ -257,7 +257,7 @@ def sample_window(documents, sample, cpu_context):
             window.get("window") or {},
             invocation,
             cpu_context.get("target_timeline", []),
-            (cpu_context.get("target") or {}).get("cpu_capacity"),
+            cpu_context.get("target") or {},
             window.get("measured_seconds"),
         )
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
