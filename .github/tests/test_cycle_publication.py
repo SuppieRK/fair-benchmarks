@@ -940,10 +940,23 @@ def test_clock_rate_drift_can_qualify_but_mismatched_reference_kernel_cannot(
 
 
 @pytest.mark.parametrize(
-    "defect", ["same_boot", "startup_cpu", "reference_span", "overlapping_transfers"]
+    "defect",
+    [
+        "same_boot",
+        "malformed_generator_boot",
+        "startup_cpu",
+        "reference_span",
+        "overlapping_transfers",
+        "missing_reference",
+        "malformed_transfer",
+    ],
 )
 def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkeypatch, defect):
     def edit(_i, key, entries, _prefix):
+        if defect == "malformed_generator_boot":
+            # The launch, workload, and cohort inventories share this runner reading.
+            entries["generator-host.json"]["boot_id_sha256"] = "unavailable"
+            return
         if key != "health" or defect not in {"same_boot", "startup_cpu"}:
             return
         target = unpack(entries["remote-target.tar.gz"])
@@ -960,15 +973,25 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
     monkeypatch.setitem(RUN, "target_contract_version", 6)
     monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
     cycle_artifacts(tmp_path, contract=6, manifest=True, edit=edit)
-    if defect in {"reference_span", "overlapping_transfers"}:
+    reference_defects = {
+        "reference_span",
+        "overlapping_transfers",
+        "missing_reference",
+        "malformed_transfer",
+    }
+    if defect in reference_defects:
         for path in tmp_path.glob("benchmark-cycle-2-*/cohort.json"):
             cohort = read_json(path)
             if defect == "reference_span":
                 phase = cohort["phases"]["reference_before"]
                 phase["end"]["monotonic_ns"] = phase["start"]["monotonic_ns"] + 10**9
-            else:
+            elif defect == "overlapping_transfers":
                 transfer = cohort["reference_path"]["before"]["transfer"]
                 transfer["download"] = transfer["upload"].copy()
+            elif defect == "missing_reference":
+                del cohort["reference_path"]
+            else:
+                cohort["reference_path"]["before"]["transfer"] = ["upload", "download"]
             write_json(path, cohort)
     publish_results.restore_checkpoints(tmp_path, 2)
     build_snapshot(
@@ -980,5 +1003,8 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
         "control"
     ]["wheelhouse_sha256"]
     assert snapshot_scores(snapshot) == {}
-    if defect in {"reference_span", "overlapping_transfers"}:
+    if defect in reference_defects:
         assert snapshot["cycle"]["phases"]["reference_before"] is None
+    elif defect == "malformed_generator_boot":
+        launches = snapshot["scenarios"]["health"]["adapters"][SERVER]["launches"]
+        assert all(launch["status"] == "generator_identity_missing" for launch in launches)

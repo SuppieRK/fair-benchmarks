@@ -184,6 +184,11 @@ def cpu_membership(cpus):
     return []
 
 
+def boot_digest(host):
+    digest = host.get("boot_id_sha256")
+    return digest if isinstance(digest, str) and SHA256.fullmatch(digest) else None
+
+
 def public_host(host):
     details = take(host, ("architecture", "kernel", "os", "cpu_ids", "cpu_models"))
     if "cpu_ids" in details:
@@ -410,7 +415,9 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
         "build_sha256": hashlib.sha256(build).hexdigest() if build else None,
         "dependencies_sha256": hashlib.sha256(dependencies).hexdigest() if dependencies else None,
         "target": public_host(host),
-        "target_boot_sha256": host.get("boot_id_sha256"),
+        "target_boot_sha256": boot_digest(host)
+        if cycle_contract is not None and cycle_contract >= 6
+        else host.get("boot_id_sha256"),
         "runtime": take(
             document(documents, "runtime-profile.json"), ("version", "flags", "framework_version")
         ),
@@ -1870,6 +1877,10 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         startup_seed=cohort["seeds"]["json"],
     )
     metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
+    if cohort.get("target_contract_version", 0) >= 6:
+        generator_boot = boot_digest(generator)
+    else:
+        generator_boot = generator.get("boot_id_sha256")
     number = launch["launch"]
     control = number == 0
     expected = CONTROL_ID if control else server
@@ -1905,13 +1916,12 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             result,
             target,
             prepared,
-            generator.get("boot_id_sha256"),
+            generator_boot,
             workload_host,
             arm["load_profile"]["load_cpus"],
         )
         if cohort.get("target_contract_version", 0) >= 6 and (
-            not SHA256.fullmatch(target.get("target_boot_sha256") or "")
-            or target["target_boot_sha256"] == generator.get("boot_id_sha256")
+            not target.get("target_boot_sha256") or target["target_boot_sha256"] == generator_boot
         ):
             result["status"] = "target_identity_unverified"
         same_generator = matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort)
@@ -2010,6 +2020,13 @@ def require_complete_cycle(records, bundles, contract):
 def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
+    if cohort.get("target_contract_version", 0) >= 6:
+        references = cohort.get("reference_path")
+        cohort["reference_path"] = (
+            {side: reading for side, reading in references.items() if isinstance(reading, dict)}
+            if isinstance(references, dict)
+            else {}
+        )
     bundles = {}
     if cohort.get("target_contract_version") in (3, 4, 5, 6):
         bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
@@ -2130,15 +2147,19 @@ def collect_cycle(directory, identity, release, *, complete=False):
 
 
 def calibration_fits(phase, reference):
-    if not phase:
+    transfers = reference.get("transfer") if isinstance(reference, dict) else None
+    if not phase or not isinstance(transfers, dict):
         return False
     previous = phase["start"]["monotonic_ns"]
     for direction in ("upload", "download"):
-        transfer = (reference or {}).get("transfer", {}).get(direction, {})
+        transfer = transfers.get(direction)
+        if not isinstance(transfer, dict):
+            return False
         start, end = transfer.get("start_ns"), transfer.get("end_ns")
         if type(start) is not int or type(end) is not int or not previous <= start < end:
             return False
-        if transfer.get("elapsed_ns") != end - start:
+        elapsed = transfer.get("elapsed_ns")
+        if type(elapsed) is not int or elapsed != end - start:
             return False
         previous = end
     return previous <= phase["end"]["monotonic_ns"]
