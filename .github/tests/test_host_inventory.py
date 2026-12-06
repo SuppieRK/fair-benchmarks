@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import host_inventory, peak, target_worker
+from harness import host_inventory, peak, target_session, target_worker
 from harness.host_inventory import (
     mount_inventory,
     resource_limits,
@@ -220,7 +220,7 @@ def test_worker_archives_inventory_when_adapter_setup_stops(tmp_path, monkeypatc
             raise KeyboardInterrupt
         raise ValueError("fixture target build failure")
 
-    monkeypatch.setattr(target_worker, "Adapter", lambda *args: SimpleNamespace(prepare=fail))
+    monkeypatch.setattr(target_session, "Adapter", lambda *args: SimpleNamespace(prepare=fail))
     monkeypatch.setattr(target_worker, "TARGET_LOCK", tmp_path / "target.lock")
     monkeypatch.setattr(target_worker, "protect_cleanup", lambda: None)
     monkeypatch.setattr(target_worker.signal, "alarm", lambda seconds: None)

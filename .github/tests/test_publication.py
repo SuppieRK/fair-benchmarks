@@ -338,6 +338,50 @@ def test_publishes_versioned_checkpoint_and_keeps_raw_histogram_in_evidence(tmp_
         publish_results.prepare_release(tmp_path, mismatch, RUN, None, REVISION, "2")
 
 
+def test_failed_versioned_attempt_keeps_unknown_build_out_of_scores(tmp_path):
+    directory, archive, _ = evidence_tree(tmp_path, versioned=True)
+    archive.unlink()
+    build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
+    result = read_json(tmp_path / "release/snapshot.json")
+    assert result["server"] == {
+        "id": "java/javalin",
+        "version": None,
+        "dependencies_sha256": None,
+        "build_sha256": None,
+    }
+    assert result["scenarios"]["health"]["adapters"]["java/javalin"]["status"] == "missing"
+    assert result["scores"] == {}
+
+
+def test_publisher_verifies_control_build_boot_and_workload_from_evidence(tmp_path):
+    directory, archive, _ = evidence_tree(tmp_path, versioned=True)
+    manifest = directory / "cohort.json"
+    cohort = read_json(manifest)
+    write_json(manifest, {**cohort, "anchor_exit_codes": {"before": 0, "after": 0}})
+    for phase in ("before", "after"):
+        dest = directory / f"anchor-{phase}" / "control"
+        dest.mkdir(parents=True)
+        with tarfile.open(archive, "r:gz") as source:
+            entries = {
+                item.name.removeprefix("evidence/"): source.extractfile(item).read()
+                for item in source
+            }
+        profile = json.loads(entries["profile.json"])
+        entries["profile.json"] = {
+            **profile,
+            "adapter": "python/aiohttp" if phase == "before" else "java/javalin",
+        }
+        control = dest / archive.name
+        control.write_bytes(packed(entries))
+        control.with_suffix(".gz.sha256").write_text(f"{sha256_file(control)}  {control.name}")
+    build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
+    snapshot = read_json(tmp_path / "release/snapshot.json")
+    controls = snapshot["scenarios"]["health"]["anchor"]
+    assert set(controls) == {"before"}
+    assert controls["before"]["goodput"] == 12
+    assert controls["before"]["build_sha256"] == snapshot["server"]["build_sha256"]
+
+
 def test_recovered_checkpoint_requires_identical_fallback_evidence(tmp_path):
     cohort, archive, _ = evidence_tree(tmp_path, versioned=True)
     checkpoint = tmp_path / "benchmark-health-2-launch-1"

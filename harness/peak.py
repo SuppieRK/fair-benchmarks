@@ -7,10 +7,12 @@ import signal
 import subprocess
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from itertools import chain
 from math import ceil
 from pathlib import Path
 from statistics import median
 from threading import current_thread, main_thread
+from time import monotonic
 from urllib.parse import urlsplit
 
 from harness.corpus import EVENTS, event_payload, fixed_seed, plan
@@ -671,7 +673,7 @@ def run_windows(
     measurements,
     warmups,
     *,
-    external_endpoint=None,
+    target=None,
 ):
     def pairs(endpoint):
         for attempt in range(1, config.repeat + 1):
@@ -681,9 +683,22 @@ def run_windows(
             warmup = prepare_window(driver, endpoint, windows / f"warmup-{attempt}", warmup_seconds)
             yield measurement, warmup
 
-    # Remote origins are known before startup. Prepare all corpora outside the target lease.
-    staged = list(pairs(external_endpoint)) if external_endpoint else None
+    staged = None
+    if target:
+        started = monotonic()
+        remaining = pairs(target.benchmark_endpoint)
+        first = next(remaining)
+        prep_seconds = monotonic() - started
+        required = (
+            config.repeat * (config.seconds + warmup_seconds) + (config.repeat - 1) * prep_seconds
+        )
+        staged = chain((first,), remaining)
+    opening = monotonic()
     with session.running(config.scenario, seed=driver.seed) as endpoint:
+        if target and required + (monotonic() - opening) + 120 >= target.lease_seconds:
+            raise ValueError(
+                "Measured setup and fixture preparation leave insufficient target lease"
+            )
         for measurement, prepared_warmup in staged if staged is not None else pairs(endpoint):
             path, warmup_path = measurement.path, prepared_warmup.path
             if config.scenario == "download":
@@ -802,7 +817,7 @@ def run_peak(adapter, config, workspace, session_factory):
             warmup_seconds,
             measurements,
             warmups,
-            external_endpoint=target.benchmark_endpoint if external else None,
+            target=target if external else None,
         )
     except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         interruption_status, failure = interruption_outcome(error)

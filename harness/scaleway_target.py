@@ -18,7 +18,7 @@ from harness.benchmark_handoff import handoff_key
 from harness.benchmark_hosting import CONNECTION_FILE, ssh_config
 from harness.benchmark_run import completed_attempt
 from harness.remote_target import worker_command
-from harness.runtime import ROOT, read_json, require_python, write_json
+from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
 
 CHECKOUT = "/opt/fair-benchmarks"
@@ -44,6 +44,28 @@ def retry(operation, *args, **kwargs):
             if monotonic() >= deadline:
                 raise
             sleep(3)
+
+
+def runner_ipv4():
+    address = IPv4Address(
+        subprocess.check_output(
+            [
+                "curl",
+                "--ipv4",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "10",
+                "https://checkip.amazonaws.com",
+            ],
+            timeout=15,
+            text=True,
+        ).strip()
+    )
+    if not address.is_global:
+        raise ValueError("Expected a publicly routed runner IPv4 address")
+    return str(address)
 
 
 def run_label(repository_id, run_id, attempt):
@@ -89,6 +111,33 @@ class TargetLease:
                 break
             page += 1
 
+    def authorize_runner(self):
+        groups = list(self.inventory("security_groups"))
+        if len(groups) != 1:
+            raise ValueError("Expected one security group for this benchmark attempt")
+        self.allow_runner(groups[0]["id"])
+
+    def allow_runner(self, group):
+        address = runner_ipv4()
+        rules = [
+            {
+                "action": "accept",
+                "direction": "inbound",
+                "protocol": "TCP",
+                "ip_range": f"{address}/32",
+                "dest_port_from": port,
+                "dest_port_to": port,
+                "position": position,
+            }
+            for position, port in enumerate((22, PUBLIC_PORT), 1)
+        ]
+        retry(
+            self.client.request,
+            "PUT",
+            f"{self.client.instances}/security_groups/{group}/rules",
+            {"rules": rules},
+        )
+
     def create(self, plan):
         # A lost create response may still have allocated resources. Cleanup discovers
         # them by the lease label, so do not repeat non-idempotent allocation requests.
@@ -110,24 +159,7 @@ class TargetLease:
                 "outbound_default_policy": "accept",
             },
         )["security_group"]["id"]
-        rules = [
-            {
-                "action": "accept",
-                "direction": "inbound",
-                "protocol": "TCP",
-                "ip_range": "0.0.0.0/0",
-                "dest_port_from": port,
-                "dest_port_to": port,
-                "position": position,
-            }
-            for position, port in enumerate((22, PUBLIC_PORT), 1)
-        ]
-        retry(
-            self.client.request,
-            "PUT",
-            f"{root}/security_groups/{group}/rules",
-            {"rules": rules},
-        )
+        self.allow_runner(group)
         ip = self.client.request(
             "POST",
             f"{root}/ips",
@@ -378,7 +410,8 @@ def provision(lease, environment, runner):
                     "workspace_dir": WORKSPACE,
                     "revision": revision,
                     "backend_port": BACKEND_PORT,
-                    "traffic_path": "Scaleway IPv4 to target loopback via nftables",
+                    "traffic_path": "Scaleway IPv4 to target loopback via nftables "
+                    + sha256_file(BOOTSTRAP.with_name("install-benchmark-route.sh")),
                     "lease_seconds": SESSION_LEASE,
                     "machine": {
                         "provider": "Scaleway",
@@ -460,6 +493,8 @@ def run(action, environment):
     lease = TargetLease(client, scope["project"], label)
     if action == "provision":
         provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
+    elif action == "authorize-runner":
+        lease.authorize_runner()
     else:
         lease.teardown()
 
@@ -468,7 +503,15 @@ if __name__ == "__main__":
     require_python()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("record", "provision", "teardown", "verify-recovery", "recover")
+        "action",
+        choices=(
+            "record",
+            "provision",
+            "authorize-runner",
+            "teardown",
+            "verify-recovery",
+            "recover",
+        ),
     )
     try:
         run(parser.parse_args().action, os.environ)

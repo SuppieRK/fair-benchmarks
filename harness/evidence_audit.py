@@ -37,9 +37,16 @@ def audit_stream(stream, markers, *, depth=0):
     if tail.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b")):
         with TemporaryFile() as child:
             child.write(tail)
-            shutil.copyfileobj(stream, child)
+            while chunk := stream.read(1024 * 1024):
+                child.write(chunk)
+                contents = tail + chunk
+                check_bytes(contents, markers)
+                tail = contents[-overlap:] if overlap else b""
             child.seek(0)
-            if tail.startswith(b"PK"):
+            prefix = child.read(6)
+            check_bytes(prefix, markers)
+            child.seek(0)
+            if prefix.startswith(b"PK"):
                 with zipfile.ZipFile(child) as archive:
                     check_bytes(archive.comment, markers)
                     for member in archive.infolist():

@@ -198,7 +198,7 @@ def qualified_anchor(records, qualification, workload):
         if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
             return False
         rates.append(rate)
-    return max(rates) / min(rates) - 1 <= drift
+    return max(rates) - min(rates) <= drift * min(rates)
 
 
 def runner_capability(host):

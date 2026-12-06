@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import lifecycle, remote_target, target_worker
+from harness import lifecycle, remote_target, target_contract, target_worker
 from harness.__main__ import arguments
 from harness.http import Response
 from harness.remote_target import RemoteTargetSession, TargetProfile
@@ -164,7 +164,7 @@ sys.stdout.buffer.flush()
             b"ok\n",
         )
 
-    monkeypatch.setattr(remote_target, "exchange", exchange)
+    monkeypatch.setattr(target_contract, "exchange", exchange)
     if outcome == "late_sample":
         original_reply = remote_target.ControlChannel.reply
         reads = 0

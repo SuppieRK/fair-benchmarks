@@ -76,9 +76,24 @@ class Provider:
         return {}
 
 
+def test_only_current_runner_can_reach_ssh_and_benchmark(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    group = provider.add("security_groups", name=LABEL)
+    provider.add("security_groups", name="another-attempt")
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    lease.authorize_runner()
+    method, path, body = provider.requests[-1]
+    assert method == "PUT" and path.endswith(f"/security_groups/{group['id']}/rules")
+    assert [
+        (rule["ip_range"], rule["dest_port_from"], rule["dest_port_to"]) for rule in body["rules"]
+    ] == [("1.1.1.1/32", 22, 22), ("1.1.1.1/32", target.PUBLIC_PORT, target.PUBLIC_PORT)]
+
+
 def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(monkeypatch):
     provider = Provider()
     provider.lost_server_response = True
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     own = target.TargetLease(provider, PROJECT, LABEL)
     with pytest.raises(OSError, match="response was lost"):
         own.create("STANDARD2-A2C-8G")
@@ -122,6 +137,7 @@ def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkey
 def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatch):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     lease.create("STANDARD2-A2C-8G")
     disk = next(iter(provider.items["volumes"].values()))
     assert disk["name"] == LABEL

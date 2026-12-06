@@ -161,6 +161,8 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     assert board
     qualification["reference_duration_ns"]["bulk"] = [19, 22]
     assert comparison_identity(run, run["scoring"]) == board
+    run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 110
+    assert comparison_identity(run, run["scoring"]) == board
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 115
     assert snapshot_scores(run) == {}
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 100

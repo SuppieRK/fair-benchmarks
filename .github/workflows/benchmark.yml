@@ -90,7 +90,7 @@ jobs:
        (vars.BENCHMARK_SCALEWAY_PROJECT_ID == '' && needs.allocate.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 180
-    environment: benchmark-handoff
+    environment: ${{ needs.allocate.result == 'success' && 'benchmark-lifecycle' || 'benchmark-handoff' }}
     strategy:
       max-parallel: 1
       fail-fast: false
@@ -109,6 +109,17 @@ jobs:
           node-version-file: site/.node-version
           cache: npm
           cache-dependency-path: .github/benchmark-artifacts/package-lock.json
+      - name: Download this attempt's allocation receipt
+        if: needs.allocate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark-lease-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-lease
+      - name: Allow this workload runner through the target firewall
+        if: needs.allocate.result == 'success'
+        env:
+          BENCHMARK_SCALEWAY_SECRET_KEY: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
+        run: python -B -m harness.scaleway_target authorize-runner
       - name: Download this attempt's encrypted connection
         if: needs.allocate.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

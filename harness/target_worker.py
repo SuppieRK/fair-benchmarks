@@ -124,7 +124,6 @@ def target_archive(request, reader, output):
                     ),
                 )
                 with external_session(request, workspace) as session:
-                    signal.alarm(lease)
                     try:
                         serve_target(session, reader, output, request)
                     finally:

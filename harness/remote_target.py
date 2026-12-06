@@ -159,8 +159,8 @@ class ControlChannel:
                 )
             self.pending.extend(chunk)
 
-    def reply(self):
-        deadline = monotonic() + CONTROL_SECONDS
+    def reply(self, timeout=CONTROL_SECONDS):
+        deadline = monotonic() + timeout
         while (end := self.pending.find(b"\n")) < 0:
             if len(self.pending) > 65536:
                 raise ValueError("Target sent an oversized control response")
@@ -331,7 +331,8 @@ class RemoteTargetSession(RemoteOperations):
             if "archive" not in reply and "error" not in reply:
                 raise error from None
         else:
-            reply = self.channel.reply()
+            timeout = self.profile.lease_seconds if operation == "start" else CONTROL_SECONDS
+            reply = self.channel.reply(timeout)
         if "archive" in reply:
             self.control_finished = True
             self.collect(reply)

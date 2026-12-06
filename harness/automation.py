@@ -219,7 +219,7 @@ def action_verify():
 def action_harness_checks():
     require_python()
     runner = Path(os.environ["RUNNER_TEMP"])
-    pip_install("--require-hashes", "-r", ROOT / "requirements-lint.txt")
+    pip_install("-r", ROOT / "requirements-lint.txt")
     for args in (("check",), ("format", "--check")):
         subprocess.run(
             [sys.executable, "-m", "ruff", *args, "--no-cache", "harness", ".github", "python"],

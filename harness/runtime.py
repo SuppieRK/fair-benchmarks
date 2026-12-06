@@ -192,13 +192,9 @@ def prepare_java(adapter, workspace, dependencies_only):
         )
     flag = "-XX:+UseG1GC"
     # java_inventory has verified every resolved coordinate and version against this policy.
-    coordinate = {
-        "javalin": "io.javalin:javalin",
-        "jooby": "io.jooby:jooby",
-        "shoostr": "io.github.suppierk:shoostr-core",
-        "spring-web": "org.springframework:spring-web",
-        "spring-webflux": "org.springframework:spring-webflux",
-    }[adapter.name]
+    coordinate = runtime_policy["frameworks"].get(adapter.name)
+    if coordinate not in policy:
+        raise ValueError(f"Specify a verified framework artifact for {adapter.name}")
     framework_version = policy[coordinate]
     classpath = os.pathsep.join((str(classes), classpath_file.read_text().strip()))
     write_json(
