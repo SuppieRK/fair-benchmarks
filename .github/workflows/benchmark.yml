@@ -49,29 +49,18 @@ jobs:
         run: |
           [[ "$GITHUB_REF" == refs/heads/main && "$BENCHMARK_TARGET_ARCH" == "${RUNNER_ARCH,,}" ]]
           python -B -c 'import os; from harness.benchmark_actions import select_server; select_server(os.environ["BENCHMARK_SERVER"])'
-      - name: Resolve Temurin 27 and download the target JDK
-        run: |
-          inputs="$RUNNER_TEMP/benchmark-input-bundles"
-          mkdir "$inputs"
-          python -B -m harness.jdk resolve --out "$inputs/temurin-release.json"
-          python -B -m harness.jdk archive --release "$inputs/temurin-release.json" --out "$inputs/target-temurin.tar.gz"
-          echo "BENCHMARK_JDK_RELEASE_FILE=$inputs/temurin-release.json" >> "$GITHUB_ENV"
-      - name: Install build tools for a Java submission
+      - name: Install Maven for a Java submission
         if: startsWith(inputs.server, 'java/')
         run: |
-          ln "$RUNNER_TEMP/benchmark-input-bundles/target-temurin.tar.gz" "$RUNNER_TEMP/temurin-27.tar.gz"
-          python -B -m harness.automation setup-java
           curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$RUNNER_TEMP/maven.tar.gz"
           echo "57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119  $RUNNER_TEMP/maven.tar.gz" | sha512sum --check
           tar --no-same-owner -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/apache-maven-3.10.2/bin" >> "$GITHUB_PATH"
-      - name: Build server and offline conformance bundles
-        run: python -B -m harness.run_bundle --server "$BENCHMARK_SERVER" --out "$RUNNER_TEMP/benchmark-input-bundles"
+      - name: Assemble server, conformance and target JDK inputs
+        run: python -B -m harness.bundle_transfer build --server "$BENCHMARK_SERVER" --out "$RUNNER_TEMP/benchmark-input-bundles"
       - name: Record input sizes and checksums
         id: describe
-        run: |
-          python -B -m harness.bundle_transfer describe
-          echo "jdk_release_sha=$(sha256sum "$BENCHMARK_JDK_RELEASE_FILE" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        run: python -B -m harness.bundle_transfer describe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: benchmark-inputs-${{ github.run_attempt }}

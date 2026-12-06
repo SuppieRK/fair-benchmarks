@@ -1,11 +1,14 @@
 """Bind the target transfer to the artifacts produced by the build job."""
 
+import argparse
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from harness.runtime import sha256_file
 
@@ -73,15 +76,57 @@ def verify_bundles(directory, expected):
         raise ValueError("Downloaded bundles differ from the build job outputs")
 
 
-if __name__ == "__main__":
+def build_inputs(server, directory):
+    """Assemble a complete offline transfer on a machine matching the target architecture."""
+    from harness.jdk import current_release, fetch_archive, install_archive
+
+    directory = directory.absolute()
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+        raise ValueError("Choose a fresh output directory for the target bundles")
+    release = current_release()
+    with TemporaryDirectory(dir=directory.parent) as temp:
+        scratch = Path(temp)
+        inputs = scratch / "inputs"
+        inputs.mkdir()
+        record = archive_path(inputs, "release")
+        record.write_text(json.dumps(release, sort_keys=True) + "\n")
+        archive = archive_path(inputs, "jdk")
+        fetch_archive(release, archive)
+        environment = {**os.environ, "BENCHMARK_JDK_RELEASE_FILE": str(record)}
+        if server.startswith("java/"):
+            home = install_archive(archive, scratch / "jdk", release)
+            environment.update(JAVA_HOME=str(home), PILOT_JAVA_HOME=str(home))
+        subprocess.run(
+            [sys.executable, "-B", "-m", "harness.run_bundle", "--server", server, "--out", inputs],
+            check=True,
+            env=environment,
+        )
+        bundle_metadata(inputs)
+        inputs.rename(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    build = commands.add_parser("build")
+    build.add_argument("--server", required=True)
+    build.add_argument("--out", type=Path, required=True)
+    commands.add_parser("describe")
+    commands.add_parser("verify")
+    args = parser.parse_args()
+    if args.command == "build":
+        build_inputs(args.server, args.out)
+        return
     directory = Path(os.environ["RUNNER_TEMP"]) / "benchmark-input-bundles"
-    if sys.argv[1:] == ["describe"]:
+    if args.command == "describe":
+        records = bundle_metadata(directory)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print(
-                "bundles=" + json.dumps(bundle_metadata(directory), separators=(",", ":")),
-                file=output,
-            )
-    elif sys.argv[1:] == ["verify"]:
-        verify_bundles(directory, json.loads(os.environ["BENCHMARK_BUNDLE_METADATA"]))
+            print("bundles=" + json.dumps(records, separators=(",", ":")), file=output)
+            print("jdk_release_sha=" + records["release"]["sha256"], file=output)
     else:
-        sys.exit("Expected describe or verify")
+        verify_bundles(directory, json.loads(os.environ["BENCHMARK_BUNDLE_METADATA"]))
+
+
+if __name__ == "__main__":
+    main()

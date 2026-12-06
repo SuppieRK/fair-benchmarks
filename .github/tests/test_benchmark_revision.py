@@ -6,6 +6,7 @@ import io
 import subprocess
 import tarfile
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -164,3 +165,49 @@ def test_bundle_upload_requires_clean_contents_and_exact_build_output(tmp_path):
     assert not public.exists()
     stage_public_bundles(tmp_path, expected, (b"other",))
     assert sorted(p.name for p in public.iterdir()) == ["candidate.tar.gz", "control.tar.gz"]
+
+
+def test_external_cli_assembles_only_complete_target_inputs(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from harness import bundle_transfer
+    from harness.runtime import read_json
+
+    release = {"build": "27.0.2+1"}
+
+    def fetch(expected, path):
+        assert expected == release
+        path.write_bytes(b"target-jdk")
+
+    home_seen = []
+
+    def install(archive, home, expected):
+        assert expected == release and archive.read_bytes() == b"target-jdk"
+        home_seen.append(str(home))
+        return home
+
+    def build(args, *, check, env):
+        assert args[1:6] == ["-B", "-m", "harness.run_bundle", "--server", "java/javalin"]
+        assert check and env["JAVA_HOME"] == env["PILOT_JAVA_HOME"] == home_seen[0]
+        for role in ("control", "candidate", "conformance"):
+            (Path(args[-1]) / f"{role}.tar.gz").write_bytes(role.encode())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "harness.jdk",
+        SimpleNamespace(
+            current_release=lambda: release, fetch_archive=fetch, install_archive=install
+        ),
+    )
+    monkeypatch.setattr(subprocess, "run", build)
+    out = tmp_path / "inputs"
+    bundle_transfer.build_inputs("java/javalin", out)
+    assert sorted(p.name for p in out.iterdir()) == [
+        "candidate.tar.gz",
+        "conformance.tar.gz",
+        "control.tar.gz",
+        "target-temurin.tar.gz",
+        "temurin-release.json",
+    ]
+    assert read_json(out / "temurin-release.json") == release

@@ -90,7 +90,13 @@ print(json.dumps({
     return runtime.PreparedAdapter(adapter, 'fixture', [sys.executable, build / 'app.py'], {})
 
 def install_conformance(path, workspace):
+    import sysconfig
     assert path.read_text() == path.name
+    venv = workspace / 'venv'
+    packages = Path(sysconfig.get_path('purelib', scheme='venv', vars={'base':str(venv),'platbase':str(venv)}))
+    for module in ('pytest','pytest_bdd'):
+        (packages / module).mkdir(parents=True)
+        (packages / module / '__init__.py').touch()
     return workspace / 'venv/bin/python'
 
 sys.modules['harness.jdk'] = SimpleNamespace(install_archive=lambda path, home, release: home)
@@ -116,6 +122,49 @@ def bundle_inputs(path):
         archive.write_text(archive.name)
     runtime.write_json(archive_path(path, "release"), {"build": "27.0.1+1"})
     return bundle_metadata(path)
+
+
+def test_launch_binds_jdk_verification_to_the_sealed_install_evidence(tmp_path, monkeypatch):
+    import platform
+    from types import SimpleNamespace
+
+    from harness import target_session
+
+    base = tmp_path / "prepared-fixture"
+    directory = base / "java/javalin"
+    (directory / "evidence").mkdir(parents=True)
+    identity = {"bytes": 50, "sha256": "a" * 64}
+    runtime.write_json(directory / "bundle-transfer.json", identity)
+    runtime.write_json(
+        directory / "evidence/runtime-jdk.json",
+        {
+            "build": "27.0.2+1",
+            "architecture": platform.machine(),
+            "archive_sha256": "b" * 64,
+            "release_sha256": "d" * 64,
+        },
+    )
+    release = {"build": "27.0.2+1", "packages": {platform.machine(): {"sha256": "c" * 64}}}
+    runtime.write_json(archive_path(base, "release"), release)
+    request = {
+        "workspace_dir": str(tmp_path),
+        "language": "java",
+        "adapter": "javalin",
+        "prepared_build": {
+            "build_id": base.name,
+            "bundle_sha256": identity["sha256"],
+            "bundle_bytes": identity["bytes"],
+        },
+    }
+    monkeypatch.setattr(target_session, "reuse_prepared_build", lambda *args: object())
+    monkeypatch.setitem(
+        sys.modules, "harness.jdk", SimpleNamespace(verify_installed_java=lambda *args: None)
+    )
+    with (
+        pytest.raises(ValueError, match="JDK release differs from sealed"),
+        target_session.external_session(request, tmp_path / "launch"),
+    ):
+        pytest.fail("A changed release record reached the launch")
 
 
 def test_worker_rejects_mismatched_bundle_before_installation(tmp_path, monkeypatch):
@@ -156,6 +205,25 @@ def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, mon
     with pytest.raises(KeyboardInterrupt):
         cancel_during_build_lease()
     assert list(base.iterdir()) == []
+
+
+def test_worker_rejects_missing_offline_conformance_before_startup(tmp_path, monkeypatch):
+    profile = loopback_profile(tmp_path, monkeypatch)
+    adapter = runtime.Adapter("python", "aiohttp")
+    (tmp_path / "evidence").mkdir()
+    with remote_target.prepared_target_builds(
+        profile, adapter, tmp_path, bundle_inputs(tmp_path)
+    ) as builds:
+        descriptor = builds["python/aiohttp"]
+        lease = Path(profile.workspace_dir) / descriptor["build_id"]
+        next((lease / "conformance").rglob("pytest_bdd/__init__.py")).unlink()
+        session = remote_target.RemoteTargetSession(
+            adapter, tmp_path, profile, load_cpus=(min(os.sched_getaffinity(0)),)
+        )
+        seeds = dict.fromkeys(SCENARIOS, "e" * 32)
+        cycle = session.running_cycle(SCENARIOS, seeds, descriptor, 2)
+        with pytest.raises(ValueError, match="installed conformance"), cycle:
+            pytest.fail("A missing verifier reached launch")
 
 
 def test_cycle_readiness_binds_every_seed_launch_and_prepared_build():

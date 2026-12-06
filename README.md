@@ -90,6 +90,15 @@ zrk distributes connections over the allocated generator CPUs, up to 64 workers.
 
 For actual comparisons, run the load generator in GitHub Actions and give the framework the entire allocated Linux target machine. Install the pinned tools on the target and use a clean checkout of the reviewed revision. Configure an OpenSSH destination and verified host key on the generator side. Provision a benchmark traffic endpoint that forwards TCP to the selected loopback port on the target. Qualify that path and runner together before scoring.
 
+On a build machine with the target's Linux architecture and pinned CPython, assemble the candidate, control, offline conformance wheels, verified Temurin archive and release record together. Java submissions also require Maven. Copy the resulting directory to the load generator and pass it with the target profile.
+
+```sh
+python -m harness.bundle_transfer build --server java/javalin --out /tmp/javalin-target-bundles
+python -m harness run --language java --adapter javalin --scenario health \
+  --target-profile target.json --target-bundles /tmp/javalin-target-bundles \
+  --load-cpus 0,2 --concurrency 16 --seconds 4
+```
+
 Pass the same target profile for every framework under comparison. SSH carries target commands and evidence. The generator sends HTTP and WebSocket traffic to `benchmark_endpoint`.
 
 ```json

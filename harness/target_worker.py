@@ -131,6 +131,7 @@ def install_received_bundles(directory, metadata, server):
         "build": release["build"],
         "architecture": platform.machine(),
         "archive_sha256": metadata["jdk"]["sha256"],
+        "release_sha256": metadata["release"]["sha256"],
     }
     install_conformance(archive_path(directory, "conformance"), directory / "conformance")
     builds = {}

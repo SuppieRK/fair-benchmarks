@@ -296,13 +296,15 @@ def external_session(request, workspace):
         "sha256": descriptor["bundle_sha256"],
     }:
         raise ValueError("The installed target bundle identity has changed")
+    prepared = reuse_prepared_build(adapter, directory, descriptor)
     if adapter.language == "java":
         from harness.jdk import verify_installed_java
 
-        verify_installed_java(
-            base / "jdk", archive_path(base, "jdk"), read_json(archive_path(base, "release"))
-        )
-    prepared = reuse_prepared_build(adapter, directory, descriptor)
+        release_path = archive_path(base, "release")
+        installed = read_json(directory / "evidence/runtime-jdk.json")
+        if sha256_file(release_path) != installed["release_sha256"]:
+            raise ValueError("The JDK release differs from sealed install evidence")
+        verify_installed_java(base / "jdk", archive_path(base, "jdk"), read_json(release_path))
     shutil.copytree(directory / "evidence", workspace / "evidence", dirs_exist_ok=True)
     session = LocalTargetSession(
         adapter,
@@ -317,6 +319,10 @@ def external_session(request, workspace):
     packages = sysconfig.get_path(
         "purelib", scheme="venv", vars={"base": str(venv), "platbase": str(venv)}
     )
+    if not all(
+        (Path(packages) / name / "__init__.py").is_file() for name in ("pytest", "pytest_bdd")
+    ):
+        raise ValueError("Missing installed conformance packages for this target lease")
     sys.path.insert(0, packages)
     try:
         running = (
