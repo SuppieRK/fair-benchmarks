@@ -81,12 +81,16 @@ class TargetLease:
         self.label = label
 
     def owns(self, kind, item):
-        if kind == "ips":
-            return self.label in item.get("tags", ())
-        if kind == "volumes":
-            tags = item.get("tags", ())
-            return self.label in tags and f"boot-volume={item['id']}" in tags
-        return item.get("name") == self.label
+        tags = item.get("tags", ())
+        return self.label in tags and (kind != "volumes" or f"boot-volume={item['id']}" in tags)
+
+    def owned_resource(self, kind, path):
+        response = self.client.request("GET", path)
+        item = response if kind == "volumes" else response[kind[:-1]]
+        project = "project_id" if kind == "volumes" else "project"
+        if item["id"] != path.rsplit("/", 1)[1] or item.get(project) != self.project or not self.owns(kind, item):
+            raise ValueError(f"Unverified ownership of Scaleway {kind}")
+        return item
 
     def inventory(self, kind, *, owned_only=True):
         storage = kind == "volumes"
@@ -119,7 +123,7 @@ class TargetLease:
             raise ValueError("Expected one security group for this benchmark attempt")
         self.allow_runner(groups[0]["id"])
 
-    def allow_runner(self, group):
+    def allow_runner(self, group, *, verify=None):
         address = runner_ipv4()
         rules = [
             {
@@ -133,12 +137,16 @@ class TargetLease:
             }
             for position, port in enumerate((22, PUBLIC_PORT), 1)
         ]
-        retry(
-            self.client.request,
-            "PUT",
-            f"{self.client.instances}/security_groups/{group}/rules",
-            {"rules": rules},
-        )
+        path = f"{self.client.instances}/security_groups/{UUID(group)}"
+
+        def update_rules():
+            if verify:
+                verify()
+            else:
+                self.owned_resource("security_groups", path)
+            self.client.request("PUT", path + "/rules", {"rules": rules})
+
+        retry(update_rules)
 
     def create(self, plan):
         # A lost create response may still have allocated resources. Cleanup discovers
@@ -156,6 +164,7 @@ class TargetLease:
             {
                 "project": self.project,
                 "name": self.label,
+                "tags": [self.label],
                 "stateful": True,
                 "inbound_default_policy": "drop",
                 "outbound_default_policy": "accept",
@@ -196,8 +205,9 @@ class TargetLease:
         self.record_boot_volume(server["id"], server["volumes"]["0"])
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
-    def verify_only_boot_attached(self, path, boot):
-        attachments = self.client.request("GET", path)["server"]["volumes"]
+    @staticmethod
+    def verify_only_boot_attached(server, boot):
+        attachments = server["volumes"]
         if not boot or {slot: volume["id"] for slot, volume in attachments.items()} != {"0": boot}:
             raise RuntimeError("Unexpected attached volumes remain after detachment")
 
@@ -206,11 +216,12 @@ class TargetLease:
         deadline = monotonic() + API_TIMEOUT
         while monotonic() < deadline:
             try:
-                if kind == "volumes" and self.client.request("GET", path)["status"] != "available":
+                item = self.owned_resource(kind, path)
+                if kind == "volumes" and item["status"] != "available":
                     sleep(3)
                     continue
                 if kind == "servers":
-                    self.verify_only_boot_attached(path, boot)
+                    self.verify_only_boot_attached(item, boot)
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:
@@ -250,8 +261,9 @@ class TargetLease:
             instance = self.client.instance(server["id"])
             path = f"{self.client.instances}/servers/{UUID(server['id'])}"
             try:
-                set_power(instance, running=False)
-                server = self.client.request("GET", path)["server"]
+                self.owned_resource("servers", path)
+                set_power(instance, running=False, before_action=lambda: self.owned_resource("servers", path))
+                server = self.owned_resource("servers", path)
             except ScalewayError as error:
                 if error.status != 404:
                     raise
@@ -262,6 +274,7 @@ class TargetLease:
                 continue
             data_disks = [v["id"] for slot, v in server["volumes"].items() if slot != "0"]
             for disk in data_disks:
+                self.owned_resource("servers", path)
                 self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(disk))})
             self.delete(self.client.instances, "servers", server["id"], boot=boot)
         return unresolved
@@ -301,6 +314,8 @@ class TargetLease:
             any(self.inventory(kind)) for kind in ("servers", "ips", "volumes", "security_groups")
         ):
             raise RuntimeError("Scaleway still reports resources for this benchmark attempt")
+        if any(item.get("name") == self.label for kind in ("servers", "security_groups") for item in self.inventory(kind, owned_only=False)):
+            raise RuntimeError("Resource ownership unverified; inspect same-named resources")
         for volume in self.inventory("volumes", owned_only=False):
             if volume["name"] == self.label or not re.fullmatch(
                 r"fair-benchmarks-\d+-\d+-\d+", volume["name"], flags=re.ASCII
@@ -485,7 +500,7 @@ def provision(lease, environment, runner):
             repository, revision, address, key.with_suffix(".pub").read_text().strip()
         )
         retry(instance.client.request, "PATCH", f"{instance.path}/user_data/cloud-init", config)
-        set_power(instance, running=True)
+        set_power(instance, running=True, before_action=lambda: lease.owned_resource("servers", instance.path))
         deadline = monotonic() + BOOTSTRAP_TIMEOUT
         known_hosts = host_key(instance, address, deadline)
         verify_connection(
@@ -540,6 +555,10 @@ class PersistentTarget:
             )
         return group_id
 
+    def verify_group(self, expected):
+        if self.group(self.server()) != expected:
+            raise ValueError("Persistent target security group changed")
+
     def tags(self, tags):
         retry(self.client.request, "PATCH", self.instance.path, {"tags": tags})
 
@@ -574,7 +593,7 @@ class PersistentTarget:
         group = self.group(server)
         self.address(server)
         self.tags([*server["tags"], self.lease.label])
-        self.lease.allow_runner(group)
+        self.lease.allow_runner(group, verify=lambda: self.verify_group(group))
         set_power(self.instance, running=True)
 
     def prepare(self, environment, runner):

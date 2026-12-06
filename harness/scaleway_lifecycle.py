@@ -71,7 +71,7 @@ class Instance:
         self.client.request("POST", f"{self.path}/action", {"action": action})
 
 
-def set_power(instance, *, running):
+def set_power(instance, *, running, before_action=None):
     desired = {"running"} if running else {"stopped"}
     eligible = STOPPED if running else {"running", "stopped in place"}
     action = "poweron" if running else "poweroff"
@@ -88,6 +88,8 @@ def set_power(instance, *, running):
         if state in eligible and not requested:
             requested = True
             try:
+                if before_action:
+                    before_action()
                 instance.action(action)
             except OSError:
                 # The action may have succeeded. Check the instance state before retrying.

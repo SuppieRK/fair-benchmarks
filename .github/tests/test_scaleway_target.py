@@ -59,6 +59,7 @@ class Provider:
                 server = self.add(
                     kind,
                     name=payload["name"],
+                    tags=payload["tags"],
                     volumes={"0": {**volume, "volume_type": "sbs_volume"}},
                 )
                 if self.lost_server_response:
@@ -83,14 +84,14 @@ class Provider:
         if method == "PATCH":
             items[identity].update(payload)
         if method == "GET":
-            return {"server": items[identity]} if kind == "servers" else items[identity]
+            return items[identity] if kind == "volumes" else {kind[:-1]: items[identity]}
         return {}
 
 
 def test_only_current_runner_can_reach_ssh_and_benchmark(monkeypatch):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
-    group = provider.add("security_groups", name=LABEL)
+    group = provider.add("security_groups", name=LABEL, tags=[LABEL])
     provider.add("security_groups", name="another-attempt")
     monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     lease.authorize_runner()
@@ -102,6 +103,19 @@ def test_only_current_runner_can_reach_ssh_and_benchmark(monkeypatch):
     ] == [("1.1.1.1/32", 22, 22), ("1.1.1.1/32", target.PUBLIC_PORT, target.PUBLIC_PORT)]
 
 
+def test_cleanup_preserves_same_named_resources(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    foreign = provider.add("security_groups", name=LABEL)
+    provider.add("security_groups", name=LABEL, tags=[LABEL])
+    server = provider.add("servers", name=LABEL, volumes={})
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: pytest.fail("foreign VM"))
+    with pytest.raises(RuntimeError, match="unverified"):
+        lease.teardown()
+    assert set(provider.items["security_groups"]) == {foreign["id"]}
+    assert set(provider.items["servers"]) == {server["id"]}
+
+
 def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(monkeypatch):
     provider = Provider()
     provider.lost_server_response = True
@@ -111,7 +125,7 @@ def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(
         own.create("STANDARD2-A2C-8G")
     other = provider.add("volumes", name="fair-benchmarks-11-220-1", project_id=PROJECT)
     stopped = []
-    monkeypatch.setattr(target, "set_power", lambda instance, *, running: stopped.append(running))
+    monkeypatch.setattr(target, "set_power", lambda instance, *, running, **kwargs: stopped.append(running))
 
     for _ in range(2):
         with pytest.raises(RuntimeError, match="ownership unverified"):
@@ -200,7 +214,7 @@ def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkey
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
     provider.add("ips", tags=[LABEL])
-    provider.add("security_groups", name=LABEL)
+    provider.add("security_groups", name=LABEL, tags=[LABEL])
     request = provider.request
     seen = []
 
