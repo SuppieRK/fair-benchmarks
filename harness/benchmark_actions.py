@@ -83,44 +83,45 @@ def cycle_profiles(raw):
     profiles = json.loads(raw)
     if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
         raise ValueError("Configure all seven workload profiles")
-    result = {}
+    return {scenario: cycle_profile(scenario, profile) for scenario, profile in profiles.items()}
+
+
+def cycle_profile(scenario, profile):
     fixed = {"seconds": 10, "repeat": 1, "launches": CANDIDATE_LAUNCHES}
-    for scenario, profile in profiles.items():
-        supported = {
-            *fixed,
-            *CPU_OPTIONS,
-            "warmup_seconds",
-            "later_warmup_seconds",
-            "fixture_rate",
-            "concurrency",
-        }
-        if (
-            not isinstance(profile, dict)
-            or len(profile.keys() & CPU_OPTIONS) != 1
-            or profile.keys() - supported
-        ):
-            raise ValueError(
-                f"Configure one CPU selection and supported profile settings for {scenario}"
-            )
-        selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile}
-        if any(selected[k] != v for k, v in fixed.items()):
-            raise ValueError(
-                f"{scenario} requires six launches, one repetition and ten-second measurements"
-            )
-        for key in selected.keys() - CPU_OPTIONS:
-            if type(selected[key]) is not int or selected[key] < 1:
-                raise ValueError(f"{scenario} requires a positive integer for {key}")
-        if (
-            "concurrency" not in profile
-            or selected["warmup_seconds"] < 10
-            or selected["later_warmup_seconds"] < 5
-        ):
-            raise ValueError(f"{scenario} requires concurrency and sufficient warm-up")
-        cpus = load_cpu_ids(profile, scenario)
-        check_cpu_cores(cpus)
-        selected.pop("load_cores", None)
-        result[scenario] = {**selected, "load_cpus": cpus}
-    return result
+    supported = {
+        *fixed,
+        *CPU_OPTIONS,
+        "warmup_seconds",
+        "later_warmup_seconds",
+        "fixture_rate",
+        "concurrency",
+    }
+    if (
+        not isinstance(profile, dict)
+        or len(profile.keys() & CPU_OPTIONS) != 1
+        or profile.keys() - supported
+    ):
+        raise ValueError(
+            f"Configure one CPU selection and supported profile settings for {scenario}"
+        )
+    selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile}
+    if any(selected[k] != v for k, v in fixed.items()):
+        raise ValueError(
+            f"{scenario} requires six launches, one repetition and ten-second measurements"
+        )
+    for key in selected.keys() - CPU_OPTIONS:
+        if type(selected[key]) is not int or selected[key] < 1:
+            raise ValueError(f"{scenario} requires a positive integer for {key}")
+    if (
+        "concurrency" not in profile
+        or selected["warmup_seconds"] < 10
+        or selected["later_warmup_seconds"] < 5
+    ):
+        raise ValueError(f"{scenario} requires concurrency and sufficient warm-up")
+    cpus = load_cpu_ids(profile, scenario)
+    check_cpu_cores(cpus)
+    selected.pop("load_cores", None)
+    return {**selected, "load_cpus": cpus}
 
 
 def validate_selection(environment):

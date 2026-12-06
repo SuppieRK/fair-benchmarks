@@ -180,7 +180,7 @@ def checkpoint_order(path):
     return (1, int(path.name.rsplit("-", 1)[-1]))
 
 
-def restore_checkpoints(artifacts, attempt):
+def restore_cycle_checkpoints(artifacts, attempt):
     prefix = f"benchmark-cycle-{attempt}-"
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)), "manifest")
     checkpoints = [
@@ -198,6 +198,10 @@ def restore_checkpoints(artifacts, attempt):
         for stage, checkpoint in checkpoints:
             if stage != "manifest" and (checkpoint / stage).is_dir():
                 restore_launch(checkpoint / stage, destination / stage)
+
+
+def restore_checkpoints(artifacts, attempt):
+    restore_cycle_checkpoints(artifacts, attempt)
     for scenario in SCENARIOS:
         name = f"benchmark-{scenario}-{attempt}"
         destination = artifacts / name

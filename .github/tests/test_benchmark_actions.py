@@ -109,7 +109,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         yield builds
 
     def measure(adapter, work, profile, stage, build, n, order, *, ssh_config, generator_host):
-        assert ssh_config.is_file() and set(order) == set(SCENARIOS)
+        assert ssh_config.is_file()
+        assert set(order) == set(SCENARIOS)
         assert build is builds[f"{adapter.language}/{adapter.name}"]
         assert generator_host["by_workload"]["health"]["cpu_ids"] == [0, 2]
         observed.append((adapter.name, n))
@@ -129,7 +130,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     uploads = []
 
     def checkpoint(root, folder, cohort, markers):
-        assert markers and root == results
+        assert markers
+        assert root == results
         assert read_json(root / "cohort.json")["launches"] == cohort["launches"]
         assert folder is None or sorted(p.name for p in folder.iterdir()) == [
             "evidence.tar.gz",
@@ -185,8 +187,9 @@ def test_connection_credentials_are_required(runner, tmp_path, key):
 
 
 def test_target_revision_and_private_endpoint_validation(runner, tmp_path):
+    connection = runner.copy()
     with pytest.raises(ValueError, match="target revision must match"):
-        benchmark_hosting.configure_target(runner.copy(), tmp_path, "b" * 40)
+        benchmark_hosting.configure_target(connection, tmp_path, "b" * 40)
     (tmp_path / "target.json").unlink()
     runner["BENCHMARK_ENDPOINT"] = "http://secret-host：8080"
     with pytest.raises(ValueError, match="benchmark_endpoint") as error:
@@ -264,8 +267,10 @@ def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp
     )
 
     def controller(env, *, results, checkpoint, budget):
-        assert callable(checkpoint) and callable(budget)
-        assert "ACTIONS_RUNTIME_TOKEN" not in env and "ACTIONS_RUNTIME_TOKEN" not in runner
+        assert callable(checkpoint)
+        assert callable(budget)
+        assert "ACTIONS_RUNTIME_TOKEN" not in env
+        assert "ACTIONS_RUNTIME_TOKEN" not in runner
         assert "BENCHMARK_SSH_PRIVATE_KEY" not in runner
         assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
         results.mkdir(parents=True)
@@ -313,7 +318,9 @@ def test_audited_checkpoint_removes_evidence_only_after_upload(tmp_path, monkeyp
     calls = []
 
     def upload(cmd, *, check, timeout, env):
-        assert check and timeout > 0 and env["ACTIONS_RUNTIME_TOKEN"] == "fixture"
+        assert check
+        assert timeout > 0
+        assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture"
         calls.append(cmd)
         if len(calls) == 1:
             raise CalledProcessError(1, cmd)

@@ -141,8 +141,6 @@ def cycle_score(results, startup, policy):
 
 
 def qualified_score(results, policy):
-    qualification = policy["qualification"]
-    refs = qualification["references"]
     if any(result.get("eligible_windows") is not True for result in results.values()):
         return None
     startup = [
@@ -157,6 +155,12 @@ def qualified_score(results, policy):
     ]
     if policy["methodology_version"] == 7:
         return cycle_score(results, startup, policy)
+    return score_across_windows(results, startup, policy)
+
+
+def score_across_windows(results, startup, policy):
+    qualification = policy["qualification"]
+    refs = qualification["references"]
     metrics = {
         "workloads": {
             key: (
@@ -314,6 +318,30 @@ def runner_capability(host):
     return None
 
 
+def matches_measurement_policy(snapshot, qualification):
+    minimum = qualification.get("minimum_launches")
+    if (
+        type(minimum) is not int
+        or qualification.get("harness_revision") != snapshot["harness_revision"]
+    ):
+        return False
+    if snapshot["methodology_version"] == 7:
+        if (
+            minimum != 6
+            or snapshot.get("conclusion") != "success"
+            or not all(snapshot["cycle"]["phases"].values())
+        ):
+            return False
+    elif minimum < 9:
+        return False
+    bounds = qualification.get("reference_duration_ns")
+    return (
+        isinstance(bounds, dict)
+        and set(bounds) == {"small", "bulk", "target_cpu", "generator_cpu"}
+        and all(valid_band(limits) for limits in bounds.values())
+    )
+
+
 def qualified_environment(snapshot, qualification):
     scenarios = snapshot["scenarios"]
     expected_profiles = qualification.get("load_profiles", {})
@@ -323,21 +351,9 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
-    minimum = qualification.get("minimum_launches")
-    bounds = qualification.get("reference_duration_ns")
-    if (
-        qualification.get("harness_revision") != snapshot["harness_revision"]
-        or type(minimum) is not int
-        or (minimum != 6 if version == 7 else minimum < 9)
-        or version == 7
-        and (
-            snapshot.get("conclusion") != "success" or not all(snapshot["cycle"]["phases"].values())
-        )
-        or not isinstance(bounds, dict)
-        or set(bounds) != {"small", "bulk", "target_cpu", "generator_cpu"}
-        or not all(valid_band(limits) for limits in bounds.values())
-    ):
+    if not matches_measurement_policy(snapshot, qualification):
         return False
+    bounds = qualification["reference_duration_ns"]
     expected_runner = qualification.get("runner_profiles", {})
     for workload, scenario in scenarios.items():
         if not scenario:
