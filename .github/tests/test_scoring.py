@@ -10,6 +10,7 @@ from harness.verify import SCENARIOS
 
 def qualified_snapshot():
     policy = read_json(Path("site/scoring.json"))
+    policy["methodology_version"] = 6
     profile = {"seconds": 20, "warmup_seconds": 30}
     references = {
         "workloads": dict.fromkeys(SCENARIOS, 100),
@@ -191,3 +192,39 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     assert snapshot_scores(run) == {}
     del target["2"]
     assert snapshot_scores(run) == {}
+
+
+def test_cycle_score_pairs_startup_with_workloads_before_taking_the_median():
+    from harness.scoring import qualified_score
+
+    run = qualified_snapshot()
+    policy = run["scoring"]
+    policy["methodology_version"] = 7
+    policy["qualification"]["minimum_launches"] = 6
+    results = {
+        key: scenario["adapters"]["java/javalin"] for key, scenario in run["scenarios"].items()
+    }
+    # All workloads have three low and three high samples. The two middle
+    # launch scores pair a low rate with fast startup and a high rate with slow startup.
+    for result in results.values():
+        result["launches"] = [
+            {"launch": i, "median_goodput": 25 if i <= 3 else 400} for i in range(1, 7)
+        ]
+    startup = results["health"]["startup"][0]
+    refs = policy["qualification"]["references"]["startup"]
+    results["health"]["startup"] = [
+        {
+            **startup,
+            "launch": i,
+            **{key: ref * (0.25 if i in (3, 5, 6) else 4) for key, ref in refs.items()},
+        }
+        for i in range(6, 0, -1)
+    ]
+    score = qualified_score(results, policy)
+    assert score["bounds"] == pytest.approx([20.8, 80.2])
+    assert score["displayed"] == 50.5
+    assert [entry["total"] for entry in score["launch_scores"]] == pytest.approx(
+        [20.8, 20.8, 26.74, 74.26, 80.2, 80.2]
+    )
+    results["health"]["startup"][0]["launch"] = 5
+    assert qualified_score(results, policy) is None

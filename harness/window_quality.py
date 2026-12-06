@@ -10,7 +10,7 @@ PLATEAU_METHODOLOGY = 6
 MINIMUM_WARMUP_SECONDS = 15
 PLATEAU_MINIMUM_SECONDS = 30
 STEAL_SHARE_LIMIT = 0.05
-TRANSFER_SECONDS = 15
+TRANSFER_SECONDS = 5
 TRANSFER_STREAMS = 4
 V3_DIRECTIONS = {
     "json": ("upload", "download"),
@@ -38,15 +38,16 @@ class NetworkGate:
         return self.scenario_directions.get(scenario, ())
 
 
-HTTP_BYTES_GATE = NetworkGate(
-    TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
-)
+HTTP_BYTES_GATE = NetworkGate(15, "estimated_transfer_bytes", http_byte_field="http_message_bytes")
 
 NETWORK_GATES = {
     3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
-    4: NetworkGate(TRANSFER_SECONDS, "estimated_transfer_bytes"),
+    4: NetworkGate(15, "estimated_transfer_bytes"),
     5: HTTP_BYTES_GATE,
     6: HTTP_BYTES_GATE,
+    7: NetworkGate(
+        TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
+    ),
 }
 
 
@@ -190,7 +191,7 @@ def bandwidth_verdict(window, scenario, references, gate):
 
 def capacity_verdicts(window, scenario, references, version, profile):
     verdicts = [
-        window["verdict"],
+        window.get("verdict", "measurement_missing"),
         bandwidth_verdict(window, scenario, references, NETWORK_GATES[version]),
         steal_verdict(window.get("target_steal_share")),
     ]
@@ -229,9 +230,94 @@ def plateau_verdict(window, scenario, references, profile):
     return "target_not_saturated" if 10 * probe_count >= 11 * primary_count else "pass"
 
 
+# High individual observations remain in evidence for cycle medians. A missing
+# reading or a failed correctness, generator or warm-up check cannot be averaged away.
+GENERATOR_SHARE_LIMIT = 0.90
+CYCLE_DIAGNOSTICS = {"network_limited", "rtt_limited", "target_cpu_steal", "generator_limited"}
+
+
+def qualify_cycle_arm(window, scenario, references, profile):
+    verdicts = capacity_verdicts(window, scenario, references, 7, profile)
+    readings = [
+        window.get("measurement_cpu_share_upper_bound", window.get("generator_busy")),
+        window.get("verification_thread_share", 0),
+    ]
+    if all(numeric(value) and value >= 0 for value in readings):
+        window["generator_share"] = max(readings)
+        if max(readings) >= GENERATOR_SHARE_LIMIT:
+            verdicts.append("generator_limited")
+    else:
+        verdicts.append("generator_evidence_missing")
+    reasons = set(window.get("generator_limit_reasons") or [])
+    if window.get("verdict") == "generator_limited" or reasons - {
+        "process_cpu_at_or_near_capacity",
+        "lua_worker_saturation",
+    }:
+        verdicts.append("generator_evidence_invalid")
+    if window.get("warmup_verdict") != "pass":
+        verdicts.append("warmup_unverified")
+    if not verified_count(window, profile["seconds"], profile["concurrency"]):
+        verdicts.append("invalid_goodput_count")
+    verdicts.extend(window.get("diagnostic_flags") or [])
+    window["capacity_flags"] = list(dict.fromkeys(v for v in verdicts if v != "pass"))
+    window["verdict"] = next(
+        (v for v in window["capacity_flags"] if v not in CYCLE_DIAGNOSTICS), "pass"
+    )
+
+
+def cycle_qualification(windows):
+    flags = []
+    summary = {"flags": flags, "probe_ratio": None}
+    if [w["launch"] for w in windows] != list(range(1, 7)) or any(
+        w["verdict"] != "pass" for w in windows
+    ):
+        flags.append("incomplete_baseline_evidence")
+        return summary
+    bandwidth = {
+        direction: median(w["network_share"][direction] for w in windows)
+        for direction in ("upload", "download")
+    }
+    rtt = median(w["rtt_share"] for w in windows)
+    steal = median(w["target_steal_share"] for w in windows)
+    summary.update(
+        median_network_share=bandwidth, median_rtt_share=rtt, median_target_steal_share=steal
+    )
+    generator = median(w["generator_share"] for w in windows)
+    summary["median_generator_share"] = generator
+    if generator >= GENERATOR_SHARE_LIMIT:
+        flags.append("generator_limited")
+    if max(bandwidth.values()) >= NETWORK_SHARE_LIMIT:
+        flags.append("network_limited")
+    if rtt >= RTT_SHARE_LIMIT:
+        flags.append("rtt_limited")
+    if steal >= STEAL_SHARE_LIMIT:
+        flags.append("target_cpu_steal")
+    probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
+    if not all(probe and probe.get("verdict") == "pass" for probe in probes):
+        flags.append("concurrency_probe_inconclusive")
+        return summary
+    # All arms run ten seconds. Compare integer counts exactly at the boundaries.
+    baseline = sorted(w["goodput_count"] for w in windows)
+    denominator = baseline[2] + baseline[3]
+    numerator = sum(p["goodput_count"] for p in probes)
+    summary["probe_ratio"] = numerator / denominator
+    if 100 * numerator >= 115 * denominator:
+        flags.append("target_not_saturated")
+    elif 100 * numerator < 85 * denominator:
+        flags.append("throughput_regressed")
+    return summary
+
+
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
+    if methodology_version == 7:
+        qualify_cycle_arm(window, scenario, references, profile)
+        if probe := window.get("concurrency_probe"):
+            qualify_cycle_arm(
+                probe, scenario, references, {**profile, "concurrency": 2 * profile["concurrency"]}
+            )
+        return
     initial = window["verdict"]
     if initial != "pass" and (methodology_version < 5 or window.get("goodput") is None):
         return

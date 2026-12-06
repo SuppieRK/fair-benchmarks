@@ -181,6 +181,23 @@ def checkpoint_order(path):
 
 
 def restore_checkpoints(artifacts, attempt):
+    prefix = f"benchmark-cycle-{attempt}-"
+    stages = ("control", *(f"launch-{i}" for i in range(1, 7)), "manifest")
+    checkpoints = [
+        (stage, artifacts / (prefix + stage))
+        for stage in stages
+        if (artifacts / (prefix + stage)).is_dir()
+    ]
+    if checkpoints:
+        destination = artifacts / "cycle"
+        destination.mkdir(exist_ok=True)
+        for file in ("cohort.json", "generator-host.json"):
+            source = checkpoints[-1][1] / file
+            if source.is_file():
+                shutil.copyfile(source, destination / file)
+        for stage, checkpoint in checkpoints:
+            if stage != "manifest" and (checkpoint / stage).is_dir():
+                restore_launch(checkpoint / stage, destination / stage)
     for scenario in SCENARIOS:
         name = f"benchmark-{scenario}-{attempt}"
         destination = artifacts / name
@@ -237,6 +254,7 @@ def evidence_artifacts(repository, run_id, attempt):
     names = "|".join(SCENARIOS)
     evidence_name = re.compile(
         rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*|-anchor-(?:before|after))?"
+        rf"|benchmark-cycle-{attempt}-(?:control|launch-[1-6]|manifest)"
     )
     matching = [
         asset
@@ -261,7 +279,7 @@ def prepare_release(artifacts, release, run, scoring, revision, attempt):
         main_sequence=main_sequence(run["head_sha"])
         if any(
             read_json(manifest).get("harness_revision")
-            for manifest in artifacts.glob("benchmark-*/cohort.json")
+            for manifest in artifacts.glob("*/cohort.json")
         )
         else None,
     )
