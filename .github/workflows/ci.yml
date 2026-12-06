@@ -361,6 +361,7 @@ jobs:
 
   messages:
     name: Verify message generators and native receipts
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -370,6 +371,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+      - name: Restore pinned Maven artifacts
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          # Verification can borrow an older cache during rollover because it never saves it.
+          restore-keys: |
+            maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+            maven-${{ runner.os }}-${{ runner.arch }}-
       - name: Install verified Temurin 27
         shell: bash
         run: python -B -m harness.automation setup-java
