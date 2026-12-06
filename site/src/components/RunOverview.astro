@@ -49,7 +49,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
           <div class="ranking-row ranking-grid">
             <div class="framework-name">
               <a href={frameworkURL}>{name}</a>
-              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small>
+              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}{language === "java" && source.cycle?.jdk_build && ` · JDK ${source.cycle.jdk_build}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small>
             </div>
             <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
               <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? rank ?? "—" : "—"}</span>
