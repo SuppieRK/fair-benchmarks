@@ -1,0 +1,80 @@
+"""Exercise the installed, unprivileged persistent-target preparation command."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/prepare-benchmark-target.py"
+
+
+@pytest.fixture
+def prepare(tmp_path):
+    import runpy
+
+    command = runpy.run_path(str(SCRIPT))["prepare"]
+    checkout = tmp_path / "checkout"
+    origin = tmp_path / "origin"
+    workspace = tmp_path / "state"
+    workspace.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", *args],
+            text=True,
+            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+        ).strip()
+
+    git("init", "-q", origin)
+    (origin / "application").write_text("reviewed")
+    git("-C", origin, "add", "application")
+    git(
+        "-C",
+        origin,
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "reviewed",
+    )
+    revision = git("-C", origin, "rev-parse", "HEAD")
+    git("clone", "-q", origin, checkout)
+    # Use the same HTTPS URL as production but resolve it to the local public test fixture.
+    git(
+        "-C",
+        checkout,
+        "config",
+        f"url.{origin}.insteadOf",
+        "https://github.com/example/project.git",
+    )
+    return command, checkout, workspace, revision
+
+
+def test_preparation_discards_stale_state_inside_the_dedicated_paths_only(prepare, tmp_path):
+    command, checkout, workspace, revision = prepare
+    outside = tmp_path / "sibling"
+    outside.mkdir()
+    (outside / "keep").write_text("preserved")
+    (workspace / "other").symlink_to(outside, target_is_directory=True)
+    (workspace / "previous-run").touch()
+    (checkout / "application").write_text("modified")
+    (checkout / "stale").touch()
+    assert command(revision, "example/project", checkout, workspace) == revision
+    assert (checkout / "application").read_text() == "reviewed"
+    assert not (checkout / "stale").exists()
+    assert list(workspace.iterdir()) == []
+    assert (outside / "keep").read_text() == "preserved"
+
+
+def test_preparation_refuses_a_redirected_workspace(prepare, tmp_path):
+    command, checkout, workspace, revision = prepare
+    other = tmp_path / "sibling"
+    workspace.rename(other)
+    workspace.symlink_to(other, target_is_directory=True)
+    (other / "keep").touch()
+    with pytest.raises(ValueError, match="dedicated"):
+        command(revision, "example/project", checkout, workspace)
+    assert (other / "keep").exists()

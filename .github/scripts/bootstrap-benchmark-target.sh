@@ -10,6 +10,7 @@ public_port=$6
 backend_port=$7
 lease_seconds=$8
 workspace=$9
+[[ "$checkout" == /opt/fair-benchmarks && "$workspace" == /home/benchmark/.local/state/fair-benchmarks ]]
 tools=/opt/fair-benchmarks-tools
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
@@ -74,7 +75,26 @@ WRAPPER
 chmod 755 "$tools/benchmark-python"
 runuser -u benchmark -- "$tools/benchmark-python" -V
 
-bash "$checkout/.github/scripts/install-benchmark-route.sh" "$address" "$public_port" "$backend_port"
+install -d -m 755 /etc/fair-benchmarks
+install -m 755 "$checkout/.github/scripts/install-benchmark-route.sh" "$tools/install-route"
+install -m 755 "$checkout/.github/scripts/prepare-benchmark-target.py" "$tools/prepare-target"
+cat > /etc/systemd/system/fair-benchmarks-route.service <<EOF
+[Unit]
+Description=Install the benchmark target transport
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$tools/install-route $address $public_port $backend_port
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now fair-benchmarks-route.service
+printf '%s\n' "$repository" > /etc/fair-benchmarks/repository
+printf 'cd %s && exec %s/benchmark-python -B -m harness.target_worker\n' "$checkout" "$tools" > /etc/fair-benchmarks/worker-command
+sha256sum .python-version requirements-test.txt .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
 printf '%s\n' "$lease_seconds" > /etc/fair-benchmarks/lease-seconds
 cat > /usr/local/sbin/fairbench-allow-client <<'PY'
 #!/usr/bin/python3
@@ -105,6 +125,11 @@ case "$SSH_ORIGINAL_COMMAND" in
   "$allowed")
     sudo -n /usr/local/sbin/fairbench-allow-client "$peer"
     exec /bin/bash -c "$allowed"
+    ;;
+  "fair-benchmarks-prepare "*)
+    revision=${SSH_ORIGINAL_COMMAND#fair-benchmarks-prepare }
+    [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+    exec /opt/fair-benchmarks-tools/prepare-target "$revision"
     ;;
   fair-benchmarks-preflight)
     cat /etc/fair-benchmarks/ready
