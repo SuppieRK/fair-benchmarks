@@ -82,6 +82,24 @@ def test_secret_audit_reads_nested_archives(tmp_path, secret):
         audit_evidence(tmp_path, markers)
 
 
+def test_evidence_accepts_public_pem_labels_and_detects_private_payload(tmp_path):
+    payload = "synthetic-material-for-nested-archive"
+    begin, end = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"
+    markers = secret_markers(
+        {
+            "BENCHMARK_ENDPOINT": "http://target.invalid",
+            "BENCHMARK_SSH_DESTINATION": "user@target.invalid",
+            "BENCHMARK_SSH_PRIVATE_KEY": "\n".join((begin, payload, end)),
+        }
+    )
+    archive = tmp_path / "outer.tar.gz"
+    archive.write_bytes(packed({"inner.tar.gz": packed({"parser": begin.encode()})}))
+    audit_evidence(archive, markers)
+    archive.write_bytes(packed({"inner.tar.gz": packed({"log": payload.encode()})}))
+    with pytest.raises(ValueError, match="private connection"):
+        audit_evidence(archive, markers)
+
+
 def test_rejects_another_attempt_or_unverified_archive(tmp_path, evidence):
     directory, _archive, checksum = evidence
     cohort = directory / "cohort.json"

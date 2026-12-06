@@ -85,6 +85,19 @@ def test_steal_in_unobserved_traffic_edges_can_cross_the_gate():
     }
 
 
+def test_steal_tolerates_linux_iowait_accounting_corrections():
+    from harness.window_quality import bounded_steal, steal_shares
+
+    def ticks(active, waiting):
+        return {"cpu0": [active, 0, 0, 0, waiting, 0, 0, 0]}
+
+    samples = [ticks(0, 4), ticks(10, 4), ticks(110, 3), ticks(120, 3)]
+    before, after = [{"allocated_cpus": [0], "host_cpu_ticks": s} for s in samples[1:3]]
+    assert steal_shares(before, after) == {"cpu0": 0}
+    assert bounded_steal([0], *samples) == {"lower": 0, "upper": 0}
+    assert bounded_steal([0], samples[0], samples[2], samples[1], samples[3]) is None
+
+
 def test_saturated_sender_does_not_establish_a_plateau_on_a_multicore_runner():
     from harness.window_quality import qualify_cycle_arm
 

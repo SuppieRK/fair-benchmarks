@@ -99,6 +99,18 @@ def network_share(window, scenario, references, gate):
     return shares
 
 
+def cpu_tick_span(start, end):
+    # /proc/stat includes guest time in user/nice and allows iowait to decrease.
+    rows = (start[:8], end[:8])
+    if any(len(row) < 8 or any(type(t) is not int or t < 0 for t in row) for row in rows):
+        return None
+    delta = [b - a for a, b in zip(*rows, strict=True)]
+    total = sum(delta)
+    if any(t < 0 for i, t in enumerate(delta) if i != 4) or total < delta[7]:
+        return None
+    return total, delta[7]
+
+
 def steal_shares(before, after):
     cpus = before.get("allocated_cpus")
     if not cpus or cpus != after.get("allocated_cpus"):
@@ -108,14 +120,10 @@ def steal_shares(before, after):
         key = f"cpu{cpu}"
         start = (before.get("host_cpu_ticks") or {}).get(key, [])
         end = (after.get("host_cpu_ticks") or {}).get(key, [])
-        if min(len(start), len(end)) < 8:
+        span = cpu_tick_span(start, end)
+        if not span or not span[0]:
             return None
-        # Linux includes guest and guest_nice in user and nice already.
-        delta = [b - a for a, b in zip(start[:8], end[:8], strict=True)]
-        total = sum(delta)
-        if min(delta) < 0 or total == 0:
-            return None
-        shares[key] = delta[7] / total
+        shares[key] = span[1] / span[0]
     return shares
 
 
@@ -125,12 +133,11 @@ def bounded_steal(cpus, before, first, last, after):
     for cpu in cpus or ():
         key = f"cpu{cpu}"
         samples = [(point or {}).get(key, [])[:8] for point in (before, first, last, after)]
-        if any(len(row) != 8 or any(type(t) is not int or t < 0 for t in row) for row in samples):
+        spans = [cpu_tick_span(start, end) for start, end in zip(samples, samples[1:])]
+        if None in spans:
             return None
-        if any(a > b for start, end in zip(samples, samples[1:]) for a, b in zip(start, end)):
-            return None
-        outer = sum(samples[3]) - sum(samples[0])
-        inner = sum(samples[2]) - sum(samples[1])
+        outer = sum(total for total, _ in spans)
+        inner = spans[1][0]
         if inner <= 0 or outer < inner:
             return None
         bounds.append(

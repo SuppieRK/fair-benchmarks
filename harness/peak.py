@@ -16,8 +16,8 @@ from threading import current_thread, main_thread
 from time import monotonic
 from urllib.parse import urlsplit
 
-from harness.corpus import EVENTS, event_payload, fixed_seed, plan
-from harness.events import wire
+from harness.corpus import CORPUS_FILE, fixed_seed
+from harness import http_templates
 from harness.host_inventory import (
     check_cpu_cores,
     host_inventory,
@@ -34,7 +34,7 @@ from harness.measure import (
     gatling_command,
     websocket_endpoint,
 )
-from harness.peak_http import HttpFixtures, fixture_capacity, offered_json, shard_sizes
+from harness.peak_http import HttpFixtures, offered_json
 from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
@@ -92,29 +92,6 @@ def validate_profile(config):
         raise ValueError("Use a positive warm-up duration")
     if config.fixture_rate is not None and config.fixture_rate < 1:
         raise ValueError("Use a positive --fixture-rate")
-
-
-def sharded_events(directory, seed, sizes):
-    directory.mkdir()
-    seen = set()
-    for worker, count in enumerate(sizes, 1):
-        with (directory / f"{worker}.tsv").open("wb") as file:
-            for block in range(ceil(count / 256)):
-                for retry in range(10):
-                    stream = hashlib.sha256(
-                        f"{seed}:{worker}:{block}:{retry}".encode()
-                    ).hexdigest()[:32]
-                    rows = [event_payload(row) for row in plan(stream, 256, 256, 32, EVENTS, 2)][
-                        :256
-                    ]
-                    keys = {receipt["idSum"] for _, receipt in rows}
-                    if len(keys) == len(rows) and seen.isdisjoint(keys):
-                        break
-                else:
-                    raise ValueError("Could not generate distinct JSON receipt IDs")
-                seen.update(keys)
-                for body, receipt in rows[: count - block * 256]:
-                    file.write(body + b"\t" + wire(receipt) + b"\n")
 
 
 def launch_generator(command, log, timeout, timeline, phase):
@@ -390,6 +367,8 @@ class MessageWindows:
             else room_report(path, seconds, closed=True)
         )
         record_native_phase_markers(path, report.get("window"))
+        if report["peak_pending"] > config.concurrency:
+            report["errors"]["concurrency_exceeded"] = report["peak_pending"] - config.concurrency
         summary = {
             "concurrency": config.concurrency,
             **observed,
@@ -435,24 +414,27 @@ class ZrkWindows:
         threads = self.threads
         fixture_count = fixture_rate(config) * seconds
         args = ()
-        minimum_rows = getattr(config, "fixture_rows_per_connection", 0)
+        if config.scenario in {"json", "upload"}:
+            if self.connections > http_templates.MAX_CONNECTIONS:
+                raise ValueError("Too many connections for the seeded HTTP recipe")
+            required = http_templates.staged_http_bytes(config.scenario)
+            if shutil.disk_usage(self.workspace).free < required:
+                raise ValueError(f"Insufficient runner disk space for {config.scenario} templates")
+            write_json(
+                path / "corpus-replay.json",
+                {
+                    "recipe": http_templates.RECIPE,
+                    "seed": seed,
+                    "templates": http_templates.TEMPLATES,
+                },
+            )
         if config.scenario == "json":
             corpus = self.workspace / "json-input" / path.name
-            corpus.parent.mkdir(exist_ok=True)
-            sizes = shard_sizes(fixture_count, self.connections, threads, minimum_rows)
-            required_bytes = sum(sizes) * (max(EVENTS) + 1024)
-            if shutil.disk_usage(corpus.parent).free < required_bytes:
-                raise ValueError(
-                    f"Insufficient runner disk space to prepare {sum(sizes)} JSON fixtures"
-                )
-            sharded_events(corpus, seed, sizes)
-            write_json(path / "corpus-replay.json", {"seed": seed, "shard_sizes": sizes})
+            http_templates.json_templates(corpus, seed)
             write_hash_manifest(path / "corpus.sha256", corpus, corpus.iterdir())
-            args = (corpus, "sharded")
+            args = (corpus / CORPUS_FILE, http_templates.RECIPE, seed)
         elif self.fixtures:
-            args = self.fixtures.arguments(
-                path, seed, fixture_count, self.connections, threads, minimum_rows
-            )
+            args = self.fixtures.arguments(path, seed, fixture_count, self.connections, threads)
         url = f"{endpoint}/{LOAD[config.scenario][0]}"
         command = [
             *self.prefix,
@@ -519,12 +501,8 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
             )
             if config.scenario in {"json", "upload"}:
-                details["fixture_capacity"] = fixture_capacity(
-                    config.scenario,
-                    fixture_rate(config) * seconds,
+                details["fixture_capacity"] = http_templates.capacity(
                     details["issued_by_connection"],
-                    self.threads,
-                    getattr(config, "fixture_rows_per_connection", 0),
                     details["generator_capacity"]["exhausted_connections"],
                 )
             self.record_offered_inputs(path, details)
@@ -565,7 +543,7 @@ class ZrkWindows:
         issued = details["issued_by_connection"]
         if self.config.scenario == "json":
             details["input"] = offered_json(
-                self.workspace / "json-input" / path.name, issued, self.threads
+                self.workspace / "json-input" / path.name / CORPUS_FILE, issued
             )
             for group in details["groups"].values():
                 group["verified_events"] = group["correct"] * details["input"]["events_per_batch"]
@@ -580,11 +558,21 @@ class ZrkWindows:
                     details["groups"][phase]["verified_records"] = count
 
 
-def classify_capacity(window):
+def window_failure(window):
     if not window.get("window_complete", True):
         return "execution_failed"
-    if window["wrong"] or window["correct"] != window["reported_completions"]:
+    if window.get("wrong") or window.get("correct") != window.get("reported_completions"):
         return "verification_failed"
+    if window.get("exit_code"):
+        return "execution_failed"
+    if window.get("target_overload") or any(window.get("errors", {}).values()):
+        return "failed"
+    return None
+
+
+def classify_capacity(window):
+    if failure := window_failure(window):
+        return failure
     if (
         window.get("generator_limit_reasons")
         or window.get("corpus_exhausted")
@@ -596,10 +584,6 @@ def classify_capacity(window):
         >= CAPACITY_LIMIT
     ):
         return "generator_limited"
-    if window.get("exit_code"):
-        return "execution_failed"
-    if window.get("target_overload") or any(window.get("errors", {}).values()):
-        return "failed"
     if window.get("incomplete_workload_mix"):
         return "incomplete_workload_mix"
     if window.get("goodput_count", window["correct"]) == 0:

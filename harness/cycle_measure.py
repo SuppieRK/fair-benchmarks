@@ -11,6 +11,7 @@ from harness.peak import (
     record_download_cache,
     record_window,
     run_status,
+    window_failure,
 )
 from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.remote_target import RemoteTargetSession
@@ -23,12 +24,14 @@ RESULT_DOCUMENT = "result.json"
 def cycle_window_verdict(window):
     """Preserve hard failures even when CPU saturation was the first legacy verdict."""
     observed = window["verdict"]
+    if window.get("corpus_exhausted"):
+        window.setdefault("diagnostic_flags", []).append("fixture_exhausted")
     if observed not in {"generator_limited", "target_cpu_steal"}:
         return observed
     flags = window.setdefault("diagnostic_flags", [])
     flags.append(observed)
     if window.get("corpus_exhausted"):
-        return "fixture_exhausted"
+        return window_failure(window) or "fixture_exhausted"
     remaining = classify_capacity(
         {
             **window,

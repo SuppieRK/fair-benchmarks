@@ -2,6 +2,7 @@
 
 import gzip
 import os
+import re
 import shutil
 import tarfile
 import zipfile
@@ -18,8 +19,14 @@ def secret_markers(environment):
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
     values = {endpoint.hostname, destination, destination.rsplit("@", 1)[-1]}
-    values.update(line.strip() for line in key_lines if len(line.strip()) >= 16)
-    if not endpoint.hostname or not destination or not key_lines:
+    material = [
+        line.strip()
+        for line in key_lines
+        if line.strip()
+        and not re.fullmatch(r"-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----", line.strip())
+    ]
+    values.update(line for line in material if len(line) >= 16)
+    if not endpoint.hostname or not destination or not material:
         raise ValueError("Configure all benchmark connection secrets before auditing evidence")
     return tuple(value.lower().encode() for value in values)
 

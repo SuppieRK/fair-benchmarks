@@ -13,6 +13,10 @@ import pytest
         ({"target_steal_share": None}, "target_steal_unavailable"),
         ({"generator_limit_reasons": ["cpu_limits_unavailable"]}, "generator_limited"),
         ({"exit_code": 1}, "execution_failed"),
+        ({"errors": {"http_5xx": 1}, "corpus_exhausted": True}, "failed"),
+        ({"target_overload": True, "corpus_exhausted": True}, "failed"),
+        ({"exit_code": 1, "corpus_exhausted": True}, "execution_failed"),
+        ({"wrong": 1, "corpus_exhausted": True}, "verification_failed"),
     ],
 )
 def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates, expected):
