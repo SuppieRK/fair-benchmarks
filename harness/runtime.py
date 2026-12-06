@@ -365,7 +365,7 @@ def prepared_files_digest(workspace, command, language):
     paths.append(Path(command[0]).resolve(strict=True))
     if language == "java":
         classpath = command[command.index("-cp") + 1]
-        paths.extend(Path(path) for path in classpath.split(os.pathsep)[1:])
+        paths.extend(Path(path).resolve(strict=True) for path in classpath.split(os.pathsep)[1:])
     digest = hashlib.sha256()
     for path in sorted(set(paths)):
         if path.is_symlink():

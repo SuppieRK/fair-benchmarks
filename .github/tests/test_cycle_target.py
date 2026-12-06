@@ -1,20 +1,34 @@
 """Whole-server target preparation and launch contracts."""
 
+import json
+import os
+import sys
+import tarfile
 from pathlib import Path
+from time import monotonic
 
 import pytest
 
-from harness import runtime
+from harness import remote_target, runtime
+from harness.peak_messages import signing_key
+from harness.remote_target import TargetProfile
+from harness.target_contract import check_target_ready, target_ready
+from harness.verify import SCENARIOS
 
 
-def test_reused_build_verifies_the_files_the_process_will_execute(tmp_path):
+@pytest.mark.parametrize("linked_jar", (False, True))
+def test_reused_build_verifies_the_files_the_process_will_execute(tmp_path, linked_jar):
     adapter = runtime.Adapter("java", "javalin")
     build = tmp_path / "build"
     classes = build / "classes"
     classes.mkdir(parents=True)
     (classes / "Main.class").write_bytes(b"compiled")
-    jar = tmp_path / "dependency.jar"
-    jar.write_bytes(b"resolved dependency")
+    cached = tmp_path / "cached.jar"
+    cached.write_bytes(b"resolved dependency")
+    jar = cached
+    if linked_jar:
+        jar = tmp_path / "dependency.jar"
+        jar.symlink_to(cached)
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     (evidence / "application-build.sha256").write_text("application manifest")
@@ -25,15 +39,12 @@ def test_reused_build_verifies_the_files_the_process_will_execute(tmp_path):
     )
     descriptor = runtime.seal_prepared_build(prepared, tmp_path)
     assert runtime.reuse_prepared_build(adapter, tmp_path, descriptor).version == "1"
-    jar.write_bytes(b"changed cached dependency")
+    cached.write_bytes(b"changed cached dependency")
     with pytest.raises(ValueError, match="prepared build"):
         runtime.reuse_prepared_build(adapter, tmp_path, descriptor)
 
 
 def loopback_profile(tmp_path, monkeypatch):
-    import sys
-
-    from harness.remote_target import TargetProfile
 
     base = tmp_path / "prepared"
     profile = TargetProfile(
@@ -48,6 +59,7 @@ def loopback_profile(tmp_path, monkeypatch):
         60,
     )
     worker = r'''
+import os
 import sys
 from pathlib import Path
 from harness import runtime, target_worker
@@ -73,8 +85,8 @@ print(json.dumps({
 runtime.Adapter.prepare = prepare
 target_worker.TARGET_LOCK = Path(sys.argv[1])
 target_worker.check_revision = lambda request: None
-with __import__("os").fdopen(__import__("os").dup(sys.stdout.fileno()), "wb") as output:
-    __import__("os").dup2(sys.stderr.fileno(), sys.stdout.fileno())
+with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     target_worker.main(sys.stdin.buffer, output)
 '''
     monkeypatch.setattr(
@@ -86,7 +98,6 @@ with __import__("os").fdopen(__import__("os").dup(sys.stdout.fileno()), "wb") as
 
 
 def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, monkeypatch):
-    from harness import remote_target
 
     profile = loopback_profile(tmp_path, monkeypatch)
     base = Path(profile.workspace_dir)
@@ -104,8 +115,6 @@ def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, mon
 
 
 def test_cycle_readiness_binds_every_seed_launch_and_prepared_build():
-    from harness.target_contract import check_target_ready, target_ready
-    from harness.verify import SCENARIOS
 
     build = {
         "build_id": "prepared-fixture",
@@ -137,13 +146,6 @@ def test_cycle_readiness_binds_every_seed_launch_and_prepared_build():
 
 
 def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, monkeypatch):
-    import json
-    import os
-    import tarfile
-
-    from harness import remote_target
-    from harness.peak_messages import signing_key
-    from harness.verify import SCENARIOS
 
     profile = loopback_profile(tmp_path, monkeypatch)
     adapter = runtime.Adapter("python", "aiohttp")
@@ -166,3 +168,42 @@ def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, m
     assert public["order"] == list(SCENARIOS)
     assert public["launch"] == 2
     assert "build_id" not in str(public)
+
+
+def test_cancel_with_an_unresponsive_target_reaps_control_process(tmp_path, monkeypatch):
+
+    profile = loopback_profile(tmp_path, monkeypatch)
+    worker = """
+import json, os, sys, time
+from pathlib import Path
+from harness.target_contract import target_ready
+request = json.loads(sys.stdin.readline())
+Path(sys.argv[1]).write_text(str(os.getpid()))
+print(json.dumps(target_ready(request)), flush=True)
+sys.stdin.readline()
+time.sleep(5)
+"""
+    pid_file = tmp_path / "pid"
+    monkeypatch.setattr(
+        type(profile), "command", lambda self: [sys.executable, "-B", "-c", worker, str(pid_file)]
+    )
+    monkeypatch.setattr(remote_target, "CLEANUP_SECONDS", 0.1)
+    (tmp_path / "evidence").mkdir()
+    session = remote_target.RemoteTargetSession(
+        runtime.Adapter("python", "aiohttp"),
+        tmp_path,
+        profile,
+        load_cpus=(min(os.sched_getaffinity(0)),),
+    )
+    build = dict(
+        build_id="prepared-fixture",
+        build_sha256="0" * 64,
+        dependencies_sha256="1" * 64,
+        launch_sha256="2" * 64,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        with session.running_cycle(SCENARIOS, dict.fromkeys(SCENARIOS, "3" * 32), build, 2):
+            cancelled = monotonic()
+            raise KeyboardInterrupt
+    assert monotonic() - cancelled < 2
+    assert not Path("/proc", pid_file.read_text()).exists()

@@ -2,7 +2,7 @@
 
 import os
 import shutil
-from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from time import monotonic_ns
 

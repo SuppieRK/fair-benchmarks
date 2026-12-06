@@ -29,6 +29,7 @@ from harness.target_contract import (
 )
 
 CONTROL_SECONDS = 180
+CLEANUP_SECONDS = 15
 
 
 def validate_target_path(name, setting):
@@ -141,6 +142,7 @@ class ControlChannel:
         self.pending = bytearray()
         self.awaiting_reply = False
         self.archive_reply = None
+        self.cleanup_deadline = None
 
     def send(self, command, **arguments):
         if self.awaiting_reply:
@@ -150,7 +152,11 @@ class ControlChannel:
         self.process.stdin.flush()
 
     def read_chunk(self, deadline):
-        timeout = max(0, deadline - monotonic())
+        if self.cleanup_deadline is not None:
+            deadline = min(deadline, self.cleanup_deadline)
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Target control connection timed out")
         readable, _, _ = select.select([self.process.stdout], [], [], timeout)
         if not readable:
             raise TimeoutError("Target control connection timed out")
@@ -243,7 +249,7 @@ def worker_channel(command):
             with suppress(BrokenPipeError):
                 process.stdin.close()
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=CLEANUP_SECONDS)
             except subprocess.TimeoutExpired:
                 process.kill()
 
@@ -365,6 +371,7 @@ class RemoteTargetSession(RemoteOperations):
                 try:
                     yield profile.benchmark_endpoint
                 except BaseException:
+                    channel.cleanup_deadline = monotonic() + CLEANUP_SECONDS
                     with suppress(OSError, ValueError):
                         self.stop()
                     raise
