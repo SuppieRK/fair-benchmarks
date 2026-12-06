@@ -570,6 +570,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         }
         if scenario == "upload":
             files["files-on-disk.tsv"] = b""
+        response_size = 100 if contract >= 6 and scenario == "json" else 3
         for worker in (1, 2):
             responses = sum(issued[worker - 1 :: 2])
             row = (0, responses) if deferred else (responses, 0)
@@ -588,7 +589,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 if stored:
                     files["files-on-disk.tsv"] += stored
             histogram = "" if deferred else f"1={responses}"
-            payload_bytes = 0 if deferred else responses * 3
+            payload_bytes = 0 if deferred else responses * response_size
             files[f"worker-{worker}.window.tsv"] = (
                 f"measured\t0\t{row[0]}\t0\t{row[1]}\t{payload_bytes}\t{payload_bytes}\t{histogram}\t\n"
                 "drain\t0\t0\t0\t0\t0\t0\t\t\n"
@@ -596,7 +597,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         if contract >= 6:
             transport = files["zrk.json"]["closed_window"]
             transport.update(
-                measured_response_body_bytes=count * 3,
+                measured_response_body_bytes=count * response_size,
                 drain_response_bytes=0,
                 drain_response_body_bytes=0,
             )

@@ -215,3 +215,22 @@ def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_pat
     assert not result["eligible_windows"]
     assert result["launches"][1]["status"] == "insufficient_client_load"
     assert snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+
+
+def test_json_receipts_must_fit_the_required_fields(tmp_path, monkeypatch):
+    def edit(number, scenario, entries, prefix):
+        if number == 1 and scenario == "json":
+            path = prefix + "windows/measurement-1/"
+            for worker in (1, 2):
+                key = path + f"worker-{worker}.window.tsv"
+                fields = entries[key].split(b"\t")
+                fields[5] = fields[6] = str(int(fields[2]) * 3).encode()
+                entries[key] = b"\t".join(fields)
+            native = entries[path + "zrk.json"]["closed_window"]
+            native["measured_response_body_bytes"] = native["measured"]["responses"] * 3
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
+    result = snapshot["scenarios"]["json"]["adapters"][SERVER]
+    assert result["launches"][0]["status"] == "response_body_mismatch"
+    assert not result["eligible_windows"]

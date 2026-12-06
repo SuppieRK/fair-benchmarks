@@ -154,7 +154,9 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
     assert (provenance / "gatling-runtime-artifacts.txt").read_text().splitlines() == [
         f"{sha256_file(jar)}  {jar.name}" for jar in jars
     ]
-    assert "classes/bench/runner/RoomPeak.class" in (provenance / "gatling-build.sha256").read_text()
+    assert (
+        "classes/bench/runner/RoomPeak.class" in (provenance / "gatling-build.sha256").read_text()
+    )
     assert "pom.xml" in read_json(provenance / "generator.json")["build"]["sources"]
     classes = gatling / "build/gatling/classes"
     (classes / "bench/runner/RoomPeak.class").write_bytes(b"changed")

@@ -305,6 +305,13 @@ def verify_worker_admissions(evidence, scenario, worker, workers, issued):
             "worker_admissions_mismatch",
             f"HTTP verification exceeds admissions for worker {worker}",
         )
+    if scenario == "json":
+        # Five required integer fields in the shortest possible JSON representation.
+        minimum = len(b'{"accepted":0,"clicks":0,"durationMsTotal":0,"idSum":0,"noteBytes":0}')
+        if any(row.response_bytes < row.correct * minimum for row in summaries):
+            raise TrafficEvidenceError(
+                "response_body_mismatch", "Invalid verified JSON receipt size"
+            )
     if scenario == "health" and any(
         row.payload_bytes != row.correct * 3
         or (not row.incorrect and row.response_bytes != row.payload_bytes)
