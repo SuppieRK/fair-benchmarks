@@ -13,12 +13,14 @@ from tempfile import TemporaryFile
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
+from harness.window_cpu import measured_cpu_share
 from harness.window_quality import qualify_window, steal_shares, validate_cpu_floor
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
 SAMPLE = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/generator-resources\.ndjson")
 REPLAY = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/corpus-replay\.json")
+INVOCATION = re.compile(r"windows/measurement-[1-9]\d*/generator-invocation\.json")
 TARGET_TIMELINE = "target/target-resources.ndjson"
 TARGET_HOST = "target/host.json"
 TARGET_DOCUMENTS = {
@@ -147,7 +149,10 @@ def public_timeline(data):
         process = take(values.get("workload_process", {}), fields)
         points.append(
             {
-                **take(record, ("kind", "phase", "sample_finished_monotonic_ns")),
+                **take(
+                    record,
+                    ("kind", "phase", "sample_finished_monotonic_ns", "clock_ticks_per_second"),
+                ),
                 "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
                 "process": process,
                 "resources": take(
@@ -232,7 +237,7 @@ def latency_groups(groups):
     }
 
 
-def sample_window(documents, sample):
+def sample_window(documents, sample, cpu_context):
     name = sample["evidence"]
     if not WINDOW.fullmatch(name):
         raise ValueError("Invalid measurement evidence path")
@@ -244,6 +249,17 @@ def sample_window(documents, sample):
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
     summary = take(window, WINDOW_FIELDS)
+    if cpu_context is not None:
+        invocation = document(
+            documents, name.removesuffix("window.json") + "generator-invocation.json"
+        )
+        summary["measured_target_cpu"] = measured_cpu_share(
+            window.get("window") or {},
+            invocation,
+            cpu_context.get("target_timeline", []),
+            (cpu_context.get("target") or {}).get("cpu_capacity"),
+            window.get("measured_seconds"),
+        )
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
         traffic = window.get(field)
         if isinstance(traffic, dict):
@@ -289,7 +305,7 @@ def sample_window(documents, sample):
     return summary
 
 
-def measured_windows(documents, result, repeat):
+def measured_windows(documents, result, repeat, cpu_context=None):
     samples = result["windows"]
     warmups = result["warmups"]
     sequence = [f"windows/measurement-{index}/window.json" for index in range(1, len(samples) + 1)]
@@ -300,7 +316,7 @@ def measured_windows(documents, result, repeat):
         and (len(samples) != repeat or any(sample["verdict"] != "pass" for sample in warmups))
     ):
         raise ValueError("Measured window sequence does not match the recorded load profile")
-    return [sample_window(documents, sample) for sample in samples]
+    return [sample_window(documents, sample, cpu_context) for sample in samples]
 
 
 def checked_median(windows, reported):
@@ -388,6 +404,7 @@ def read_evidence(path, cohort, *, control=False):
             archive,
             lambda name: (
                 name in CONTROLLER_DOCUMENTS
+                or INVOCATION.fullmatch(name)
                 or WINDOW.fullmatch(name)
                 or SAMPLE.fullmatch(name)
                 or REPLAY.fullmatch(name)
@@ -415,7 +432,12 @@ def read_evidence(path, cohort, *, control=False):
         ):
             raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
         details = target_details(spool)
-        windows = measured_windows(documents, result, load_profile["repeat"])
+        windows = measured_windows(
+            documents,
+            result,
+            load_profile["repeat"],
+            details if cohort["methodology_version"] >= 5 else None,
+        )
         checked_median(windows, result.get("median_goodput"))
         qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]

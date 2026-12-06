@@ -495,6 +495,11 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
             )
             self.record_offered_inputs(path, details)
+            body_bytes = details.get("input", {}).get("request_body_bytes", 0)
+            if details["http_message_bytes"]["upload"] < body_bytes + details["issued"] * len(
+                b"GET / HTTP/1.1\r\n\r\n"
+            ):
+                raise ValueError("Invalid zrk admitted HTTP request bytes for the offered fixtures")
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,

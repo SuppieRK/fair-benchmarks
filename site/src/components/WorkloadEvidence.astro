@@ -94,14 +94,15 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                 <strong>Window {window.repetition ?? index + 1}{window.launch && ` · launch ${window.launch}`}</strong>
                 <dl class="fact-grid">
                   {Object.entries(window.network_share ?? {}).map(([direction, share]) => (
-                    <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput{window.estimated_transfer_bytes ? " (estimated)" : ""}</dt><dd>{percentage(share)}</dd></div>
+                    <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput{(run.methodology_version === 4 || (run.methodology_version >= 5 && ["websocket", "webhook"].includes(workload))) ? " (estimated)" : ""}</dt><dd>{percentage(share)}</dd></div>
                   ))}
                   {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
                   {window.rtt_ceiling_per_second != null && <div><dt>Round-trip ceiling</dt><dd>{format(window.rtt_ceiling_per_second)} {workload === "websocket" ? "acks/s" : "requests/s"}</dd></div>}
                   {window.rtt_share != null && <div><dt>Share of round-trip ceiling</dt><dd>{percentage(window.rtt_share)}</dd></div>}
                   {cohort.load_profile.minimum_target_busy != null && <div><dt>Required target CPU share</dt><dd>{percentage(cohort.load_profile.minimum_target_busy)}</dd></div>}
                   {window.target_sample_seconds != null && <div><dt>Target CPU sample duration</dt><dd>{withUnit(window.target_sample_seconds, "s")}</dd></div>}
-                  <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>
+                  {window.measured_target_cpu && <div><dt>Target CPU during measurement</dt><dd>{percentage(window.measured_target_cpu.lower)}–{percentage(window.measured_target_cpu.upper)}</dd></div>}
+                  <div><dt>{run.methodology_version >= 5 ? "Target CPU across generator invocation" : "Target CPU share"}</dt><dd>{percentage(window.target_busy)}</dd></div>
                   <div><dt>Target peak RSS</dt><dd>{withUnit(window.target_after?.peak_rss_kib, "MiB", 1024)}</dd></div>
                   <div><dt>Generator CPU share</dt><dd>{percentage(window.generator_busy)}</dd></div>
                   <div><dt>Generator CPU time</dt><dd>{withUnit(window.generator_cpu_seconds, "s")}</dd></div>

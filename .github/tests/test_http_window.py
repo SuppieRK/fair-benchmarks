@@ -137,7 +137,8 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
     }
 
 
-def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("short_counter", (False, True))
+def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypatch, short_counter):
     def run(_session, _command, log, _timeout, _cpus):
         path = log.parent
         rows = (path / "1.tsv").read_text().splitlines()
@@ -166,6 +167,8 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         report["closed_window"]["admitted_request_bytes"] += sum(
             int(row.split("\t")[-1]) for row in rows[:2]
         )
+        if short_counter:
+            report["closed_window"]["admitted_request_bytes"] = 142
         write_json(path / peak.ZRK_REPORT, report)
         expected.append((name, int(size), digest))
         verified_body_bytes.update(upload=int(body_size), download=len(payload))
@@ -190,6 +193,10 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
 
     result = peak.record_window(driver, SimpleNamespace(verify_uploads=verify_uploads), prepared)
 
+    if short_counter:
+        assert result["verdict"] == "execution_failed"
+        assert "admitted HTTP request bytes" in result["failure"]["message"]
+        return
     assert (result["issued"], result["correct"], result["correct_completion_share"]) == (2, 1, 0.5)
     assert (result["goodput_count"], result["goodput"], result["goodput_unit"]) == (
         1,

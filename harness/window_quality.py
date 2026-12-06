@@ -164,31 +164,42 @@ def rtt_verdict(window, scenario, references, profile):
 
 def target_cpu_verdict(window, profile):
     floor = validate_cpu_floor(profile.get("minimum_target_busy"))
-    busy = window.get("target_busy")
-    if not numeric(busy) or busy < 0:
+    bounds = window.get("measured_target_cpu")
+    if not bounds:
         return "target_cpu_evidence_missing"
-    return "target_not_saturated" if busy < floor else "pass"
+    if bounds["lower"] >= floor:
+        return "pass"
+    return "target_not_saturated" if bounds["upper"] < floor else "target_cpu_inconclusive"
+
+
+def bandwidth_verdict(window, scenario, references, gate):
+    if gate.directions(scenario):
+        shares = network_share(window, scenario, references, gate)
+        window["network_share"] = shares
+        if shares is None:
+            return "network_evidence_missing"
+        if max(shares.values()) >= NETWORK_SHARE_LIMIT:
+            return "network_limited"
+    return "pass"
 
 
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
-    if window["verdict"] != "pass":
+    initial = window["verdict"]
+    if initial != "pass" and (methodology_version < 5 or window.get("goodput") is None):
         return
     gate = NETWORK_GATES[methodology_version]
-    if gate.directions(scenario):
-        shares = network_share(window, scenario, references, gate)
-        window["network_share"] = shares
-        if shares is None:
-            window["verdict"] = "network_evidence_missing"
-        elif max(shares.values()) >= NETWORK_SHARE_LIMIT:
-            window["verdict"] = "network_limited"
-    if window["verdict"] == "pass":
-        window["verdict"] = steal_verdict(window.get("target_steal_share"))
+    verdicts = [
+        initial,
+        bandwidth_verdict(window, scenario, references, gate),
+        steal_verdict(window.get("target_steal_share")),
+    ]
     if methodology_version >= 5:
-        verdicts = [window["verdict"], rtt_verdict(window, scenario, references, profile)]
+        verdicts.append(rtt_verdict(window, scenario, references, profile))
         if not control:
             verdicts.append(target_cpu_verdict(window, profile))
-        flags = [verdict for verdict in verdicts if verdict != "pass"]
+    flags = list(dict.fromkeys(verdict for verdict in verdicts if verdict != "pass"))
+    if methodology_version >= 5:
         window["capacity_flags"] = flags
-        window["verdict"] = flags[0] if flags else "pass"
+    window["verdict"] = flags[0] if flags else "pass"

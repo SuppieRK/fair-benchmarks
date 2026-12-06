@@ -1,3 +1,4 @@
+import io
 import json
 import shutil
 import tarfile
@@ -562,7 +563,7 @@ def test_candidate_must_demonstrate_rtt_headroom_and_target_load(scenario, cycle
         "verdict": "pass",
         "http_message_bytes": traffic,
         "estimated_transfer_bytes": traffic,
-        "target_busy": busy,
+        "measured_target_cpu": {"lower": busy, "upper": busy},
         "target_steal_share": 0.0,
         "measured_seconds": 10,
         "goodput": cycles if scenario != "websocket" else 4500,
@@ -586,7 +587,7 @@ def test_candidate_cpu_floor_is_frozen_per_workload_and_controls_still_require_r
     initial = {
         "verdict": "pass",
         "http_message_bytes": {"upload": 100, "download": 100},
-        "target_busy": 0.45,
+        "measured_target_cpu": {"lower": 0.45, "upper": 0.45},
         "target_steal_share": 0.0,
         "measured_seconds": 10,
         "goodput": 2500,
@@ -609,6 +610,10 @@ def test_candidate_cpu_floor_is_frozen_per_workload_and_controls_still_require_r
     )
     qualify_window(missing, "catalog", refs, 5, profile=profile)
     assert missing["capacity_flags"] == ["network_evidence_missing", "target_not_saturated"]
+
+    stolen = dict(initial, verdict="target_cpu_steal", target_steal_share=0.1, goodput=2560)
+    qualify_window(stolen, "catalog", refs, 5, profile=profile)
+    assert stolen["capacity_flags"] == ["target_cpu_steal", "rtt_limited", "target_not_saturated"]
 
 
 def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
@@ -646,6 +651,7 @@ def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
         (5, "target_not_saturated"),
         (5, "rtt_evidence_missing"),
         (5, "target_cpu_evidence_missing"),
+        (5, "target_cpu_inconclusive"),
     ],
 )
 def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
@@ -698,11 +704,45 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
                 "upload": size if excluded == "network_limited" else 10,
                 "download": 20,
             }
-            entries[WINDOW]["target_busy"] = 0.7
-            if number == 2 and excluded == "target_not_saturated":
-                entries[WINDOW]["target_busy"] = 0.69
+            # Generator spends 5s setting up before a 10s window. A low invocation
+            # average cannot disqualify an adapter busy throughout the measured work.
+            entries[WINDOW]["target_busy"] = 0.4
+            ns = 10**9
+            entries[WINDOW]["window"] = {"start_ns": 5 * ns, "cutoff_ns": 15 * ns}
+            entries[WINDOW.replace("window.json", "generator-invocation.json")] = {
+                "start": {"monotonic_ns": 0},
+                "end": {"monotonic_ns": 16 * ns},
+                "target_roundtrips": {
+                    phase: {"target_minus_controller_monotonic_bounds_ns": [1, 2]}
+                    for phase in ("start", "end")
+                },
+            }
+            with tarfile.open(fileobj=io.BytesIO(entries["remote-target.tar.gz"])) as source:
+                target_docs = {
+                    item.name.removeprefix("evidence/"): source.extractfile(item).read()
+                    for item in source
+                }
+            busy = 0.4 if number == 2 and excluded == "target_not_saturated" else 0.95
+            if number == 2 and excluded == "target_cpu_inconclusive":
+                busy = 0.70
+            target_docs["target/target-resources.ndjson"] = b"".join(
+                (
+                    json.dumps(
+                        {
+                            "phase": "measurement-start",
+                            "clock_ticks_per_second": 100,
+                            "clock": {"monotonic_ns": n * ns},
+                            "sample_finished_monotonic_ns": n * ns + 1000,
+                            "values": {"workload_process": {"cpu_seconds": 2 * busy * (n - 5)}},
+                        }
+                    )
+                    + "\n"
+                ).encode()
+                for n in range(6, 16)
+            )
             if number == 2 and excluded == "target_cpu_evidence_missing":
-                del entries[WINDOW]["target_busy"]
+                del target_docs["target/target-resources.ndjson"]
+            entries["remote-target.tar.gz"] = packed(target_docs)
         for name, ticks in (("target_before", 0), ("target_after", 100)):
             entries[WINDOW][name] = {
                 "allocated_cpus": [0, 1],
@@ -723,6 +763,8 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
     with tarfile.open(release / result["asset"]) as asset:
         second = json.load(asset.extractfile("windows.json"))[1]
     assert second["measurement_verdict"] == "pass"
+    if version == 5 and not all_missing:
+        assert result["windows"][0]["target_busy"] == 0.4
     if excluded == "network_limited":
         assert second["network_share"]["upload"] == 0.81
     if version == 5:
