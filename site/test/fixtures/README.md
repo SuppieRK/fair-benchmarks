@@ -13,4 +13,6 @@ These are synthetic snapshots from the publication code at the listed revisions.
 | 2 | 6 | `f31fad1` | Warmed double-concurrency probe |
 | 2 | 7 | `186a609` | Partial cycle with the shared control and one candidate launch |
 
+The additional qualified methodology 2 snapshot uses the passing inputs from `test_versioned_score_uses_same_harness_runner_and_path_bounds` at `4b2efa7`. Its comparison ID, score, contributions, and bounds come from that revision's scoring code. The run and server identity fields come from the methodology 2 publication fixture, with a separate run ID and successful completion status. The rendered leaderboard must place Javalin first with 50.50 points and a 50.5–50.5 interval.
+
 Run `npm test` in `site` to validate and render these fixtures offline after installing dependencies. For pull requests, the site job also fetches the published index and immutable release assets with read-only access and builds the catalog with the proposed code.

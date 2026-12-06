@@ -324,7 +324,8 @@ test("renders frozen releases from each historical snapshot schema and methodolo
       assert.deepEqual([run.schema, run.methodology_version], [schema, method]);
       return run;
     });
-    writeFileSync(input, JSON.stringify(runs));
+    const qualified = JSON.parse(readFileSync(join(site, "test/fixtures/qualified-schema-2-methodology-2.json"), "utf8"));
+    writeFileSync(input, JSON.stringify([...runs, qualified]));
     execFileSync(process.execPath, ["node_modules/astro/bin/astro.mjs", "build", "--outDir", out], {
       cwd: site, env: { ...process.env, BENCHMARK_SNAPSHOTS: input, ASTRO_TELEMETRY_DISABLED: "1", NODE_V8_COVERAGE: "" },
     });
@@ -336,6 +337,11 @@ test("renders frozen releases from each historical snapshot schema and methodolo
       assert.ok(detail.includes(`/releases/download/benchmark-${keyFor(run)}/`));
       assert.ok(detail.includes(formats[index][2]), `Missing historical evidence for run ${keyFor(run)}`);
     }
+    const board = readFileSync(join(out, "leaderboards", qualified.comparison_id, "index.html"), "utf8");
+    assert.match(board, /href="\/fair-benchmarks\/runs\/208-2\/java\/javalin\/"/);
+    assert.match(board, /Rank <\/span>1<\/span>/);
+    assert.match(board, /Overall score <\/span><strong>50\.50<\/strong>/);
+    assert.match(board, /95% CI 50\.5–50\.5/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
