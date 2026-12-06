@@ -235,6 +235,9 @@ def test_cycle_score_pairs_startup_with_workloads_before_taking_the_median():
         assert sum(row["points"] for row in part["scored_inputs"]) / 2 == part["contribution"]
     for part in score["startup"]:
         reference = refs[part["id"]]
-        assert [row["measurement"] for row in part["scored_inputs"]] == [reference / 4, reference * 4]
+        assert [row["measurement"] for row in part["scored_inputs"]] == [
+            reference / 4,
+            reference * 4,
+        ]
     results["health"]["startup"][0]["launch"] = 5
     assert qualified_score(results, policy) is None

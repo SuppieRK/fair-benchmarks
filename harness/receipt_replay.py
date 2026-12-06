@@ -21,7 +21,14 @@ from harness.corpus import (
     websocket_corpus,
 )
 from harness.http import assert_json
-from harness.http_window import PHASES, Verification, cyclic_slot, keyed_receipts, read_transport, shard_slot
+from harness.http_window import (
+    PHASES,
+    Verification,
+    cyclic_slot,
+    keyed_receipts,
+    read_transport,
+    shard_slot,
+)
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
@@ -115,7 +122,8 @@ def latency_matches(verified, arm, phase):
     observed = verified.summary()
     return (
         group.get("latency_samples") == observed["latency_samples"]
-        and group.get("latency_histogram_us") == [list(pair) for pair in observed["latency_histogram_us"]]
+        and group.get("latency_histogram_us")
+        == [list(pair) for pair in observed["latency_histogram_us"]]
         and group.get("p95_ms") == observed["p95_ms"]
         and (phase != "measured" or arm.get("p95_ms") == observed["p95_ms"])
     )

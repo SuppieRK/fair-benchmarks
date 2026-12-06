@@ -721,7 +721,16 @@ def test_webhook_replay_allows_only_possible_admissions_at_cutoff(indices, valid
     assert valid_admissions(observed, generated, clients=2, webhook=True) is valid
 
 
-@pytest.mark.parametrize(("scenario","change"), [("health","drain"),("download","missing_drain"),("json","histogram"),("catalog","p95"),("upload","p95")])
+@pytest.mark.parametrize(
+    ("scenario", "change"),
+    [
+        ("health", "drain"),
+        ("download", "missing_drain"),
+        ("json", "histogram"),
+        ("catalog", "p95"),
+        ("upload", "p95"),
+    ],
+)
 def test_native_http_drain_and_latency_must_match(tmp_path, monkeypatch, scenario, change):
     def edit(i, key, entries, prefix):
         if i != 2 or key != scenario:
@@ -736,12 +745,13 @@ def test_native_http_drain_and_latency_must_match(tmp_path, monkeypatch, scenari
             entries[worker] = entries[worker].split(b"drain")[0]
         else:
             entries[worker] = entries[worker].replace(b"1=", b"100=")
+
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
     qualify_snapshot(snapshot)
     assert not snapshot_scores(snapshot)
 
 
-@pytest.mark.parametrize(("launch","status"), [(0, "unavailable"), (1, "failed"), (1, None)])
+@pytest.mark.parametrize(("launch", "status"), [(0, "unavailable"), (1, "failed"), (1, None)])
 def test_v4_audit_failure_remains_inspectable_and_unranked(tmp_path, launch, status):
     def edit(i, key, entries, prefix):
         if i == launch and key == "health":
@@ -797,12 +807,18 @@ def test_verified_drain_response_does_not_change_scored_http_goodput_or_p95(tmp_
         report["drain"]["responses"] = 1
         arm["issued"] = report["issued"]
         arm["late_correct"] = 1
-        arm["groups"]["drain"] = {"latency_samples": 1, "latency_histogram_us": [[20,1]], "p95_ms": 0.02}
+        arm["groups"]["drain"] = {
+            "latency_samples": 1,
+            "latency_histogram_us": [[20, 1]],
+            "p95_ms": 0.02,
+        }
         worker = window + "worker-1.window.tsv"
-        entries[worker] = entries[worker].replace(b"drain\t0\t0\t0\t0\t0\t0\t\t", b"drain\t0\t1\t0\t0\t3\t3\t2=1\t")
+        entries[worker] = entries[worker].replace(
+            b"drain\t0\t0\t0\t0\t0\t0\t\t", b"drain\t0\t1\t0\t0\t3\t3\t2=1\t"
+        )
 
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
     qualify_snapshot(snapshot)
     assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
     probe = snapshot["scenarios"]["health"]["adapters"][SERVER]["windows"][1]["concurrency_probe"]
-    assert (probe["correct"], probe["late_correct"], probe["p95_ms"]) == (1000,1,0.01)
+    assert (probe["correct"], probe["late_correct"], probe["p95_ms"]) == (1000, 1, 0.01)
