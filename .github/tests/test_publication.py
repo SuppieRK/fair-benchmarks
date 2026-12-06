@@ -823,3 +823,88 @@ def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path)
     assert report["exit_code"] == 1
     assert report["controller_exception"] == "ValueError"
     assert report["log_sha256"] == sha256_file(log)
+
+
+@pytest.mark.parametrize(
+    ("probe_rate", "probe_verdict", "expected"),
+    [
+        (1099, "pass", "pass"),
+        (1100, "pass", "target_not_saturated"),
+        (899, "pass", "throughput_regressed"),
+        (1000, "generator_limited", "concurrency_probe_inconclusive"),
+    ],
+)
+def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_rate, probe_verdict, expected):
+    from harness.window_quality import qualify_window
+
+    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    refs = dict.fromkeys(
+        ("before", "after"),
+        {"small": [1_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), sample)},
+    )
+    window = {
+        "verdict": "pass",
+        "target_steal_share": 0.0,
+        "measured_seconds": 30,
+        "concurrency": 32,
+        "goodput": 1000,
+        "http_message_bytes": {"upload": 50, "download": 100},
+        "measured_target_cpu": {"lower": 0.30, "upper": 0.36},
+    }
+    window["concurrency_probe"] = dict(
+        window, concurrency=64, goodput=probe_rate, verdict=probe_verdict, warmup_verdict="pass"
+    )
+    qualify_window(window, "health", refs, 6, profile={"concurrency": 32, "seconds": 30})
+    assert window["verdict"] == expected
+    assert window["goodput"] == 1000
+
+
+@pytest.mark.parametrize(
+    ("probe_goodput", "expected"),
+    [(105, "pass"), (115, "target_not_saturated"), (None, "concurrency_probe_inconclusive")],
+)
+def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
+    tmp_path, probe_goodput, expected
+):
+    from harness.publication import read_evidence
+
+    directory, archive, _ = evidence_tree(tmp_path, versioned=True)
+    cohort = read_json(directory / "cohort.json")
+    cohort["methodology_version"] = 6
+    cohort["load_profile"]["seconds"] = 30
+    transfer = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    cohort["reference_path"] = dict.fromkeys(
+        ("before", "after"),
+        {"small": [1_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), transfer)},
+    )
+    with tarfile.open(archive, "r:gz") as source:
+        entries = {
+            item.name.removeprefix("evidence/"): source.extractfile(item).read() for item in source
+        }
+    entries["profile.json"] = dict(json.loads(entries["profile.json"]), seconds=30)
+    raw = json.loads(entries["result.json"])
+    raw["windows"][0]["goodput"] = raw["median_goodput"] = 100
+    entries["result.json"] = raw
+    sample = {
+        "concurrency": 4,
+        "verdict": "pass",
+        "measured_seconds": 30,
+        "goodput": 100,
+        "http_message_bytes": {"upload": 50, "download": 100},
+    }
+    for field, ticks in [("target_before", 0), ("target_after", 100)]:
+        sample[field] = {
+            "allocated_cpus": [0, 1],
+            "host_cpu_ticks": {cpu: [ticks, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")},
+        }
+    entries[WINDOW] = sample
+    if probe_goodput is not None:
+        entries["windows/probe-1/window.json"] = dict(sample, concurrency=8, goodput=probe_goodput)
+        entries["windows/warmup-probe-1/window.json"] = dict(
+            sample, concurrency=8, measured_seconds=15
+        )
+    archive.write_bytes(packed(entries))
+    archive.with_suffix(".gz.sha256").write_text(f"{sha256_file(archive)}  {archive.name}\n")
+    _, result = read_evidence(archive, cohort)
+    assert result["windows"][0]["verdict"] == expected
+    assert result["median_goodput"] == (100 if expected == "pass" else None)

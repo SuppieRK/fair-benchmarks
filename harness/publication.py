@@ -14,13 +14,22 @@ from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
 from harness.window_cpu import measured_cpu_share
-from harness.window_quality import qualify_window, steal_shares, validate_cpu_floor
+from harness.window_quality import (
+    MINIMUM_WARMUP_SECONDS,
+    PLATEAU_MINIMUM_SECONDS,
+    qualify_window,
+    steal_shares,
+    validate_cpu_floor,
+)
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
-SAMPLE = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/generator-resources\.ndjson")
-REPLAY = re.compile(r"windows/(?:warmup|measurement)-[1-9]\d*/corpus-replay\.json")
-INVOCATION = re.compile(r"windows/measurement-[1-9]\d*/generator-invocation\.json")
+PROBE = re.compile(r"windows/(?:warmup-)?probe-[1-9]\d*/window\.json")
+SAMPLE = re.compile(
+    r"windows/(?:warmup(?:-probe)?|measurement|probe)-[1-9]\d*/generator-resources\.ndjson"
+)
+REPLAY = re.compile(r"windows/(?:warmup(?:-probe)?|measurement|probe)-[1-9]\d*/corpus-replay\.json")
+INVOCATION = re.compile(r"windows/(?:probe|measurement)-[1-9]\d*/generator-invocation\.json")
 TARGET_TIMELINE = "target/target-resources.ndjson"
 TARGET_HOST = "target/host.json"
 TARGET_DOCUMENTS = {
@@ -37,8 +46,8 @@ CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, "remote-target.json", "result.json", G
 TARGET_ARCHIVE = "remote-target.tar.gz"
 SNAPSHOT = "snapshot.json"
 LOAD_FIELDS = ("concurrency", "seconds", "warmup_seconds", "load_cpus")
-PUBLISH_MINIMUM = {"warmup_seconds": 15, "seconds": 10}
 WINDOW_FIELDS = (
+    "concurrency",
     "verdict",
     "goodput",
     "goodput_count",
@@ -248,6 +257,10 @@ def sample_window(documents, sample, cpu_context):
         or window.get("goodput") != sample.get("goodput")
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
+    return public_window(documents, name, window, cpu_context)
+
+
+def public_window(documents, name, window, cpu_context):
     summary = take(window, WINDOW_FIELDS)
     if cpu_context is not None:
         invocation = document(
@@ -319,6 +332,21 @@ def measured_windows(documents, result, repeat, cpu_context=None):
     return [sample_window(documents, sample, cpu_context) for sample in samples]
 
 
+def attach_concurrency_probes(windows, documents, details, profile):
+    for index, window in enumerate(windows, 1):
+        name = f"windows/probe-{index}/window.json"
+        raw = document(documents, name)
+        warmup = document(documents, f"windows/warmup-probe-{index}/window.json")
+        probe = public_window(documents, name, raw, details) if raw else {}
+        probe["warmup_verdict"] = warmup.get("verdict", "missing")
+        if warmup.get("verdict") == "pass" and (
+            warmup.get("measured_seconds") != profile["warmup_seconds"]
+            or warmup.get("concurrency") != 2 * profile["concurrency"]
+        ):
+            raise ValueError("Concurrency probe warm-up differs from the cohort profile")
+        window["concurrency_probe"] = probe
+
+
 def checked_median(windows, reported):
     rates = [window.get("goodput") for window in windows if window["verdict"] == "pass"]
     if any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in rates):
@@ -377,8 +405,9 @@ def qualify_measurement_windows(windows, cohort, target, *, control):
         return
     cpu_keys = {f"cpu{i}" for i in target.get("cpu_ids", [])}
     for window in windows:
-        if set(window["target_steal_by_cpu"] or {}) != cpu_keys:
-            window["target_steal_share"] = None
+        for arm in (window, window.get("concurrency_probe") or {}):
+            if set(arm.get("target_steal_by_cpu") or {}) != cpu_keys:
+                arm["target_steal_share"] = None
         window["measurement_verdict"] = window["verdict"]
         if (
             window["verdict"] == "pass"
@@ -404,6 +433,7 @@ def read_evidence(path, cohort, *, control=False):
             archive,
             lambda name: (
                 name in CONTROLLER_DOCUMENTS
+                or PROBE.fullmatch(name)
                 or INVOCATION.fullmatch(name)
                 or WINDOW.fullmatch(name)
                 or SAMPLE.fullmatch(name)
@@ -438,6 +468,8 @@ def read_evidence(path, cohort, *, control=False):
             load_profile["repeat"],
             details if cohort["methodology_version"] >= 5 else None,
         )
+        if cohort["methodology_version"] == 6 and not control:
+            attach_concurrency_probes(windows, documents, details, load_profile)
         checked_median(windows, result.get("median_goodput"))
         qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
@@ -534,14 +566,18 @@ def check_cohort(cohort, scenario, identity):
         or not re.fullmatch(r"[a-f\d]{64}", cohort.get("methodology_sha256", ""), re.ASCII)
     ):
         raise ValueError(f"{scenario} does not identify a versioned methodology")
-    if cohort["methodology_version"] >= 5:
+    if cohort["methodology_version"] == 5:
         validate_cpu_floor(load_profile.get("minimum_target_busy"))
+    minimum_seconds = PLATEAU_MINIMUM_SECONDS if cohort["methodology_version"] >= 6 else 10
     if any(
         type(load_profile.get(key)) is not int or load_profile[key] < threshold
-        for key, threshold in PUBLISH_MINIMUM.items()
+        for key, threshold in (
+            ("warmup_seconds", MINIMUM_WARMUP_SECONDS),
+            ("seconds", minimum_seconds),
+        )
     ):
         raise ValueError(
-            f"{scenario} requires at least 15 seconds of warm-up and 10 seconds per measurement"
+            f"{scenario} requires at least 15 seconds of warm-up and {minimum_seconds} seconds per measurement"
         )
     adapters = [adapter_id(adapter) for adapter in cohort["adapters"]]
     rounds = [[adapter_id(adapter) for adapter in order] for order in cohort["rounds"]]
@@ -593,6 +629,8 @@ def publish_launches(release, asset, cohort, launches, codes, expected_launches,
     del result["telemetry"]
     for window in result["windows"]:
         window.pop("latency_histograms", None)
+        if probe := window.get("concurrency_probe"):
+            probe.pop("latency_histograms", None)
     return {**result, "asset": asset, "sha256": checksum}
 
 

@@ -6,7 +6,9 @@ from statistics import median
 
 NETWORK_SHARE_LIMIT = 0.80
 RTT_SHARE_LIMIT = 0.80
-DEFAULT_MINIMUM_TARGET_BUSY = 0.70
+PLATEAU_METHODOLOGY = 6
+MINIMUM_WARMUP_SECONDS = 15
+PLATEAU_MINIMUM_SECONDS = 30
 STEAL_SHARE_LIMIT = 0.05
 TRANSFER_SECONDS = 15
 TRANSFER_STREAMS = 4
@@ -36,12 +38,15 @@ class NetworkGate:
         return self.scenario_directions.get(scenario, ())
 
 
+HTTP_BYTES_GATE = NetworkGate(
+    TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
+)
+
 NETWORK_GATES = {
     3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
     4: NetworkGate(TRANSFER_SECONDS, "estimated_transfer_bytes"),
-    5: NetworkGate(
-        TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
-    ),
+    5: HTTP_BYTES_GATE,
+    6: HTTP_BYTES_GATE,
 }
 
 
@@ -183,22 +188,53 @@ def bandwidth_verdict(window, scenario, references, gate):
     return "pass"
 
 
+def capacity_verdicts(window, scenario, references, version, profile):
+    verdicts = [
+        window["verdict"],
+        bandwidth_verdict(window, scenario, references, NETWORK_GATES[version]),
+        steal_verdict(window.get("target_steal_share")),
+    ]
+    if version >= 5:
+        verdicts.append(rtt_verdict(window, scenario, references, profile))
+    return verdicts
+
+
+def plateau_verdict(window, scenario, references, profile):
+    probe = window.get("concurrency_probe")
+    concurrency = profile["concurrency"]
+    if not probe or not probe.get("verdict") or probe.get("warmup_verdict") != "pass":
+        return "concurrency_probe_inconclusive"
+    verdicts = capacity_verdicts(probe, scenario, references, 6, {"concurrency": 2 * concurrency})
+    probe["capacity_flags"] = list(dict.fromkeys(v for v in verdicts if v != "pass"))
+    if (
+        probe["capacity_flags"]
+        or window.get("concurrency") != concurrency
+        or probe.get("concurrency") != 2 * concurrency
+        or probe.get("measured_seconds") != profile["seconds"]
+        or not numeric(probe.get("goodput"))
+        or probe["goodput"] <= 0
+        or not numeric(window.get("goodput"))
+        or window["goodput"] <= 0
+    ):
+        return "concurrency_probe_inconclusive"
+    ratio = probe["goodput"] / window["goodput"]
+    probe["goodput_ratio"] = ratio
+    if ratio < 0.90:
+        return "throughput_regressed"
+    return "target_not_saturated" if ratio >= 1.10 else "pass"
+
+
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
     initial = window["verdict"]
     if initial != "pass" and (methodology_version < 5 or window.get("goodput") is None):
         return
-    gate = NETWORK_GATES[methodology_version]
-    verdicts = [
-        initial,
-        bandwidth_verdict(window, scenario, references, gate),
-        steal_verdict(window.get("target_steal_share")),
-    ]
-    if methodology_version >= 5:
-        verdicts.append(rtt_verdict(window, scenario, references, profile))
-        if not control:
-            verdicts.append(target_cpu_verdict(window, profile))
+    verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
+    if not control and methodology_version == 5:
+        verdicts.append(target_cpu_verdict(window, profile))
+    if not control and methodology_version == 6:
+        verdicts.append(plateau_verdict(window, scenario, references, profile))
     flags = list(dict.fromkeys(verdict for verdict in verdicts if verdict != "pass"))
     if methodology_version >= 5:
         window["capacity_flags"] = flags

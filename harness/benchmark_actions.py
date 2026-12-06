@@ -30,13 +30,18 @@ from harness.host_inventory import (
 from harness.peak import validate_profile
 from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
-from harness.window_quality import DEFAULT_MINIMUM_TARGET_BUSY, validate_cpu_floor
+from harness.window_quality import (
+    MINIMUM_WARMUP_SECONDS,
+    PLATEAU_METHODOLOGY,
+    PLATEAU_MINIMUM_SECONDS,
+    validate_cpu_floor,
+)
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = 5
+METHODOLOGY_VERSION = PLATEAU_METHODOLOGY
 
 
 def load_cpu_ids(profile, scenario):
@@ -74,9 +79,8 @@ def profile_arguments(scenario, raw_profiles):
     if type(launches) is not int or launches < 2:
         raise ValueError(f"Set launches to an integer of at least two for {scenario}")
     profile["launches"] = launches
-    profile["minimum_target_busy"] = validate_cpu_floor(
-        profile.get("minimum_target_busy", DEFAULT_MINIMUM_TARGET_BUSY)
-    )
+    if "minimum_target_busy" in profile:
+        validate_cpu_floor(profile.pop("minimum_target_busy"))  # Superseded v5 setting.
     cpus = load_cpu_ids(profile, scenario)
     profile["load_cpus"] = cpus
     profile.pop("load_cores", None)
@@ -89,6 +93,11 @@ def profile_arguments(scenario, raw_profiles):
                 raise ValueError(f"Set {name} to an integer for {scenario}")
             arguments.extend((f"--{name.replace('_', '-')}", str(value)))
     validate_profile(Namespace(**{"fixture_rate": None, **profile}))
+    if (
+        profile["seconds"] < PLATEAU_MINIMUM_SECONDS
+        or profile["warmup_seconds"] < MINIMUM_WARMUP_SECONDS
+    ):
+        raise ValueError("Use at least 15 seconds of warm-up and 30 seconds per measurement")
     return profile, arguments
 
 
@@ -257,7 +266,16 @@ def run_cohort(environment, *, results=None, checkpoint=None, budget=budget_laun
                 output.mkdir()
                 for adapter in order:
                     code = launch_adapter(
-                        adapter, output, scenario, target_file, arguments, child_environment
+                        adapter,
+                        output,
+                        scenario,
+                        target_file,
+                        [
+                            *arguments,
+                            "--probe-order",
+                            "baseline-first" if number % 2 else "probe-first",
+                        ],
+                        child_environment,
                     )
                     cohort["outcomes"].append({**adapter, "launch": number, "exit_code": code})
                     write_json(manifest, cohort)

@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 from contextlib import contextmanager, suppress
+from copy import copy
 from dataclasses import dataclass
 from itertools import chain
 from math import ceil
@@ -68,6 +69,11 @@ def add_arguments(command):
     command.add_argument("--load-cpus", type=integer_list, required=True)
     command.add_argument("--seconds", type=int, default=4)
     command.add_argument("--warmup-seconds", type=int)
+    command.add_argument(
+        "--probe-order",
+        choices=("baseline-first", "probe-first"),
+        help="Pair every scored window with a warmed window at double concurrency",
+    )
     command.add_argument("--repeat", type=int, default=1)
     command.add_argument(
         "--fixture-rate", type=int, help="Capacity to prepare unique input fixtures for, per second"
@@ -322,6 +328,12 @@ class MessageWindows:
         self.version = "Gatling 3.16.1" if config.scenario == "webhook" else "JDK WebSocket client"
         self.prefix = (*affinity, *build_gatling(os.environ, workspace, evidence))
 
+    def doubled_load(self):
+        probe = copy(self)
+        probe.config = copy(self.config)
+        probe.config.concurrency *= 2
+        return probe
+
     def prepare(self, endpoint, path, seconds):
         config = self.config
         path.mkdir()
@@ -406,6 +418,11 @@ class ZrkWindows:
             if config.scenario in {"upload", "download", "catalog"}
             else None
         )
+
+    def doubled_load(self):
+        probe = copy(self)
+        probe.connections *= 2
+        return probe
 
     def prepare(self, endpoint, path, seconds):
         config = self.config
@@ -683,13 +700,22 @@ def run_windows(
     *,
     target=None,
 ):
+    probe_order = getattr(config, "probe_order", None)
+    arms = [(driver, "measurement", "warmup")]
+    if probe_order:
+        arms.append((driver.doubled_load(), "probe", "warmup-probe"))
+
     def pairs(endpoint):
         for attempt in range(1, config.repeat + 1):
-            measurement = prepare_window(
-                driver, endpoint, windows / f"measurement-{attempt}", config.seconds
-            )
-            warmup = prepare_window(driver, endpoint, windows / f"warmup-{attempt}", warmup_seconds)
-            yield measurement, warmup
+            probe_first = probe_order and ((probe_order == "probe-first") == (attempt % 2 == 1))
+            for arm, name, warmup_name in reversed(arms) if probe_first else arms:
+                measurement = prepare_window(
+                    arm, endpoint, windows / f"{name}-{attempt}", config.seconds
+                )
+                warmup = prepare_window(
+                    arm, endpoint, windows / f"{warmup_name}-{attempt}", warmup_seconds
+                )
+                yield arm, name, measurement, warmup
 
     staged = None
     if target:
@@ -697,9 +723,8 @@ def run_windows(
         remaining = pairs(target.benchmark_endpoint)
         first = next(remaining)
         prep_seconds = monotonic() - started
-        required = (
-            config.repeat * (config.seconds + warmup_seconds) + (config.repeat - 1) * prep_seconds
-        )
+        pair_count = config.repeat * len(arms)
+        required = pair_count * (config.seconds + warmup_seconds) + (pair_count - 1) * prep_seconds
         staged = chain((first,), remaining)
     opening = monotonic()
     with session.running(config.scenario, seed=driver.seed) as endpoint:
@@ -707,22 +732,29 @@ def run_windows(
             raise ValueError(
                 "Measured setup and fixture preparation leave insufficient target lease"
             )
-        for measurement, prepared_warmup in staged if staged is not None else pairs(endpoint):
+        for arm, name, measurement, prepared_warmup in (
+            staged if staged is not None else pairs(endpoint)
+        ):
             path, warmup_path = measurement.path, prepared_warmup.path
             if config.scenario == "download":
                 record_download_cache(session, warmup_path)
-            warmup = record_window(driver, session, prepared_warmup)
-            warmups.append(
-                {
-                    "evidence": f"windows/{warmup_path.name}/window.json",
-                    "verdict": warmup["verdict"],
-                }
-            )
+            warmup = record_window(arm, session, prepared_warmup)
+            if name == "measurement":
+                warmups.append(
+                    {
+                        "evidence": f"windows/{warmup_path.name}/window.json",
+                        "verdict": warmup["verdict"],
+                    }
+                )
             if warmup["verdict"] != "pass":
+                if name == "probe":
+                    raise RuntimeError(f"Concurrency probe warm-up {warmup_path.name} failed")
                 break
             if config.scenario == "download":
                 record_download_cache(session, path)
-            window = record_window(driver, session, measurement)
+            window = record_window(arm, session, measurement)
+            if name == "probe":
+                continue
             measurements.append(
                 {
                     "evidence": f"windows/{path.name}/window.json",

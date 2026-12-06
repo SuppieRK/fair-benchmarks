@@ -131,11 +131,11 @@ def run_reference_check(target_file, *, environment):
 
 
 class LaunchBudget:
-    def __init__(self, deadline, estimate):
+    def __init__(self, deadline, estimate, candidate_estimate):
         self.deadline = deadline
         self.estimate = estimate
         self.anchor_seconds = estimate
-        self.candidate_seconds = estimate
+        self.candidate_seconds = candidate_estimate
 
     @contextmanager
     def launch(self, *, anchor):
@@ -161,12 +161,13 @@ class LaunchBudget:
 
 def budget_launches(profile, target_profile, started):
     window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
-    if window_budget + 120 >= target_profile.lease_seconds:
+    if 2 * window_budget + 120 >= target_profile.lease_seconds:
         raise ValueError("Leave at least two minutes of the target lease for setup and evidence")
     launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
-    if (profile["launches"] + 2) * launch_budget + 300 >= COHORT_BUDGET:
+    candidate_budget = launch_budget + window_budget
+    if profile["launches"] * candidate_budget + 2 * launch_budget + 300 >= COHORT_BUDGET:
         raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
-    return LaunchBudget(started + COHORT_BUDGET, launch_budget)
+    return LaunchBudget(started + COHORT_BUDGET, launch_budget, candidate_budget)
 
 
 def run_action(action, environment, run_cohort):

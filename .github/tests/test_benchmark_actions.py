@@ -16,8 +16,8 @@ from harness.verify import SCENARIOS
 
 PROFILE = {
     "load_cpus": [0, 2],
-    "seconds": 8,
-    "warmup_seconds": 4,
+    "seconds": 30,
+    "warmup_seconds": 15,
     "concurrency": 32,
     "repeat": 2,
     "fixture_rate": 2500,
@@ -120,7 +120,10 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
     cohort = read_json(evidence / "cohort.json")
     assert cohort["revision"] == "a" * 40
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
-    assert cohort["load_profile"] == {**PROFILE, "minimum_target_busy": 0.7}
+    assert cohort["load_profile"] == PROFILE
+    assert [
+        cmd[cmd.index("--probe-order") + 1] if "--probe-order" in cmd else None for cmd, _ in calls
+    ] == [None, "baseline-first", "probe-first", None]
     assert [cmd[cmd.index("--adapter") + 1] for cmd, _ in calls] == [
         "aiohttp-control",
         "javalin",
@@ -233,7 +236,8 @@ def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
         ("load_cpus", [0, 0]),
         ("load_cores", 2),
         ("concurrency", True),
-        ("seconds", 1),
+        ("seconds", 29),
+        ("warmup_seconds", 14),
         ("minimum_target_busy", 0),
         ("minimum_target_busy", True),
         ("minimum_target_busy", 1.0),

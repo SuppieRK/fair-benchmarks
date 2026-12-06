@@ -99,6 +99,14 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
                   {window.rtt_ceiling_per_second != null && <div><dt>Round-trip ceiling</dt><dd>{format(window.rtt_ceiling_per_second)} {workload === "websocket" ? "acks/s" : "requests/s"}</dd></div>}
                   {window.rtt_share != null && <div><dt>Share of round-trip ceiling</dt><dd>{percentage(window.rtt_share)}</dd></div>}
+                  {window.concurrency_probe && <div>
+                    <dt>Goodput at double concurrency</dt>
+                    <dd>{window.concurrency_probe.goodput != null ? withUnit(window.concurrency_probe.goodput, window.goodput_unit ?? "") : "Unavailable"}
+                      {window.concurrency_probe.goodput_ratio != null && ` · ${percentage(window.concurrency_probe.goodput_ratio)} of scored rate`}
+                      {window.concurrency_probe.capacity_flags?.length > 0 && ` · ${window.concurrency_probe.capacity_flags.join(", ").replaceAll("_", " ")}`}
+                      {window.concurrency_probe.warmup_verdict !== "pass" && ` · warm-up ${window.concurrency_probe.warmup_verdict}`}
+                    </dd>
+                  </div>}
                   {cohort.load_profile.minimum_target_busy != null && <div><dt>Required target CPU share</dt><dd>{percentage(cohort.load_profile.minimum_target_busy)}</dd></div>}
                   {window.target_sample_seconds != null && <div><dt>Target CPU sample duration</dt><dd>{withUnit(window.target_sample_seconds, "s")}</dd></div>}
                   {window.measured_target_cpu && <div><dt>Target CPU during measurement</dt><dd>{percentage(window.measured_target_cpu.lower)}–{percentage(window.measured_target_cpu.upper)}</dd></div>}
