@@ -57,6 +57,7 @@ WINDOW_FIELDS = (
     "generator_cpu_seconds",
     "generator_peak_rss_kib",
     "target_busy",
+    "target_sample_seconds",
     "verified_body_bytes",
     "generator_limit_reasons",
 )

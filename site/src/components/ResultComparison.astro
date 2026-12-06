@@ -70,7 +70,9 @@ const observation = (key) => {
                       <small class="metric-note">{status}</small>
                       {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
                       {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
-                      {stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
+                      {source.methodology_version < 5 && stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
+                      {stats.rtt_limited > 0 && <small class="metric-note">{stats.rtt_limited} round-trip limited</small>}
+                      {stats.target_not_saturated > 0 && <small class="metric-note">{stats.target_not_saturated} below the qualified CPU floor</small>}
                     </td>
                   </tr>
                 );
