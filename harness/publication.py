@@ -265,7 +265,7 @@ def check_tick_record(sample, width):
     return width
 
 
-TICK_COLUMN = re.compile(r"-?[0-9]{1,20}(?: -?[0-9]{1,20})*+", re.ASCII)
+TICK_COLUMN = re.compile(r"-?\d{1,20}(?: -?\d{1,20})*+", re.ASCII)
 
 
 def read_resource_journal(file):
@@ -2000,33 +2000,47 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             workload_host,
             arm["load_profile"]["load_cpus"],
         )
-        if cohort.get("target_contract_version", 0) >= 6 and (
-            not target.get("target_boot_sha256") or target["target_boot_sha256"] == generator_boot
-        ):
-            result["status"] = "target_identity_unverified"
-        same_generator = matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort)
-        if result["status"] == "measured" and not same_generator:
-            result["status"] = "generator_build_unverified"
-        workload_phase = workload_phases[scenario]
-        try:
-            verified_windows = cycle_window_phases(
-                workload, process, probe, workload_phase, (probe_phases or {}).get(scenario)
-            )
-        except TrafficEvidenceError as error:
-            verified_windows = None
-            if result["status"] == "measured":
-                result["status"] = error.code
-        result["phases"] = {
+        result["status"] = verified_generator_status(
+            result["status"],
+            target,
+            generator_boot,
+            cohort,
+            matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort),
+        )
+        phases = {
             "session": session_phase,
-            "workload": workload_phase,
-            "windows": verified_windows,
-            **({"probe": probe_phases.get(scenario)} if probe_phases is not None else {}),
+            "workload": workload_phases[scenario],
             "target": target_phases,
         }
-        if result["status"] == "measured" and not all(result["phases"].values()):
-            result["status"] = "cycle_evidence_unverified"
+        if probe_phases is not None:
+            phases["probe"] = probe_phases.get(scenario)
+        verify_workload_phases(result, workload, process, probe, phases)
         records[scenario] = {**result, "launch": number}
     return records, public_failure(metadata.get("failure"))
+
+
+def verified_generator_status(status, target, generator_boot, cohort, same_generator):
+    if cohort.get("target_contract_version", 0) >= 6 and (
+        not target.get("target_boot_sha256") or target["target_boot_sha256"] == generator_boot
+    ):
+        return "target_identity_unverified"
+    if status == "measured" and not same_generator:
+        return "generator_build_unverified"
+    return status
+
+
+def verify_workload_phases(result, workload, process, probe, phases):
+    try:
+        phases["windows"] = cycle_window_phases(
+            workload, process, probe, phases["workload"], phases.get("probe")
+        )
+    except TrafficEvidenceError as error:
+        phases["windows"] = None
+        if result["status"] == "measured":
+            result["status"] = error.code
+    result["phases"] = phases
+    if result["status"] == "measured" and not all(phases.values()):
+        result["status"] = "cycle_evidence_unverified"
 
 
 def checked_workload_host(workload, host, generator, scenario):
@@ -2097,6 +2111,53 @@ def require_complete_cycle(records, bundles, contract):
         raise ValueError("Successful measurement has incomplete cycle evidence")
 
 
+def publish_cycle_control(directory, release, scenario, control, code, launches, arm):
+    asset = f"anchor-before--{scenario}.tar.gz"
+    if control:
+        status = control_status(
+            CONTROL_ID,
+            control,
+            code,
+            {launch.get("target_boot_sha256") for launch in launches},
+            {target_fingerprint(launch) for launch in launches},
+        )
+        before = {
+            "status": status,
+            "id": CONTROL_ID,
+            "exit_code": code,
+            "goodput": control["median_goodput"],
+            **take(
+                control,
+                (
+                    "build_sha256",
+                    "dependencies_sha256",
+                    "source_sha256",
+                    "bundle_sha256",
+                    "wheelhouse_sha256",
+                ),
+            ),
+        }
+        document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
+        control_arm = {
+            **arm,
+            "load_profile": {**arm["load_profile"], "seconds": 5, "warmup_seconds": 5},
+        }
+        published = publish_launches(
+            release, asset, control_arm, [control], {0: code}, 1, document_info
+        )
+        before.update(take(published, ("asset", "sha256")))
+    else:
+        before = {"status": "missing", "exit_code": code}
+        digest = missing_control_asset(
+            release / asset,
+            directory / "control",
+            arm,
+            {**before, "phase": "before", "expected_id": CONTROL_ID},
+        )
+        before.update(asset=asset, sha256=digest)
+    return before
+
+
 def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
@@ -2145,48 +2206,15 @@ def collect_cycle(directory, identity, release, *, complete=False):
                 "status": "missing",
                 "exit_code": next((code for code in candidate_codes.values() if code), None),
             }
-        asset = f"anchor-before--{scenario}.tar.gz"
-        control = records.get(0, {}).get(scenario)
-        code = codes.get(0)
-        if control:
-            status = control_status(
-                CONTROL_ID,
-                control,
-                code,
-                {launch.get("target_boot_sha256") for launch in launches},
-                {target_fingerprint(launch) for launch in launches},
-            )
-            before = {
-                "status": status,
-                "id": CONTROL_ID,
-                "exit_code": code,
-                "goodput": control["median_goodput"],
-                **take(
-                    control,
-                    (
-                        "build_sha256",
-                        "dependencies_sha256",
-                        "source_sha256",
-                        "bundle_sha256",
-                        "wheelhouse_sha256",
-                    ),
-                ),
-            }
-            document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
-            control_arm = {**arm, "load_profile": {**profile, "seconds": 5, "warmup_seconds": 5}}
-            published = publish_launches(
-                release, asset, control_arm, [control], {0: code}, 1, document_info
-            )
-            before.update(take(published, ("asset", "sha256")))
-        else:
-            before = {"status": "missing", "exit_code": code}
-            digest = missing_control_asset(
-                release / asset,
-                directory / "control",
-                arm,
-                {**before, "phase": "before", "expected_id": CONTROL_ID},
-            )
-            before.update(asset=asset, sha256=digest)
+        before = publish_cycle_control(
+            directory,
+            release,
+            scenario,
+            records.get(0, {}).get(scenario),
+            codes.get(0),
+            launches,
+            arm,
+        )
         scenarios[scenario] = {
             **take(
                 arm,
@@ -2206,6 +2234,15 @@ def collect_cycle(directory, identity, release, *, complete=False):
             "anchor": {"before": before},
             "adapters": {server: result},
         }
+    return scenarios, {
+        **take(cohort, ("target_contract_version", "jdk_build")),
+        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
+        "schedule": public_schedule,
+        "phases": cycle_schedule_phases(cohort),
+    }
+
+
+def cycle_schedule_phases(cohort):
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
     phase_names = (
         "stage",
@@ -2221,12 +2258,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
             reference = cohort.get("reference_path", {}).get(side, {})
             if not calibration_fits(phases[name], reference):
                 phases[name] = None
-    return scenarios, {
-        **take(cohort, ("target_contract_version", "jdk_build")),
-        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
-        "schedule": public_schedule,
-        "phases": phases,
-    }
+    return phases
 
 
 def calibration_fits(phase, reference):

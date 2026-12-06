@@ -2,6 +2,7 @@ import base64
 import copy
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 from subprocess import CompletedProcess
 from urllib.parse import urlsplit
@@ -721,10 +722,8 @@ def test_disposable_retry_preserves_reassigned_boot_volume(monkeypatch, operatio
         return request(method, path, payload)
 
     monkeypatch.setattr(provider, "request", transition)
+    mutate = partial(lease.create, "STANDARD2-A2C-8G") if operation == "claim" else lease.teardown
     with pytest.raises(ValueError, match="ownership"):
-        if operation == "claim":
-            lease.create("STANDARD2-A2C-8G")
-        else:
-            lease.teardown()
+        mutate()
     assert len(attempts) == 1
     assert not provider.deleted

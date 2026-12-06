@@ -32,7 +32,7 @@ BOOT_DISK_BYTES = 20_000_000_000
 API_TIMEOUT = 180
 BOOTSTRAP_TIMEOUT = 900
 RECEIPT = "benchmark-lease/lease.json"
-ATTEMPT_TAG = re.compile(r"fair-benchmarks-[0-9]+-[0-9]+-[0-9]+")
+ATTEMPT_TAG = re.compile(r"fair-benchmarks-\d+-\d+-\d+", re.ASCII)
 
 
 def retry(operation, *args, **kwargs):
@@ -220,6 +220,17 @@ class TargetLease:
         if not boot or {slot: volume["id"] for slot, volume in attachments.items()} != {"0": boot}:
             raise RuntimeError("Unexpected attached volumes remain after detachment")
 
+    def verify_boot_ownership(self, item, identity, boot):
+        self.verify_only_boot_attached(item, boot)
+        try:
+            disk = self.owned_resource("volumes", f"{self.client.block}/volumes/{UUID(boot)}")
+        except ScalewayError as error:
+            if error.status == 404:
+                raise ValueError("Attached boot volume ownership unverified") from error
+            raise
+        if f"boot-server={identity}" not in disk["tags"]:
+            raise ValueError("Attached boot volume ownership unverified")
+
     def delete(self, root, kind, identity, *, boot=None):
         path = f"{root}/{kind}/{UUID(identity)}"
         deadline = monotonic() + API_TIMEOUT
@@ -230,17 +241,7 @@ class TargetLease:
                     sleep(3)
                     continue
                 if kind == "servers":
-                    self.verify_only_boot_attached(item, boot)
-                    try:
-                        disk = self.owned_resource(
-                            "volumes", f"{self.client.block}/volumes/{UUID(boot)}"
-                        )
-                    except ScalewayError as error:
-                        if error.status == 404:
-                            raise ValueError("Attached boot volume ownership unverified") from error
-                        raise
-                    if f"boot-server={identity}" not in disk["tags"]:
-                        raise ValueError("Attached boot volume ownership unverified")
+                    self.verify_boot_ownership(item, identity, boot)
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:
@@ -300,7 +301,7 @@ class TargetLease:
                 set_power(
                     instance,
                     running=False,
-                    before_action=lambda: self.owned_resource("servers", path),
+                    before_action=lambda path=path: self.owned_resource("servers", path),
                 )
                 server = self.owned_resource("servers", path)
             except ScalewayError as error:

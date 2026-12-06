@@ -201,6 +201,13 @@ def upload_receipt_record(recipe, seed, worker, workers, connections, receipt):
     return (*expected_file(seed, worker, slot), 0)
 
 
+def verify_catalog_receipt(receipt, pages, verified_pages):
+    slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
+    if verified_pages.get(slot) != receipt.body:
+        assert_json(receipt.body, pages[slot])
+        verified_pages[slot] = receipt.body
+
+
 def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
     transport = read_transport(
         json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
@@ -223,10 +230,7 @@ def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
             )
             verify_saved_receipt(files, receipt, record[:3])
         else:
-            slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
-            if verified_pages.get(slot) != receipt.body:
-                assert_json(receipt.body, pages[slot])
-                verified_pages[slot] = receipt.body
+            verify_catalog_receipt(receipt, pages, verified_pages)
         verified[receipt.phase].verify_receipt(receipt, 0)
     if strict:
         for phase in PHASES:
@@ -303,6 +307,10 @@ def message_report(path, name, profile, arm, require_webhook_headers, strict):
             closed=True,
             concurrency=arm["concurrency"] if strict else None,
         )
+    return legacy_message_report(path, name, profile, arm, require_webhook_headers)
+
+
+def legacy_message_report(path, name, profile, arm, require_webhook_headers):
     webhook = profile["scenario"] == "webhook"
     group = 5 if webhook else 8
     rate = profile["fixture_rate"]

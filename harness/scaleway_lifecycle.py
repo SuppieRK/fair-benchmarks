@@ -71,6 +71,17 @@ class Instance:
         self.client.request("POST", f"{self.path}/action", {"action": action})
 
 
+def request_power_action(instance, action, before_action):
+    try:
+        if before_action:
+            before_action()
+        instance.action(action)
+        return True
+    except OSError:
+        # The provider may have accepted the action. Read power state before retrying.
+        return False
+
+
 def set_power(instance, *, running, before_action=None):
     desired = {"running"} if running else {"stopped"}
     eligible = STOPPED if running else {"running", "stopped in place"}
@@ -86,14 +97,7 @@ def set_power(instance, *, running, before_action=None):
         if state in desired:
             return
         if state in eligible and not requested:
-            requested = True
-            try:
-                if before_action:
-                    before_action()
-                instance.action(action)
-            except OSError:
-                # The action may have succeeded. Check the instance state before retrying.
-                requested = False
+            requested = request_power_action(instance, action, before_action)
         elif state not in eligible | {"starting", "stopping"}:
             raise ValueError(f"Scaleway instance is in unexpected state {state!r}")
         sleep(5)

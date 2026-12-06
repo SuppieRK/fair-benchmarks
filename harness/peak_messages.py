@@ -463,6 +463,16 @@ def room_socket_events(path, rooms, drain_end):
 MAX_SENDER_IDLE_NS = 250_000_000
 
 
+def release_acknowledged_slots(pending, now):
+    while pending and pending[0] <= now:
+        heapq.heappop(pending)
+
+
+def next_sender_slot(pending, completed, concurrency):
+    release_acknowledged_slots(pending, completed)
+    return max(completed, pending[0]) if len(pending) == concurrency else completed
+
+
 def websocket_sender_load(path, issued, outcomes, writes, acks, boundary, concurrency):
     """Bound idle time whenever the serial sender has both a free slot and a free writer."""
     start, cutoff, drain = boundary
@@ -474,26 +484,24 @@ def websocket_sender_load(path, issued, outcomes, writes, acks, boundary, concur
     completed = start
     longest = 0
 
-    def next_slot():
-        while pending and pending[0] <= completed:
-            heapq.heappop(pending)
-        return max(completed, pending[0]) if len(pending) == concurrency else completed
-
     for id_, admitted in issued.items():
-        ready = next_slot()
+        ready = next_sender_slot(pending, completed, concurrency)
         begin = writes[id_]
         completed = outcomes[id_][0]
         if not ready <= admitted <= begin <= completed <= drain:
             raise ValueError("WebSocket admissions do not follow the serial writer and slots")
         longest = max(longest, admitted - ready, begin - admitted)
-        while pending and pending[0] <= admitted:
-            heapq.heappop(pending)
+        release_acknowledged_slots(pending, admitted)
         heapq.heappush(pending, acks.get(id_, drain))
 
     if reason == "cutoff":
         if not completed <= wait <= end or end < cutoff:
             raise ValueError("WebSocket sender cutoff contradicts the final operation")
-        longest = max(longest, min(cutoff, wait) - completed, cutoff - next_slot())
+        longest = max(
+            longest,
+            min(cutoff, wait) - completed,
+            cutoff - next_sender_slot(pending, completed, concurrency),
+        )
     return {
         "exit_reason": reason,
         "max_idle_gap_ns": longest,

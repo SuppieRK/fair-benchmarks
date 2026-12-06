@@ -259,11 +259,7 @@ final class RoomPeak {
                             exitReason = "cutoff";
                             break;
                         }
-                        var fixture = fixtures.get((int) (sequence % fixtures.size()));
-                        if (templated) {
-                            var id = MessageTemplate.id(fixture.id(), 0, sequence);
-                            fixture = new Publish(id, fixture.recipients(), fixture.body().replace(fixture.id(), id));
-                        }
+                        var fixture = publishFixture(fixtures, sequence, templated);
                         sequence++;
                         slots.admit(fixture.id(), fixture.recipients(), admittedAt);
                         admissions.write(fixture.id() + "\t" + admittedAt + "\n");
@@ -293,6 +289,15 @@ final class RoomPeak {
                 throw new IOException("Failed to retain WebSocket frame evidence");
             }
         }
+    }
+
+    private static Publish publishFixture(List<Publish> fixtures, long sequence, boolean templated) {
+        var fixture = fixtures.get((int) (sequence % fixtures.size()));
+        if (!templated) {
+            return fixture;
+        }
+        var id = MessageTemplate.id(fixture.id(), 0, sequence);
+        return new Publish(id, fixture.recipients(), fixture.body().replace(fixture.id(), id));
     }
 
     private static List<Publish> fixtures(Path directory, Map<String, Integer> roomSizes) throws IOException {
