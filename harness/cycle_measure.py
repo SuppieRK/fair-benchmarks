@@ -1,0 +1,224 @@
+"""Measure one fresh external process across the seven staged workloads."""
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+from harness.cycle_inputs import window_plan
+from harness.host_inventory import host_inventory, workload_protocol
+from harness.measure import bundle
+from harness.peak import (
+    RUN_FAILURES,
+    BenchmarkInterrupted,
+    classify_capacity,
+    fixture_rate,
+    interruption_outcome,
+    record_download_cache,
+    record_window,
+    run_status,
+    timestamp,
+)
+from harness.process_control import CHILD_SIGNALS, process_transition
+from harness.remote_target import RemoteTargetSession
+from harness.runtime import write_json
+
+
+def cycle_window_verdict(window):
+    """Preserve hard failures even when CPU saturation was the first legacy verdict."""
+    observed = window["verdict"]
+    if observed not in {"generator_limited", "target_cpu_steal"}:
+        return observed
+    flags = window.setdefault("diagnostic_flags", [])
+    flags.append(observed)
+    remaining = classify_capacity(
+        {
+            **window,
+            "generator_limit_reasons": [
+                reason
+                for reason in window.get("generator_limit_reasons", ())
+                if reason not in {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
+            ],
+            "generator_busy": 0,
+            "measurement_cpu_share_upper_bound": 0,
+            "verification_thread_share": 0,
+        }
+    )
+    if remaining == "target_cpu_steal":
+        if remaining not in flags:
+            flags.append(remaining)
+        return "pass"
+    return remaining
+
+
+@contextmanager
+def phase(spans, name):
+    spans[name] = {"start": timestamp()}
+    try:
+        yield
+    finally:
+        spans[name]["end"] = timestamp()
+
+
+def workload_profile(adapter, scenario, load, seed, specs):
+    return {
+        "schema": 1,
+        "scenario": scenario,
+        "adapter": f"{adapter.language}/{adapter.name}",
+        "target_mode": "external",
+        "target_cpus": None,
+        "load_cpus": load["load_cpus"],
+        "concurrency": load["concurrency"],
+        "fixture_rate": fixture_rate(
+            SimpleNamespace(scenario=scenario, fixture_rate=load.get("fixture_rate"))
+        ),
+        "seconds": specs[1][1],
+        "warmup_seconds": specs[0][1],
+        "repetitions": 1,
+        "mode": "closed-loop",
+        "rank_eligible": False,
+        "traffic_protocol": workload_protocol(scenario),
+        "seed": seed,
+    }
+
+
+def measure_workload(session, endpoint, inputs, directory, profile, specs):
+    scenario = profile["scenario"]
+    warmups, measurements, probes = [], [], []
+    verdicts = {}
+    outcome = {
+        "status": "execution_failed",
+        "warmups": warmups,
+        "windows": measurements,
+        "median_goodput": None,
+        "failure": None,
+    }
+    windows = directory / "windows"
+    windows.mkdir()
+    try:
+        for spec in specs:
+            name, _, doubled = spec
+            driver, prepared = inputs.prepare(endpoint, windows, scenario, spec)
+            try:
+                if not doubled and name == "warmup-1":
+                    profile.update(
+                        generator=driver.version,
+                        workers=driver.threads,
+                        connections=driver.connections,
+                    )
+                    write_json(directory / "profile.json", profile)
+                if scenario == "upload":
+                    write_json(prepared.path / "upload-reset.json", session.reset_uploads())
+                if scenario == "download":
+                    record_download_cache(session, prepared.path)
+                window = record_window(driver, session, prepared)
+                verdict = cycle_window_verdict(window)
+                window["verdict"] = verdict
+                if window.get("failure"):
+                    window["failure"] = {"type": window["failure"]["type"], "stage": name}
+                write_json(prepared.path / "window.json", window)
+                verdicts[name] = verdict
+                sample = {"evidence": f"windows/{name}/window.json", "verdict": verdict}
+                if name == "warmup-1":
+                    warmups.append(sample)
+                elif name == "measurement-1":
+                    measurements.append({**sample, "goodput": window.get("goodput")})
+                elif name == "probe-1":
+                    probes.append({**sample, "warmup_verdict": verdicts["warmup-probe-1"]})
+            finally:
+                inputs.release(scenario, prepared)
+        valid = [sample["goodput"] for sample in measurements if sample["verdict"] == "pass"]
+        if probes:
+            outcome["concurrency_probes"] = probes
+        status = run_status(measurements, warmups, probes, valid, None, None)
+        if any(probe["warmup_verdict"] != "pass" for probe in probes):
+            status = "concurrency_probe_failed"
+        outcome.update(status=status, median_goodput=valid[0] if valid else None)
+        return status == "measured"
+    except (KeyboardInterrupt, BenchmarkInterrupted, *RUN_FAILURES) as error:
+        outcome["failure"] = {"type": type(error).__name__, "stage": scenario}
+        raise
+    finally:
+        write_json(directory / "result.json", outcome)
+
+
+def measure_launch(
+    adapter,
+    workspace,
+    profile,
+    inputs,
+    prepared_build,
+    launch_number,
+    order,
+    *,
+    ssh_config=None,
+    generator_host=None,
+):
+    """Run every arm on one process and checksum the launch evidence on exit."""
+    evidence = workspace / "evidence"
+    evidence.mkdir(parents=True)
+    profiles = inputs.record["profiles"]
+    seeds = inputs.record["seeds"]
+    phases = {"workloads": {}}
+    launch = {
+        "launch": launch_number,
+        "order": list(order),
+        "order_seed": inputs.record["order_seed"],
+        "phases": phases,
+    }
+    exit_code = 1
+    try:
+        if generator_host is None:
+            hosts = {
+                name: host_inventory(workspace, profiles[name]["load_cpus"], role="generator")
+                for name in order
+            }
+            generator_host = {**hosts["health"], "by_workload": hosts}
+        write_json(evidence / "generator-host.json", generator_host)
+        workloads = []
+        for position, scenario in enumerate(order):
+            directory = evidence / "workloads" / scenario
+            directory.mkdir(parents=True)
+            specs = window_plan(profiles[scenario], launch_number, position)
+            workload = workload_profile(
+                adapter, scenario, profiles[scenario], seeds[scenario], specs
+            )
+            write_json(directory / "profile.json", workload)
+            write_json(directory / "generator-host.json", generator_host["by_workload"][scenario])
+            write_json(
+                directory / "result.json",
+                {
+                    "status": "not_run",
+                    "warmups": [],
+                    "windows": [],
+                    "median_goodput": None,
+                    "failure": None,
+                },
+            )
+            workloads.append((scenario, directory, workload, specs))
+        with phase(phases, "session"):
+            session = RemoteTargetSession(
+                adapter,
+                workspace,
+                profile,
+                load_cpus=profiles[order[0]]["load_cpus"],
+                ssh_config=ssh_config,
+            )
+            with session.running_cycle(order, seeds, prepared_build, launch_number) as endpoint:
+                ok = True
+                for scenario, directory, workload, specs in workloads:
+                    with phase(phases["workloads"], scenario):
+                        passed = measure_workload(
+                            session, endpoint, inputs, directory, workload, specs
+                        )
+                        ok = ok and passed
+            exit_code = int(not ok)
+    except (KeyboardInterrupt, BenchmarkInterrupted) as error:
+        exit_code, _ = interruption_outcome(error)
+        launch["failure"] = {"type": type(error).__name__, "stage": "session"}
+    except RUN_FAILURES as error:
+        launch["failure"] = {"type": type(error).__name__, "stage": "session"}
+    finally:
+        with process_transition(CHILD_SIGNALS):
+            launch["exit_code"] = exit_code
+            write_json(evidence / "launch.json", launch)
+            bundle(workspace, evidence, compresslevel=1)
+    return exit_code
