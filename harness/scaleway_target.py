@@ -88,7 +88,11 @@ class TargetLease:
         response = self.client.request("GET", path)
         item = response if kind == "volumes" else response[kind[:-1]]
         project = "project_id" if kind == "volumes" else "project"
-        if item["id"] != path.rsplit("/", 1)[1] or item.get(project) != self.project or not self.owns(kind, item):
+        if (
+            item["id"] != path.rsplit("/", 1)[1]
+            or item.get(project) != self.project
+            or not self.owns(kind, item)
+        ):
             raise ValueError(f"Unverified ownership of Scaleway {kind}")
         return item
 
@@ -262,7 +266,11 @@ class TargetLease:
             path = f"{self.client.instances}/servers/{UUID(server['id'])}"
             try:
                 self.owned_resource("servers", path)
-                set_power(instance, running=False, before_action=lambda: self.owned_resource("servers", path))
+                set_power(
+                    instance,
+                    running=False,
+                    before_action=lambda: self.owned_resource("servers", path),
+                )
                 server = self.owned_resource("servers", path)
             except ScalewayError as error:
                 if error.status != 404:
@@ -314,7 +322,11 @@ class TargetLease:
             any(self.inventory(kind)) for kind in ("servers", "ips", "volumes", "security_groups")
         ):
             raise RuntimeError("Scaleway still reports resources for this benchmark attempt")
-        if any(item.get("name") == self.label for kind in ("servers", "security_groups") for item in self.inventory(kind, owned_only=False)):
+        if any(
+            item.get("name") == self.label
+            for kind in ("servers", "security_groups")
+            for item in self.inventory(kind, owned_only=False)
+        ):
             raise RuntimeError("Resource ownership unverified; inspect same-named resources")
         for volume in self.inventory("volumes", owned_only=False):
             if volume["name"] == self.label or not re.fullmatch(
@@ -500,7 +512,11 @@ def provision(lease, environment, runner):
             repository, revision, address, key.with_suffix(".pub").read_text().strip()
         )
         retry(instance.client.request, "PATCH", f"{instance.path}/user_data/cloud-init", config)
-        set_power(instance, running=True, before_action=lambda: lease.owned_resource("servers", instance.path))
+        set_power(
+            instance,
+            running=True,
+            before_action=lambda: lease.owned_resource("servers", instance.path),
+        )
         deadline = monotonic() + BOOTSTRAP_TIMEOUT
         known_hosts = host_key(instance, address, deadline)
         verify_connection(

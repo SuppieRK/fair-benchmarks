@@ -125,7 +125,9 @@ def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(
         own.create("STANDARD2-A2C-8G")
     other = provider.add("volumes", name="fair-benchmarks-11-220-1", project_id=PROJECT)
     stopped = []
-    monkeypatch.setattr(target, "set_power", lambda instance, *, running, **kwargs: stopped.append(running))
+    monkeypatch.setattr(
+        target, "set_power", lambda instance, *, running, **kwargs: stopped.append(running)
+    )
 
     for _ in range(2):
         with pytest.raises(RuntimeError, match="ownership unverified"):
@@ -634,3 +636,25 @@ def test_unowned_persistent_target_is_verified_without_mutation(persistent_targe
         target.run("teardown", env)
     assert powers == []
     assert len(rules) == (0 if running else 1)
+
+
+def test_cleanup_rechecks_an_ip_after_transient_delete(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    ip = provider.add("ips", tags=[LABEL])
+    request = provider.request
+    deletes = []
+
+    def lost_lease(method, path, payload=None):
+        if method == "DELETE":
+            deletes.append(path)
+            ip["tags"] = []
+            raise OSError("Temporary provider failure")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    monkeypatch.setattr(provider, "request", lost_lease)
+    with pytest.raises(RuntimeError, match="Unverified ownership"):
+        lease.teardown()
+    assert len(deletes) == 1
+    assert ip["id"] in provider.items["ips"]
