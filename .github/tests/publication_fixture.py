@@ -13,6 +13,7 @@ from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, 
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
+from harness.message_templates import LEGACY_RECIPE as OLD_MESSAGE_RECIPE
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import prepare_templates, request_id
 from harness.peak import window_seed
@@ -221,6 +222,13 @@ def resource_samples(start, end):
 RATES = {"upload": 0.2, "catalog": 2, "webhook": 2, "websocket": 2.4}
 
 
+def fixture_goodput(scenario, contract):
+    if scenario == "webhook" and contract >= 5:
+        # Even the eight-client probe must complete inside the driver's three-second timeout.
+        return 4
+    return RATES.get(scenario, 100)
+
+
 @lru_cache(maxsize=32)
 def native_http_inputs(scenario, seed, name, worker):
     with TemporaryDirectory() as temp:
@@ -237,16 +245,16 @@ def native_http_inputs(scenario, seed, name, worker):
         return [row[1].encode() for row in read_rows(path / phase / CORPUS_FILE)]
 
 
-def native_http_receipts(scenario, seed, name, worker, issued, *, templated):
-    expected = None if templated else native_http_inputs(scenario, seed, name, worker)
+def native_http_receipts(scenario, seed, name, worker, issued, *, recipe):
+    expected = None if recipe else native_http_inputs(scenario, seed, name, worker)
     receipts = bytearray()
     stored = bytearray()
     for connection in range(worker - 1, len(issued), 2):
         for sequence in range(issued[connection]):
             if scenario == "upload":
-                if templated:
+                if recipe:
                     id_, size, digest, _ = http_templates.expected_upload(
-                        window_seed(seed, Path(name)), connection, sequence
+                        window_seed(seed, Path(name)), connection, sequence, recipe
                     )
                 else:
                     id_, size, digest = expected[shard_slot(connection, sequence, len(issued), 2)]
@@ -311,6 +319,14 @@ def download_fixture(files, sample, seed, issued):
     sample["http_message_bytes"]["download"] = transport["measured_response_bytes"]
 
 
+def http_recipe(contract):
+    return http_templates.RECIPE if contract >= 5 else http_templates.LEGACY_RECIPE
+
+
+def message_recipe(contract):
+    return MESSAGE_RECIPE if contract >= 5 else OLD_MESSAGE_RECIPE
+
+
 def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract):
     sec = sample["measured_seconds"]
     with TemporaryDirectory() as temp:
@@ -318,16 +334,31 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
         rate = 10 if scenario == "webhook" else 8
         phase_seed = window_seed(seed, Path(name))
         if contract >= 4:
-            prepare_templates(scenario, path, phase_seed, signing_key(seed), sample["concurrency"])
+            prepare_templates(
+                scenario,
+                path,
+                phase_seed,
+                signing_key(seed),
+                sample["concurrency"],
+                message_recipe(contract),
+            )
         else:
             prepare_messages(scenario, path, phase_seed, run_seed=seed, rate=rate, seconds=sec)
         dest = path / "measurement" if scenario == "webhook" else path
         rows = read_rows(dest / CORPUS_FILE)
         if contract >= 4:
             column = 0 if scenario == "webhook" else 1
-            for sequence, row in enumerate(rows):
+            originals = rows
+            rows = []
+            for index in range(len(originals)):
+                if scenario == "webhook" and contract >= 5:
+                    sequence, lane = divmod(index, sample["concurrency"])
+                else:
+                    sequence, lane = index, 0
+                row = originals[(8 * lane + sequence) % len(originals)].copy()
+                rows.append(row)
                 original = row[column]
-                id_ = request_id(original, 0, sequence)
+                id_ = request_id(original, lane, sequence)
                 row[column] = id_
                 row[-1] = row[-1].replace(original, id_)
                 if scenario == "webhook":
@@ -355,11 +386,22 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 sent.append(f"{id_}\t{at + 10}\tsent\n")
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
-            for id_, status, _, body, _ in rows[: sec * 2]:
-                at = start + len(admissions) * 1000
+            clients = sample["concurrency"]
+            if contract >= 5:
+                (dest / "lanes.tsv").write_text(
+                    "".join(f"{lane}\t{start}\t{cutoff}\n" for lane in range(clients))
+                )
+            total = sec * fixture_goodput("webhook", contract)
+            for index, (id_, status, _, body, _) in enumerate(rows[:total]):
+                at = start + index * 1000
+                completed = at + 1000
+                if contract >= 5:
+                    count = len(range(index % clients, total, clients))
+                    at = start + (cutoff - start) * (index // clients) // count
+                    completed = start + (cutoff - start) * (index // clients + 1) // count - 1
                 admissions.append(f"{id_}\t{at}\n")
                 frames.append(
-                    f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{at}\t{at + 1000}\t0\ttrue\t1,1,1,1,0\n"
+                    f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{at}\t{completed}\t{(completed - at) // 1_000_000}\ttrue\t1,1,1,1,0\n"
                 )
         (dest / "window.tsv").write_text(f"{start}\t{cutoff}\t{drain}\n")
         (dest / "admitted.tsv").write_text("".join(admissions))
@@ -417,7 +459,12 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
         sample["generator_resource_limits"] = {"cpu_capacity": 2}
         if contract >= 4 and scenario in ("json", "upload"):
-            sample["fixture_capacity"] = http_templates.capacity(issued, 0)
+            sample["fixture_capacity"] = http_templates.capacity(issued, 0, http_recipe(contract))
+            if scenario == "json":
+                sample["http_message_bytes"]["upload"] = (
+                    http_templates.admitted_json_bytes(window_seed(seed, Path(name)), issued)
+                    + count * 100
+                )
         files["zrk.json"] = {
             "config": {"launched": conns},
             "errors": {"connect": 0},
@@ -469,7 +516,9 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                     name,
                     worker,
                     issued,
-                    templated=contract >= 4 and scenario == "upload",
+                    recipe=(
+                        http_recipe(contract) if contract >= 4 and scenario == "upload" else None
+                    ),
                 )
                 files[f"worker-{worker}.receipts"] = receipts
                 if stored:
@@ -522,7 +571,7 @@ def bundle_fixture(directory, adapter, role):
 
 
 def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None):
-    bundles = bundles or contract in (3, 4)
+    bundles = bundles or contract in (3, 4, 5)
     contract = contract or (3 if bundles else 2)
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
@@ -585,9 +634,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
     }
     if contract >= 4:
         for scenario in ("json", "upload"):
-            cohort["load_profiles"][scenario]["fixture_recipe"] = http_templates.RECIPE
+            cohort["load_profiles"][scenario]["fixture_recipe"] = http_recipe(contract)
         for scenario in ("webhook", "websocket"):
-            cohort["load_profiles"][scenario]["fixture_recipe"] = MESSAGE_RECIPE
+            cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(contract)
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -639,7 +688,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         target["target/startup.ndjson"]["resources"].update(pid=pid, start_time_ticks=1000 + i)
         target["target/cycle.json"] = {
             "contract_version": 2,
-            **({"isolation": "separate-uid-v1"} if contract == 4 else {}),
+            **({"isolation": "separate-uid-v1"} if contract >= 4 else {}),
             "run_id": run_id,
             "revision": REVISION,
             "language": adapter.split("/")[0],
@@ -781,10 +830,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "seed": cohort["seeds"][scenario],
             }
             if contract >= 4 and scenario in ("json", "upload"):
-                entries[prefix + "profile.json"]["fixture_recipe"] = http_templates.RECIPE
+                entries[prefix + "profile.json"]["fixture_recipe"] = http_recipe(contract)
             if contract >= 4 and scenario in ("webhook", "websocket"):
-                entries[prefix + "profile.json"]["fixture_recipe"] = MESSAGE_RECIPE
-            baseline_rate = RATES.get(scenario, 100)
+                entries[prefix + "profile.json"]["fixture_recipe"] = message_recipe(contract)
+            baseline_rate = fixture_goodput(scenario, contract)
             entries[prefix + "result.json"] = {
                 "status": "measured",
                 "median_goodput": baseline_rate,
@@ -864,6 +913,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
 def qualify_snapshot(snapshot):
     from harness.scoring import comparison_inputs
 
+    contract = snapshot["cycle"].get("target_contract_version", 2)
     policy = snapshot["scoring"]
     snapshot["conclusion"] = "success"
     qualification = {
@@ -872,7 +922,8 @@ def qualify_snapshot(snapshot):
         "minimum_launches": 6,
         "target_capability": snapshot["target_capability"],
         "anchor_goodput": {
-            k: [RATES.get(k, 100) * 0.99, RATES.get(k, 100) * 1.01] for k in SCENARIOS
+            k: [fixture_goodput(k, contract) * 0.99, fixture_goodput(k, contract) * 1.01]
+            for k in SCENARIOS
         },
         "reference_duration_ns": {
             "small": [99_999, 100_001],
@@ -881,7 +932,7 @@ def qualify_snapshot(snapshot):
             "generator_cpu": [9, 11],
         },
         "references": {
-            "workloads": {k: RATES.get(k, 100) for k in SCENARIOS},
+            "workloads": {k: fixture_goodput(k, contract) for k in SCENARIOS},
             "startup": {"readiness_elapsed_ns": 10, "cpu_seconds": 0.1, "peak_rss_kib": 9},
         },
         "runner_profiles": dict.fromkeys(
@@ -909,12 +960,12 @@ if __name__ == "__main__":
         evidence_tree(versioned, versioned=True)
         build_snapshot(versioned, root / "release-v2", {**RUN, "id": 128}, main_sequence=5)
         cycle = root / "cycle-input"
-        cycle_artifacts(cycle, contract=4)
+        cycle_artifacts(cycle, contract=5)
         restore_checkpoints(cycle, 2)
         measured = {
             **RUN,
             "conclusion": "success",
-            "target_contract_version": 4,
+            "target_contract_version": 5,
             "outcomes": {"measurement": "success", "cleanup": "success"},
         }
         research = root / "research"

@@ -153,7 +153,7 @@ def expected_evidence_assets(snapshot, run):
     }
     bundles = snapshot.get("bundles") or {}
     if (
-        run.get("target_contract_version") in (3, 4)
+        run.get("target_contract_version") in (3, 4, 5)
         and any(
             record.get("status") == "measured"
             or any(launch["status"] == "measured" for launch in record.get("launches", []))
@@ -463,7 +463,44 @@ def evidence_artifacts(repository, run_id, attempt):
     return matching
 
 
+def require_complete_checkpoints(artifacts, run, attempt):
+    outcome = run.get("outcomes", {}).get("measurement", run["conclusion"])
+    prefix = f"benchmark-cycle-{attempt}-"
+    if outcome != "success" or not (
+        run.get("target_contract_version", 0) in (2, 3, 4, 5) or any(artifacts.glob(prefix + "*"))
+    ):
+        return
+    for stage in ("control", *(f"launch-{i}" for i in range(1, 7)), "manifest"):
+        checkpoint = artifacts / (prefix + stage)
+        required = ["cohort.json", "generator-host.json"]
+        if stage != "manifest":
+            required.extend([f"{stage}/evidence.tar.gz", f"{stage}/evidence.tar.gz.sha256"])
+        if any(not (checkpoint / file).is_file() for file in required):
+            raise ValueError(f"Successful measurement is missing checkpoint {stage} in attempt {attempt}")
+    cohort = read_json(artifacts / (prefix + "manifest") / "cohort.json")
+    if [row["launch"] for row in cohort["launches"]] != list(range(7)):
+        raise ValueError("Successful measurement has an incomplete launch manifest")
+    manifest = artifacts / (prefix + "manifest")
+    inventory = sha256_file(manifest / "generator-host.json")
+    for row in cohort["launches"]:
+        stage = "control" if row["launch"] == 0 else f"launch-{row['launch']}"
+        checkpoint = artifacts / (prefix + stage)
+        recorded = read_json(checkpoint / "cohort.json")
+        identity = ("revision", "github_run_id", "github_run_attempt", "harness_revision")
+        if (
+            any(recorded.get(key) != cohort[key] for key in identity)
+            or row not in recorded["launches"]
+            or sha256_file(checkpoint / "generator-host.json") != inventory
+        ):
+            raise ValueError(f"{stage} checkpoint disagrees with the final manifest")
+    if cohort.get("target_contract_version", 2) >= 3:
+        for role in ("candidate", "control"):
+            if not (artifacts / f"benchmark-bundles-{attempt}" / f"{role}.tar.gz").is_file():
+                raise ValueError(f"Successful measurement is missing the {role} bundle")
+
+
 def prepare_release(artifacts, release, run, scoring, revision, attempt):
+    require_complete_checkpoints(artifacts, run, attempt)
     restore_checkpoints(artifacts, attempt)
     build_snapshot(
         artifacts,
@@ -499,7 +536,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
     if settings.get("enabled") is not True:
         raise ValueError("Enable immutable releases before publishing benchmark results")
     verify_tag_if_present(repository, tag, run["head_sha"])
-    if run["target_contract_version"] in (3, 4):
+    if run["target_contract_version"] in (3, 4, 5):
         run["outcomes"] = attempt_outcomes(repository, run_id, attempt)
     matching = evidence_artifacts(repository, run_id, attempt)
     scoring = read_json(policy_file) if policy_file.is_file() else None

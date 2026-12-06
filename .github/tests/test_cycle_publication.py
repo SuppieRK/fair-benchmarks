@@ -179,6 +179,28 @@ def test_legacy_replay_derives_readiness_and_concurrency_from_original_records(
     assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
 
 
+def test_successful_measurement_requires_every_checkpoint_before_restore(tmp_path, monkeypatch):
+    import shutil
+
+    cohort = cycle_artifacts(tmp_path, contract=4)
+    checkpoint = tmp_path / "benchmark-cycle-2-launch-4"
+    saved = checkpoint.rename(tmp_path / "saved")
+    manifest = tmp_path / "benchmark-cycle-2-manifest"
+    manifest.mkdir()
+    write_json(manifest / "cohort.json", cohort)
+    shutil.copyfile(saved / "generator-host.json", manifest / "generator-host.json")
+    run = {**RUN, "target_contract_version": 4, "outcomes": {"measurement": "success", "cleanup": "failure"}}
+    release = tmp_path / "release"
+    monkeypatch.setattr(publish_results, "measurement_revision", lambda _: "b" * 64)
+    monkeypatch.setattr(publish_results, "main_sequence", lambda _: 5)
+    with pytest.raises(ValueError, match="launch-4"):
+        publish_results.prepare_release(tmp_path, release, run, None, REVISION, 2)
+    assert not release.exists()
+    saved.rename(checkpoint)
+    publish_results.prepare_release(tmp_path, release, run, None, REVISION, 2)
+    assert len(read_json(release / "snapshot.json")["scenarios"]["health"]["adapters"][SERVER]["launches"]) == 6
+
+
 def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatch):
     snapshot = publish_cycle(tmp_path, monkeypatch, through=2)
     result = snapshot["scenarios"]["health"]["adapters"][SERVER]

@@ -7,11 +7,13 @@ import math
 import re
 import shutil
 import tarfile
+from pathlib import Path
 from statistics import median
 from tempfile import TemporaryFile
 
 from harness import http_templates
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
+from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
     Verification,
@@ -22,7 +24,8 @@ from harness.http_window import (
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
-from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import RECIPES as MESSAGE_RECIPES
+from harness.peak import FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity
 from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
@@ -97,6 +100,7 @@ WINDOW_FIELDS = (
     "verified_body_bytes",
     "generator_limit_reasons",
     "fixture_capacity",
+    "client_load",
     "measurement_cpu_share_upper_bound",
     "verification_thread_share",
     "diagnostic_flags",
@@ -108,7 +112,7 @@ def matching_contract(measured, observed):
     # Contracts 1–2 predate the snapshot field. Bundled cycles record it explicitly.
     actual = observed.get("target_contract_version")
     expected = measured.get("target_contract_version")
-    if actual in (3, 4) or expected in (3, 4):
+    if actual in (3, 4, 5) or expected in (3, 4, 5):
         return actual == expected
     return actual in (None, 1, 2) and expected in (None, 1, 2)
 
@@ -534,7 +538,7 @@ def public_window(documents, name, window, cpu_context):
                 if type(value) is int and value >= 0
             }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
-    if cpu_context and cpu_context.get("target_contract_version") in (3, 4):
+    if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5):
         summary["target_invocation_steal_by_cpu"] = shares
         shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
     summary["target_steal_by_cpu"] = shares
@@ -704,14 +708,14 @@ def validate_fixture_recipe(scenario, load_profile, profile, contract):
     if (
         scenario in ("webhook", "websocket")
         and ("fixture_recipe" in load_profile or "fixture_recipe" in profile)
-        and load_profile.get("fixture_recipe") != MESSAGE_RECIPE
+        and load_profile.get("fixture_recipe") not in MESSAGE_RECIPES
     ):
         raise ValueError(f"Unknown or unmatched message fixture recipe for {scenario}")
     if contract < 4 or scenario not in {"json", "upload"}:
         return
     if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
         if (
-            load_profile.get("fixture_recipe") != http_templates.RECIPE
+            load_profile.get("fixture_recipe") not in http_templates.RECIPES
             or "fixture_rows_per_connection" in load_profile
         ):
             raise ValueError(f"Unknown or ambiguous fixture recipe for {scenario}")
@@ -731,6 +735,13 @@ def expected_load_fields(cohort, profile):
         ),
         "repetitions": load_profile["repeat"],
     }
+    if cohort.get("target_contract_version", 0) >= 5 and scenario in FIXTURE_RECIPES:
+        required = FIXTURE_RECIPES[scenario]
+        if (
+            load_profile.get("fixture_recipe") != required
+            or profile.get("fixture_recipe") != required
+        ):
+            raise ValueError(f"Missing current fixture recipe for {scenario}")
     validate_fixture_recipe(
         scenario, load_profile, profile, cohort.get("target_contract_version", 0)
     )
@@ -825,7 +836,7 @@ def workload_result(documents, details, digest, cohort, *, control, include_prob
     passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
     return profile["adapter"], {
         "status": result["status"],
-        "failure": take(result.get("failure") or {}, ("type", "stage")),
+        "failure": public_failure(result.get("failure")),
         "median_goodput": median(passing) if passing else None,
         "goodput_range": [min(passing), max(passing)] if passing else None,
         "windows": windows,
@@ -1283,6 +1294,33 @@ def native_generator_matches(workload, report, transport, arm, workers):
     )
 
 
+def capacity_matches(prefix, profile, arm, transport, workers):
+    if profile.get("fixture_recipe") in http_templates.RECIPES:
+        expected_capacity = http_templates.capacity(
+            transport["issued_by_connection"],
+            transport["input_exhausted_connections"],
+            profile["fixture_recipe"],
+        )
+        if profile["scenario"] == "json" and transport[
+            "admitted_request_bytes"
+        ] < http_templates.admitted_json_bytes(
+            window_seed(profile["seed"], Path(prefix)), transport["issued_by_connection"]
+        ):
+            return False
+        return arm.get("fixture_capacity") == expected_capacity
+    if "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
+        expected_capacity = fixture_capacity(
+            profile["scenario"],
+            int(arm["measured_seconds"]) * profile["fixture_rate"],
+            transport["issued_by_connection"],
+            workers,
+            profile["fixture_rows_per_connection"],
+            transport["input_exhausted_connections"],
+        )
+        return arm.get("fixture_capacity") == expected_capacity
+    return True
+
+
 def native_http_window(workload, prefix, arm, profile):
     report = document(workload, prefix + "zrk.json")
     transport = read_transport(report, arm["measured_seconds"], arm["concurrency"])
@@ -1299,23 +1337,8 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-    if profile.get("fixture_recipe") == http_templates.RECIPE:
-        expected_capacity = http_templates.capacity(
-            transport["issued_by_connection"], transport["input_exhausted_connections"]
-        )
-        if arm.get("fixture_capacity") != expected_capacity:
-            return None
-    elif "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
-        expected_capacity = fixture_capacity(
-            profile["scenario"],
-            int(arm["measured_seconds"]) * profile["fixture_rate"],
-            transport["issued_by_connection"],
-            workers,
-            profile["fixture_rows_per_connection"],
-            transport["input_exhausted_connections"],
-        )
-        if arm.get("fixture_capacity") != expected_capacity:
-            return None
+    if not capacity_matches(prefix, profile, arm, transport, workers):
+        return None
     if workers != profile.get("workers") or not native_generator_matches(
         workload, report, transport, arm, workers
     ):
@@ -1338,6 +1361,8 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not invocation:
             return False
         scenario = profile["scenario"]
+        if (arm.get("client_load") or {}).get("qualified") is False:
+            return False
         if scenario in {"catalog", "upload", "webhook", "websocket"} and not workload.get(
             prefix + "native-verified"
         ):
@@ -1562,7 +1587,7 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
             "contract_version": cohort.get("target_contract_version", 2),
             **(
                 {"isolation": "separate-uid-v1"}
-                if cohort.get("target_contract_version") == 4
+                if cohort.get("target_contract_version") in (4, 5)
                 else {}
             ),
             "launch": launch["launch"],
@@ -1639,6 +1664,25 @@ def matching_cycle_generator(workload, scenario, generators, jdk_build=None):
     return build and generators.setdefault(generator_type, build) == build
 
 
+PUBLIC_FAILURE_TYPES = {
+    "TimeoutError", "TimeoutExpired", "CalledProcessError", "SubprocessError",
+    "OSError", "FileNotFoundError", "PermissionError", "BrokenPipeError",
+    "ConnectionError", "ConnectionResetError", "ConnectionRefusedError",
+    "RuntimeError", "AssertionError", "ValueError", "BenchmarkInterrupted", "KeyboardInterrupt",
+}
+
+
+def public_failure(failure):
+    if not isinstance(failure, dict) or not failure.get("type"):
+        return {}
+    kind, stage = failure["type"], failure.get("stage")
+    return {
+        "type": kind if isinstance(kind, str) and kind in PUBLIC_FAILURE_TYPES else "ExecutionError",
+        "stage": stage if stage in (*SCENARIOS, "launch", "session", "checkpoint", "budget",
+                                    "measurement-1", "probe-1", "warmup-1", "warmup-probe-1") else "launch",
+    }
+
+
 def cycle_stage(number):
     return "control" if number == 0 else f"launch-{number}"
 
@@ -1682,7 +1726,7 @@ def verify_launch_package(bundle, prepared, deployment, target, contract):
 
 
 def verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target):
-    if cohort.get("target_contract_version") not in (3, 4):
+    if cohort.get("target_contract_version") not in (3, 4, 5):
         return
     if any(
         name.endswith("/result.json") and json.loads(data).get("status") == "measured"
@@ -1703,7 +1747,7 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
     launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(launch["launch"])))
     session = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
     workloads = ordered_phases(phases.get("workloads") or {}, order, parent=session)
-    if not probe or cohort.get("target_contract_version") not in (3, 4):
+    if not probe or cohort.get("target_contract_version") not in (3, 4, 5):
         return session, workloads, None
     probes = {}
     if session and all(workloads.values()):
@@ -1750,9 +1794,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         )
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")
-        result["failure"] = result["failure"] or take(
-            metadata.get("failure") or {}, ("type", "stage")
-        )
+        result["failure"] = result["failure"] or public_failure(metadata.get("failure"))
         result["status"] = cycle_workload_status(
             result,
             target,
@@ -1777,12 +1819,12 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         if result["status"] == "measured" and not all((same_generator, *result["phases"].values())):
             result["status"] = "cycle_evidence_unverified"
         records[scenario] = {**result, "launch": number}
-    return records
+    return records, public_failure(metadata.get("failure"))
 
 
 def checked_workload_host(workload, host, generator, scenario):
     workload_host = document(workload, GENERATOR_HOST)
-    expected_host = host.get("by_workload", {}).get(scenario, {})
+    expected_host = workload_inventory(host, scenario)
     if public_host(workload_host) != public_host(expected_host) or workload_host.get(
         "boot_id_sha256"
     ) != generator.get("boot_id_sha256"):
@@ -1816,11 +1858,11 @@ def publish_run_bundles(directory, release, server, builds):
     return bundles
 
 
-def collect_cycle(directory, identity, release):
+def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
     bundles = {}
-    if cohort.get("target_contract_version") in (3, 4):
+    if cohort.get("target_contract_version") in (3, 4, 5):
         bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
         bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
@@ -1829,13 +1871,27 @@ def collect_cycle(directory, identity, release):
     generators = {}
     schedule = cohort["launches"]
     codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
+    public_schedule = []
     for launch in schedule:
         number = launch["launch"]
         path = directory / cycle_stage(number) / "evidence.tar.gz"
+        failure = public_failure(launch.get("failure"))
         if path.is_file():
-            records[number] = read_cycle_launch(
+            records[number], archived_failure = read_cycle_launch(
                 path, cohort, launch, server, host, processes, generators, bundles
             )
+            failure = failure or archived_failure
+        entry = take(launch, ("launch", "order", "exit_code"))
+        if failure:
+            entry["failure"] = failure
+        public_schedule.append(entry)
+    if complete and (
+        set(records) != set(range(7))
+        or any(set(workloads) != set(SCENARIOS) for workloads in records.values())
+        or cohort.get("target_contract_version", 2) >= 3
+        and set(bundles) != {"candidate", "control"}
+    ):
+        raise ValueError("Successful measurement has incomplete cycle evidence")
     scenarios = {}
     for scenario in SCENARIOS:
         profile = cohort["load_profiles"][scenario]
@@ -1917,7 +1973,7 @@ def collect_cycle(directory, identity, release):
                     "methodology_sha256",
                 ),
             ),
-            "generator_host": public_host(host.get("by_workload", {}).get(scenario, {})),
+            "generator_host": public_host(workload_inventory(host, scenario)),
             "rounds": [[server] for row in schedule if row["launch"]],
             "anchor": {"before": before},
             "adapters": {server: result},
@@ -1932,8 +1988,8 @@ def collect_cycle(directory, identity, release):
     )
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
-        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4) else {}),
-        "schedule": [take(entry, ("launch", "order", "exit_code")) for entry in schedule],
+        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5) else {}),
+        "schedule": public_schedule,
         "phases": ordered_phases(cohort.get("phases", {}), phase_names),
     }
 
@@ -2073,12 +2129,12 @@ def add_server_version(snapshot, scenarios, rosters, main_sequence):
         )
 
 
-def collect_snapshot_evidence(artifacts, release, identity, attempt):
+def collect_snapshot_evidence(artifacts, release, identity, attempt, *, complete=False):
     cycle = artifacts / "cycle"
     if cycle.is_dir():
         if any((artifacts / f"benchmark-{key}-{attempt}").exists() for key in SCENARIOS):
             raise ValueError("Mixed scenario and cycle evidence in one attempt")
-        return collect_cycle(cycle, identity, release)
+        return collect_cycle(cycle, identity, release, complete=complete)
     scenarios = {}
     for scenario in SCENARIOS:
         directory = artifacts / f"benchmark-{scenario}-{attempt}"
@@ -2098,7 +2154,11 @@ def build_snapshot(
     }
     release.mkdir()
     scenarios, cycle_record = collect_snapshot_evidence(
-        artifacts, release, identity, run["run_attempt"]
+        artifacts,
+        release,
+        identity,
+        run["run_attempt"],
+        complete=run.get("outcomes", {}).get("measurement", run["conclusion"]) == "success",
     )
     if not matching_contract(run, cycle_record or {}):
         raise ValueError("Evidence target contract differs from the measured Git tree")

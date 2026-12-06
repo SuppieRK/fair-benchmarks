@@ -132,6 +132,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   {window.measured_target_cpu && <div><dt>Target CPU during measurement</dt><dd>{percentage(window.measured_target_cpu.lower)}–{percentage(window.measured_target_cpu.upper)}</dd></div>}
                   <div><dt>{run.methodology_version >= 5 ? "Target CPU across generator invocation" : "Target CPU share"}</dt><dd>{percentage(window.target_busy)}</dd></div>
                   <div><dt>Target peak RSS</dt><dd>{withUnit(window.target_after?.peak_rss_kib, "MiB", 1024)}</dd></div>
+                  {window.client_load && <div><dt>Active webhook clients</dt><dd>{window.client_load.active} / {window.client_load.configured} · longest idle gap {withUnit(window.client_load.max_idle_gap_ns, "ms", 1_000_000)} · highest idle share {percentage(window.client_load.max_idle_share)}</dd></div>}
                   <div><dt>Generator CPU share</dt><dd>{percentage(window.generator_busy)}</dd></div>
                   <div><dt>Generator CPU time</dt><dd>{withUnit(window.generator_cpu_seconds, "s")}</dd></div>
                   <div><dt>Generator peak RSS</dt><dd>{withUnit(window.generator_peak_rss_kib, "MiB", 1024)}</dd></div>
