@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 
+import pytest
+
 from harness import cycle_inputs, peak
 from harness.runtime import read_json, sha256_file, write_json
 
@@ -87,8 +89,6 @@ def test_v7_corpus_capacity_allows_explicit_profile_overrides():
 
 
 def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, monkeypatch):
-    from pytest import raises
-
     tools = tmp_path / "benchmark-tools"
     gatling = tools / "gatling"
     repository = tmp_path / ".m2/repository"
@@ -134,5 +134,5 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
     assert cycle_inputs.gatling_command_prefix(gatling, "/tools") == cold
     assert len(builds) == 2
     jars[0].write_bytes(b"changed")
-    with raises(ValueError, match="cached Gatling dependency"):
+    with pytest.raises(ValueError, match="cached Gatling dependency"):
         cycle_inputs.gatling_command_prefix(gatling, "/tools")

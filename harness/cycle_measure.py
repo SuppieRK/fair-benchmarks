@@ -65,6 +65,28 @@ def workload_profile(adapter, scenario, load, seed, specs):
     }
 
 
+def measure_cycle_window(session, driver, prepared, directory, profile, spec):
+    scenario = profile["scenario"]
+    name, _, doubled = spec
+    if not doubled and name == "warmup-1":
+        profile.update(
+            generator=driver.version,
+            workers=driver.threads,
+            connections=driver.connections,
+        )
+        write_json(directory / "profile.json", profile)
+    if scenario == "upload":
+        write_json(prepared.path / "upload-reset.json", session.reset_uploads())
+    if scenario == "download":
+        record_download_cache(session, prepared.path)
+    window = record_window(driver, session, prepared)
+    window["verdict"] = cycle_window_verdict(window)
+    if window.get("failure"):
+        window["failure"] = {"type": window["failure"]["type"], "stage": name}
+    write_json(prepared.path / "window.json", window)
+    return window
+
+
 def measure_workload(session, endpoint, inputs, directory, profile, specs):
     scenario = profile["scenario"]
     warmups, measurements, probes = [], [], []
@@ -80,26 +102,11 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
     windows.mkdir()
     try:
         for spec in specs:
-            name, _, doubled = spec
+            name = spec[0]
             driver, prepared = inputs.prepare(endpoint, windows, scenario, spec)
             try:
-                if not doubled and name == "warmup-1":
-                    profile.update(
-                        generator=driver.version,
-                        workers=driver.threads,
-                        connections=driver.connections,
-                    )
-                    write_json(directory / "profile.json", profile)
-                if scenario == "upload":
-                    write_json(prepared.path / "upload-reset.json", session.reset_uploads())
-                if scenario == "download":
-                    record_download_cache(session, prepared.path)
-                window = record_window(driver, session, prepared)
-                verdict = cycle_window_verdict(window)
-                window["verdict"] = verdict
-                if window.get("failure"):
-                    window["failure"] = {"type": window["failure"]["type"], "stage": name}
-                write_json(prepared.path / "window.json", window)
+                window = measure_cycle_window(session, driver, prepared, directory, profile, spec)
+                verdict = window["verdict"]
                 verdicts[name] = verdict
                 sample = {"evidence": f"windows/{name}/window.json", "verdict": verdict}
                 if name == "warmup-1":

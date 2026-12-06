@@ -296,9 +296,11 @@ def external_session(request, workspace):
             bind_port=request["backend_port"],
             prepared=prepared,
         )
-        with session.running_cycle(request, directory):
-            yield session
-        reuse_prepared_build(adapter, directory, descriptor)
+        try:
+            with session.running_cycle(request, directory):
+                yield session
+        finally:
+            reuse_prepared_build(adapter, directory, descriptor)
         return
     session = LocalTargetSession(
         adapter, workspace, (), load_cpus=(), bind_port=request["backend_port"]

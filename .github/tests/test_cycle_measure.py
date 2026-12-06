@@ -123,7 +123,8 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         generator_host=host,
     )
     assert code == int(fail_probe)
-    assert events[0] == ("open", tuple(order)) and events[-1] == ("close",)
+    assert events[0] == ("open", tuple(order))
+    assert events[-1] == ("close",)
     assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
     with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
 

@@ -76,6 +76,9 @@ print(json.dumps({
     "files": len(list((fixtures / "files").glob("dl-*.bin"))),
 }))
 """)
+    if os.environ.get('TEST_MUTATE_BUILD'):
+        with (build / 'app.py').open('a') as app:
+            app.write('Path(__file__).unlink()\n')
     evidence = workspace / 'evidence'
     evidence.mkdir()
     (evidence / 'application-build.sha256').write_text('app')
@@ -102,7 +105,8 @@ def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, mon
     profile = loopback_profile(tmp_path, monkeypatch)
     base = Path(profile.workspace_dir)
     adapters = [runtime.Adapter("python", "aiohttp-control"), runtime.Adapter("python", "aiohttp")]
-    with pytest.raises(KeyboardInterrupt):
+
+    def cancel_during_build_lease():
         with remote_target.prepared_target_builds(profile, adapters, None) as builds:
             assert set(builds) == {"python/aiohttp-control", "python/aiohttp"}
             assert all(
@@ -111,6 +115,9 @@ def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, mon
             )
             assert len(list(base.rglob("app.py"))) == 2
             raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        cancel_during_build_lease()
     assert list(base.iterdir()) == []
 
 
@@ -145,7 +152,14 @@ def test_cycle_readiness_binds_every_seed_launch_and_prepared_build():
             check_target_ready({**reply, field: altered}, identity)
 
 
-def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("mutate_build", "failure"),
+    [("", "never became ready"), ("1", "prepared build files have changed")],
+)
+def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(
+    tmp_path, monkeypatch, mutate_build, failure
+):
+    monkeypatch.setenv("TEST_MUTATE_BUILD", mutate_build)
 
     profile = loopback_profile(tmp_path, monkeypatch)
     adapter = runtime.Adapter("python", "aiohttp")
@@ -155,9 +169,9 @@ def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, m
         session = remote_target.RemoteTargetSession(
             adapter, tmp_path, profile, load_cpus=(min(os.sched_getaffinity(0)),)
         )
-        with pytest.raises(ValueError, match="never became ready"):
-            with session.running_cycle(SCENARIOS, seeds, builds["python/aiohttp"], 2):
-                pytest.fail("worker unexpectedly reported readiness")
+        cycle = session.running_cycle(SCENARIOS, seeds, builds["python/aiohttp"], 2)
+        with pytest.raises(ValueError, match=failure), cycle:
+            pytest.fail("worker unexpectedly reported readiness")
     with tarfile.open(tmp_path / "evidence/remote-target.tar.gz") as archive:
         log = json.load(archive.extractfile("evidence/target/adapter.log"))
         assert log["catalog"] > 16000
@@ -211,10 +225,10 @@ time.sleep(5)
         dependencies_sha256="1" * 64,
         launch_sha256="2" * 64,
     )
-    with pytest.raises(KeyboardInterrupt):
-        with session.running_cycle(SCENARIOS, dict.fromkeys(SCENARIOS, "3" * 32), build, 2):
-            cancelled = monotonic()
-            raise KeyboardInterrupt
+    cycle = session.running_cycle(SCENARIOS, dict.fromkeys(SCENARIOS, "3" * 32), build, 2)
+    with pytest.raises(KeyboardInterrupt), cycle:
+        cancelled = monotonic()
+        raise KeyboardInterrupt
     assert monotonic() - cancelled < 2
     assert not Path("/proc", pid_file.read_text()).exists()
 

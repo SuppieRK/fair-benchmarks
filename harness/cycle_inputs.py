@@ -22,6 +22,8 @@ from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk, checked_zrk
 
 STAGING_ORIGIN = "http://benchmark.invalid"  # NOSONAR(S5332) inert replay placeholder
+GENERATOR_METADATA = "generator.json"
+WINDOW_INPUT = "input.json"
 PROBE_LAUNCHES = (2, 5)
 CANDIDATE_LAUNCHES = 6
 # 640 uploads/s at the shared 87,552-byte mean already exceeds 400 Mbit/s.
@@ -53,7 +55,7 @@ def window_plan(profile, launch, position):
 def gatling_command_prefix(directory, java_home):
     environment = {**os.environ, "PILOT_JAVA_HOME": str(java_home)}
     directory.mkdir(parents=True, exist_ok=True)
-    metadata = directory / "generator.json"
+    metadata = directory / GENERATOR_METADATA
     classes = directory / "build/gatling/classes"
     java, version = generator_java(environment)
     repository = Path.home() / ".m2/repository"
@@ -164,7 +166,7 @@ def stage_inputs(runner, profiles, identity):
                 path,
             )
             for f in directory.rglob("*")
-            if f.is_file() and f.name not in {"preparation.json", "input.json"}
+            if f.is_file() and f.name not in {"preparation.json", WINDOW_INPUT}
         ]
         write_hash_manifest(path / "staged-inputs.sha256", workspace, fixtures)
         for f in fixtures:
@@ -194,9 +196,9 @@ class StagedInputs:
             shutil.copyfile(tools / "zrk/build.json", directory / "generator-build.json")
             return
         gatling = tools / "gatling"
-        metadata = gatling / "generator.json"
+        metadata = gatling / GENERATOR_METADATA
         record = read_json(metadata)["build"]
-        shutil.copyfile(metadata, directory / "generator.json")
+        shutil.copyfile(metadata, directory / GENERATOR_METADATA)
         (directory / "gatling-java-version.txt").write_text(record["java"], encoding="utf-8")
         (directory / "gatling-runtime-artifacts.txt").write_text(
             "".join(f"{digest}  {name}\n" for name, digest in record["jars"]), encoding="utf-8"
@@ -230,8 +232,8 @@ class StagedInputs:
             for arg in read_json(workspace / "command.json")
         ]
         # Keep the stage's immutable input.json intact when writing the launch replay command.
-        (path / "input.json").unlink()
-        record_window_input(path, command, read_json(source / "input.json")["seed"], endpoint)
+        (path / WINDOW_INPUT).unlink()
+        record_window_input(path, command, read_json(source / WINDOW_INPUT)["seed"], endpoint)
         return self.drivers[key], PreparedWindow(path, seconds, command)
 
     def release(self, scenario, prepared):
