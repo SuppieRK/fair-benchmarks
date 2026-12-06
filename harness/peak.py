@@ -812,6 +812,14 @@ def release_prepared_inputs(workspace):
             shutil.rmtree(scratch)
 
 
+FIXTURE_RECIPES = {
+    "json": http_templates.RECIPE,
+    "upload": http_templates.RECIPE,
+    "webhook": MESSAGE_RECIPE,
+    "websocket": MESSAGE_RECIPE,
+}
+
+
 def run_peak(adapter, config, workspace, session_factory):
     """Run a warmed, fixed profile through the target session and record every window."""
     validate_profile(config)
@@ -839,10 +847,8 @@ def run_peak(adapter, config, workspace, session_factory):
     }
     if not external:
         profile["traffic_path"] = "loopback"
-    if config.scenario in {"json", "upload"}:
-        profile["fixture_recipe"] = http_templates.RECIPE
-    elif generator is MessageWindows:
-        profile["fixture_recipe"] = MESSAGE_RECIPE
+    if config.scenario in FIXTURE_RECIPES:
+        profile["fixture_recipe"] = FIXTURE_RECIPES[config.scenario]
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
     measurements, warmups, probes = [], [], []

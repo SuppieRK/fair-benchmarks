@@ -250,7 +250,8 @@ def test_seeded_upload_digest_matches_the_transmitted_file_after_wrap(tmp_path, 
         document = fields["documentId"].decode()
         digest = hashlib.sha256(fields["file"]).hexdigest()
         expected = expected_upload(seed, connection, sequence)
-        assert (document, len(fields["file"]), digest, len(request)) == expected
+        actual = (document, len(fields["file"]), digest, len(request))
+        assert actual == expected
         identities.add(document)
         digests.add(digest)
     assert len(identities) == len(digests) == len(admissions)

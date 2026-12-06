@@ -153,6 +153,15 @@ def webhook_counts(expected, admitted, terminals, cutoff):
     return totals, groups, latency(pooled)["p95"] if pooled else None
 
 
+def verify_webhook_slots(admitted, terminals, start, drained):
+    last_terminal = {}
+    for id_, at in admitted.items():
+        lane = id_[-16:-12]
+        if at < last_terminal.get(lane, start):
+            raise ValueError("Webhook client reused an occupied slot")
+        last_terminal[lane] = terminals[id_][0] if id_ in terminals else drained
+
+
 def closed_webhook_report(directory, seconds, expected, request_sizes, require_headers):
     [boundary] = read_rows(directory / "window.tsv")
     start, cutoff, drained = map(int, boundary)
@@ -168,12 +177,7 @@ def closed_webhook_report(directory, seconds, expected, request_sizes, require_h
         directory, expected, admitted, drained, require_headers
     )
     if (directory / RECIPE_FILE).is_file():
-        last_terminal = {}
-        for id_, at in admitted.items():
-            lane = id_[-16:-12]
-            if at < last_terminal.get(lane, start):
-                raise ValueError("Webhook client reused an occupied slot")
-            last_terminal[lane] = terminals[id_][0] if id_ in terminals else drained
+        verify_webhook_slots(admitted, terminals, start, drained)
 
     totals, groups, pooled_p95 = webhook_counts(expected, admitted, terminals, cutoff)
     response_bytes = sum(size for completed, _, size in terminals.values() if completed < cutoff)
@@ -232,6 +236,10 @@ def webhook_report(path, seconds, *, closed=False, require_headers=False):
         if templated:
             result["corpus_exhausted"] = False
         return result
+    return paced_webhook_report(directory, seconds, expected)
+
+
+def paced_webhook_report(directory, seconds, expected):
     planned = Counter(status for status, _ in expected.values())
     verified = {"200": [], "403": []}
     seen = set()
@@ -501,7 +509,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
     }
 
 
-def room_report(path, seconds, *, closed=False):
+def subscribed_rooms(path):
     [(alpha, beta, empty)] = read_rows(path / "rooms.tsv")
     memberships = (("a", alpha), ("b", alpha), ("c", beta))
     rooms = {room: set() for room in (alpha, beta, empty)}
@@ -522,6 +530,11 @@ def room_report(path, seconds, *, closed=False):
     assert subscriptions == [
         (peer, {"type": "subscribed", "room": room}) for peer, room in memberships
     ], "Room subscription acknowledgments differ from the profile"
+    return rooms
+
+
+def room_report(path, seconds, *, closed=False):
+    rooms = subscribed_rooms(path)
     templated = closed and (path / RECIPE_FILE).is_file()
     fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
     expected, publish_sizes = {}, {}

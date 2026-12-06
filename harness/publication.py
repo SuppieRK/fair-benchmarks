@@ -707,17 +707,18 @@ def validate_fixture_recipe(scenario, load_profile, profile, contract):
         and load_profile.get("fixture_recipe") != MESSAGE_RECIPE
     ):
         raise ValueError(f"Unknown or unmatched message fixture recipe for {scenario}")
-    if contract >= 4 and scenario in {"json", "upload"}:
-        if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
-            if (
-                load_profile.get("fixture_recipe") != http_templates.RECIPE
-                or "fixture_rows_per_connection" in load_profile
-            ):
-                raise ValueError(f"Unknown or ambiguous fixture recipe for {scenario}")
-        else:
-            floor = load_profile.get("fixture_rows_per_connection")
-            if type(floor) is not int or floor < 1:
-                raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
+    if contract < 4 or scenario not in {"json", "upload"}:
+        return
+    if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
+        if (
+            load_profile.get("fixture_recipe") != http_templates.RECIPE
+            or "fixture_rows_per_connection" in load_profile
+        ):
+            raise ValueError(f"Unknown or ambiguous fixture recipe for {scenario}")
+    else:
+        floor = load_profile.get("fixture_rows_per_connection")
+        if type(floor) is not int or floor < 1:
+            raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
 
 
 def expected_load_fields(cohort, profile):
