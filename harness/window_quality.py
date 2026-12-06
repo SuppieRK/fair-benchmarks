@@ -126,9 +126,9 @@ def numeric(value):
 
 
 def validate_cpu_floor(value):
-    if not numeric(value) or not 0 < value < 1:
-        raise ValueError("Set minimum_target_busy to a CPU share strictly between zero and one")
-    return value
+    if isinstance(value, float) and 0.0 < value < 1.0:
+        return value
+    raise ValueError("Set minimum_target_busy to a CPU share strictly between zero and one")
 
 
 def reference_rtt_ceiling(references, concurrency):
