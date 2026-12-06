@@ -214,14 +214,12 @@ def test_cycle_score_pairs_startup_with_workloads_before_taking_the_median():
         ]
     startup = results["health"]["startup"][0]
     refs = policy["qualification"]["references"]["startup"]
-    results["health"]["startup"] = [
-        {
-            **startup,
-            "launch": i,
-            **{key: ref * (0.25 if i in (3, 5, 6) else 4) for key, ref in refs.items()},
-        }
-        for i in range(6, 0, -1)
-    ]
+    results["health"]["startup"] = []
+    for i in range(6, 0, -1):
+        factor = 0.25 if i in (3, 5, 6) else 4
+        values = {key: ref * factor for key, ref in refs.items()}
+        values["peak_rss_kib"] = int(values["peak_rss_kib"])
+        results["health"]["startup"].append({**startup, **values, "launch": i})
     score = qualified_score(results, policy)
     assert score["bounds"] == pytest.approx([20.8, 80.2])
     assert score["displayed"] == 50.5
