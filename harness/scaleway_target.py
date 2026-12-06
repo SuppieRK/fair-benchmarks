@@ -246,18 +246,18 @@ class TargetLease:
             except ScalewayError as error:
                 if error.status != 404:
                     raise
+            path = f"{self.client.instances}/servers/{UUID(server['id'])}"
+            server = self.client.request("GET", path)["server"]
             boot = server["volumes"].get("0", {}).get("id")
             if f"boot-server={server['id']}" not in owned.get(boot, {}).get("tags", ()):
                 unresolved.append(server["id"])
                 continue
-            path = f"{self.client.instances}/servers/{UUID(server['id'])}"
             data_disks = [v["id"] for slot, v in server["volumes"].items() if slot != "0"]
             for disk in data_disks:
                 self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(disk))})
-            if data_disks:
-                fresh = self.client.request("GET", path)["server"]
-                if {v["id"] for v in fresh["volumes"].values()} != {boot}:
-                    raise RuntimeError("Unexpected attached volumes remain after detachment")
+            fresh = self.client.request("GET", path)["server"]
+            if {slot: volume["id"] for slot, volume in fresh["volumes"].items()} != {"0": boot}:
+                raise RuntimeError("Unexpected attached volumes remain after detachment")
             self.delete(self.client.instances, "servers", server["id"])
         return unresolved
 

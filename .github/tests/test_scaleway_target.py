@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -66,13 +67,15 @@ class Provider:
             singular = {"security_groups": "security_group", "ips": "ip"}[kind]
             return {singular: self.add(kind, **payload, address="192.0.2.10")}
         if method == "GET" and len(parts) == 1:
-            return {kind: list(items.values())}
+            return {kind: copy.deepcopy(list(items.values()))}
         if method == "PUT":
             return {}
         identity = parts[1]
         if identity not in items:
             raise ScalewayError(method, 404)
         if method == "DELETE":
+            if kind == "servers":
+                assert set(items[identity]["volumes"]) == {"0"}, "Unsafe removal of an attached disk"
             self.deleted.append(kind)
             del items[identity]
         if method == "PATCH":
@@ -129,7 +132,10 @@ def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
     lease.create("STANDARD2-A2C-8G")
     extra = provider.add("volumes", project_id=PROJECT, name="recovery", status="available")
     server = next(iter(provider.items["servers"].values()))
-    server["volumes"]["1"] = {**extra, "volume_type": "sbs_volume"}
+    def attach_during_shutdown(*_args, **_kwargs):
+        server["volumes"]["1"] = {**extra, "volume_type": "sbs_volume"}
+
+    monkeypatch.setattr(target, "set_power", attach_during_shutdown)
     with pytest.raises(RuntimeError, match="unrecognized"):
         lease.teardown()
     assert provider.items["volumes"][extra["id"]]["name"] == "recovery"
