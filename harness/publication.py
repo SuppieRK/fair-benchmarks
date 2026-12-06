@@ -10,11 +10,10 @@ import tarfile
 from statistics import median
 from tempfile import TemporaryFile
 
+from harness import http_templates
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
 from harness.http import Response
-from harness import http_templates
 from harness.http_window import (
-    PHASES,
     Verification,
     generator_utilization,
     read_transport,
