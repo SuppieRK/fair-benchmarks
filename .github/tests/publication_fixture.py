@@ -250,6 +250,7 @@ def observed_exchange(at):
     return {
         "controller_before": {"monotonic_ns": at - 1},
         "controller_after": {"monotonic_ns": at + 1},
+        "target_utc_ns": at + 10**18,
         "target_monotonic_ns": at,
         "target_monotonic_after_ns": at,
         "target_minus_controller_monotonic_bounds_ns": [-1, 1],
@@ -604,6 +605,14 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 "end": observed_exchange(drain + 2),
             },
         )
+        for side, key in (("start", "target_before"), ("end", "target_after")):
+            exchange = invocation["target_roundtrips"][side]
+            sample[key].update(
+                monotonic_ns=exchange["target_monotonic_ns"],
+                monotonic_after_ns=exchange["target_monotonic_after_ns"],
+                utc_ns=exchange["target_utc_ns"],
+                resource_read_started_ns=exchange["target_monotonic_ns"] - 4,
+            )
     files = {
         "generator-invocation.json": invocation,
         "generator-resources.ndjson": resource_samples(
@@ -738,6 +747,31 @@ def native_window(scenario, sample, at, name, seed, contract=2):
             transport.update(admitted_request_bytes=upload, measured_response_bytes=download)
             sample["http_message_bytes"] = {"upload": upload, "download": download}
     return files
+
+
+def with_phase_markers(journal, entries):
+    rows = [json.loads(line) for line in journal.splitlines()]
+    for path, window in entries.items():
+        if not path.endswith("/window.json"):
+            continue
+        phase = "warmup" if "/warmup" in path else "measurement"
+        for side, key in (("start", "target_before"), ("end", "target_after")):
+            sample = window[key]
+            rows.append(
+                {
+                    "kind": "phase",
+                    "phase": f"{phase}-{side}",
+                    "clock": {"monotonic_ns": sample["resource_read_started_ns"] + 1},
+                    "sample_finished_monotonic_ns": sample["monotonic_ns"] - 1,
+                    "clock_ticks_per_second": 100,
+                    "values": {
+                        "workload_process": {k: sample[k] for k in ("pid", "start_time_ticks")},
+                        "host_cpu_ticks": sample["host_cpu_ticks"],
+                    },
+                }
+            )
+    rows.sort(key=lambda row: row["clock"]["monotonic_ns"])
+    return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
 
 
 def bundle_fixture(directory, adapter, role):
@@ -1257,9 +1291,14 @@ def cycle_artifacts(
                         scenario, sample_window, at, name, cohort["seeds"][scenario], contract
                     ).items():
                         entries[directory_name + file] = value
-                    at = end
-            if edit:
-                edit(i, scenario, entries, prefix)
+                    at = end + int(contract >= 6)
+        if contract >= 6:
+            journal = "target/target-resources.ndjson"
+            target[journal] = with_phase_markers(target[journal], entries)
+            entries["remote-target.tar.gz"] = packed(target)
+        if edit:
+            for scenario in order:
+                edit(i, scenario, entries, f"workloads/{scenario}/")
         launch["exit_code"] = entries["launch.json"]["exit_code"]
         path.write_bytes(packed(entries))
         path.with_suffix(".gz.sha256").write_text(f"{sha256_file(path)}  evidence.tar.gz\n")

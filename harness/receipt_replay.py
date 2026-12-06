@@ -6,6 +6,7 @@ import math
 import re
 import shutil
 import tarfile
+from bisect import bisect_left
 from collections import Counter
 from functools import lru_cache
 from itertools import combinations
@@ -42,6 +43,79 @@ from harness.message_templates import prepare_templates
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes, verify_request_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
+
+
+class HistogramTail:
+    """Cumulative duration for the shortest or longest N measured responses."""
+
+    def __init__(self, histogram, *, longest):
+        self.counts = [0]
+        self.times = [0]
+        self.durations = [0]
+        for bucket, count in sorted(histogram.items(), reverse=longest):
+            duration = max(0, bucket * 10_000 - (0 if longest else 9_999))
+            self.counts.append(self.counts[-1] + count)
+            self.times.append(self.times[-1] + count * duration)
+            self.durations.append(duration)
+
+    def time_for(self, count):
+        index = bisect_left(self.counts, count)
+        return self.times[index] - (self.counts[index] - count) * self.durations[index]
+
+
+class MeasuredDurations:
+    def __init__(self, histogram):
+        self.shortest = HistogramTail(histogram, longest=False)
+        self.longest = HistogramTail(histogram, longest=True)
+        self.buckets = sorted(histogram)
+
+    def can_fit(self, count, low, high):
+        if not 0 <= count <= self.shortest.counts[-1] or low > high:
+            return False
+        if count == 1:
+            # A single completion must land in an observed bucket, even in a sparse histogram.
+            index = bisect_left(self.buckets, (low + 9_999) // 10_000)
+            return (
+                index < len(self.buckets) and max(0, self.buckets[index] * 10_000 - 9_999) <= high
+            )
+        return self.shortest.time_for(count) <= high and low <= self.longest.time_for(count)
+
+
+def verify_connection_times(evidence, transport, worker, workers, drain_ids):
+    measured = evidence["measured", 0]
+    late = evidence["drain", 0]
+    issued = transport["issued_by_connection"]
+    lanes = range(worker - 1, len(issued), workers)
+    if measured.correct + late.correct != sum(issued[lane] for lane in lanes):
+        # The response and transport checks handle incomplete or incorrect requests.
+        return
+    times = MeasuredDurations(measured.latency)
+    duration = transport["cutoff_ns"] - transport["start_ns"]
+    drain = transport["drain_end_ns"] - transport["cutoff_ns"]
+    late_low = max(1, min(late.latency, default=0) * 10_000 - 9_999 - drain + 1)
+    late_high = min(duration, max(late.latency, default=0) * 10_000)
+    required = possible = 0
+    for lane in lanes:
+        count = issued[lane]
+        busy = duration - transport["occupancy_by_connection"][lane]["idle_ns"]
+        normal = (drain_ids is None or lane not in drain_ids) and times.can_fit(count, busy, busy)
+        drained = (
+            (drain_ids is None or lane in drain_ids)
+            and late_low <= late_high
+            and times.can_fit(count - 1, busy - late_high, busy - late_low)
+        )
+        if not (normal or drained):
+            raise TrafficEvidenceError(
+                "http_connection_time_mismatch",
+                "HTTP admissions cannot fit this connection's occupied time",
+            )
+        required += not normal
+        possible += drained
+    if not required <= late.correct <= possible:
+        raise TrafficEvidenceError(
+            "http_connection_time_mismatch",
+            "Occupied connection times disagree with the drain count",
+        )
 
 
 @lru_cache(maxsize=32)
@@ -120,7 +194,7 @@ def legacy_download_drain(sizes, worker, workers, issued, rows):
     return drain
 
 
-def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
+def verified_download_drain(seed, worker, workers, issued, drain_ids, rows):
     sizes = download_sizes(seed)
     drain = (
         legacy_download_drain(sizes, worker, workers, issued, rows)
@@ -132,7 +206,7 @@ def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
         counts, payload = download_band_counts(expected[phase])
         observed = {band: row for (p, band), row in rows.items() if p == phase}
         if any(n and band not in observed for band, n in counts.items()):
-            return False
+            raise ValueError("Seeded download sizes differ from the worker evidence")
         if any(
             row.correct != counts[band]
             or row.payload_bytes != payload[band]
@@ -142,8 +216,8 @@ def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
             or row.failures
             for band, row in observed.items()
         ):
-            return False
-    return True
+            raise ValueError("Seeded download sizes differ from the worker evidence")
+    return drain
 
 
 RECORD = re.compile(

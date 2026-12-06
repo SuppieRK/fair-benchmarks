@@ -548,3 +548,166 @@ def test_each_workload_freezes_both_idle_limits_into_qualified_board_identity(
         assert updated
         assert updated != original
         original = updated
+
+
+@pytest.mark.parametrize("feasible", [False, True])
+def test_each_serial_http_connection_must_fit_its_occupied_time(tmp_path, monkeypatch, feasible):
+    from publication_fixture import time_http_fixture
+
+    def edit(i, key, entries, prefix):
+        if not i or key != "health":
+            return
+        path = prefix + "windows/measurement-1/"
+        assigned = [200, 200, 300, 300] if feasible else [499, 499, 1, 1]
+        entries[path + "zrk.json"]["closed_window"]["issued_by_connection"] = assigned
+        if feasible:
+            files = {k[len(path) :]: v for k, v in entries.items() if k.startswith(path)}
+            time_http_fixture(files, files["window.json"], key, 0, assigned)
+            entries.update({path + k: v for k, v in files.items()})
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, manifest=True, edit=edit)
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    assert health["eligible_windows"] is feasible
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    assert bool(snapshot_scores(snapshot)) is feasible
+    if not feasible:
+        assert health["launches"][0]["status"] == "http_connection_time_mismatch"
+
+
+@pytest.mark.parametrize("change", ["start_clock", "end_clock", "ticks", "malformed_marker"])
+def test_boundary_sample_must_match_exchange_and_journal(tmp_path, monkeypatch, change):
+    side = "end" if change == "end_clock" else "start"
+
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        sample = entries[prefix + "windows/probe-1/window.json"][
+            "target_after" if side == "end" else "target_before"
+        ]
+        if change == "malformed_marker":
+            import json
+
+            from publication_fixture import packed, unpack
+
+            target = unpack(entries["remote-target.tar.gz"])
+            name = "target/target-resources.ndjson"
+            rows = [json.loads(line) for line in target[name].splitlines()]
+            (marker,) = [
+                r
+                for r in rows
+                if r.get("kind") == "phase"
+                and sample["resource_read_started_ns"]
+                <= r["clock"]["monotonic_ns"]
+                <= sample["monotonic_ns"]
+            ]
+            marker["values"]["host_cpu_ticks"] = ["invalid"]
+            target[name] = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+            entries["remote-target.tar.gz"] = packed(target)
+        elif change == "ticks":
+            sample["host_cpu_ticks"]["cpu0"][0] += 1
+        else:
+            for field in ("monotonic_ns", "monotonic_after_ns", "resource_read_started_ns"):
+                sample[field] += 700_000_000
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, edit=edit)
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    assert health["launches"][1]["window_failure"] == {
+        "window": "probe-1",
+        "reason": f"target_{side}_sample_mismatch",
+    }
+    assert not health["eligible_windows"]
+    assert health["windows"][1]["concurrency_probe"]["target_steal_bounds"] is None
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_probe_cannot_hide_steal_by_substituting_a_later_sample(tmp_path, monkeypatch, shifted):
+    import json
+
+    from publication_fixture import packed, unpack
+
+    from harness.resource_timeline import JournalCpuTicks
+
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        probe = entries[prefix + "windows/probe-1/window.json"]
+        start = probe["window"]["start_ns"]
+        target = unpack(entries["remote-target.tar.gz"])
+        name = "target/target-resources.ndjson"
+        rows = []
+        compact = JournalCpuTicks([0, 1])
+
+        def with_steal(counters):
+            cpu = counters["cpu0"]
+            stolen = min(60, max(0, cpu[0] - start // 10_000_000))
+            cpu[0] -= stolen
+            cpu[7] += stolen
+
+        for line in target[name].splitlines():
+            row = json.loads(line)
+            # The first and last interior readings are nine seconds apart.
+            if row["clock"]["monotonic_ns"] - start in (250_000_000, 9_750_000_000):
+                continue
+            values = row["values"]
+            counters = values.pop("host_cpu_ticks")
+            with_steal(counters)
+            values["allocated_cpu_ticks"] = compact.encode(counters)
+            rows.append(json.dumps(row).encode() + b"\n")
+        target[name] = b"".join(rows)
+        entries["remote-target.tar.gz"] = packed(target)
+        for path, window in entries.items():
+            if path.endswith("/window.json"):
+                for side in ("target_before", "target_after"):
+                    with_steal(window[side]["host_cpu_ticks"])
+        if shifted:
+            before = probe["target_before"]
+            for field in (
+                "monotonic_ns",
+                "monotonic_after_ns",
+                "resource_read_started_ns",
+                "utc_ns",
+            ):
+                before[field] += 700_000_000
+            before["host_cpu_ticks"]["cpu0"][0] += 10
+            before["host_cpu_ticks"]["cpu0"][7] += 60
+            before["host_cpu_ticks"]["cpu1"][0] += 70
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, edit=edit)
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    probe = health["windows"][1]["concurrency_probe"]
+    if shifted:
+        assert probe["verdict"] == "target_start_sample_mismatch"
+        assert probe["target_steal_bounds"] is None
+    else:
+        assert probe["target_steal_bounds"]["upper"] == pytest.approx(60 / 900)
+    assert not health["eligible_windows"]
+
+
+def test_single_response_must_match_an_observed_histogram_bucket():
+    from collections import Counter
+
+    from harness.http_window import TrafficEvidenceError, Verification
+    from harness.receipt_replay import verify_connection_times
+
+    transport = {
+        "start_ns": 0,
+        "cutoff_ns": 10_000_000_000,
+        "drain_end_ns": 11_000_000_000,
+        "issued_by_connection": [1, 1],
+        "occupancy_by_connection": [{"idle_ns": 200_000_000}] * 2,
+    }
+    evidence = {
+        ("measured", 0): Verification(correct=2, latency=Counter({970000: 1, 990000: 1})),
+        ("drain", 0): Verification(),
+    }
+    with pytest.raises(TrafficEvidenceError, match="occupied time"):
+        verify_connection_times(evidence, transport, 1, 1, None)
+    transport["occupancy_by_connection"] = [{"idle_ns": 300_000_000}, {"idle_ns": 100_000_000}]
+    verify_connection_times(evidence, transport, 1, 1, None)

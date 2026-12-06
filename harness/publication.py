@@ -35,7 +35,12 @@ from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.peak import FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity, verify_request_bytes
-from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
+from harness.receipt_replay import (
+    latency_matches,
+    native_replays,
+    verified_download_drain,
+    verify_connection_times,
+)
 from harness.run_bundle import inspect_bundle, installed_build_identity
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import (
@@ -581,6 +586,78 @@ def native_cpu_ticks(point, timeline, cpus):
     return {f"cpu{cpu}": ticks for cpu, ticks in zip(cpus, zip(*columns, strict=True), strict=True)}
 
 
+def same_cpu_counters(actual, expected):
+    return (
+        isinstance(actual, list)
+        and isinstance(expected, (list, tuple))
+        and len(actual) >= 8
+        and len(expected) >= 8
+        and all(
+            type(a) is int and type(b) is int and a >= 0 and a == b
+            for a, b in zip(actual[:8], expected[:8], strict=True)
+        )
+    )
+
+
+def matches_exchange_anchor(sample, exchange):
+    return isinstance(exchange, dict) and all(
+        type(sample.get(key)) is int
+        and type(exchange.get("target_" + key)) is int
+        and sample[key] == exchange["target_" + key]
+        for key in ("monotonic_ns", "monotonic_after_ns", "utc_ns")
+    )
+
+
+def matches_phase_sample(sample, exchange, phase, timeline, cpus):
+    if not isinstance(sample, dict) or not matches_exchange_anchor(sample, exchange):
+        return False
+    start = sample.get("resource_read_started_ns")
+    if (
+        type(start) is not int
+        or not start <= sample["monotonic_ns"] <= sample["monotonic_after_ns"]
+    ):
+        return False
+    markers = [
+        point
+        for point in timeline
+        if point.get("kind") == "phase"
+        and point.get("phase") == phase
+        and type(begin := point["clock"].get("monotonic_ns")) is int
+        and type(end := point.get("sample_finished_monotonic_ns")) is int
+        and start <= begin <= end <= sample["monotonic_ns"]
+    ]
+    if len(markers) != 1 or any(
+        markers[0]["process"].get(key) != sample.get(key) for key in ("pid", "start_time_ticks")
+    ):
+        return False
+    counters = native_cpu_ticks(markers[0], timeline, cpus)
+    outer = sample.get("host_cpu_ticks")
+    if not cpus or not isinstance(counters, dict) or not isinstance(outer, dict):
+        return False
+    return all(same_cpu_counters(outer.get(f"cpu{cpu}"), counters.get(f"cpu{cpu}")) for cpu in cpus)
+
+
+def check_window_boundaries(workload, target):
+    for path in tuple(workload):
+        if not path.endswith("/window.json"):
+            continue
+        prefix = path.removesuffix("window.json")
+        window = document(workload, path)
+        invocation = document(workload, prefix + "generator-invocation.json")
+        exchanges = invocation.get("target_roundtrips")
+        phase = "warmup" if prefix.startswith("windows/warmup") else "measurement"
+        for edge, key in (("start", "target_before"), ("end", "target_after")):
+            if not matches_phase_sample(
+                window.get(key),
+                exchanges.get(edge) if isinstance(exchanges, dict) else None,
+                f"{phase}-{edge}",
+                target["target_timeline"],
+                target["target"].get("cpu_ids"),
+            ):
+                workload[prefix + "boundary-failure"] = f"target_{edge}_sample_mismatch"
+                break
+
+
 def steal_sample_times(window, edges):
     if not edges:
         return None
@@ -679,6 +756,14 @@ def native_resource_shares(documents, name, window, context, invocation, summary
 
 
 def summarize_window_cpu(documents, name, window, cpu_context, summary):
+    if name.removesuffix("window.json") + "boundary-failure" in documents:
+        summary.update(
+            measured_target_cpu=None,
+            target_steal_bounds=None,
+            target_steal_by_cpu=None,
+            target_steal_share=None,
+        )
+        return
     if cpu_context is not None:
         invocation = document(
             documents, name.removesuffix("window.json") + "generator-invocation.json"
@@ -1404,25 +1489,28 @@ def native_http_totals(workload, prefix, workers, transport, profile):
         phase: transport[key] - transport["start_ns"]
         for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
     }
-    legacy = document(workload, REMOTE_TARGET).get("contract_version", 2) < 4
+    contract = document(workload, REMOTE_TARGET).get("contract_version", 2)
     for worker in range(1, workers + 1):
         rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
-        if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
+        if contract >= 6:
             verify_worker_admissions(
                 evidence, profile["scenario"], worker, workers, transport["issued_by_connection"]
             )
-        if profile["scenario"] == "download" and not download_worker_matches(
-            profile["seed"],
-            worker,
-            workers,
-            transport["issued_by_connection"],
-            workload.get(prefix + f"worker-{worker}.drain.tsv", None if legacy else b""),
-            evidence,
-        ):
-            raise ValueError("Seeded download sizes differ from the worker evidence")
+        drain_ids = None
+        if profile["scenario"] == "download":
+            drain_ids = verified_download_drain(
+                profile["seed"],
+                worker,
+                workers,
+                transport["issued_by_connection"],
+                workload.get(prefix + f"worker-{worker}.drain.tsv", None if contract < 4 else b""),
+                evidence,
+            )
         if profile["scenario"] not in ("catalog", "upload"):
             verify_histogram_time(evidence, transport, worker, workers)
+            if contract >= 6 and transport["schema"] >= 4:
+                verify_connection_times(evidence, transport, worker, workers, drain_ids)
         for key, row in evidence.items():
             totals.setdefault(key, Verification()).merge(row)
     return totals
@@ -1582,7 +1670,9 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not invocation:
             return False
         scenario = profile["scenario"]
-        if failure := workload.get(prefix + "native-failure"):
+        if failure := workload.get(prefix + "boundary-failure") or workload.get(
+            prefix + "native-failure"
+        ):
             raise TrafficEvidenceError(failure, "Native receipt replay failed")
         if (arm.get("client_load") or {}).get("qualified") is False:
             return False
@@ -2072,6 +2162,8 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         workload = cycle_workload_documents(documents, scenario)
         if not workload:
             continue
+        if cohort.get("target_contract_version", 0) >= 6:
+            check_window_boundaries(workload, target)
         workload_host = checked_workload_host(workload, host, generator, scenario)
         arm = cycle_workload_profile(cohort, scenario, position, control)
         adapter, result = workload_result(
