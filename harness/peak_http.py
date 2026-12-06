@@ -18,8 +18,14 @@ from harness.corpus import (
     write_rows,
 )
 from harness.http import assert_json
-from harness.http_templates import RECIPE, expected_upload, upload_templates, write_upload_templates
-from harness.http_window import cyclic_slot, file_band
+from harness.http_templates import (
+    RECIPE,
+    expected_upload,
+    json_body_sizes,
+    upload_templates,
+    write_upload_templates,
+)
+from harness.http_window import TrafficEvidenceError, cyclic_slot, file_band
 from harness.runtime import read_json, write_json
 
 
@@ -84,6 +90,43 @@ def cyclic_admissions(issued, slots):
         for sequence in range(tail):
             extras[cyclic_slot(connection, sequence, slots)] += 1
     return (full_cycles + extras[slot] for slot in range(slots))
+
+
+def verify_request_bytes(scenario, issued, wire, *, seed=None, queries=(), recipe=RECIPE):
+    # zrk's HTTP/1.1 serializer emits these fields for both fixed and scripted requests.
+    # Published receipts redact the origin, so charge a single byte for its host name.
+    common = len(
+        " HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity\r\n"
+        "User-Agent: zrk\r\nConnection: keep-alive\r\n\r\n"
+    )
+    if scenario == "health":
+        shapes = [len("GET /health")]
+    elif scenario == "download":
+        shapes = [len("GET /files/dl-") + 20 + len(".bin")]
+    elif scenario == "catalog":
+        shapes = [len("GET ") + len(query) for query in queries]
+    else:
+        if scenario == "json":
+            path = "/events"
+            bodies = ((size, "application/json") for size in json_body_sizes(seed))
+        else:
+            path = "/uploads"
+            bodies = (
+                (len(template.body), template.media) for template in upload_templates(seed, recipe)
+            )
+        shapes = [
+            len(f"POST {path}") + len(f"Content-Length: {size}\r\nContent-Type: {media}\r\n") + size
+            for size, media in bodies
+        ]
+    minimum = common * sum(issued) + sum(
+        size * count
+        for size, count in zip(shapes, cyclic_admissions(issued, len(shapes)), strict=True)
+    )
+    if wire < minimum:
+        raise TrafficEvidenceError(
+            "request_framing_missing",
+            "Invalid zrk admitted HTTP request bytes for the offered fixtures",
+        )
 
 
 class HttpFixtures:

@@ -32,7 +32,7 @@ def transport(seconds, issued, measured, *, drain=0, read_errors=0, complete=Tru
         "workload": {"thread_share": 0.1},
         "closed_window": {
             "schema": 3,
-            "admitted_request_bytes": 71 * sum(issued),
+            "admitted_request_bytes": 220 * sum(issued),
             "measured_response_bytes": 149 * measured + measured_bytes,
             "drain_response_bytes": 149 * drain + drain_bytes,
             "start_ns": start,
@@ -117,7 +117,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             assert result["goodput"] is None
         else:
             assert result["verdict"] == "pass"
-            assert result["http_message_bytes"] == {"upload": 6 * 71, "download": 6 * 152}
+            assert result["http_message_bytes"] == {"upload": 6 * 220, "download": 6 * 152}
             assert result["goodput"] == 6 / seconds
             assert result["p95_ms"] == 1
     assert calls == ["-d3s", "-d4s"]
@@ -218,7 +218,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
     )
     assert result["verified_bytes"] == expected[0][1]
     assert result["http_message_bytes"] == {
-        "upload": result["input"]["request_body_bytes"] + 2 * 71,
+        "upload": result["input"]["request_body_bytes"] + 2 * 220,
         "download": verified_body_bytes["download"] + 149,
     }
     assert result["verified_body_bytes"] == verified_body_bytes
@@ -244,7 +244,13 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
 
 @pytest.mark.parametrize("scenario", ("health", "json", "download"))
 def test_immediate_verification_separates_cutoff_from_drain(tmp_path, scenario):
-    size = 3 if scenario == "health" else 10
+    size = {
+        "health": 3,
+        "json": len(
+            b'{"accepted":8,"clicks":2,"durationMsTotal":15000,"idSum":2400000000,"noteBytes":35}'
+        ),
+        "download": 10,
+    }[scenario]
     rows = [("measured", 0, 1, 0, 0, size, size, "200=1", ""), ("drain", 0, 0, 1, 0, 20, 0, "", "")]
     if scenario == "download":
         rows += [

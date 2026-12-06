@@ -28,12 +28,6 @@ class TrafficEvidenceError(ValueError):
         self.code = code
 
 
-def minimum_http_request_bytes(body_bytes, issued):
-    return body_bytes + issued * len(
-        b"GET / HTTP/1.1\r\nHost:x\r\nAccept-Encoding:identity\r\n\r\n"
-    )
-
-
 def nonnegative(value):
     if type(value) is not int or value < 0:
         raise ValueError(f"Invalid HTTP window count: {value!r}")
@@ -360,7 +354,9 @@ def verified_file_bands(by_phase, phase, scenario, counts, terminal):
     return bands
 
 
-def verify_response_bytes(transport, phase, body_bytes, correct):
+def verify_response_bytes(
+    transport, phase, body_bytes, correct, scenario, *, length_digits=0, strict=True
+):
     count = transport[phase]["responses"]
     if body_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
         raise TrafficEvidenceError(
@@ -368,20 +364,41 @@ def verify_response_bytes(transport, phase, body_bytes, correct):
         )
     wire = nonnegative(transport.get(f"{phase}_response_bytes"))
     # Even HTTP/1.1 with an empty reason phrase and no header fields needs both CRLFs.
-    framing = count * len(b"HTTP/1.1 200 \r\n\r\n")
-    framing += correct * len(b"Content-Type:a/b\r\nCache-Control:no-store\r\n")
+    framing = count
+    if strict:
+        media = {"health": "text/plain;charset=utf-8", "download": "application/octet-stream"}.get(
+            scenario, "application/json"
+        )
+        framing = count * len(b"HTTP/1.1 200 \r\n\r\n")
+        framing += correct * len(f"Content-Type:{media}\r\nCache-Control:no-store\r\n")
+        if scenario == "download":
+            framing += correct * len(b"Content-Length:\r\n") + length_digits
     if wire < body_bytes + framing or bool(wire) != bool(count):
         raise TrafficEvidenceError(
             "response_framing_missing", f"Invalid zrk {phase} HTTP message bytes"
         )
 
 
-def verified_phase_counts(by_phase, transport, scenario):
+def verified_phase_counts(by_phase, transport, scenario, *, strict=True):
     groups = {}
     for phase in PHASES:
         counts = by_phase[(phase, 0)]
         terminal = transport[phase]
-        verify_response_bytes(transport, phase, counts.response_bytes, counts.correct)
+        # Each seeded download size stays within its band's decimal width.
+        digits = sum(
+            row.correct * len(str(FILES[band - 1]))
+            for (bucket_phase, band), row in by_phase.items()
+            if bucket_phase == phase and band
+        )
+        verify_response_bytes(
+            transport,
+            phase,
+            counts.response_bytes,
+            counts.correct,
+            scenario,
+            length_digits=digits,
+            strict=strict,
+        )
         if counts.correct + counts.incorrect != terminal["responses"]:
             raise ValueError(f"HTTP {phase} response verification does not reconcile")
         bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)

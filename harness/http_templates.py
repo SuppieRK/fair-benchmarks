@@ -51,8 +51,15 @@ def json_templates(directory, seed):
 
 
 @lru_cache(maxsize=32)
+def json_body_sizes(seed):
+    return tuple(
+        row.size for row in islice(plan(seed, TEMPLATES, TEMPLATES, 32, EVENTS, 2), TEMPLATES)
+    )
+
+
+@lru_cache(maxsize=32)
 def json_length_prefix(seed):
-    sizes = [row.size for row in islice(plan(seed, TEMPLATES, TEMPLATES, 32, EVENTS, 2), TEMPLATES)]
+    sizes = json_body_sizes(seed)
     prefix = [0]
     for size in sizes * 2:
         prefix.append(prefix[-1] + size)

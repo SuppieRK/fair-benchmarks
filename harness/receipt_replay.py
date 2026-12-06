@@ -32,7 +32,6 @@ from harness.http_window import (
     cyclic_slot,
     file_band,
     keyed_receipts,
-    minimum_http_request_bytes,
     read_transport,
     shard_slot,
     verify_response_bytes,
@@ -40,7 +39,7 @@ from harness.http_window import (
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.message_templates import prepare_templates
 from harness.peak import window_seed
-from harness.peak_http import upload_bytes
+from harness.peak_http import upload_bytes, verify_request_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
 
 
@@ -159,7 +158,8 @@ def catalog_pages(seed, phase):
     with TemporaryDirectory() as name:
         root = Path(name)
         catalog_corpus(root, seed, catalog_fixture(seed))
-        return [json.loads(body) for _, body, _ in read_rows(root / phase / CORPUS_FILE)]
+        rows = read_rows(root / phase / CORPUS_FILE)
+        return [query for query, _, _ in rows], [json.loads(body) for _, body, _ in rows]
 
 
 @lru_cache(maxsize=128)
@@ -211,18 +211,16 @@ def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
     files = set()
     verified = {phase: Verification() for phase in PHASES}
     upload = profile["scenario"] == "upload"
-    pages = None
+    queries, pages = (), None
     if not upload:
         phase = "warmup" if name.startswith("warmup") else "measurement"
-        pages = catalog_pages(profile["seed"], phase)
+        queries, pages = catalog_pages(profile["seed"], phase)
     verified_pages = {}
-    admitted_body = 0
     for worker, receipt in http_receipts(path, prefix, documents, workers, transport):
         if upload:
             record = upload_receipt_record(
                 profile.get("fixture_recipe"), seed, worker, workers, connections, receipt
             )
-            admitted_body += record[3]
             verify_saved_receipt(files, receipt, record[:3])
         else:
             slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
@@ -233,12 +231,20 @@ def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
     if strict:
         for phase in PHASES:
             verify_response_bytes(
-                transport, phase, verified[phase].response_bytes, verified[phase].correct
+                transport,
+                phase,
+                verified[phase].response_bytes,
+                verified[phase].correct,
+                profile["scenario"],
             )
-        if transport["admitted_request_bytes"] < minimum_http_request_bytes(
-            admitted_body, transport["issued"]
-        ):
-            return False
+        verify_request_bytes(
+            profile["scenario"],
+            transport["issued_by_connection"],
+            transport["admitted_request_bytes"],
+            seed=seed,
+            queries=queries,
+            recipe=profile.get("fixture_recipe"),
+        )
     if upload and not matches_disk(files, path, transport["admitted_request_bytes"]):
         return False
     return verified["measured"].response_bytes <= transport["measured_response_bytes"] and all(

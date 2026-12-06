@@ -27,7 +27,6 @@ from harness.host_inventory import (
 from harness.http_window import (
     FILE_BOUNDS,
     file_admissions,
-    minimum_http_request_bytes,
     reconcile_http_window,
 )
 from harness.measure import (
@@ -41,7 +40,7 @@ from harness.measure import (
 )
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import prepare_templates
-from harness.peak_http import HttpFixtures, offered_json
+from harness.peak_http import HttpFixtures, offered_json, verify_request_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
@@ -512,11 +511,17 @@ class ZrkWindows:
                     details["generator_capacity"]["exhausted_connections"],
                 )
             self.record_offered_inputs(path, details)
-            body_bytes = details.get("input", {}).get("request_body_bytes", 0)
-            if details["http_message_bytes"]["upload"] < minimum_http_request_bytes(
-                body_bytes, details["issued"]
-            ):
-                raise ValueError("Invalid zrk admitted HTTP request bytes for the offered fixtures")
+            verify_request_bytes(
+                config.scenario,
+                details["issued_by_connection"],
+                details["http_message_bytes"]["upload"],
+                seed=window_seed(self.seed, path),
+                queries=(self.fixtures.catalog_inputs(path) / "requests.txt")
+                .read_text()
+                .splitlines()
+                if config.scenario == "catalog"
+                else (),
+            )
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,

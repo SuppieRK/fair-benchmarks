@@ -147,11 +147,13 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
             counts[1] = 1
         elif change == "request_bytes":
             arm["http_message_bytes"]["upload"] = transport["admitted_request_bytes"] = (
-                2 * transport["issued"]
+                len(b"GET / HTTP/1.1\r\nHost:x\r\nAccept-Encoding:identity\r\n\r\n")
+                * transport["issued"]
             )
         else:
             arm["http_message_bytes"]["download"] = transport["measured_response_bytes"] = (
-                3 * transport["issued"]
+                len(b"HTTP/1.1 200 \r\nContent-Type:a/b\r\nCache-Control:no-store\r\n\r\nok\n")
+                * transport["issued"]
             )
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
@@ -166,6 +168,94 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
     }
     assert health["launches"][1]["status"] == expected[change]
     assert snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
+
+
+@pytest.mark.parametrize("scenario", ["health", "json", "catalog", "upload", "download"])
+def test_http_request_floor_matches_serialized_workload(scenario):
+    from harness.http_templates import json_body_sizes, upload_templates
+    from harness.peak_http import verify_request_bytes
+
+    seed = "ca" * 16
+    queries = ["/catalog?category=cat-a&page=1&size=10", "/catalog?size=9&page=2&category=cat-b"]
+    headers = (
+        b"Host: x\r\nUser-Agent: zrk\r\nConnection: keep-alive\r\nAccept-Encoding: identity\r\n"
+    )
+    total = 0
+    for index in range(2):
+        body = b""
+        fields = headers
+        method = "GET"
+        if scenario == "upload":
+            template = upload_templates(seed)[index]
+            method, path, body, media = "POST", "/uploads", template.body, template.media
+        elif scenario == "json":
+            method, path, media = "POST", "/events", "application/json"
+            body = bytes(json_body_sizes(seed)[index])
+        elif scenario == "download":
+            path = "/files/dl-01234567890123456789.bin"
+        elif scenario == "health":
+            path = "/health"
+        else:
+            path = queries[index]
+        if body:
+            fields += f"Content-Type: {media}\r\nContent-Length: {len(body)}\r\n".encode()
+        total += len(f"{method} {path} HTTP/1.1\r\n".encode() + fields + b"\r\n" + body)
+    verify_request_bytes(scenario, [2], total, seed=seed, queries=queries)
+    with pytest.raises(ValueError, match="admitted HTTP request bytes"):
+        verify_request_bytes(scenario, [2], total - 1, seed=seed, queries=queries)
+
+
+def test_historical_json_and_download_keep_their_contract_framing(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i != 1 or key not in {"json", "download"}:
+            return
+        path = prefix + "windows/measurement-1/"
+        transport = entries[path + "zrk.json"]["closed_window"]
+        wire = entries[path + "window.json"]["http_message_bytes"]
+        if key == "json":
+            count = transport["issued"]
+            transport["admitted_request_bytes"] -= count * (100 - len(b"GET / HTTP/1.1\r\n\r\n"))
+            wire["upload"] = transport["admitted_request_bytes"]
+        else:
+            count = transport["measured"]["responses"]
+            wire["download"] = transport["measured_response_bytes"] = (
+                transport["measured_response_body_bytes"] + count
+            )
+
+    monkeypatch.setitem(RUN, "target_contract_version", 5)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=5)
+    for key in ("json", "download"):
+        assert snapshot["scenarios"][key]["adapters"][SERVER]["eligible_windows"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "media", "size"),
+    [
+        ("health", "text/plain;charset=utf-8", 3),
+        ("catalog", "application/json", 100),
+        ("json", "application/json", 100),
+        ("upload", "application/json", 100),
+        ("download", "application/octet-stream", 5000),
+    ],
+)
+def test_response_floor_includes_all_required_headers(scenario, media, size):
+    from harness.http_window import verify_response_bytes
+
+    fields = f"Content-Type:{media}\r\nCache-Control:no-store\r\n"
+    digits = 0
+    if scenario == "download":
+        fields += f"Content-Length:{size}\r\n"
+        digits = len(str(size))
+    wire = len(f"HTTP/1.1 200 \r\n{fields}\r\n") + size
+    transport = {
+        "drain": {"responses": 1},
+        "drain_response_body_bytes": size,
+        "drain_response_bytes": wire,
+    }
+    verify_response_bytes(transport, "drain", size, 1, scenario, length_digits=digits)
+    transport["drain_response_bytes"] -= 1
+    with pytest.raises(ValueError, match="HTTP message bytes"):
+        verify_response_bytes(transport, "drain", size, 1, scenario, length_digits=digits)
 
 
 def test_sender_requires_activity_until_cutoff(tmp_path):

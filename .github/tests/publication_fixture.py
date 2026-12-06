@@ -521,14 +521,13 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
         sample["generator_resource_limits"] = {"cpu_capacity": 2}
         if contract >= 6:
-            sample["http_message_bytes"] = {"upload": count * 115, "download": count * 180}
+            sample["http_message_bytes"] = {"upload": count * 220, "download": count * 180}
         if contract >= 4 and scenario in ("json", "upload"):
             sample["fixture_capacity"] = http_templates.capacity(issued, 0, http_recipe(contract))
             if scenario == "json":
-                sample["http_message_bytes"]["upload"] = (
-                    http_templates.admitted_json_bytes(window_seed(seed, Path(name)), issued)
-                    + count * 100
-                )
+                sample["http_message_bytes"]["upload"] = http_templates.admitted_json_bytes(
+                    window_seed(seed, Path(name)), issued
+                ) + count * (220 if contract >= 6 else 100)
         files["zrk.json"] = {
             "config": {"launched": conns},
             "errors": {"connect": 0},
@@ -606,7 +605,9 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         if deferred:
             transport = files["zrk.json"]["closed_window"]
             saved = files.get("files-on-disk.tsv", b"").splitlines()
-            upload = sum(int(line.split(b"\t")[1]) for line in saved) + count * 512
+            upload = sum(int(line.split(b"\t")[1]) for line in saved) + count * (
+                1024 if contract >= 6 else 512
+            )
             download = (
                 sum(len(file) for name, file in files.items() if name.endswith(".receipts"))
                 + count * 128

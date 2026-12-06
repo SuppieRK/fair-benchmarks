@@ -20,7 +20,6 @@ from harness.http_window import (
     TrafficEvidenceError,
     Verification,
     generator_utilization,
-    minimum_http_request_bytes,
     read_transport,
     verified_phase_counts,
     verify_response_bytes,
@@ -31,7 +30,7 @@ from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.peak import FIXTURE_RECIPES, window_seed
-from harness.peak_http import fixture_capacity
+from harness.peak_http import fixture_capacity, verify_request_bytes
 from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -1374,8 +1373,9 @@ def native_http_totals(workload, prefix, workers, transport, profile):
 def native_http_responses(workload, prefix, workers, profile, transport, arm):
     totals = native_http_totals(workload, prefix, workers, transport, profile)
     deferred = profile["scenario"] in {"catalog", "upload"}
+    strict = document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6
     if profile["scenario"] == "download":
-        groups = verified_phase_counts(totals, transport, "download")
+        groups = verified_phase_counts(totals, transport, "download", strict=strict)
         if not all(
             all(
                 arm["groups"][phase].get(field) == group[field]
@@ -1387,8 +1387,10 @@ def native_http_responses(workload, prefix, workers, profile, transport, arm):
     for phase, key in (("measured", "correct"), ("drain", "late_correct")):
         row = totals[phase, 0]
         responses = transport[phase]["responses"]
-        if not deferred and document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
-            verify_response_bytes(transport, phase, row.response_bytes, row.correct)
+        if strict and profile["scenario"] in {"health", "json"}:
+            verify_response_bytes(
+                transport, phase, row.response_bytes, row.correct, profile["scenario"]
+            )
         expected = (0, responses) if deferred else (responses, 0)
         if row.incorrect or (row.correct, row.deferred) != expected or arm.get(key) != responses:
             return False
@@ -1428,19 +1430,19 @@ def native_generator_matches(workload, report, transport, arm, workers):
     )
 
 
-def capacity_matches(prefix, profile, arm, transport, workers):
+def capacity_matches(prefix, profile, arm, transport, workers, *, strict):
     if profile.get("fixture_recipe") in http_templates.RECIPES:
         expected_capacity = http_templates.capacity(
             transport["issued_by_connection"],
             transport["input_exhausted_connections"],
             profile["fixture_recipe"],
         )
-        if profile["scenario"] == "json":
+        if profile["scenario"] == "json" and not strict:
             body = http_templates.admitted_json_bytes(
                 window_seed(profile["seed"], Path(prefix)), transport["issued_by_connection"]
             )
-            if transport["admitted_request_bytes"] < minimum_http_request_bytes(
-                body, transport["issued"]
+            if transport["admitted_request_bytes"] < body + transport["issued"] * len(
+                b"GET / HTTP/1.1\r\n\r\n"
             ):
                 return False
         return arm.get("fixture_capacity") == expected_capacity
@@ -1473,14 +1475,20 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-    if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
+    strict = document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6
+    if strict:
         if not all(transport["issued_by_connection"]):
             raise TrafficEvidenceError(
                 "inactive_http_connection", "Missing HTTP connection admissions"
             )
-        if transport["admitted_request_bytes"] < minimum_http_request_bytes(0, transport["issued"]):
-            raise TrafficEvidenceError("request_framing_missing", "Invalid HTTP request byte count")
-    if not capacity_matches(prefix, profile, arm, transport, workers):
+        if profile["scenario"] in {"health", "json", "download"}:
+            verify_request_bytes(
+                profile["scenario"],
+                transport["issued_by_connection"],
+                transport["admitted_request_bytes"],
+                seed=window_seed(profile["seed"], Path(prefix)),
+            )
+    if not capacity_matches(prefix, profile, arm, transport, workers, strict=strict):
         return None
     if workers != profile.get("workers") or not native_generator_matches(
         workload, report, transport, arm, workers
@@ -2095,7 +2103,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
     if cohort.get("target_contract_version", 0) >= 6:
         references = cohort.get("reference_path")
         cohort["reference_path"] = (
-            {side: reading for side, reading in references.items() if isinstance(reading, dict)}
+            {side: reading if isinstance(reading, dict) else {} for side, reading in references.items()}
             if isinstance(references, dict)
             else {}
         )
