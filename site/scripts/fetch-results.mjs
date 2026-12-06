@@ -1,4 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
@@ -96,9 +98,9 @@ export async function collectReleases(releases, download, requiredTag, index) {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
-    const contents = await download(manifest.id);
-    const hash = createHash("sha256").update(contents).digest("hex");
-    if (manifest.digest !== `sha256:${hash}`) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
+    if (!indexFields.digest.test(manifest.digest)) throw new Error(`Invalid snapshot digest on ${release.tag_name}`);
+    const contents = await download(manifest.id, release.tag_name, manifest.digest);
+    if (contents.length > 10 * 1024 ** 2 || digestOf(contents) !== manifest.digest) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
     const run = readSnapshot(contents, release.tag_name);
     if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
     const record = expected.get(release.tag_name);
@@ -149,20 +151,51 @@ function githubReader(token, request) {
   };
 }
 
-export async function fetchCatalog(repository, token, requiredTag, request = fetch) {
+function digestOf(bytes) {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function snapshotReader(repository, request, cacheDirectory) {
+  const get = githubReader(null, request);
+  return async (_id, tag, digest) => {
+    const path = cacheDirectory && join(cacheDirectory, digest.slice(7));
+    if (path) {
+      try {
+        const bytes = await readFile(path);
+        if (digestOf(bytes) === digest) return bytes;
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+    const url = `https://github.com/${repository}/releases/download/${tag}/snapshot.json`;
+    const response = await get(url, "application/octet-stream");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.length > 10 * 1024 ** 2 || digestOf(bytes) !== digest) throw new Error(`Snapshot checksum mismatch on ${tag}`);
+    if (path) {
+      await mkdir(cacheDirectory, { recursive: true });
+      const temporary = `${path}.${randomUUID()}`;
+      await writeFile(temporary, bytes, { flag: "wx" });
+      await rename(temporary, path);
+    }
+    return bytes;
+  };
+}
+
+export async function fetchCatalog(repository, token, requiredTag, request = fetch, cacheDirectory) {
   const root = `https://api.github.com/repos/${repository}`;
   const endpoint = `${root}/releases`;
   const get = githubReader(token, request);
+  const download = snapshotReader(repository, request, cacheDirectory);
   try {
-    return await readCatalog(root, endpoint, get, requiredTag);
+    return await readCatalog(root, endpoint, get, requiredTag, download);
   } catch (error) {
     if (!(error instanceof MembershipError)) throw error;
     // Publication may have advanced the index while the release list was being fetched.
-    return readCatalog(root, endpoint, get, requiredTag);
+    return readCatalog(root, endpoint, get, requiredTag, download);
   }
 }
 
-async function readCatalog(root, endpoint, get, requiredTag) {
+async function readCatalog(root, endpoint, get, requiredTag, download) {
   const index = await get(
     `${root}/contents/benchmark-releases.json?ref=benchmark-release-index`,
     "application/vnd.github.raw+json", true,
@@ -178,14 +211,11 @@ async function readCatalog(root, endpoint, get, requiredTag) {
   if (!index && (requiredTag || releases.some((release) => !release.draft && releaseTag.test(release.tag_name)))) {
     throw new MembershipError("The published benchmark release index is missing");
   }
-  return collectReleases(releases, async (id) => {
-    const response = await get(`${endpoint}/assets/${id}`, "application/octet-stream");
-    return Buffer.from(await response.arrayBuffer());
-  }, requiredTag, expectedTags);
+  return collectReleases(releases, download, requiredTag, expectedTags);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const { GITHUB_REPOSITORY, BENCHMARK_SNAPSHOTS, BENCHMARK_RELEASE_TAG, GH_TOKEN } = process.env;
-  const results = await fetchCatalog(GITHUB_REPOSITORY, GH_TOKEN, BENCHMARK_RELEASE_TAG);
+  const results = await fetchCatalog(GITHUB_REPOSITORY, GH_TOKEN, BENCHMARK_RELEASE_TAG, fetch, process.env.BENCHMARK_SNAPSHOT_CACHE);
   writeFileSync(BENCHMARK_SNAPSHOTS, JSON.stringify(results));
 }

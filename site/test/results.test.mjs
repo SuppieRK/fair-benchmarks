@@ -196,9 +196,9 @@ test("reads only published benchmark releases and verifies every referenced dige
   const request = async (url, { headers }) => {
     const path = new URL(url);
     visited.push(path.searchParams.get("page") ?? path.pathname);
-    assert.equal(headers.Authorization, "Bearer fixture");
+    assert.equal(headers.Authorization, path.hostname === "github.com" ? undefined : "Bearer fixture");
     if (path.pathname.endsWith("/contents/benchmark-releases.json")) return Response.json([index]);
-    if (path.pathname.endsWith("/assets/1")) {
+    if (path.pathname.endsWith("/snapshot.json")) {
       assert.equal(headers.Accept, "application/octet-stream");
       return new Response(content);
     }
@@ -207,7 +207,7 @@ test("reads only published benchmark releases and verifies every referenced dige
       : [release]);
   };
   assert.deepEqual(await fetchCatalog("org/repo", "fixture", release.tag_name, request), [run]);
-  assert.deepEqual(visited, ["/repos/org/repo/contents/benchmark-releases.json", "1", "2", "/repos/org/repo/releases/assets/1"]);
+  assert.deepEqual(visited, ["/repos/org/repo/contents/benchmark-releases.json", "1", "2", "/org/repo/releases/download/benchmark-128-2/snapshot.json"]);
   await assert.rejects(fetchCatalog("org/repo", "", "", () => new Response(null, { status: 403 })), /HTTP 403/);
 });
 

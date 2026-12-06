@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fetchCatalog } from "../scripts/fetch-results.mjs";
 import { scenarios } from "../src/lib/results.mjs";
 
@@ -22,7 +25,7 @@ function catalog(indexFor, snapshotFields = {}) {
   const request = async (url) => {
     const { pathname } = new URL(url);
     if (pathname.includes("/contents/")) return Response.json(indexFor({ tag, revision, digest }));
-    if (pathname.endsWith("/assets/33")) return new Response(bytes);
+    if (pathname.endsWith("/snapshot.json")) return new Response(bytes);
     return Response.json([release]);
   };
   return fetchCatalog("org/repo", "", "", request);
@@ -112,4 +115,45 @@ test("waits until the primary limit resets before retrying the index", async (t)
   t.mock.timers.tick(1);
   assert.deepEqual(await fetched, []);
   assert.equal(calls, 3);
+});
+
+test("990 cold and hot snapshots refresh metadata, recover damaged bytes and reveal removals", async (t) => {
+  const cache = await mkdtemp(join(tmpdir(), "benchmark-snapshots-"));
+  t.after(() => rm(cache, { recursive: true, force: true }));
+  const items = Array.from({length: 990}, (_, i) => {
+    const run = {schema: 1, revision, run_id: i + 1, attempt: 1, started_at: "2024-01-02T03:04:05Z",
+      scenarios: Object.fromEntries(Object.keys(scenarios).map((id) => [id, null]))};
+    const bytes = Buffer.from(JSON.stringify(run));
+    const digest = "sha256:" + createHash("sha256").update(bytes).digest("hex");
+    const tag = `benchmark-${i + 1}-1`;
+    return {bytes, record: {tag, revision, digest}, release: {immutable: true, tag_name: tag,
+      assets: [{name:"snapshot.json", id: i + 1, digest, size: bytes.length}]}};
+  });
+  let downloads = 0;
+  let releases = items.map(i => i.release);
+  const request = async (input, { headers }) => {
+    const url = new URL(input);
+    if (url.hostname === "github.com") {
+      assert.equal(headers.Authorization, undefined);
+      const match = /^\/org\/repo\/releases\/download\/benchmark-(\d+)-1\/snapshot\.json$/.exec(url.pathname);
+      downloads++;
+      return new Response(items[Number(match[1]) - 1].bytes);
+    }
+    assert.equal(headers.Authorization, "Bearer fixture");
+    if (url.pathname.includes("/contents/")) return Response.json(items.map(i => i.record));
+    assert.equal(url.pathname, "/repos/org/repo/releases");
+    const offset = (Number(url.searchParams.get("page")) - 1) * 100;
+    return Response.json(releases.slice(offset, offset + 100));
+  };
+  const load = () => fetchCatalog("org/repo", "fixture", "", request, cache);
+  assert.equal((await load()).length, 990);
+  assert.equal(downloads, 990);
+  items[0].record.withdrawal = withdrawal;
+  assert.deepEqual((await load())[0].withdrawal, withdrawal);
+  assert.equal(downloads, 990);
+  await writeFile(join(cache, items[0].record.digest.slice(7)), "corrupt");
+  await load();
+  assert.equal(downloads, 991);
+  releases = releases.slice(1);
+  await assert.rejects(load(), /archived release benchmark-1-1 is missing/);
 });
