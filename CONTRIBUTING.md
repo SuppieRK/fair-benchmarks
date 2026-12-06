@@ -118,6 +118,8 @@ The command prints a host path under `benchmark-results/` containing the logs an
 
 Replace `--all` with `--startup` for just the fresh-launch check, or use `--scenario upload` to rerun an individual scenario. A single-scenario run exercises the chosen workload. The full suite checks all seven routes again after the upload restart and includes that outcome in its JUnit report. Full and download-only verification run the download syscall audit on a separate instance. If a local installation lacks strace, the verifier prints `download audit skipped`.
 
+On measured targets using contract 6, the control and first candidate launch each retain a private JUnit report for the full check and another for the traced downloads. Publication checks both against the launch, bundle and case list at the measured revision. The audit report identifies its five file-read observations by SHA-256. Changes to the shared suite must update [the case list](harness/conformance/cases.txt) to match the pytest collection. The Python suite skips the two Java storage checks.
+
 On Linux or WSL2 with the [pinned tools](README.md#use-the-native-harness) installed, run the same suite with `python -m harness verify --all --language java --adapter javalin`.
 
 ## Branches and CI

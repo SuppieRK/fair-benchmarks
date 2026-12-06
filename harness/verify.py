@@ -10,7 +10,7 @@ from time import monotonic
 from harness.catalog import records_from_words
 from harness.events import wire
 from harness.lifecycle import Target, prepare_fixtures
-from harness.runtime import source_hashes
+from harness.runtime import ROOT, source_hashes
 from harness.trace import download_trace
 
 SCENARIOS = ("health", "json", "download", "catalog", "webhook", "websocket", "upload")
@@ -18,10 +18,23 @@ SPEC = {"json": "test_events.py", "postflight": "postflight.py"}
 SUITE = Path(__file__).parent / "conformance"
 
 
-def conformance(target, scenario, *, measurement=False):
+def check_suite_name(cycle, phase):
+    return (
+        f"{cycle['revision']}/{cycle['language']}/{cycle['adapter']}/{cycle['launch']}"
+        f"/{cycle['run_id']}/{cycle['bundle_sha256']}/{phase}"
+    )
+
+
+def conformance(target, scenario, *, measurement=False, suite_name=None):
     log = target.context / "test.log"
     with log.open("w", encoding="utf-8") as file, redirect_stdout(file), redirect_stderr(file):
-        result = run_checks((scenario,), target=target, measurement=measurement)
+        result = run_checks(
+            (scenario,),
+            target=target,
+            measurement=measurement,
+            report=suite_name is not None,
+            suite_name=suite_name,
+        )
     if result:
         raise AssertionError(f"{scenario} conformance failed:\n{log.read_text()[-8000:]}")
 
@@ -72,12 +85,22 @@ def verify_adapter(adapter, names, workspace, *, ci=False, review=False):
         return run_checks(("download",), target=audit, report=review or ci)
 
 
-def run_checks(names, *, target, measurement=False, report=False):
+def run_checks(names, *, target, measurement=False, report=False, suite_name=None):
     import pytest
 
     from harness.conformance.conftest import RUNNING_TARGET
 
-    args = ["-q", "-p", "no:cacheprovider", "--strict-config", "--strict-markers", "--tb=short"]
+    args = [
+        "-q",
+        f"--rootdir={ROOT}",
+        "-p",
+        "no:cacheprovider",
+        "--strict-config",
+        "--strict-markers",
+        "--tb=short",
+    ]
+    if suite_name:
+        args.extend(("-o", "junit_suite_name=" + suite_name))
     if report:
         args.extend(("--junitxml", str(target.context / "results.xml")))
     if measurement:

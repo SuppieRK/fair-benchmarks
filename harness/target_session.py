@@ -33,6 +33,7 @@ from harness.runtime import (
 from harness.target_isolation import PROFILE, isolated_workspace
 from harness.verify import (
     SCENARIOS,
+    check_suite_name,
     conformance,
     prepare_download_paths,
     run_checks,
@@ -86,7 +87,7 @@ class LocalTargetSession:
             finally:
                 self.target.resource_timeline = None
 
-    def full_conformance(self):
+    def full_conformance(self, suite_name):
         target = self.target
         preflight = verification_target(
             target.adapter,
@@ -99,12 +100,16 @@ class LocalTargetSession:
                 redirect_stdout(log),
                 redirect_stderr(log),
             ):
-                status = run_checks(("startup", *SCENARIOS), target=preflight, report=True)
+                status = run_checks(
+                    ("startup", *SCENARIOS, "postflight"),
+                    target=preflight,
+                    report=True,
+                    suite_name=suite_name,
+                )
             if status:
                 raise ValueError("Whole-server conformance failed. See conformance/test.log")
-            complete_routes(preflight)
 
-    def download_audit(self):
+    def download_audit(self, suite_name=None):
         target = self.target
         audit = verification_target(
             target.adapter,
@@ -114,7 +119,7 @@ class LocalTargetSession:
         )
         if audit.trace:
             with audit.running():
-                conformance(audit, "download")
+                conformance(audit, "download", suite_name=suite_name)
         return bool(audit.trace)
 
     @contextmanager
@@ -177,9 +182,9 @@ class LocalTargetSession:
             # The upload durability check restarts its own server. Keep that startup and
             # its stored files outside the measured process's context.
             with phase("full-conformance"):
-                self.full_conformance()
+                self.full_conformance(check_suite_name(cycle, "full-conformance"))
             with phase("download-audit") as span:
-                if not self.download_audit():
+                if not self.download_audit(check_suite_name(cycle, "download-audit")):
                     span["status"] = "unavailable"
             reuse_prepared_build(target.adapter.adapter, build_directory, descriptor)
         with ResourceTimeline(
