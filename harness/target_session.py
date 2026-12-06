@@ -273,10 +273,10 @@ class LocalTargetSession:
                 f"Adapter exited before resource sampling with code {process.returncode}"
             )
         pid = process.pid
+        before = monotonic_ns()
         ticks = {}
         if phase and self.target.resource_timeline:
             ticks = self.target.resource_timeline.mark(phase, pid=pid).get("host_cpu_ticks", {})
-        before = monotonic_ns()
         try:
             resources = process_resources(pid)
             cpus = sorted(os.sched_getaffinity(pid))

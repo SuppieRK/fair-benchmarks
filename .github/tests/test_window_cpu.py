@@ -200,3 +200,35 @@ def test_fractional_quota_cannot_hide_work_on_two_cores_at_traffic_edges():
     assert 0.92 < traffic_cpu_share(points, (0, 10**10), 0.5, cpu_width=2, process=identity) < 0.93
     points[-1]["process"]["start_time_ticks"] = 35
     assert traffic_cpu_share(points, (0, 10**10), 0.5, cpu_width=2, process=identity) is None
+
+
+def test_target_read_clock_brackets_the_cpu_counters(monkeypatch):
+    from types import SimpleNamespace
+
+    from harness import target_session
+
+    calls = []
+
+    def mark(*args, **kwargs):
+        calls.append("cpu")
+        return {"host_cpu_ticks": {"cpu0": [1] * 8}}
+
+    def clock():
+        calls.append("start")
+        return 95
+
+    monkeypatch.setattr(target_session, "monotonic_ns", clock)
+    monkeypatch.setattr(target_session, "clock_anchor", lambda: {"monotonic_after_ns": 200})
+    monkeypatch.setattr(target_session, "process_resources", lambda _: {})
+    monkeypatch.setattr(target_session.os, "sched_getaffinity", lambda _: {0})
+    session = SimpleNamespace(
+        target=SimpleNamespace(
+            process=SimpleNamespace(pid=50, poll=lambda: None),
+            resource_timeline=SimpleNamespace(mark=mark),
+        ),
+        allocated_cpus=[0],
+        limits={"cpu_capacity": 1},
+    )
+    sample = target_session.LocalTargetSession.sample(session, phase="before")
+    assert calls == ["start", "cpu"]
+    assert sample["resource_read_started_ns"] == 95

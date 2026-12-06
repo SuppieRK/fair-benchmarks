@@ -64,9 +64,11 @@ def hash_manifest_bytes(files):
 
 
 def write_hash_manifest(output, root, files):
-    output.write_bytes(hash_manifest_bytes({
-        file.relative_to(root).as_posix(): sha256_file(file) for file in files
-    }))
+    output.write_bytes(
+        hash_manifest_bytes(
+            {file.relative_to(root).as_posix(): sha256_file(file) for file in files}
+        )
+    )
 
 
 def logged_run(command, log, *, env=None, append=False):

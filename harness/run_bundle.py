@@ -188,7 +188,9 @@ def installed_build_identity(manifest):
         application = APP_PY
         dependencies = [name for name in files if name.startswith("wheels/")]
     return {
-        label: hashlib.sha256(hash_manifest_bytes({name: files[name] for name in names})).hexdigest()
+        label: hashlib.sha256(
+            hash_manifest_bytes({name: files[name] for name in names})
+        ).hexdigest()
         for label, names in (("build_sha256", [application]), ("dependencies_sha256", dependencies))
     }
 

@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import tarfile
+from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -77,6 +78,7 @@ GATLING_SOURCES = {
 @contextmanager
 def measured_fixture_tree():
     with (
+        patch("harness.conformance_evidence.measured_cases", side_effect=fixture_cases),
         patch(
             "harness.publication.measured_zrk_pins",
             side_effect=lambda revision: (
@@ -246,8 +248,10 @@ def phase_span(start, end):
 
 def observed_exchange(at):
     return {
-        "controller_before": {"monotonic_ns": at - 1}, "controller_after": {"monotonic_ns": at + 1},
-        "target_monotonic_ns": at, "target_monotonic_after_ns": at,
+        "controller_before": {"monotonic_ns": at - 1},
+        "controller_after": {"monotonic_ns": at + 1},
+        "target_monotonic_ns": at,
+        "target_monotonic_after_ns": at,
         "target_minus_controller_monotonic_bounds_ns": [-1, 1],
     }
 
@@ -263,7 +267,8 @@ def resource_samples(start, end, process=None, *, frequency=1):
                 "values": {
                     "workload_process": {**(process or {}), "cpu_seconds": tick / (10 * frequency)},
                     "host_cpu_ticks": {
-                        cpu: [tick * 100 // frequency, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
+                        cpu: [tick * 100 // frequency, 0, 0, 0, 0, 0, 0, 0]
+                        for cpu in ("cpu0", "cpu1")
                     },
                 },
             }
@@ -510,6 +515,58 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
         }
 
 
+def time_http_fixture(files, sample, scenario, seed, measured):
+    """Populate histograms and exact receipts from one serial schedule on each lane."""
+    duration = sample["measured_seconds"] * 10**9
+    sizes = download_manifest(seed) if scenario == "download" else ()
+    totals = Counter()
+    for worker in (1, 2):
+        groups = {}
+        timings = {}
+        for lane in range(worker - 1, len(measured), 2):
+            # Leave ten ns idle. The extra download on lane zero crosses cutoff by one ns.
+            busy = duration - 10 - int(bool(sizes) and lane == 0)
+            q, r = divmod(busy, measured[lane])
+            for seq in range(measured[lane]):
+                latency = q + int(seq < r)
+                bucket = (latency + 9999) // 10000
+                totals[bucket] += 1
+                groups.setdefault(0, Counter())[bucket] += 1
+                if sizes:
+                    band = file_band(sizes[cyclic_slot(lane, seq, len(sizes))])
+                    groups.setdefault(band, Counter())[bucket] += 1
+                timings[lane, seq] = latency
+        if scenario in ("upload", "catalog"):
+            path = f"worker-{worker}.receipts"
+            rewritten = bytearray()
+            for row in files[path].split(b"\0"):
+                if row:
+                    lane, seq, phase, _, body = row.split(b"\t", 4)
+                    elapsed = str(timings[int(lane), int(seq)]).encode()
+                    rewritten.extend(b"\t".join((lane, seq, phase, elapsed, body)) + b"\0")
+            files[path] = bytes(rewritten)
+        else:
+            path = f"worker-{worker}.window.tsv"
+            rows = []
+            for row in files[path].decode().splitlines():
+                cells = row.split("\t")
+                if cells[0] == "measured":
+                    bins = groups[int(cells[1])]
+                    cells[7] = ",".join(f"{k}={n}" for k, n in sorted(bins.items()))
+                rows.append("\t".join(cells))
+            files[path] = ("\n".join(rows) + "\n").encode()
+    seen = 0
+    for bucket, n in sorted(totals.items()):
+        seen += n
+        if seen * 100 >= 95 * sum(measured):
+            sample["p95_ms"] = bucket / 100
+            break
+    sample["groups"]["measured"].update(
+        latency_histogram_us=[[k * 10, n] for k, n in sorted(totals.items())],
+        p95_ms=sample["p95_ms"],
+    )
+
+
 def native_window(scenario, sample, at, name, seed, contract=2):
     seconds = sample["measured_seconds"]
     end = at + seconds
@@ -540,12 +597,18 @@ def native_window(scenario, sample, at, name, seed, contract=2):
     )
     process = {"pid": 9000 + at, "start_time_ticks": at * 100}
     if contract >= 6:
-        invocation.update(process=process, target_roundtrips={
-            "start": observed_exchange(start - 2), "end": observed_exchange(drain + 2),
-        })
+        invocation.update(
+            process=process,
+            target_roundtrips={
+                "start": observed_exchange(start - 2),
+                "end": observed_exchange(drain + 2),
+            },
+        )
     files = {
         "generator-invocation.json": invocation,
-        "generator-resources.ndjson": resource_samples(at, end, process, frequency=4 if contract >= 6 else 1),
+        "generator-resources.ndjson": resource_samples(
+            at, end, process, frequency=4 if contract >= 6 else 1
+        ),
     }
 
     if scenario in ("webhook", "websocket"):
@@ -649,8 +712,11 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 drain_response_bytes=0,
                 drain_response_body_bytes=0,
             )
+        measured = issued.copy()
         if scenario == "download":
             download_fixture(files, sample, seed, issued)
+        if contract >= 6:
+            time_http_fixture(files, sample, scenario, seed, measured)
         if deferred:
             transport = files["zrk.json"]["closed_window"]
             saved = files.get("files-on-disk.tsv", b"").splitlines()
@@ -700,6 +766,61 @@ def bundle_fixture(directory, adapter, role):
     return {"bundle_bytes": path.stat().st_size, "bundle_sha256": sha256_file(path)}, manifest
 
 
+def fixture_cases(revision):
+    from harness.conformance_evidence import CASE_LIST, read_case_list
+    from harness.runtime import ROOT
+
+    assert revision == REVISION
+    return read_case_list((ROOT / CASE_LIST).read_text())
+
+
+def target_check_reports(cycle):
+    from xml.etree import ElementTree as ET
+
+    from harness.conformance_evidence import JAVA_STORAGE
+    from harness.verify import check_suite_name
+
+    cases = fixture_cases(REVISION)
+    # Native audit format captured from three reads of the new file and two of the startup file.
+    ledger = b"".join(
+        f"dl-{idx:020x}.bin\t{offset * 2}\t{size}\n".encode()
+        for offset, (idx, size) in enumerate([(1, 66661)] * 3 + [(2, 15013)] * 2)
+    )
+    docs = {"download-audit/file-reads.tsv": ledger}
+    for path, kind in (("conformance", "full-conformance"), ("download-audit", "download-audit")):
+        selected = sorted(
+            case
+            for case in cases
+            if kind == "full-conformance" or case[0].endswith(".test_download")
+        )
+        root = ET.Element("testsuites")
+        skips = JAVA_STORAGE.intersection(selected) if cycle["language"] == "python" else set()
+        suite = ET.SubElement(
+            root,
+            "testsuite",
+            name=check_suite_name(cycle, kind),
+            tests=str(len(selected)),
+            skipped=str(len(skips)),
+            errors="0",
+            failures="0",
+            hostname="private-target-name",
+        )
+        if kind == "download-audit":
+            props = ET.SubElement(suite, "properties")
+            ET.SubElement(
+                props,
+                "property",
+                name="file_reads_sha256",
+                value=hashlib.sha256(ledger).hexdigest(),
+            )
+        for module, name in selected:
+            testcase = ET.SubElement(suite, "testcase", classname=module, name=name)
+            if (module, name) in skips:
+                ET.SubElement(testcase, "skipped", type="pytest.skip")
+        docs[f"{path}/results.xml"] = ET.tostring(root)
+    return docs
+
+
 def reference_fixture(base, reference):
     start = base * 10**9
     reference = {**reference, "target_boot_sha256": "a" * 64}
@@ -712,7 +833,9 @@ def reference_fixture(base, reference):
         cursor += sum(values) + warmup + 120_000
         return {"start_ns": begin, "end_ns": cursor, "warmup_ns": warmup}
 
-    reference["target_cpu_stages"] = {key: sample_stage(values) for key, values in reference["target_cpu"].items()}
+    reference["target_cpu_stages"] = {
+        key: sample_stage(values) for key, values in reference["target_cpu"].items()
+    }
     reference["target_request"] = {"start_ns": start, "end_ns": cursor + 1_000_000}
     cursor += 2_000_000
     reference["payload_stages"] = {key: sample_stage(reference[key]) for key in ("small", "bulk")}
@@ -723,7 +846,9 @@ def reference_fixture(base, reference):
         transfers[key] = {**reading, "warmup_start_ns": cursor, "start_ns": begin, "end_ns": end}
         cursor = end
     reference["transfer"] = transfers
-    reference["generator_cpu_stages"] = {key: sample_stage(values) for key, values in reference["generator_cpu"].items()}
+    reference["generator_cpu_stages"] = {
+        key: sample_stage(values) for key, values in reference["generator_cpu"].items()
+    }
     return reference
 
 
@@ -765,8 +890,11 @@ def cycle_artifacts(
     if contract >= 4:
         reference["generator_cpu"] = {str(cpu): [10] * 5 for cpu in (0, 1)}
     if contract >= 6:
-        reference.update(bulk=[1_000_000] * 5, generator_cpu={str(i): [8_000_000] * 5 for i in (0, 1)},
-                         target_cpu={str(i): [8_000_000] * 5 for i in (0, 1)})
+        reference.update(
+            bulk=[1_000_000] * 5,
+            generator_cpu={str(i): [8_000_000] * 5 for i in (0, 1)},
+            target_cpu={str(i): [8_000_000] * 5 for i in (0, 1)},
+        )
     if bundles:
         reference["target_environment"] = {"kernel": host["kernel"], "packages_sha256": "d" * 64}
     profile = {
@@ -828,8 +956,10 @@ def cycle_artifacts(
             inner = dict(builds)
             if contract >= 6:
                 files = manifests[adapter]["files"]
-                app, deps = (["app.jar"], ["lib/dep.jar"]) if role == "candidate" else (
-                    ["app.py"], sorted(name for name in files if name.startswith("wheels/"))
+                app, deps = (
+                    (["app.jar"], ["lib/dep.jar"])
+                    if role == "candidate"
+                    else (["app.py"], sorted(name for name in files if name.startswith("wheels/")))
                 )
                 for field, names in (("build_sha256", app), ("dependencies_sha256", deps)):
                     body = "".join(f"{files[name]}  {name}\n" for name in names).encode()
@@ -978,7 +1108,9 @@ def cycle_artifacts(
                 app = "app.py" if i == 0 else "app.jar"
                 deps = sorted(name for name in files if name.startswith(("lib/", "wheels/")))
                 target["application-build.sha256"] = f"{files[app]}  {app}\n".encode()
-                target["runtime-artifacts.txt"] = "".join(f"{files[k]}  {k}\n" for k in deps).encode()
+                target["runtime-artifacts.txt"] = "".join(
+                    f"{files[k]}  {k}\n" for k in deps
+                ).encode()
                 for key in ("build_sha256", "dependencies_sha256"):
                     deployment[key] = prepared[key]
                     target["target/cycle.json"][key] = prepared[key]
@@ -994,7 +1126,18 @@ def cycle_artifacts(
             if i == 0:
                 target["bundle.json"]["wheelhouse_sha256"] = manifests[adapter]["wheelhouse_sha256"]
         if bundles:
-            target["target/target-resources.ndjson"] = resource_samples(start, start + 360, frequency=4 if contract >= 6 else 1)
+            target["target/target-resources.ndjson"] = resource_samples(
+                start, start + 360, frequency=4 if contract >= 6 else 1
+            )
+        if contract == 6 and i < 2:
+            target.update(target_check_reports(target["target/cycle.json"]))
+        elif i == 2:
+            for name in (
+                "conformance/results.xml",
+                "download-audit/results.xml",
+                "download-audit/file-reads.tsv",
+            ):
+                target.pop(name, None)
         entries = {
             "launch.json": {
                 **launch,

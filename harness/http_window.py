@@ -261,10 +261,61 @@ def worker_phase_rows(rows, worker, latency_limits):
     return reports
 
 
-def keyed_receipts(path, worker, workers, issued, expected, latency_limits):
+@dataclass
+class ConnectionTime:
+    """Bounds on admitted request time inside the measured interval, in nanoseconds."""
+
+    minimum: int = 0
+    maximum: int = 0
+    responses: int = 0
+    late: int = 0
+
+    def include(self, phase, low, high, count, duration, drain):
+        if phase == "drain":
+            # At least one measured nanosecond precedes cutoff. The last possible
+            # terminal is drain_end - 1; only its pre-cutoff part occupied the lane.
+            low = max(1, low - drain + 1)
+            high = min(duration, high)
+            self.late += count
+        self.minimum += count * low
+        self.maximum += count * high
+        self.responses += count
+
+    def verify(self, transport, lanes):
+        duration = transport["cutoff_ns"] - transport["start_ns"]
+        admitted = sum(transport["issued_by_connection"][lane] for lane in lanes)
+        busy = sum(
+            duration - transport["occupancy_by_connection"][lane]["idle_ns"] for lane in lanes
+        )
+        if (
+            self.late > len(lanes)
+            or self.minimum > busy
+            or (self.responses == admitted and busy > self.maximum)
+        ):
+            raise TrafficEvidenceError(
+                "http_connection_time_mismatch",
+                "HTTP response times cannot account for occupied connection time",
+            )
+
+
+def verify_histogram_time(evidence, transport, worker, workers):
+    if transport["schema"] < 4:
+        return
+    duration = transport["cutoff_ns"] - transport["start_ns"]
+    drain = transport["drain_end_ns"] - transport["cutoff_ns"]
+    bounds = ConnectionTime()
+    for phase in PHASES:
+        for bucket, count in evidence[phase, 0].latency.items():
+            high = bucket * 10_000
+            bounds.include(phase, max(0, high - 9_999), high, count, duration, drain)
+    bounds.verify(transport, range(worker - 1, len(transport["issued_by_connection"]), workers))
+
+
+def keyed_receipts(path, worker, workers, issued, expected, latency_limits, *, transport=None):
     receipts = path / f"worker-{worker}.receipts"
     observed = Counter()
     seen = {}
+    timings = {}
     if receipts.exists() and receipts.stat().st_size:
         with receipts.open("rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
             start = 0
@@ -287,9 +338,23 @@ def keyed_receipts(path, worker, workers, issued, expected, latency_limits):
                     raise ValueError("Unreconciled HTTP receipt identity or phase")
                 seen[connection] = sequence
                 observed[phase] += 1
+                if transport is not None and transport["schema"] >= 4:
+                    if connection not in timings:
+                        timings[connection] = ConnectionTime()
+                    duration = latency_limits["measured"]
+                    timings[connection].include(
+                        phase,
+                        latency_ns,
+                        latency_ns,
+                        1,
+                        duration,
+                        latency_limits["drain"] - duration,
+                    )
                 yield Receipt(connection, sequence, phase, latency_ns, body)
     if any(observed[phase] != expected[phase] for phase in PHASES):
         raise ValueError(f"HTTP receipt file does not reconcile for worker {worker}")
+    for lane, bounds in timings.items():
+        bounds.verify(transport, [lane])
 
 
 def generator_utilization(transport, cpu_capacity):
@@ -349,14 +414,19 @@ def verify_worker_admissions(evidence, scenario, worker, workers, issued):
         )
 
 
-def verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase):
+def verified_worker_receipts(path, scenario, workers, transport, latency_limits, by_phase):
+    issued = transport["issued_by_connection"]
     for worker in range(1, workers + 1):
         evidence = worker_verification(path, worker, latency_limits)
         verify_worker_admissions(evidence, scenario, worker, workers, issued)
+        if scenario not in ("upload", "catalog"):
+            verify_histogram_time(evidence, transport, worker, workers)
         for key, metrics in evidence.items():
             by_phase.setdefault(key, Verification()).merge(metrics)
         expected = {phase: evidence[(phase, 0)].deferred for phase in PHASES}
-        yield from keyed_receipts(path, worker, workers, issued, expected, latency_limits)
+        yield from keyed_receipts(
+            path, worker, workers, issued, expected, latency_limits, transport=transport
+        )
 
 
 def verified_file_bands(by_phase, phase, scenario, counts, terminal):
@@ -470,7 +540,9 @@ def reconcile_http_window(
     }
     by_phase = {(phase, 0): Verification() for phase in PHASES}
 
-    receipts = verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase)
+    receipts = verified_worker_receipts(
+        path, scenario, workers, transport, latency_limits, by_phase
+    )
     verify_deferred_receipts(receipts, verify, by_phase)
 
     groups = verified_phase_counts(by_phase, transport, scenario)

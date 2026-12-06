@@ -191,7 +191,9 @@ def http_receipts(path, prefix, documents, workers, transport):
             for row in rows
             if (parts := row.split(b"\t"))[1] == b"0"
         }
-        for receipt in keyed_receipts(path, worker, workers, issued, expected, limits):
+        for receipt in keyed_receipts(
+            path, worker, workers, issued, expected, limits, transport=transport
+        ):
             yield worker, receipt
 
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryFile
 
-from harness import http_templates
+from harness import conformance_evidence, http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.calibration_evidence import calibration_fits
 from harness.client_load import IdleLimits
@@ -25,6 +25,7 @@ from harness.http_window import (
     http_client_load,
     read_transport,
     verified_phase_counts,
+    verify_histogram_time,
     verify_response_bytes,
     verify_worker_admissions,
     worker_phase_rows,
@@ -436,6 +437,8 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
             if cycle_contract is not None
             else TARGET_DOCUMENTS
         )
+        if cycle_contract == 6:
+            selected = selected | conformance_evidence.DOCUMENTS
         documents = evidence_documents(target, selected.__contains__)
     host = document(documents, TARGET_HOST)
     build = documents.get("application-build.sha256")
@@ -444,6 +447,8 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
     attempts = startup_attempts(documents)
     if cycle_contract is not None:
         details = cycle_startup_details(documents, attempts, startup_seed, cycle_contract)
+        if cycle_contract == 6:
+            details["_check_documents"] = take(documents, conformance_evidence.DOCUMENTS)
         package = document(documents, "bundle.json")
         if package:
             details["bundle_sha256"] = package.get("package_sha256")
@@ -587,10 +592,14 @@ def steal_sample_times(window, edges):
         (last["clock"]["monotonic_ns"], last["sample_finished_monotonic_ns"]),
         (after.get("resource_read_started_ns"), after.get("monotonic_after_ns")),
     ]
-    if (type(hz) is not int or hz <= 0 or last.get("clock_ticks_per_second") != hz
+    if (
+        type(hz) is not int
+        or hz <= 0
+        or last.get("clock_ticks_per_second") != hz
         or any(type(t) is not int for pair in times for t in pair)
         or any(start > end for start, end in times)
-        or any(a[0] > b[1] for a, b in zip(times, times[1:]))):
+        or any(a[0] > b[1] for a, b in zip(times, times[1:]))
+    ):
         return None
     return times, hz
 
@@ -651,7 +660,11 @@ def native_resource_shares(documents, name, window, context, invocation, summary
         identified = isinstance(process, dict) and all(
             type(process.get(k)) is int and process[k] > 0 for k in ("pid", "start_time_ticks")
         )
-        if nonnegative(capacity) and 0 < capacity <= len(profile["load_cpus"]) and (not current or identified):
+        if (
+            nonnegative(capacity)
+            and 0 < capacity <= len(profile["load_cpus"])
+            and (not current or identified)
+        ):
             summary["generator_busy"] = traffic_cpu_share(
                 timeline,
                 (native["start_ns"], native["cutoff_ns"]) if interval else None,
@@ -1403,6 +1416,8 @@ def native_http_totals(workload, prefix, workers, transport, profile):
             evidence,
         ):
             raise ValueError("Seeded download sizes differ from the worker evidence")
+        if profile["scenario"] not in ("catalog", "upload"):
+            verify_histogram_time(evidence, transport, worker, workers)
         for key, row in evidence.items():
             totals.setdefault(key, Verification()).merge(row)
     return totals
@@ -1748,7 +1763,9 @@ def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=No
                 for key in ("target_before", "target_after")
             )
         ):
-            error = TrafficEvidenceError("cycle_evidence_unverified", "Window or process evidence is inconsistent")
+            error = TrafficEvidenceError(
+                "cycle_evidence_unverified", "Window or process evidence is inconsistent"
+            )
             error.window = name
             raise error
     return phases
@@ -1784,12 +1801,14 @@ BUILD_DIGESTS = ("build_sha256", "dependencies_sha256")
 
 
 def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared, process):
+    record = target.pop("_cycle", {})
+    proofs = target.pop("_check_documents", {})
     run_id = deployment.get("run_id")
     if not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{32}", run_id):
         return None
     language, name = adapter.split("/")
-    return cycle_target_phases(
-        target.pop("_cycle", {}),
+    phases = cycle_target_phases(
+        record,
         {
             "contract_version": cohort.get("target_contract_version", 2),
             **(
@@ -1808,6 +1827,11 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
             **take(prepared, BUILD_DIGESTS),
         },
     )
+    if phases and cohort.get("target_contract_version") == 6 and launch["launch"] in (0, 1):
+        cases = conformance_evidence.measured_cases(cohort["revision"])
+        if not conformance_evidence.verified_checks(proofs, record, cases):
+            return None
+    return phases
 
 
 def cycle_workload_documents(documents, scenario):
@@ -2244,7 +2268,11 @@ def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
     if cohort.get("target_contract_version", 0) >= 6:
-        proof = directory.parent / f"benchmark-driver-{identity['github_run_attempt']}" / GENERATOR_DOCUMENT
+        proof = (
+            directory.parent
+            / f"benchmark-driver-{identity['github_run_attempt']}"
+            / GENERATOR_DOCUMENT
+        )
         cohort["_driver_build"] = read_json(proof).get("build") if proof.is_file() else None
         references = cohort.get("reference_path")
         cohort["reference_path"] = (
@@ -2320,7 +2348,11 @@ def collect_cycle(directory, identity, release, *, complete=False):
         }
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
-        **({"jvm_generator_sha256": sha256_file(proof)} if cohort.get("target_contract_version", 0) >= 6 and proof.is_file() else {}),
+        **(
+            {"jvm_generator_sha256": sha256_file(proof)}
+            if cohort.get("target_contract_version", 0) >= 6 and proof.is_file()
+            else {}
+        ),
         **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
         "phases": cycle_schedule_phases(cohort, records),
@@ -2340,12 +2372,19 @@ def cycle_schedule_phases(cohort, records):
     if cohort.get("target_contract_version", 0) >= 6:
         launches = [row for workloads in records.values() for row in workloads.values()]
         boots = {launch.get("target_boot_sha256") for launch in launches}
-        lifetimes = [launch["phases"]["target"] for launch in launches if launch["phases"]["target"]]
+        lifetimes = [
+            launch["phases"]["target"] for launch in launches if launch["phases"]["target"]
+        ]
         for side in ("before", "after"):
             name = f"reference_{side}"
             reference = cohort.get("reference_path", {}).get(side, {})
             boot = reference.get("target_boot_sha256")
-            if not isinstance(boot, str) or not SHA256.fullmatch(boot) or boots != {boot} or not calibration_fits(phases[name], reference, lifetimes, side):
+            if (
+                not isinstance(boot, str)
+                or not SHA256.fullmatch(boot)
+                or boots != {boot}
+                or not calibration_fits(phases[name], reference, lifetimes, side)
+            ):
                 phases[name] = None
     return phases
 

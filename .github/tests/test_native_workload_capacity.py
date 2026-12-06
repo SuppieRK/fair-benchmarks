@@ -464,3 +464,78 @@ def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_pa
     )
     assert not acks and not deliveries
     assert discrepancies == {"frame_before_write": 1}
+
+
+@pytest.mark.parametrize("bucket", [100_000, 1])
+def test_http_latency_must_fit_the_worker_connection_time(tmp_path, monkeypatch, bucket):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        path = prefix + "windows/measurement-1/"
+        total = 0
+        for worker in (1, 2):
+            name = path + f"worker-{worker}.window.tsv"
+            rows = entries[name].decode().splitlines()
+            raw = rows[0].split("\t")
+            total += int(raw[2])
+            raw[7] = f"{bucket}={raw[2]}"
+            entries[name] = ("\t".join(raw) + "\n" + "\n".join(rows[1:]) + "\n").encode()
+        arm = entries[path + "window.json"]
+        arm["groups"]["measured"].update(
+            latency_histogram_us=[[bucket * 10, total]], p95_ms=bucket / 100
+        )
+        arm["p95_ms"] = bucket / 100
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, edit=edit)
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    assert health["launches"][1]["status"] == "http_connection_time_mismatch"
+    assert not health["eligible_windows"]
+
+
+def test_deferred_latency_cannot_move_busy_time_between_lanes(tmp_path):
+    from harness.http_window import TrafficEvidenceError, keyed_receipts
+
+    transport = {
+        "schema": 4,
+        "cutoff_ns": 10_000,
+        "start_ns": 0,
+        "drain_end_ns": 11_000,
+        "issued_by_connection": [1, 1],
+        "occupancy_by_connection": [{"idle_ns": 100}, {"idle_ns": 900}],
+    }
+    receipts = tmp_path / "worker-1.receipts"
+    limits = {"measured": 10_000, "drain": 11_000}
+
+    def check():
+        return list(
+            keyed_receipts(
+                tmp_path, 1, 1, [1, 1], {"measured": 1, "drain": 1}, limits, transport=transport
+            )
+        )
+
+    receipts.write_bytes(b"0\t0\tmeasured\t9900\tx\x001\t0\tdrain\t9200\tx\0")
+    assert len(check()) == 2
+    receipts.write_bytes(b"0\t0\tmeasured\t9200\tx\x001\t0\tdrain\t9900\tx\0")
+    with pytest.raises(TrafficEvidenceError, match="occupied connection time"):
+        check()
+
+
+def test_each_workload_freezes_both_idle_limits_into_qualified_board_identity(tmp_path, monkeypatch):
+    from harness.scoring import comparison_identity
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6)
+    qualify_snapshot(snapshot)
+    policy = snapshot["scoring"]
+    original = comparison_identity(snapshot, policy)
+    assert original
+    frozen = policy["qualification"]["load_profiles"]["websocket"]
+    recorded = snapshot["scenarios"]["websocket"]["load_profile"]
+    for field in ("max_client_idle_percent", "max_client_idle_gap_ns"):
+        frozen[field] += 1
+        assert comparison_identity(snapshot, policy) is None
+        recorded[field] += 1
+        updated = comparison_identity(snapshot, policy)
+        assert updated and updated != original
+        original = updated

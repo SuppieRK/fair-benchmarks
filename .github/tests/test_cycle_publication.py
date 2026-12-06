@@ -1029,15 +1029,28 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
 
 def test_jvm_window_must_match_independent_driver_build(tmp_path, monkeypatch):
     from publication_fixture import GATLING_SOURCES, JAVA_VERSION_OUTPUT
+
     from harness.publication import matches_jvm_build
 
-    classes = {"bench/runner/RoomPeak.class": "a" * 64, "bench/runner/WebhookSimulation.class": "b" * 64}
-    build = {"java": JAVA_VERSION_OUTPUT, "sources": dict(GATLING_SOURCES),
-             "classes": classes, "jars": [["one.jar", "c" * 64], ["two.jar", "d" * 64]]}
+    classes = {
+        "bench/runner/RoomPeak.class": "a" * 64,
+        "bench/runner/WebhookSimulation.class": "b" * 64,
+    }
+    build = {
+        "java": JAVA_VERSION_OUTPUT,
+        "sources": dict(GATLING_SOURCES),
+        "classes": classes,
+        "jars": [["one.jar", "c" * 64], ["two.jar", "d" * 64]],
+    }
+
     def recorded(value):
         return {"generator.json": json.dumps({"build": value}).encode()}
+
     cohort = {"revision": REVISION, "target_contract_version": 6, "_driver_build": build}
     assert matches_jvm_build(recorded(build), cohort)
-    for changed in ({**build, "jars": build["jars"][::-1]}, {**build, "classes": {**classes, "helper.class": "e" * 64}}):
+    for changed in (
+        {**build, "jars": build["jars"][::-1]},
+        {**build, "classes": {**classes, "helper.class": "e" * 64}},
+    ):
         assert not matches_jvm_build(recorded(changed), cohort)
     assert not matches_jvm_build(recorded(build), {**cohort, "_driver_build": None})
