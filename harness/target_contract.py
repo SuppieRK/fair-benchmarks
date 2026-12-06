@@ -10,9 +10,10 @@ from urllib.parse import urlsplit
 from harness.http import exchange
 from harness.lifecycle import expect_health
 from harness.resource_timeline import WINDOW_BOUNDARIES
+from harness.verify import SCENARIOS
 
-TARGET_CONTRACT_VERSION = 1
-TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id", "seed")
+TARGET_CONTRACT_VERSION = 2
+TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id")
 
 
 class TargetSession(Protocol):
@@ -36,17 +37,55 @@ def check_contract(record):
         raise ValueError("Incompatible benchmark target session contract")
 
 
+def check_prepared_build(build):
+    if not isinstance(build, dict) or not re.fullmatch(
+        r"prepared-[A-Za-z0-9_-]{1,64}", str(build.get("build_id", ""))
+    ):
+        raise ValueError("Invalid prepared build ID")
+    for key in ("build_sha256", "dependencies_sha256", "launch_sha256"):
+        if not isinstance(build.get(key), str) or not re.fullmatch("[0-9a-f]{64}", build[key]):
+            raise ValueError("Invalid prepared build checksum")
+
+
+def check_cycle(request):
+    order = request.get("order")
+    if not isinstance(order, list) or len(order) != len(SCENARIOS) or set(order) != set(SCENARIOS):
+        raise ValueError("Cycle order must contain each workload exactly once")
+    seeds = request.get("seeds")
+    if (
+        not isinstance(seeds, dict)
+        or set(seeds) != set(SCENARIOS)
+        or any(
+            not isinstance(seed, str) or not re.fullmatch("[0-9a-f]{32}", seed)
+            for seed in seeds.values()
+        )
+    ):
+        raise ValueError("Cycle requires a seed for every workload")
+    if type(request.get("launch")) is not int or request["launch"] not in range(7):
+        raise ValueError("Invalid cycle launch number")
+    check_prepared_build(request.get("prepared_build"))
+
+
+def identity_fields(identity):
+    fields = (
+        ("order", "seeds", "launch", "prepared_build")
+        if identity["scenario"] == "cycle"
+        else ("seed",)
+    )
+    return (*TARGET_IDENTITY_FIELDS, *fields)
+
+
 def target_ready(identity):
     return {
         "ready": True,
         "contract_version": TARGET_CONTRACT_VERSION,
-        **({key: identity[key] for key in TARGET_IDENTITY_FIELDS} if identity else {}),
+        **({key: identity[key] for key in identity_fields(identity)} if identity else {}),
     }
 
 
 def check_target_ready(reply, identity):
     check_contract(reply)
-    if any(reply.get(key) != identity[key] for key in TARGET_IDENTITY_FIELDS):
+    if any(reply.get(key) != identity[key] for key in identity_fields(identity)):
         raise ValueError("Target readiness identifies another benchmark launch")
 
 

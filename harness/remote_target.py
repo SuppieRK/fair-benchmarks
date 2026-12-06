@@ -23,10 +23,13 @@ from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     RemoteOperations,
     check_contract,
+    check_cycle,
+    check_prepared_build,
     check_target_ready,
 )
 
 CONTROL_SECONDS = 180
+CLEANUP_SECONDS = 15
 
 
 def validate_target_path(name, setting):
@@ -139,6 +142,7 @@ class ControlChannel:
         self.pending = bytearray()
         self.awaiting_reply = False
         self.archive_reply = None
+        self.cleanup_deadline = None
 
     def send(self, command, **arguments):
         if self.awaiting_reply:
@@ -148,7 +152,11 @@ class ControlChannel:
         self.process.stdin.flush()
 
     def read_chunk(self, deadline):
-        timeout = max(0, deadline - monotonic())
+        if self.cleanup_deadline is not None:
+            deadline = min(deadline, self.cleanup_deadline)
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Target control connection timed out")
         readable, _, _ = select.select([self.process.stdout], [], [], timeout)
         if not readable:
             raise TimeoutError("Target control connection timed out")
@@ -231,24 +239,97 @@ def check_reference_path(profile, *, environment):
                 process.kill()
 
 
+@contextmanager
+def worker_channel(command):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            yield ControlChannel(process)
+        finally:
+            # EOF releases the remote lease even if the caller was cancelled during startup.
+            with suppress(BrokenPipeError):
+                process.stdin.close()
+            try:
+                process.wait(timeout=CLEANUP_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+@contextmanager
+def prepared_target_builds(profile, adapters, ssh_config=None):
+    if not isinstance(profile, TargetProfile):
+        profile = TargetProfile.read(profile)
+    specs = [{"language": adapter.language, "adapter": adapter.name} for adapter in adapters]
+    with worker_channel(profile.command(ssh_config)) as channel:
+        channel.send(
+            "prepare",
+            contract_version=TARGET_CONTRACT_VERSION,
+            revision=profile.revision,
+            workspace_dir=profile.workspace_dir,
+            adapters=specs,
+        )
+        reply = channel.reply(profile.lease_seconds + CONTROL_SECONDS)
+        if "error" in reply:
+            raise ValueError(f"External build preparation failed: {reply['error']}")
+        check_contract(reply)
+        expected = {f"{spec['language']}/{spec['adapter']}" for spec in specs}
+        builds = reply.get("builds")
+        if not isinstance(builds, dict) or set(builds) != expected:
+            raise ValueError("External target did not prepare every requested adapter")
+        for build in builds.values():
+            check_prepared_build(build)
+        yield builds
+        channel.send("stop")
+        if channel.process.wait(timeout=15):
+            raise ValueError("External target failed to release prepared builds")
+
+
 class RemoteTargetSession(RemoteOperations):
     """Use the same target operations on an external machine with a configured endpoint."""
 
-    def __init__(self, adapter, workspace, profile, *, load_cpus):
+    def __init__(self, adapter, workspace, profile, *, load_cpus, ssh_config=None):
         self.adapter = adapter
+        self.ssh_config = ssh_config
         self.evidence = workspace / "evidence"
-        self.profile = TargetProfile.read(profile)
+        self.profile = (
+            profile if isinstance(profile, TargetProfile) else TargetProfile.read(profile)
+        )
         self.generator_cores = check_cpu_cores(load_cpus)
         self.channel = None
         self.control_finished = False
 
-    @contextmanager
     def running(self, scenario, *, seed):
+        return self._running({"scenario": scenario, "seed": seed})
+
+    def running_cycle(self, order, seeds, prepared_build, launch_number):
+        request = {
+            "scenario": "cycle",
+            "order": list(order),
+            "seeds": seeds,
+            "launch": launch_number,
+            "prepared_build": prepared_build,
+        }
+        check_cycle(request)
+        return self._running(request)
+
+    @contextmanager
+    def _running(self, workload):
         profile = self.profile
         run_id = uuid4().hex
+        scenario = workload["scenario"]
+        cycle = {}
+        if scenario == "cycle":
+            cycle = {
+                "contract_version": TARGET_CONTRACT_VERSION,
+                **{key: workload[key] for key in ("launch", "order", "seeds")},
+                **{
+                    key: workload["prepared_build"][key]
+                    for key in ("build_sha256", "dependencies_sha256")
+                },
+            }
         write_json(
             self.evidence / "remote-target.json",
             {
+                **cycle,
                 "run_id": run_id,
                 "revision": profile.revision,
                 "benchmark_port": urlsplit(profile.benchmark_endpoint).port or 80,
@@ -261,17 +342,15 @@ class RemoteTargetSession(RemoteOperations):
                 "github_run_id": os.environ.get("GITHUB_RUN_ID"),
             },
         )
-        with subprocess.Popen(
-            profile.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE
-        ) as process:
-            self.channel = ControlChannel(process)
+        command = profile.command(self.ssh_config) if self.ssh_config else profile.command()
+        with worker_channel(command) as channel:
+            self.channel = channel
             self.control_finished = False
             try:
                 identity = {
                     "language": self.adapter.language,
                     "adapter": self.adapter.name,
-                    "scenario": scenario,
-                    "seed": seed,
+                    **workload,
                     "revision": profile.revision,
                     "run_id": run_id,
                 }
@@ -292,17 +371,16 @@ class RemoteTargetSession(RemoteOperations):
                 try:
                     yield profile.benchmark_endpoint
                 except BaseException:
+                    channel.cleanup_deadline = monotonic() + CLEANUP_SECONDS
                     with suppress(OSError, ValueError):
                         self.stop()
                     raise
                 else:
                     self.stop()
-                if process.wait(timeout=15):
+                if channel.process.wait(timeout=15):
                     raise ValueError("Target control process failed after returning evidence")
             finally:
                 self.channel = None
-                if process.poll() is None:
-                    process.terminate()
 
     def stop(self):
         if self.control_finished:

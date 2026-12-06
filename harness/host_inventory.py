@@ -352,6 +352,8 @@ def machine_labels(values):
 
 
 def workload_protocol(scenario):
+    if scenario == "cycle":
+        return "HTTP/1.1 and WebSocket via HTTP/1.1 upgrade"
     return "WebSocket via HTTP/1.1 upgrade" if scenario == "websocket" else "HTTP/1.1"
 
 
