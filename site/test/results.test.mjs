@@ -292,7 +292,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       const cyclePage = html("runs","127-2","java","javalin");
       assert.match(cyclePage, /Not run/);
       assert.match(cyclePage, /Double-concurrency probe ratio/);
-      assert.equal(cycle.cycle.target_contract_version, 5);
+      assert.equal(cycle.cycle.target_contract_version, 6);
       assert.match(cyclePage, /Active webhook clients/);
       assert.equal(cycle.scores["java/javalin"].displayed, 50.5);
       assert.match(cyclePage, /Six-launch median/);
@@ -414,12 +414,14 @@ test("renders the first server publication and picks up a second release on rebu
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /python · 4\.0/);
     assert.match(page, /href="\/fair-benchmarks\/runs\/132-2\/python\/aiohttp\/"/);
-    const failed = { ...second, conclusion: "failure", scores: {},
+    const failed = { ...second, conclusion: "success", scores: {},
+      scenarios: { ...second.scenarios, health: null },
       cycle: { ...second.cycle, schedule: [{launch: 4, exit_code: 1, failure: {type: "TimeoutError", stage: "session"}}] },
     };
     page = build([snapshot(), failed]);
     assert.match(page, /data-rankings/);
     assert.match(page, /Published attempts/);
+    assert.match(page, /Run 132-2 · Incomplete/);
     const reason = /Launch 4 timed out during session/;
     assert.match(page, reason);
     assert.match(readFileSync(join(out, "runs", "132-2", "index.html"), "utf8"), reason);

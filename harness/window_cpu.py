@@ -166,7 +166,7 @@ def traffic_edges(points, interval):
     return first, last, covered
 
 
-def traffic_cpu_share(points, interval, cores):
+def traffic_cpu_share(points, interval, cores, *, include_tick_error=True):
     edges = traffic_edges(points, interval)
     if not edges or cores <= 0:
         return None
@@ -175,5 +175,11 @@ def traffic_cpu_share(points, interval, cores):
     if not all(type(v) in (float, int) and isfinite(v) for v in (a, b)) or b < a:
         return None
     # Charge uncovered edges at full capacity so sampling gaps cannot hide saturation.
+    rounding = 0
+    if include_tick_error:
+        hz = first.get("clock_ticks_per_second")
+        if type(hz) is not int or hz <= 0 or last.get("clock_ticks_per_second") != hz:
+            return None
+        rounding = 2 / hz  # User and system time are independent integer counters.
     duration = interval[1] - interval[0]
-    return min(1.0, ((b - a) * 1e9 / cores + duration - covered) / duration)
+    return min(1.0, ((b - a + rounding) * 1e9 / cores + duration - covered) / duration)

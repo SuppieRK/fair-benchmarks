@@ -11,6 +11,7 @@ def test_generator_cpu_uses_only_native_traffic():
             "clock": {"monotonic_ns": second * 10**9},
             "sample_finished_monotonic_ns": second * 10**9 + 1,
             "process": {"cpu_seconds": min(second, 10)},
+            "clock_ticks_per_second": 100,
         }
         for second in range(13)
     ]
@@ -85,3 +86,18 @@ def test_native_clock_bounds_allow_rate_drift_in_either_direction(ppm):
             <= cutoff + ppm * cutoff // 1_000_000
         )
         assert interval[1] - interval[0] >= 7_997_000_000
+
+
+def test_qualification_includes_generator_tick_uncertainty():
+    from harness.window_cpu import traffic_cpu_share
+
+    points = [
+        {
+            "clock": {"monotonic_ns": ns},
+            "sample_finished_monotonic_ns": ns,
+            "clock_ticks_per_second": 100,
+            "process": {"cpu_seconds": cpu},
+        }
+        for ns, cpu in [(0, 0), (10**9, 0.89)]
+    ]
+    assert traffic_cpu_share(points, (0, 10**9), 1) >= 0.90

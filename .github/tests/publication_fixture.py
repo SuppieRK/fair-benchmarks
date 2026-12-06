@@ -652,13 +652,15 @@ def bundle_fixture(directory, adapter, role):
 def cycle_artifacts(
     root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None, manifest=False
 ):
-    bundles = bundles or contract in (3, 4, 5)
+    bundles = bundles or contract in (3, 4, 5, 6)
     contract = contract or (3 if bundles else 2)
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
     target = unpack(source["remote-target.tar.gz"])
     host = json.loads(source["generator-host.json"])
     host["github_actions"] = {"environment": "github-hosted", "label": "ubuntu-24.04"}
+    if contract >= 6:
+        host["boot_id_sha256"] = "e" * 64
     startup = json.loads(target["target/startup.ndjson"])
     target["target/startup.ndjson"] = {
         **startup,
@@ -753,10 +755,24 @@ def cycle_artifacts(
         directory = root / f"benchmark-cycle-2-{stage}"
         path = directory / stage / "evidence.tar.gz"
         path.parent.mkdir(parents=True)
-        start = 10 + i * 400
+        start = 20 + i * 400
         phases[stage] = phase_span(start, start + 360)
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
+        if contract >= 6:
+            for side, base in (("before", 2), ("after", start + 361)):
+                cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
+                cohort["reference_path"][side] = {
+                    **reference,
+                    "transfer": {
+                        key: {
+                            **v,
+                            "start_ns": (base + n * 5) * 10**9,
+                            "end_ns": (base + n * 5 + 5) * 10**9,
+                        }
+                        for n, (key, v) in enumerate(reference["transfer"].items())
+                    },
+                }
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
         probe_starts = {}
         if bundles and i in (2, 5):
@@ -834,6 +850,19 @@ def cycle_artifacts(
         record["resources"].update(
             rss_kib=8, sample_started_ns=begin + 10, sample_finished_ns=begin + 11
         )
+        if contract >= 6:
+            ready = begin + 100_000_000
+            record.update(
+                ready_ns=ready,
+                representative_ns=ready,
+                representative_elapsed_ns=100_000_000,
+                readiness_elapsed_ns=100_000_000,
+            )
+            record["resources"].update(
+                sample_started_ns=ready, sample_finished_ns=ready + 1, clock_ticks_per_second=100
+            )
+            phase["finished_monotonic_ns"] = ready + 2
+            preflight.update(started_monotonic_ns=ready + 3, finished_monotonic_ns=ready + 4)
         for span in target["target/cycle.json"]["phases"]:
             if span["name"] in ("postflight", "shutdown"):
                 for key in ("started_monotonic_ns", "finished_monotonic_ns"):
@@ -1018,7 +1047,11 @@ def qualify_snapshot(snapshot):
         },
         "references": {
             "workloads": {k: fixture_goodput(k, contract) for k in SCENARIOS},
-            "startup": {"readiness_elapsed_ns": 10, "cpu_seconds": 0.1, "peak_rss_kib": 9},
+            "startup": {
+                "readiness_elapsed_ns": 100_000_000 if contract >= 6 else 10,
+                "cpu_seconds": 0.1,
+                "peak_rss_kib": 9,
+            },
         },
         "runner_profiles": dict.fromkeys(
             SCENARIOS, {"architecture": "x86_64", "cpu_capacity": 2, "label": "ubuntu-24.04"}
@@ -1045,12 +1078,12 @@ if __name__ == "__main__":
         evidence_tree(versioned, versioned=True)
         build_snapshot(versioned, root / "release-v2", {**RUN, "id": 128}, main_sequence=5)
         cycle = root / "cycle-input"
-        cycle_artifacts(cycle, contract=5)
+        cycle_artifacts(cycle, contract=6)
         restore_checkpoints(cycle, 2)
         measured = {
             **RUN,
             "conclusion": "success",
-            "target_contract_version": 5,
+            "target_contract_version": 6,
             "outcomes": {"measurement": "success", "cleanup": "success"},
         }
         research = root / "research"

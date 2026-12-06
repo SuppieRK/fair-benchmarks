@@ -937,3 +937,48 @@ def test_clock_rate_drift_can_qualify_but_mismatched_reference_kernel_cannot(
         for phase in scenario["reference_path"].values():
             phase["target_environment"]["kernel"] = "different-kernel"
     assert snapshot_scores(snapshot) == {}
+
+
+@pytest.mark.parametrize(
+    "defect", ["same_boot", "startup_cpu", "reference_span", "overlapping_transfers"]
+)
+def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkeypatch, defect):
+    def edit(_i, key, entries, _prefix):
+        if key != "health" or defect not in {"same_boot", "startup_cpu"}:
+            return
+        target = unpack(entries["remote-target.tar.gz"])
+        if defect == "same_boot":
+            host = json.loads(target["target/host.json"])
+            host["boot_id_sha256"] = entries["generator-host.json"]["boot_id_sha256"]
+            target["target/host.json"] = host
+        else:
+            startup = json.loads(target["target/startup.ndjson"])
+            startup["resources"]["cpu_seconds"] = 120
+            target["target/startup.ndjson"] = startup
+        entries["remote-target.tar.gz"] = packed(target)
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
+    cycle_artifacts(tmp_path, contract=6, manifest=True, edit=edit)
+    if defect in {"reference_span", "overlapping_transfers"}:
+        for path in tmp_path.glob("benchmark-cycle-2-*/cohort.json"):
+            cohort = read_json(path)
+            if defect == "reference_span":
+                phase = cohort["phases"]["reference_before"]
+                phase["end"]["monotonic_ns"] = phase["start"]["monotonic_ns"] + 10**9
+            else:
+                transfer = cohort["reference_path"]["before"]["transfer"]
+                transfer["download"] = transfer["upload"].copy()
+            write_json(path, cohort)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    build_snapshot(
+        tmp_path, tmp_path / "release", RUN, read_json(Path("site/scoring.json")), main_sequence=5
+    )
+    snapshot = read_json(tmp_path / "release/snapshot.json")
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    assert snapshot_scores(snapshot) == {}
+    if defect in {"reference_span", "overlapping_transfers"}:
+        assert snapshot["cycle"]["phases"]["reference_before"] is None

@@ -17,6 +17,7 @@ from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_fixture_rate, cycle_
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
+    TrafficEvidenceError,
     Verification,
     generator_utilization,
     minimum_http_request_bytes,
@@ -128,7 +129,7 @@ def matching_contract(measured, observed):
     # Contracts 1–2 predate the snapshot field. Bundled cycles record it explicitly.
     actual = observed.get("target_contract_version")
     expected = measured.get("target_contract_version")
-    if actual in (3, 4, 5) or expected in (3, 4, 5):
+    if actual in (3, 4, 5, 6) or expected in (3, 4, 5, 6):
         return actual == expected
     return actual in (None, 1, 2) and expected in (None, 1, 2)
 
@@ -322,6 +323,16 @@ def startup_elapsed(record, phase):
     return None
 
 
+def plausible_startup_cpu(record, host):
+    sample = record["resources"]
+    hz = sample.get("clock_ticks_per_second")
+    cpus = cpu_membership(host.get("cpu_ids"))
+    if not cpus or type(hz) is not int or hz <= 0:
+        return False
+    elapsed = (sample["sample_finished_ns"] - record["launch_ns"]) / 1e9
+    return sample["cpu_seconds"] <= elapsed * len(cpus) + 2 / hz
+
+
 def verified_startup(record, cycle, seed, contract):
     """Derive readiness only from the verified probe of the measured process."""
     try:
@@ -352,6 +363,12 @@ def cycle_startup_details(documents, attempts, seed, contract):
     resource = startup.get("resources") or {}
     details["_cycle"] = document(documents, "target/cycle.json")
     readiness = verified_startup(startup, details["_cycle"], seed, contract)
+    if (
+        readiness is not None
+        and contract >= 6
+        and not plausible_startup_cpu(startup, document(documents, TARGET_HOST))
+    ):
+        readiness = None
     if readiness is not None:
         attempts[0]["readiness_elapsed_ns"] = readiness
         details["_process"] = take(resource, ("pid", "start_time_ticks"))
@@ -529,7 +546,10 @@ def native_resource_shares(documents, name, window, context, invocation, summary
         summary["generator_busy"] = None
         if nonnegative(capacity) and 0 < capacity <= len(profile["load_cpus"]):
             summary["generator_busy"] = traffic_cpu_share(
-                timeline, (native["start_ns"], native["cutoff_ns"]) if interval else None, capacity
+                timeline,
+                (native["start_ns"], native["cutoff_ns"]) if interval else None,
+                capacity,
+                include_tick_error=context.get("target_contract_version", 0) >= 6,
             )
     summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
     summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
@@ -558,7 +578,7 @@ def public_window(documents, name, window, cpu_context):
                 if type(value) is int and value >= 0
             }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
-    if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5):
+    if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5, 6):
         summary["target_invocation_steal_by_cpu"] = shares
         shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
     summary["target_steal_by_cpu"] = shares
@@ -1374,11 +1394,11 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-    if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6 and (
-        not all(transport["issued_by_connection"])
-        or transport["admitted_request_bytes"] < minimum_http_request_bytes(0, transport["issued"])
-    ):
-        return None
+    if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
+        if not all(transport["issued_by_connection"]):
+            raise TrafficEvidenceError("inactive_http_connection", "Missing HTTP connection admissions")
+        if transport["admitted_request_bytes"] < minimum_http_request_bytes(0, transport["issued"]):
+            raise TrafficEvidenceError("request_framing_missing", "Invalid HTTP request byte count")
     if not capacity_matches(prefix, profile, arm, transport, workers):
         return None
     if workers != profile.get("workers") or not native_generator_matches(
@@ -1403,6 +1423,8 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not invocation:
             return False
         scenario = profile["scenario"]
+        if failure := workload.get(prefix + "native-failure"):
+            raise TrafficEvidenceError(failure, "Native receipt replay failed")
         if (arm.get("client_load") or {}).get("qualified") is False:
             return False
         if scenario in {"catalog", "upload", "webhook", "websocket"} and not workload.get(
@@ -1423,6 +1445,8 @@ def native_window_verified(workload, name, arm, phase, profile):
             and observed
             == tuple(arm["window"][key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
         )
+    except TrafficEvidenceError:
+        raise
     except AttributeError, KeyError, TypeError, ValueError:
         return False
 
@@ -1630,7 +1654,7 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
             "contract_version": cohort.get("target_contract_version", 2),
             **(
                 {"isolation": "separate-uid-v1"}
-                if cohort.get("target_contract_version") in (4, 5)
+                if cohort.get("target_contract_version") in (4, 5, 6)
                 else {}
             ),
             "launch": launch["launch"],
@@ -1806,7 +1830,7 @@ def verify_launch_package(bundle, prepared, deployment, target, contract):
 
 
 def verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target):
-    if cohort.get("target_contract_version") not in (3, 4, 5):
+    if cohort.get("target_contract_version") not in (3, 4, 5, 6):
         return
     if any(
         name.endswith("/result.json") and json.loads(data).get("status") == "measured"
@@ -1827,7 +1851,7 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
     launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(launch["launch"])))
     session = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
     workloads = ordered_phases(phases.get("workloads") or {}, order, parent=session)
-    if not probe or cohort.get("target_contract_version") not in (3, 4, 5):
+    if not probe or cohort.get("target_contract_version") not in (3, 4, 5, 6):
         return session, workloads, None
     probes = {}
     if session and all(workloads.values()):
@@ -1883,16 +1907,27 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             workload_host,
             arm["load_profile"]["load_cpus"],
         )
+        if cohort.get("target_contract_version", 0) >= 6 and (
+            not SHA256.fullmatch(target.get("target_boot_sha256") or "")
+            or target["target_boot_sha256"] == generator.get("boot_id_sha256")
+        ):
+            result["status"] = "target_identity_unverified"
         same_generator = matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort)
         if result["status"] == "measured" and not same_generator:
             result["status"] = "generator_build_unverified"
         workload_phase = workload_phases[scenario]
+        try:
+            verified_windows = cycle_window_phases(
+                workload, process, probe, workload_phase, (probe_phases or {}).get(scenario)
+            )
+        except TrafficEvidenceError as error:
+            verified_windows = None
+            if result["status"] == "measured":
+                result["status"] = error.code
         result["phases"] = {
             "session": session_phase,
             "workload": workload_phase,
-            "windows": cycle_window_phases(
-                workload, process, probe, workload_phase, (probe_phases or {}).get(scenario)
-            ),
+            "windows": verified_windows,
             **({"probe": probe_phases.get(scenario)} if probe_phases is not None else {}),
             "target": target_phases,
         }
@@ -1974,7 +2009,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
     bundles = {}
-    if cohort.get("target_contract_version") in (3, 4, 5):
+    if cohort.get("target_contract_version") in (3, 4, 5, 6):
         bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
         bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
@@ -2077,12 +2112,34 @@ def collect_cycle(directory, identity, release, *, complete=False):
         *(name for stage in stages for name in (stage, f"checkpoint-{stage}")),
         "reference_after",
     )
+    phases = ordered_phases(cohort.get("phases", {}), phase_names)
+    if cohort.get("target_contract_version", 0) >= 6:
+        for side in ("before", "after"):
+            name = f"reference_{side}"
+            reference = cohort.get("reference_path", {}).get(side, {})
+            if not calibration_fits(phases[name], reference):
+                phases[name] = None
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
-        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5) else {}),
+        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
-        "phases": ordered_phases(cohort.get("phases", {}), phase_names),
+        "phases": phases,
     }
+
+
+def calibration_fits(phase, reference):
+    if not phase:
+        return False
+    previous = phase["start"]["monotonic_ns"]
+    for direction in ("upload", "download"):
+        transfer = (reference or {}).get("transfer", {}).get(direction, {})
+        start, end = transfer.get("start_ns"), transfer.get("end_ns")
+        if type(start) is not int or type(end) is not int or not previous <= start < end:
+            return False
+        if transfer.get("elapsed_ns") != end - start:
+            return False
+        previous = end
+    return previous <= phase["end"]["monotonic_ns"]
 
 
 def check_target_consistency(scenarios):

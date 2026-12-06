@@ -14,7 +14,7 @@ from harness.verify import SCENARIOS
 
 CONTROL_SECONDS = 180
 CLEANUP_SECONDS = 15
-TARGET_CONTRACT_VERSION = 5
+TARGET_CONTRACT_VERSION = 6
 TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id")
 
 

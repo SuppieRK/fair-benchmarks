@@ -96,10 +96,13 @@ def transfer_sample(origin, direction, seconds):
             return count
 
         verified = sum(pool.map(stream, connections))
+        ended = monotonic_ns()
         return {
             "streams": TRANSFER_STREAMS,
             "verified_bytes": verified,
-            "elapsed_ns": monotonic_ns() - started,
+            "start_ns": started,
+            "end_ns": ended,
+            "elapsed_ns": ended - started,
         }
 
 

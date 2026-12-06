@@ -362,7 +362,7 @@ def runner_capability(host):
 
 
 def measurement_succeeded(snapshot):
-    if snapshot.get("cycle", {}).get("target_contract_version") not in (3, 4, 5):
+    if snapshot.get("cycle", {}).get("target_contract_version") not in (3, 4, 5, 6):
         return snapshot.get("conclusion") == "success"
     outcomes = snapshot.get("outcomes") or {}
     return outcomes.get("measurement") == "success"
@@ -375,7 +375,7 @@ def matches_measurement_policy(snapshot, qualification):
         or qualification.get("harness_revision") != snapshot["harness_revision"]
     ):
         return False
-    if snapshot.get("cycle", {}).get("target_contract_version") in (3, 4, 5) and not all(
+    if snapshot.get("cycle", {}).get("target_contract_version") in (3, 4, 5, 6) and not all(
         stable_target_environment(scenario or {}) for scenario in snapshot["scenarios"].values()
     ):
         return False
@@ -397,7 +397,7 @@ def matches_measurement_policy(snapshot, qualification):
 
 
 def qualified_control_bundle(snapshot, qualification):
-    if snapshot.get("cycle", {}).get("target_contract_version") not in (3, 4, 5):
+    if snapshot.get("cycle", {}).get("target_contract_version") not in (3, 4, 5, 6):
         return True
     wheelhouse = (qualification.get("anchor_build") or {}).get("wheelhouse_sha256")
     control = snapshot.get("bundles", {}).get("control", {})

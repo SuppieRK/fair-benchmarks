@@ -260,6 +260,7 @@ class Target:
                 startup.resources = {
                     **process_resources(self.pid),
                     "sample_started_ns": sample_started_ns,
+                    "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
                     "sample_finished_ns": time.monotonic_ns(),
                 }
                 if not self.trace:

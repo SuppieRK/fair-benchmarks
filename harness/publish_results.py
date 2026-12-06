@@ -161,7 +161,7 @@ def expected_evidence_assets(snapshot, run):
     }
     bundles = snapshot.get("bundles") or {}
     if (
-        run.get("target_contract_version") in (3, 4, 5)
+        run.get("target_contract_version") in (3, 4, 5, 6)
         and any(
             record.get("status") == "measured"
             or any(launch["status"] == "measured" for launch in record.get("launches", []))
@@ -474,7 +474,7 @@ def evidence_artifacts(repository, run_id, attempt):
 def require_complete_checkpoints(artifacts, run, attempt):
     prefix = f"benchmark-cycle-{attempt}-"
     if not completed_cycle_step(run) or not (
-        run.get("target_contract_version", 0) in (3, 4, 5) or any(artifacts.glob(prefix + "*"))
+        run.get("target_contract_version", 0) in (3, 4, 5, 6) or any(artifacts.glob(prefix + "*"))
     ):
         return
     for stage in ("control", *(f"launch-{i}" for i in range(1, 7)), "manifest"):
@@ -550,7 +550,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
     if settings.get("enabled") is not True:
         raise ValueError("Enable immutable releases before publishing benchmark results")
     verify_tag_if_present(repository, tag, run["head_sha"])
-    if run["target_contract_version"] in (3, 4, 5):
+    if run["target_contract_version"] in (3, 4, 5, 6):
         run["outcomes"] = attempt_outcomes(repository, run_id, attempt)
     matching = evidence_artifacts(repository, run_id, attempt)
     scoring = read_json(policy_file) if policy_file.is_file() else None

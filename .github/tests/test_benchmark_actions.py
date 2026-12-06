@@ -177,7 +177,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
     assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
     cohort = read_json(results / "cohort.json")
-    assert cohort["target_contract_version"] == 5
+    assert cohort["target_contract_version"] == 6
     if failed_launch:
         assert cohort["launches"][-1]["failure"] == {"type": "TimeoutError", "stage": "session"}
     assert cohort["conformance_bundle"]["bytes"] == 50

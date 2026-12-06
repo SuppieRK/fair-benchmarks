@@ -137,6 +137,8 @@ Set `BENCHMARK_COMPARISON_SEED` to one random 32-character lowercase hexadecimal
 
 Disposable cleanup records the boot-volume UUID on the provider before boot. Recovery detaches other disks with their contents intact. If a create response was lost before ownership was recorded, recovery powers off the VM and reports resources requiring operator inspection.
 
+Disposable cleanup checks the attempt tag and project on the resource UUID before it changes firewall rules, stops a VM or deletes a resource. A same-named resource with unverifiable ownership is retained and reported for inspection.
+
 Managed Ubuntu targets check masked update services and the installed tracer before measurement. Contract 4 requires a freshly bootstrapped Ubuntu image for migration from earlier managed installations. The checkout and tools are root-owned, and a separate identity runs each adapter. Preparation checks the installed tracer against the bootstrap manifest before clearing run state. Generic external Linux targets can run unscored without systemd or Debian package tools. A missing managed package inventory leaves them outside the qualified Ubuntu comparison.
 
 A measurement retry consumes the original build artifact by ID. Evidence belongs to the attempt that measured it. A retry that only cleans up the VM produces no publication request. On a stopped persistent VM, the provider’s non-editable outbound mail denials can remain after runner access is revoked.

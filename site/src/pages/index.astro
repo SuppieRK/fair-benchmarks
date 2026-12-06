@@ -3,7 +3,7 @@ import LaunchFailures from "../components/LaunchFailures.astro";
 import Site from "../layouts/Site.astro";
 import WithdrawalNotice from "../components/WithdrawalNotice.astro";
 import RunOverview from "../components/RunOverview.astro";
-import { complete, format, formatDate, keyFor, latestServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
+import { complete, completionLabel, format, formatDate, keyFor, latestServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
 const runs = readSnapshots();
 const boards = qualifiedBoards(runs);
 const board = boards[0];
@@ -69,7 +69,7 @@ const previews = latestServerRuns(runs);
         {otherRuns.map((run) => (
           <li class="panel card">
             <strong><a href={route(runPath(run))}>{run.server && `${run.server.id} ${run.server.version ?? "version unavailable"} · `}{formatDate(run.started_at)}</a></strong>
-            <span>Run {keyFor(run)} · {complete(run) ? "Complete" : run.conclusion.replaceAll("_", " ")} · UTC</span>
+            <span>Run {keyFor(run)} · {completionLabel(run)} · UTC</span>
             {run.withdrawal && <WithdrawalNotice withdrawal={run.withdrawal} />}
             {!complete(run) && <LaunchFailures run={run} />}
           </li>

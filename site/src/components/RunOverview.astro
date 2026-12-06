@@ -1,13 +1,13 @@
 ---
 import ResultBar from "./ResultBar.astro";
 import ScoreBreakdown from "./ScoreBreakdown.astro";
-import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
+import { completionLabel, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
 import { frameworkProfile, scoreMaximum, intervalText, leaderboard } from "../lib/presentation.mjs";
 
 const { run, showRunId = true, hasNewerRuns = false, board } = Astro.props;
 const { overall, workloads, defaultMetric } = leaderboard(run);
 const qualified = overall.some((entry) => entry.score);
-const runStatus = complete(run) ? "Complete" : "Incomplete";
+const runStatus = completionLabel(run);
 const languages = [...new Set(overall.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
 const work = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
 const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMetric];

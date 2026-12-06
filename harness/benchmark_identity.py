@@ -116,7 +116,7 @@ def measured_target_contract(revision, *, root=ROOT):
             for name in node.targets
         )
     ]
-    if len(versions) != 1 or type(versions[0]) is not int or versions[0] not in {1, 2, 3, 4, 5}:
+    if len(versions) != 1 or type(versions[0]) is not int or versions[0] not in {1, 2, 3, 4, 5, 6}:
         raise ValueError("Unrecognized target contract in the measured Git tree")
     return versions[0]
 
