@@ -2,9 +2,9 @@
 
 import os
 import shutil
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic_ns, time_ns
 
 from harness.corpus import CORPUS_FILE, catalog_fixture, file_corpus, read_rows
 from harness.events import wire
@@ -61,15 +61,7 @@ class LocalTargetSession:
                 self.target.context / "download", seed, 128, 128, 0, served=fixtures / "files"
             )
             self.target.download_paths = prepare_download_paths(fixtures)
-            audit = verification_target(
-                self.target.adapter,
-                fixtures.parent / "audit-fixtures",
-                self.target.context.parent / "download-audit",
-                audit=True,
-            )
-            if audit.trace:
-                with audit.running():
-                    conformance(audit, "download")
+            self.download_audit()
         if scenario == "webhook":
             (fixtures / "signing-key").write_bytes(signing_key(seed))
         path = self.target.context / "target-resources.ndjson"
@@ -83,50 +75,110 @@ class LocalTargetSession:
             finally:
                 self.target.resource_timeline = None
 
-    @contextmanager
-    def running_cycle(self, seeds, launch):
+    def full_conformance(self):
         target = self.target
-        fixtures = target.fixtures
-        (fixtures / "catalog.json").write_bytes(wire(catalog_fixture(seeds["catalog"])))
-        (fixtures / "signing-key").write_bytes(signing_key(seeds["webhook"]))
-        file_corpus(
-            target.context / "download", seeds["download"], 128, 128, 0, served=fixtures / "files"
+        preflight = verification_target(
+            target.adapter,
+            target.fixtures.parent / "check-fixtures",
+            target.context.parent / "conformance",
         )
+        with preflight.running():
+            with (
+                (preflight.context / "test.log").open("w") as log,
+                redirect_stdout(log),
+                redirect_stderr(log),
+            ):
+                status = run_checks(("startup", *SCENARIOS), target=preflight, report=True)
+            if status:
+                raise ValueError("Whole-server conformance failed. See conformance/test.log")
+            complete_routes(preflight)
 
-        if launch in (0, 1):
+    def download_audit(self):
+        target = self.target
+        audit = verification_target(
+            target.adapter,
+            target.fixtures.parent / "audit-fixtures",
+            target.context.parent / "download-audit",
+            audit=True,
+        )
+        if audit.trace:
+            with audit.running():
+                conformance(audit, "download")
+        return bool(audit.trace)
+
+    @contextmanager
+    def running_cycle(self, request, build_directory):
+        target = self.target
+        seeds = request["seeds"]
+        descriptor = request["prepared_build"]
+        cycle = {
+            **{
+                key: request[key]
+                for key in (
+                    "contract_version",
+                    "revision",
+                    "run_id",
+                    "language",
+                    "adapter",
+                    "launch",
+                    "order",
+                    "seeds",
+                )
+            },
+            **{key: descriptor[key] for key in ("build_sha256", "dependencies_sha256")},
+            "phases": [],
+        }
+
+        @contextmanager
+        def phase(name):
+            span = {"name": name, "started_utc_ns": time_ns()}
+            cycle["phases"].append(span)
+            try:
+                yield span
+                span.setdefault("status", "passed")
+            except BaseException:
+                span["status"] = "failed"
+                raise
+            finally:
+                span["finished_utc_ns"] = time_ns()
+                write_json(target.context / "cycle.json", cycle)
+
+        with phase("fixtures"):
+            fixtures = target.fixtures
+            (fixtures / "catalog.json").write_bytes(wire(catalog_fixture(seeds["catalog"])))
+            (fixtures / "signing-key").write_bytes(signing_key(seeds["webhook"]))
+            file_corpus(
+                target.context / "download",
+                seeds["download"],
+                128,
+                128,
+                0,
+                served=fixtures / "files",
+            )
+
+        if request["launch"] in (0, 1):
             # The upload durability check restarts its own server. Keep that startup and
             # its stored files outside the measured process's context.
-            preflight = verification_target(
-                target.adapter,
-                fixtures.parent / "check-fixtures",
-                target.context.parent / "conformance",
-            )
-            with preflight.running():
-                with (
-                    (preflight.context / "test.log").open("w") as log,
-                    redirect_stdout(log),
-                    redirect_stderr(log),
-                ):
-                    status = run_checks(("startup", *SCENARIOS), target=preflight, report=True)
-                if status:
-                    raise ValueError("Whole-server conformance failed; see conformance/test.log")
-                complete_routes(preflight)
-            audit = verification_target(
-                target.adapter,
-                fixtures.parent / "audit-fixtures",
-                target.context.parent / "download-audit",
-                audit=True,
-            )
-            if audit.trace:
-                with audit.running():
-                    conformance(audit, "download")
+            with phase("full-conformance"):
+                self.full_conformance()
+            with phase("download-audit") as span:
+                if not self.download_audit():
+                    span["status"] = "unavailable"
+            reuse_prepared_build(target.adapter.adapter, build_directory, descriptor)
         with ResourceTimeline(target.context / "target-resources.ndjson").recording() as timeline:
             target.resource_timeline = timeline
             try:
-                with target.running(startup_seed=seeds["json"]):
-                    complete_routes(target, startup=True)
+                with ExitStack() as process:
+                    with phase("startup"):
+                        process.enter_context(target.running(startup_seed=seeds["json"]))
+                        cycle["pid"] = target.pid
+                    with phase("preflight"):
+                        complete_routes(target, startup=True)
                     yield
-                    complete_routes(target)
+                    with phase("postflight"):
+                        complete_routes(target)
+                    with phase("shutdown"):
+                        process.close()
             finally:
                 target.resource_timeline = None
 
@@ -229,7 +281,7 @@ def external_session(request, workspace):
             bind_port=request["backend_port"],
             prepared=prepared,
         )
-        with session.running_cycle(request["seeds"], request["launch"]):
+        with session.running_cycle(request, directory):
             yield session
         reuse_prepared_build(adapter, directory, descriptor)
         return

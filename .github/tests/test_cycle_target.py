@@ -164,6 +164,15 @@ def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(tmp_path, m
         assert log["key"] == signing_key(seeds["webhook"]).hex()
         assert log["files"] >= 128
         assert archive.extractfile("evidence/application-build.sha256").read() == b"app"
+        cycle = json.load(archive.extractfile("evidence/target/cycle.json"))
+        assert cycle["seeds"] == seeds
+        assert [(phase["name"], phase["status"]) for phase in cycle["phases"]] == [
+            ("fixtures", "passed"),
+            ("startup", "failed"),
+        ]
+        for phase in cycle["phases"]:
+            assert phase["finished_utc_ns"] >= phase["started_utc_ns"] > 0
+
     public = runtime.read_json(tmp_path / "evidence/remote-target.json")
     assert public["order"] == list(SCENARIOS)
     assert public["launch"] == 2
