@@ -11,6 +11,7 @@
     "harness/ssh_transport.py",
     "harness/scaleway_lifecycle.py",
     "harness/scaleway_target.py",
-    "harness/scoring.py"
+    "harness/scoring.py",
+    "harness/snapshot_layout.py"
   ]
 }

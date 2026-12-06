@@ -76,7 +76,7 @@ class LocalTargetSession:
         if scenario == "webhook":
             (fixtures / "signing-key").write_bytes(signing_key(seed))
         path = self.target.context / "target-resources.ndjson"
-        with ResourceTimeline(path).recording() as timeline:
+        with ResourceTimeline(path, allocated_cpus=self.allocated_cpus).recording() as timeline:
             self.target.resource_timeline = timeline
             try:
                 with self.target.running(startup_seed=seed):
@@ -183,7 +183,9 @@ class LocalTargetSession:
                     span["status"] = "unavailable"
             reuse_prepared_build(target.adapter.adapter, build_directory, descriptor)
         with ResourceTimeline(
-            target.context / "target-resources.ndjson", interval=0.25
+            target.context / "target-resources.ndjson",
+            interval=0.25,
+            allocated_cpus=self.allocated_cpus,
         ).recording() as timeline:
             target.resource_timeline = timeline
             try:

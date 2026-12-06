@@ -243,13 +243,38 @@ class LinuxResources:
         return {"values": values, "unavailable": unavailable}
 
 
+class JournalCpuTicks:
+    """Store allocated-core counters relative to the first sample, in CPU ID order."""
+
+    def __init__(self, cpus):
+        self.ids = tuple(sorted(cpus))
+        self.base = None
+
+    def encode(self, ticks):
+        rows = [ticks[f"cpu{cpu}"] for cpu in self.ids]
+        if not rows or any(len(row) < 8 for row in rows):
+            raise ValueError("Missing allocated CPU counters")
+        # Guest and guest_nice duplicate time already included in user and nice.
+        columns = tuple(zip(*(row[:8] for row in rows), strict=True))
+        if self.base is None:
+            self.base = columns
+            return {"ids": self.ids, "base": columns}
+        return {
+            "delta": [
+                " ".join(str(now - start) for now, start in zip(column, base, strict=True))
+                for column, base in zip(columns, self.base, strict=True)
+            ]
+        }
+
+
 class ResourceTimeline:
     """Write periodic samples and phase changes to a recoverable local journal."""
 
-    def __init__(self, path, *, interval=1):
+    def __init__(self, path, *, interval=1, allocated_cpus=()):
         self.path = Path(path)
         self.interval = interval
         self.resources = LinuxResources(self.path.parent)
+        self.cpu_ticks = JournalCpuTicks(allocated_cpus) if allocated_cpus else None
         self.stopped = Event()
         self.lock = Lock()
         self.phase = "baseline"
@@ -262,6 +287,19 @@ class ResourceTimeline:
     def _append(self, kind, details, *, sample=True):
         clock = clock_anchor()
         resources = self.resources.snapshot(self.pid, self.start_time_ticks) if sample else {}
+        values = resources.get("values", {})
+        captured_ns = monotonic_ns()
+        journal = resources
+        if self.cpu_ticks and "host_cpu_ticks" in values:
+            compact = dict(values)
+            ticks = compact.pop("host_cpu_ticks")
+            if "cpu" in ticks:
+                compact["host_cpu_ticks"] = {"cpu": ticks["cpu"]}
+            try:
+                compact["allocated_cpu_ticks"] = self.cpu_ticks.encode(ticks)
+            except KeyError, ValueError:
+                resources["unavailable"]["allocated_cpu_ticks"] = "Missing allocated CPU counters"
+            journal = {**resources, "values": compact}
         self.file.write(
             json.dumps(
                 {
@@ -269,7 +307,7 @@ class ResourceTimeline:
                     "kind": kind,
                     "phase": self.phase,
                     "clock": clock,
-                    "sample_finished_monotonic_ns": monotonic_ns(),
+                    "sample_finished_monotonic_ns": captured_ns,
                     "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
                     "process_scope": "Live PIDs in the workload Linux session, RSS summed across PIDs",
                     "workload_pid": self.pid,
@@ -278,8 +316,9 @@ class ResourceTimeline:
                     "network_scope": "Network namespace, including other processes",
                     "host_cpu_tick_fields": CPU_TICK_FIELDS,
                     "details": details,
-                    **resources,
-                }
+                    **journal,
+                },
+                separators=(",", ":"),
             )
             + "\n"
         )

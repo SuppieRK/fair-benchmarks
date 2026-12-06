@@ -111,6 +111,35 @@ function validateBundles(run) {
   }
 }
 
+function expandCycleTelemetry(run) {
+  const hosts = run.cycle?.host_inventories;
+  if (hosts === undefined) return;
+  if (!Array.isArray(hosts) || !hosts.every(object) || !object(run.cycle.reference_path)) {
+    throw new Error("Invalid shared cycle telemetry");
+  }
+  function restore(record) {
+    for (const key of ["target", "generator_host"]) {
+      if (!Object.hasOwn(record, key)) continue;
+      const index = record[key];
+      if (!Number.isSafeInteger(index) || index < 0 || index >= hosts.length) {
+        throw new Error("Invalid cycle host reference");
+      }
+      record[key] = hosts[index];
+    }
+  }
+  for (const scenario of Object.values(run.scenarios)) {
+    if (!object(scenario) || !object(scenario.adapters)) throw new Error("Invalid cycle workload");
+    scenario.reference_path = run.cycle.reference_path;
+    restore(scenario);
+    for (const adapter of Object.values(scenario.adapters)) {
+      restore(adapter);
+      for (const launch of adapter.launches ?? []) restore(launch);
+    }
+  }
+  delete run.cycle.host_inventories;
+  delete run.cycle.reference_path;
+}
+
 export function validateSnapshot(run) {
   const ids = Object.keys(scenarios);
   if (
@@ -120,6 +149,7 @@ export function validateSnapshot(run) {
     !object(run.scenarios) || Object.keys(run.scenarios).length !== ids.length ||
     ids.some((id) => !Object.hasOwn(run.scenarios, id))
   ) throw new Error("Unrecognized benchmark snapshot");
+  expandCycleTelemetry(run);
   for (const [id, scenario] of Object.entries(run.scenarios)) {
     if (scenario === null) continue;
     validateScenario(id, scenario);

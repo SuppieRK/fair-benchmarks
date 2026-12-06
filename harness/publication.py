@@ -42,6 +42,7 @@ from harness.scoring import (
     snapshot_scores,
     valid_startup_rss,
 )
+from harness.snapshot_layout import compact_cycle_snapshot
 from harness.verify import SCENARIOS
 from harness.window_cpu import (
     clock_drift_ns,
@@ -234,19 +235,57 @@ def startup_attempts(documents):
     ]
 
 
+def check_tick_record(sample, width):
+    if not isinstance(sample, dict):
+        raise ValueError("Invalid resource journal CPU sample")
+    if set(sample) == {"base", "ids"}:
+        ids = sample["ids"]
+        if width or not cpu_membership(ids) or ids != sorted(ids):
+            raise ValueError("Invalid resource journal CPU membership")
+        base = sample["base"]
+        if (
+            not isinstance(base, list)
+            or len(base) != 8
+            or not all(
+                isinstance(column, list)
+                and len(column) == len(ids)
+                and all(type(value) is int and value >= 0 for value in column)
+                for column in base
+            )
+        ):
+            raise ValueError("Invalid resource journal CPU baseline")
+        return len(ids)
+    columns = sample.get("delta")
+    if set(sample) != {"delta"} or not width or not isinstance(columns, list) or len(columns) != 8:
+        raise ValueError("Invalid resource journal CPU deltas")
+    if not all(
+        isinstance(column, str) and column.count(" ") + 1 == width and TICK_COLUMN.fullmatch(column)
+        for column in columns
+    ):
+        raise ValueError("Invalid resource journal CPU delta column")
+    return width
+
+
+TICK_COLUMN = re.compile(r"-?[0-9]{1,20}(?: -?[0-9]{1,20})*+", re.ASCII)
+
+
 def read_resource_journal(file):
     points = []
+    width = 0
     while line := file.readline(512 * 1024 + 1):
         if len(points) >= 8192 or len(line) > 512 * 1024:
             raise ValueError("Resource journal exceeds the sample or row limit")
-        points.append(public_sample(json.loads(line)))
+        point = public_sample(json.loads(line))
+        if "allocated_cpu_ticks" in point["resources"]:
+            width = check_tick_record(point["resources"]["allocated_cpu_ticks"], width)
+        points.append(point)
     return points
 
 
 def public_timeline(data):
     if isinstance(data, list):
         return data
-    return [public_sample(json.loads(line)) for line in data.splitlines()]
+    return read_resource_journal(io.BytesIO(data))
 
 
 def public_sample(record):
@@ -264,6 +303,7 @@ def public_sample(record):
             values,
             (
                 "host_cpu_ticks",
+                "allocated_cpu_ticks",
                 "host_memory_bytes",
                 "guest_oom_kill_count",
                 "cgroup_memory.current",
@@ -506,23 +546,51 @@ def sender_telemetry(data, native):
     }
 
 
+def native_cpu_ticks(point, timeline, cpus):
+    resources = point["resources"]
+    if "allocated_cpu_ticks" not in resources:
+        return resources.get("host_cpu_ticks")
+    sample = resources["allocated_cpu_ticks"]
+    first = next(
+        (
+            row
+            for point in timeline
+            if "base" in (row := point["resources"].get("allocated_cpu_ticks", {}))
+        ),
+        {},
+    )
+    if not cpus or first.get("ids") != cpus:
+        return None
+    base = first["base"]
+    columns = (
+        base
+        if "base" in sample
+        else [
+            [old + int(change) for old, change in zip(column, changes.split(), strict=True)]
+            for column, changes in zip(base, sample["delta"], strict=True)
+        ]
+    )
+    return {f"cpu{cpu}": ticks for cpu, ticks in zip(cpus, zip(*columns, strict=True), strict=True)}
+
+
 def native_target_steal(context, window, interval, summary):
-    edges = traffic_edges(context.get("target_timeline", []), interval)
+    timeline = context.get("target_timeline", [])
+    edges = traffic_edges(timeline, interval)
+    cpus = context["target"].get("cpu_ids")
+    first = last = None
     shares = None
     if edges:
-        cpus = context["target"].get("cpu_ids")
+        first, last = (native_cpu_ticks(point, timeline, cpus) for point in edges[:2])
         shares = steal_shares(
-            *(
-                {"allocated_cpus": cpus, "host_cpu_ticks": point["resources"].get("host_cpu_ticks")}
-                for point in edges[:2]
-            )
+            {"allocated_cpus": cpus, "host_cpu_ticks": first},
+            {"allocated_cpus": cpus, "host_cpu_ticks": last},
         )
     if context.get("target_contract_version", 0) >= 4:
         summary["target_steal_bounds"] = bounded_steal(
             context.get("target", {}).get("cpu_ids"),
             window.get("target_before", {}).get("host_cpu_ticks"),
-            edges[0]["resources"].get("host_cpu_ticks") if edges else None,
-            edges[1]["resources"].get("host_cpu_ticks") if edges else None,
+            first,
+            last,
             window.get("target_after", {}).get("host_cpu_ticks"),
         )
     return shares
@@ -1046,9 +1114,11 @@ def publish_launches(release, asset, cohort, launches, codes, expected_launches,
     checksum = public_bundle(release / asset, result, cohort, control)
     del result["telemetry"]
     for window in result["windows"]:
-        window.pop("latency_histograms", None)
-        if probe := window.get("concurrency_probe"):
-            probe.pop("latency_histograms", None)
+        for arm in (window, window.get("concurrency_probe") or {}):
+            arm.pop("latency_histograms", None)
+            if cohort.get("target_contract_version", 0) >= 6:
+                arm.pop("target_steal_by_cpu", None)
+                arm.pop("target_invocation_steal_by_cpu", None)
     return {**result, "asset": asset, "sha256": checksum}
 
 
@@ -2377,6 +2447,7 @@ def build_snapshot(
         snapshot["target_capability"] = capability
         snapshot["comparison_id"] = comparison_identity(snapshot, scoring)
     snapshot["scores"] = snapshot_scores(snapshot)
+    compact_cycle_snapshot(snapshot)
     manifest = release / SNAPSHOT
     write_json(manifest, snapshot)
     if manifest.stat().st_size > 10 * 1024**2:

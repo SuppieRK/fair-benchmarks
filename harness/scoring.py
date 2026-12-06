@@ -7,6 +7,7 @@ import re
 from statistics import median
 
 from harness.runtime import CONTROL_ID
+from harness.snapshot_layout import expanded_cycle_snapshot
 from harness.verify import SCENARIOS
 from harness.window_quality import NETWORK_GATES, transfer_rate
 
@@ -447,6 +448,7 @@ def qualified_workload(snapshot, qualification, workload):
 
 
 def qualified_environment(snapshot, qualification):
+    snapshot = expanded_cycle_snapshot(snapshot)
     scenarios = snapshot["scenarios"]
     expected_profiles = qualification.get("load_profiles", {})
     if snapshot.get("schema", 1) == 1:

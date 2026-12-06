@@ -478,6 +478,44 @@ test("a measured bundled release requires both named archives with immutable dig
   assert.throws(() => validateSnapshot(run), /bundle/);
 });
 
+test("downloads the publisher's compact snapshot for a 1,536-CPU target", {
+  skip: !process.env.BENCHMARK_SCHEMA_FIXTURE,
+}, async () => {
+  const runs = JSON.parse(readFileSync(process.env.BENCHMARK_SCHEMA_FIXTURE, "utf8"));
+  const run = runs.find((entry) => entry.cycle?.host_inventories);
+  const server = run.server.id;
+  const host = run.cycle.host_inventories[run.scenarios.health.adapters[server].target];
+  const cpus = Array.from({ length: 1536 }, (_, id) => id);
+  host.cpu_ids = cpus;
+  host.cpu_capacity = cpus.length;
+  host.cpu_models = Object.fromEntries(cpus.map((cpu) => [cpu, { "model name": "Fixture CPU" }]));
+  for (const phase of Object.values(run.cycle.reference_path)) {
+    phase.target_cpu = Object.fromEntries(cpus.map((cpu) => [cpu, [20, 19, 20, 21, 20]]));
+  }
+  const content = Buffer.from(JSON.stringify(run, null, 2));
+  const digest = "sha256:" + createHash("sha256").update(content).digest("hex");
+  const tag = `benchmark-${keyFor(run)}`;
+  const files = Object.values(run.scenarios).flatMap(({ adapters, anchor }) =>
+    [...Object.values(adapters), ...Object.values(anchor)]);
+  const release = {
+    tag_name: tag, immutable: true, draft: false,
+    assets: [
+      { id: 1, name: "snapshot.json", digest, size: content.length },
+      ...[...files, ...Object.values(run.bundles)].map((file) => ({
+        name: file.asset, digest: `sha256:${file.sha256}`, size: file.bytes,
+      })),
+    ],
+  };
+  const index = [{ tag, digest, revision: run.revision }];
+  const [downloaded] = await collectReleases([release], () => content, tag, index);
+  for (const scenario of Object.values(downloaded.scenarios)) {
+    const adapter = scenario.adapters[server];
+    assert.deepEqual(adapter.target.cpu_ids, cpus);
+    assert.equal(adapter.launches.at(-1).target, adapter.target);
+    assert.deepEqual(scenario.reference_path.after.target_cpu[1535], [20, 19, 20, 21, 20]);
+  }
+});
+
 test("links score intervals across the whole board before assigning competition ranks", () => {
   const run = snapshot();
   const values = [[95, [90, 100]], [80, [75, 85]], [70, [60, 92]], [40, [38, 42]]];
