@@ -38,6 +38,12 @@ def runner(tmp_path, monkeypatch):
         "GITHUB_RUN_ATTEMPT": "2",
         "BENCHMARK_SCENARIO": "health",
         "BENCHMARK_SERVER": "java/javalin",
+        "BENCHMARK_BUNDLE_METADATA": json.dumps(
+            {
+                role: {"sha256": "c" * 64, "bytes": 50}
+                for role in ("control", "candidate", "conformance", "jdk", "release")
+            }
+        ),
         "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
         "BENCHMARK_TARGET_PROFILE": json.dumps(
             {
@@ -52,8 +58,8 @@ def runner(tmp_path, monkeypatch):
                 "lease_seconds": 900,
             }
         ),
-        "BENCHMARK_SSH_DESTINATION": "user@target",
-        "BENCHMARK_ENDPOINT": "http://target:8080",
+        "BENCHMARK_SSH_DESTINATION": "user@target.example.test",
+        "BENCHMARK_ENDPOINT": "http://target.example.test:8080",
         "BENCHMARK_SSH_PRIVATE_KEY": "test-private-key",
         "BENCHMARK_SSH_HOST_KEYS": "known-host-key",
     }
@@ -71,6 +77,9 @@ def runner(tmp_path, monkeypatch):
 
 
 def staged_runner(env, runner):
+    inputs = runner / "benchmark-input-bundles"
+    inputs.mkdir()
+    write_json(inputs / "temurin-release.json", {"build": "27.0.2+1"})
     stage = runner / "benchmark-stage"
     stage.mkdir()
     record = {
@@ -94,9 +103,12 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     observed = []
 
     @contextmanager
-    def prepare(profile, adapters, ssh_config):
+    def prepare(profile, candidate, directory, metadata, *, ssh_config):
+        assert metadata["candidate"]["bytes"] == 50
+        assert directory == tmp_path / "benchmark-input-bundles"
+        adapters = [benchmark_actions.Adapter("python", "aiohttp-control"), candidate]
         assert isinstance(profile, TargetProfile)
-        assert profile.ssh_destination == "user@target"
+        assert profile.ssh_destination == "user@target.example.test"
         assert not ssh_config.is_relative_to(tmp_path / "benchmark-evidence")
         assert (ssh_config.parent / "target.key").stat().st_mode & 0o777 == 0o600
         assert (ssh_config.parent / "known_hosts").read_text() == "known-host-key\n"
@@ -105,6 +117,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
                 "build_sha256": "a" * 64,
                 "dependencies_sha256": "d" * 64,
                 "build_id": "private",
+                "bundle_sha256": "c" * 64,
+                "bundle_bytes": 50,
             }
         yield builds
 
@@ -146,6 +160,9 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
     assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1)), "manifest"]
     cohort = read_json(results / "cohort.json")
+    assert cohort["target_contract_version"] == 3
+    assert cohort["conformance_bundle"]["bytes"] == 50
+    assert cohort["prepared_builds"]["java/javalin"]["bundle_sha256"] == "c" * 64
     assert set(cohort["reference_path"]) == {"before", "after"}
     assert cohort["harness_revision"] == "f" * 64
     assert "private" not in json.dumps(cohort)

@@ -6,6 +6,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
@@ -15,10 +16,17 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from harness.bundle_transfer import (
+    PUBLIC_BUILD_FIELDS,
+    ROLES,
+    archive_path,
+    bundle_metadata,
+    check_metadata,
+)
 from harness.host_inventory import check_cpu_cores, external_deployment, machine_labels
 from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.reference_path import cpu_reference, sample_reference
-from harness.runtime import read_json, write_json
+from harness.runtime import CONTROL_ID, read_json, write_json
 from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     RemoteOperations,
@@ -262,28 +270,43 @@ def worker_channel(command):
 
 
 @contextmanager
-def prepared_target_builds(profile, adapters, ssh_config=None):
+def prepared_target_builds(profile, candidate, directory, metadata, *, ssh_config=None):
     if not isinstance(profile, TargetProfile):
         profile = TargetProfile.read(profile)
-    specs = [{"language": adapter.language, "adapter": adapter.name} for adapter in adapters]
+    server = f"{candidate.language}/{candidate.name}"
+    check_metadata(metadata)
     with worker_channel(profile.command(ssh_config)) as channel:
         channel.send(
             "prepare",
             contract_version=TARGET_CONTRACT_VERSION,
             revision=profile.revision,
             workspace_dir=profile.workspace_dir,
-            adapters=specs,
+            server=server,
+            bundles=metadata,
         )
+        try:
+            for role in ROLES:
+                with archive_path(directory, role).open("rb") as file:
+                    shutil.copyfileobj(file, channel.process.stdin, 1024 * 1024)
+            channel.process.stdin.flush()
+        except BrokenPipeError:
+            # The worker may reject the header or first archive and return its error early.
+            pass
         reply = channel.reply(profile.lease_seconds + CONTROL_SECONDS)
         if "error" in reply:
-            raise ValueError(f"External build preparation failed: {reply['error']}")
+            raise ValueError(f"External bundle installation failed: {reply['error']}")
         check_contract(reply)
-        expected = {f"{spec['language']}/{spec['adapter']}" for spec in specs}
         builds = reply.get("builds")
-        if not isinstance(builds, dict) or set(builds) != expected:
-            raise ValueError("External target did not prepare every requested adapter")
-        for build in builds.values():
+        if not isinstance(builds, dict) or set(builds) != {server, CONTROL_ID}:
+            raise ValueError("External target did not install every requested adapter")
+        for role, key in (("candidate", server), ("control", CONTROL_ID)):
+            build = builds[key]
             check_prepared_build(build)
+            if (build["bundle_sha256"], build["bundle_bytes"]) != (
+                metadata[role]["sha256"],
+                metadata[role]["bytes"],
+            ):
+                raise ValueError(f"External target installed a different {role} bundle")
         yield builds
         channel.send("stop")
         if channel.process.wait(timeout=15):
@@ -293,7 +316,8 @@ def prepared_target_builds(profile, adapters, ssh_config=None):
 class RemoteTargetSession(RemoteOperations):
     """Use the same target operations on an external machine with a configured endpoint."""
 
-    def __init__(self, adapter, workspace, profile, *, load_cpus, ssh_config=None):
+    def __init__(self, adapter, workspace, profile, *, load_cpus, ssh_config=None, bundle_dir=None):
+        self.bundle_dir = bundle_dir
         self.adapter = adapter
         self.ssh_config = ssh_config
         self.evidence = workspace / "evidence"
@@ -304,8 +328,24 @@ class RemoteTargetSession(RemoteOperations):
         self.channel = None
         self.control_finished = False
 
+    @contextmanager
     def running(self, scenario, *, seed):
-        return self._running({"scenario": scenario, "seed": seed})
+        if self.bundle_dir is None:
+            raise ValueError(
+                "Provide --target-bundles from harness.run_bundle for an external target"
+            )
+        with prepared_target_builds(
+            self.profile,
+            self.adapter,
+            self.bundle_dir,
+            bundle_metadata(self.bundle_dir),
+            ssh_config=self.ssh_config,
+        ) as builds:
+            build = builds[f"{self.adapter.language}/{self.adapter.name}"]
+            with self._running(
+                {"scenario": scenario, "seed": seed, "prepared_build": build}
+            ) as endpoint:
+                yield endpoint
 
     def running_cycle(self, order, seeds, prepared_build, launch_number):
         request = {
@@ -328,10 +368,7 @@ class RemoteTargetSession(RemoteOperations):
             cycle = {
                 "contract_version": TARGET_CONTRACT_VERSION,
                 **{key: workload[key] for key in ("launch", "order", "seeds")},
-                **{
-                    key: workload["prepared_build"][key]
-                    for key in ("build_sha256", "dependencies_sha256")
-                },
+                **{key: workload["prepared_build"][key] for key in PUBLIC_BUILD_FIELDS},
             }
         write_json(
             self.evidence / "remote-target.json",

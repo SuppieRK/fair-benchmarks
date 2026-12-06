@@ -78,3 +78,52 @@ def test_preparation_refuses_a_redirected_workspace(prepare, tmp_path):
     with pytest.raises(ValueError, match="dedicated"):
         command(revision, "example/project", checkout, workspace)
     assert (other / "keep").exists()
+
+
+@pytest.mark.parametrize(
+    ("load", "active", "unitfile", "accepted"),
+    [
+        ("masked", "inactive", "masked", True),
+        ("not-found", "inactive", "", True),
+        ("loaded", "inactive", "disabled", False),
+        ("masked", "active", "masked", False),
+        ("masked", "inactive", "masked-runtime", False),
+    ],
+)
+def test_updater_quiescence_checks_every_unit(
+    tmp_path, monkeypatch, load, active, unitfile, accepted
+):
+    from harness import target_updates
+
+    calls = []
+
+    def show(argv, **kwargs):
+        calls.append(argv[-1])
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=f"ActiveState={active}\nLoadState={load}\nUnitFileState={unitfile}\n"
+        )
+
+    monkeypatch.setattr(
+        target_updates.subprocess,
+        "check_output",
+        lambda *a, **k: "\n".join(
+            f"{unit} enabled enabled" for unit in (*target_updates.APT_UNITS, "snapd.socket")
+        ),
+    )
+    monkeypatch.setattr(target_updates.subprocess, "run", show)
+    if accepted:
+        target_updates.check_updates(tmp_path)
+        assert {
+            "apt-daily.timer",
+            "apt-daily-upgrade.timer",
+            "unattended-upgrades.service",
+            "snapd.socket",
+        } <= set(calls)
+        process = tmp_path / "375"
+        process.mkdir()
+        (process / "cmdline").write_bytes(b"/usr/bin/python3\0/usr/bin/unattended-upgrade\0")
+        with pytest.raises(ValueError, match="updater is running"):
+            target_updates.check_updates(tmp_path)
+    else:
+        with pytest.raises(ValueError, match="update unit"):
+            target_updates.check_updates(tmp_path)

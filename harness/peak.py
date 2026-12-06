@@ -66,6 +66,9 @@ def add_arguments(command):
     target.add_argument(
         "--target-profile", type=Path, help="External target machine and traffic endpoint"
     )
+    command.add_argument(
+        "--target-bundles", type=Path, help="Run-bundle directory for --target-profile"
+    )
     command.add_argument("--load-cpus", type=integer_list, required=True)
     command.add_argument("--seconds", type=int, default=4)
     command.add_argument("--warmup-seconds", type=int)
@@ -879,7 +882,11 @@ def run_peak(adapter, config, workspace, session_factory):
             from harness.remote_target import RemoteTargetSession
 
             session = RemoteTargetSession(
-                adapter, workspace, config.target_profile, load_cpus=config.load_cpus
+                adapter,
+                workspace,
+                config.target_profile,
+                load_cpus=config.load_cpus,
+                bundle_dir=config.target_bundles,
             )
         probes = run_windows(
             config,

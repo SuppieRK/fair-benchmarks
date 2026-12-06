@@ -220,7 +220,19 @@ def test_worker_archives_inventory_when_adapter_setup_stops(tmp_path, monkeypatc
             raise KeyboardInterrupt
         raise ValueError("fixture target build failure")
 
-    monkeypatch.setattr(target_session, "Adapter", lambda *args: SimpleNamespace(prepare=fail))
+    descriptor = {
+        "build_id": "prepared-fixture",
+        "build_sha256": "1" * 64,
+        "dependencies_sha256": "2" * 64,
+        "launch_sha256": "3" * 64,
+        "bundle_sha256": "4" * 64,
+        "bundle_bytes": 4,
+    }
+    installed = tmp_path / "prepared-fixture/python/aiohttp"
+    (installed / "evidence").mkdir(parents=True)
+    (installed / "bundle-transfer.json").write_text(json.dumps({"bytes": 4, "sha256": "4" * 64}))
+    monkeypatch.setattr(target_session, "reuse_prepared_build", lambda *args: object())
+    monkeypatch.setattr(target_session, "prepare_fixtures", fail)
     monkeypatch.setattr(target_worker, "TARGET_LOCK", tmp_path / "target.lock")
     monkeypatch.setattr(target_worker, "protect_cleanup", lambda: None)
     monkeypatch.setattr(target_worker.signal, "alarm", lambda seconds: None)
@@ -230,6 +242,7 @@ def test_worker_archives_inventory_when_adapter_setup_stops(tmp_path, monkeypatc
         lambda command, **kwargs: "a" * 40 if "rev-parse" in command else b"",
     )
     request = {
+        "prepared_build": descriptor,
         "revision": "a" * 40,
         "scenario": "health",
         "backend_port": 8080,

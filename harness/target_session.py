@@ -2,10 +2,13 @@
 
 import os
 import shutil
+import sys
+import sysconfig
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from time import monotonic_ns, time_ns
 
+from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, archive_path
 from harness.corpus import CORPUS_FILE, catalog_fixture, file_corpus, read_rows
 from harness.events import wire
 from harness.host_inventory import check_cpu_cores, host_inventory
@@ -19,7 +22,14 @@ from harness.measure import open_upload_writers
 from harness.peak_messages import signing_key
 from harness.probes import complete_routes
 from harness.resource_timeline import ResourceTimeline, clock_anchor
-from harness.runtime import Adapter, reuse_prepared_build, sha256_file, source_hashes, write_json
+from harness.runtime import (
+    Adapter,
+    read_json,
+    reuse_prepared_build,
+    sha256_file,
+    source_hashes,
+    write_json,
+)
 from harness.verify import (
     SCENARIOS,
     conformance,
@@ -125,7 +135,7 @@ class LocalTargetSession:
                     "seeds",
                 )
             },
-            **{key: descriptor[key] for key in ("build_sha256", "dependencies_sha256")},
+            **{key: descriptor[key] for key in PUBLIC_BUILD_FIELDS},
             "phases": [],
         }
 
@@ -278,32 +288,44 @@ class LocalTargetSession:
 @contextmanager
 def external_session(request, workspace):
     adapter = Adapter(request["language"], request["adapter"])
-    if request["scenario"] == "cycle":
-        descriptor = request["prepared_build"]
-        directory = (
-            Path(request["workspace_dir"])
-            / descriptor["build_id"]
-            / adapter.language
-            / adapter.name
+    descriptor = request["prepared_build"]
+    base = Path(request["workspace_dir"]) / descriptor["build_id"]
+    directory = base / adapter.language / adapter.name
+    if read_json(directory / "bundle-transfer.json") != {
+        "bytes": descriptor["bundle_bytes"],
+        "sha256": descriptor["bundle_sha256"],
+    }:
+        raise ValueError("The installed target bundle identity has changed")
+    if adapter.language == "java":
+        from harness.jdk import verify_installed_java
+
+        verify_installed_java(
+            base / "jdk", archive_path(base, "jdk"), read_json(archive_path(base, "release"))
         )
-        prepared = reuse_prepared_build(adapter, directory, descriptor)
-        shutil.copytree(directory / "evidence", workspace / "evidence", dirs_exist_ok=True)
-        session = LocalTargetSession(
-            adapter,
-            workspace,
-            (),
-            load_cpus=(),
-            bind_port=request["backend_port"],
-            prepared=prepared,
-        )
-        try:
-            with session.running_cycle(request, directory):
-                yield session
-        finally:
-            reuse_prepared_build(adapter, directory, descriptor)
-        return
+    prepared = reuse_prepared_build(adapter, directory, descriptor)
+    shutil.copytree(directory / "evidence", workspace / "evidence", dirs_exist_ok=True)
     session = LocalTargetSession(
-        adapter, workspace, (), load_cpus=(), bind_port=request["backend_port"]
+        adapter,
+        workspace,
+        (),
+        load_cpus=(),
+        bind_port=request["backend_port"],
+        prepared=prepared,
     )
-    with session.running(request["scenario"], seed=request["seed"]):
-        yield session
+    # pytest runs in-process so it can restart the real target for upload durability.
+    venv = base / "conformance" / "venv"
+    packages = sysconfig.get_path(
+        "purelib", scheme="venv", vars={"base": str(venv), "platbase": str(venv)}
+    )
+    sys.path.insert(0, packages)
+    try:
+        running = (
+            session.running_cycle(request, directory)
+            if request["scenario"] == "cycle"
+            else session.running(request["scenario"], seed=request["seed"])
+        )
+        with running:
+            yield session
+    finally:
+        sys.path.remove(packages)
+        reuse_prepared_build(adapter, directory, descriptor)

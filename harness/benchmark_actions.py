@@ -17,6 +17,7 @@ from harness.benchmark_hosting import (
     run_reference_check,
 )
 from harness.benchmark_identity import measurement_revision
+from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
@@ -41,6 +42,7 @@ from harness.runtime import (
     sha256_file,
     write_json,
 )
+from harness.target_contract import TARGET_CONTRACT_VERSION
 from harness.verify import SCENARIOS
 
 METHODOLOGY_VERSION = 7
@@ -162,6 +164,7 @@ def cycle_manifest(environment, selected, profiles, staged, phases):
         "revision": revision,
         "harness_revision": measurement_revision(revision),
         "methodology_version": METHODOLOGY_VERSION,
+        "target_contract_version": TARGET_CONTRACT_VERSION,
         "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
         "github_run_id": environment["GITHUB_RUN_ID"],
         "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
@@ -201,6 +204,8 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
     staged = read_json(root / "stage.json")
     if staged["identity"] != stage_identity(environment) or staged["profiles"] != profiles:
         raise ValueError("Staged inputs do not match this dispatch and its profiles")
+    metadata = json.loads(environment["BENCHMARK_BUNDLE_METADATA"])
+    check_metadata(metadata)
     inputs = StagedInputs(root, staged)
     orders = [cycle_order(staged["order_seed"], n) for n in range(CANDIDATE_LAUNCHES + 1)]
     durations = [
@@ -220,6 +225,10 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
         write_json(results / GENERATOR_INVENTORY, inventory)
         phases = {"stage": staged["phase"]}
         cohort = cycle_manifest(environment, selected, profiles, staged, phases)
+        release = read_json(runner / "benchmark-input-bundles/temurin-release.json")
+        cohort["jdk_build"] = release["build"]
+        cohort["jdk_release"] = release
+        cohort["conformance_bundle"] = metadata["conformance"]
         manifest = results / COHORT_FILE
         write_manifest(manifest, cohort)
         reference_env = {**environment, "BENCHMARK_SSH_CONFIG": str(ssh_path)}
@@ -227,12 +236,16 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
             with ExitStack() as stack:
                 with phase(phases, "prepare"):
                     builds = stack.enter_context(
-                        prepared_target_builds(profile, [control, candidate], ssh_config=ssh_path)
+                        prepared_target_builds(
+                            profile,
+                            candidate,
+                            runner / "benchmark-input-bundles",
+                            metadata,
+                            ssh_config=ssh_path,
+                        )
                     )
                     cohort["prepared_builds"] = {
-                        name: {
-                            key: identity[key] for key in ("build_sha256", "dependencies_sha256")
-                        }
+                        name: {key: identity[key] for key in PUBLIC_BUILD_FIELDS}
                         for name, identity in builds.items()
                     }
                 with phase(phases, "reference_before"):
