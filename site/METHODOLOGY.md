@@ -41,6 +41,8 @@ Publication reports measurement and cleanup outcomes separately. A failure confi
 
 An individual noisy capacity reading stays visible. Its workload's aggregate determines eligibility. Errors in response verification, missing native evidence and an exhausted fixture corpus still invalidate measurement. The five-second transfer is a screen for a constrained route. Validate it against longer transfers and check warm-up and probe tolerances across independent dispatches before freezing qualification. [Qualification procedure](../docs/research/cloud-benchmark-qualification.md)
 
+Spring WebFlux scans incoming upload buffers for boundary padding before its native multipart parser reads them. Its reported throughput includes this scan on every upload. [Adapter integration notes](../CONTRIBUTING.md#integration-exceptions)
+
 Catalog warm-up and measurement use separate query sets. Each JSON and file-upload window prepares 128 templates across the workload’s size bands. The message workloads prepare 120 templates. Connection and sequence numbers give each request a reproducible identity. Uploads vary the file contents and webhooks sign the final request bytes. The seed, phase and recipe let the publisher check the traffic generated for each server. The template pool occupies the same fixture space as connections complete more requests. Receipts, diagnostics and accepted files grow with actual traffic.
 
 For the five zrk workloads, network accounting includes the serialized HTTP requests and parsed response bytes. Webhooks include a header allowance. WebSocket traffic includes publish, acknowledgement and delivery frame sizes. The inventory, resource logs and route measurements give context for the estimates.

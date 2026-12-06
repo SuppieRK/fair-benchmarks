@@ -26,7 +26,6 @@ import org.springframework.http.codec.multipart.MultipartHttpMessageReader;
 import org.springframework.http.codec.multipart.Part;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.http.server.reactive.ServerHttpRequestDecorator;
-import org.springframework.util.MultiValueMap;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -55,7 +54,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 @SpringBootApplication
@@ -65,7 +63,7 @@ public class Main {
     private static final String DOCUMENT_ID = "documentId";
 
     private static final String CACHE_DIRECTORY = System.getenv("BENCH_SPOOL_DIR");
-    private static final ResolvableType FORM_TYPE = ResolvableType.forClassWithGenerics(MultiValueMap.class, String.class, Part.class);
+    private static final ResolvableType PART_TYPE = ResolvableType.forClass(Part.class);
 
     private final Path fixtures;
     private final Path uploads;
@@ -172,10 +170,6 @@ public class Main {
         return body.concatMapIterable(padding::normalize, 1);
     }
 
-    private static Mono<Void> deleteParts(MultiValueMap<String, Part> parts) {
-        return Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable).flatMap(Part::delete).then();
-    }
-
     private static byte[] copyAndRelease(DataBuffer buffer) {
         try {
             var bytes = new byte[buffer.readableByteCount()];
@@ -242,16 +236,24 @@ public class Main {
             }
         };
         // Spring finishes parsing at the MIME delimiter. Consume the epilogue before storing the file.
-        return Mono.usingWhen(multipart.readMono(FORM_TYPE, bounded, Map.of()),
-                parts -> body.doOnNext(DataBuffers::release).then(Mono.defer(() -> storeUpload(parts))),
-                Main::deleteParts);
+        return Mono.usingWhen(Mono.fromSupplier(ArrayList<Part>::new),
+                parts -> multipart.getPartReader().read(PART_TYPE, bounded, Map.of())
+                        .doOnNext(parts::add).thenMany(body.doOnNext(DataBuffers::release))
+                        .then(Mono.defer(() -> storeUpload(parts))),
+                parts -> Flux.fromIterable(parts).flatMap(Part::delete).then());
     }
 
-    private Mono<Workloads.UploadAnswer> storeUpload(MultiValueMap<String, Part> parts) {
-        if (!parts.keySet().equals(Set.of(DOCUMENT_ID, "file"))
-                || parts.get(DOCUMENT_ID).size() != 1 || parts.get("file").size() != 1
-                || !(parts.getFirst(DOCUMENT_ID) instanceof FormFieldPart field)
-                || !(parts.getFirst("file") instanceof FilePart file)
+    private Mono<Workloads.UploadAnswer> storeUpload(List<Part> parts) {
+        if (parts.size() != 2) {
+            return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
+        }
+        var first = parts.getFirst();
+        var last = parts.getLast();
+        var fieldPart = first instanceof FormFieldPart ? first : last;
+        var filePart = first instanceof FormFieldPart ? last : first;
+        if (!(fieldPart instanceof FormFieldPart field) || !(filePart instanceof FilePart file)
+                || !DOCUMENT_ID.equals(field.headers().getContentDisposition().getName())
+                || !"file".equals(file.headers().getContentDisposition().getName())
                 || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(
                 file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
             return Mono.error(new Workloads.Rejection(400, "invalid_upload"));

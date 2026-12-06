@@ -51,6 +51,8 @@ Feature: Multipart upload
       | missing-file            | 400    | invalid_upload         |
       | duplicate-file          | 400    | invalid_upload         |
       | wrong-file-field        | 400    | invalid_upload         |
+      | unnamed-id              | 400    | invalid_upload         |
+      | unnamed-file            | 400    | invalid_upload         |
       | inline-id               | 400    | invalid_upload         |
       | attachment-file         | 400    | invalid_upload         |
       | id-valid-first          | 400    | invalid_upload         |
@@ -78,6 +80,9 @@ Feature: Multipart upload
   Scenario: A part rejected after the file arrived does not leave staged bytes
     Then a late duplicate document ID rejects the request and removes its staging data
 
+  Scenario: Rejecting an unnamed field cleans up an earlier file
+    Then an unnamed part after a spooled file rejects the upload and removes its staging data
+
   Scenario Outline: The complete body counts toward the limit
     When I send a <size>-byte multipart request using <framing>
     Then the upload body boundary returns <status> and publishes a file only on success
@@ -91,6 +96,9 @@ Feature: Multipart upload
 
   Scenario: A duplicate leaves the original intact
     Then a replacement is rejected without modifying the saved file or retaining staged bytes
+
+  Scenario: Alternate spellings that the router accepts use the regular upload handler
+    Then routing an alternate spelling of the upload path preserves the receipt and stored bytes
 
   Scenario: Concurrent uploads for one ID publish exactly one file
     Then the winning request's receipt and bytes agree and the other request gets 409

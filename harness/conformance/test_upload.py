@@ -161,6 +161,21 @@ def equal_wire_lengths(target, records):
     receipt(target, send(target, second_body), second, b"abc", records)
 
 
+@then("routing an alternate spelling of the upload path preserves the receipt and stored bytes")
+def upload_route_spellings(target, records):
+    for path in ("/uploads/", "/%75ploads"):
+        name = document()
+        before = names(target.uploads)
+        probe = target.request("POST", path, b"", (("Content-Type", "text/plain"),))
+        result = target.request("POST", path, multipart(name, BINARY), (("Content-Type", MEDIA),))
+        if probe.status == 415:
+            receipt(target, result, name, BINARY, records)
+        else:
+            assert probe.status in {301, 302, 307, 308, 404}
+            assert result.status == probe.status
+            assert names(target.uploads) == before
+
+
 @then("two equal-size files with the same first 64 KiB store their distinct tails")
 def distinct_tails(target, records):
     prefix = os.urandom(65536)
@@ -218,6 +233,17 @@ def late_duplicate(target):
     before = names(target.uploads)
     data = marker + pattern(65537)
     send(target, multipart(document(), data, "file-first-duplicate-id")).expect_json(400, INVALID)
+    assert names(target.uploads) == before
+    spool_clean(target, marker)
+
+
+@then("an unnamed part after a spooled file rejects the upload and removes its staging data")
+def late_unnamed_part(target):
+    marker = token_hex(32).encode("ascii")
+    before = names(target.uploads)
+    data = marker + pattern(512 * 1024)
+    body = multipart(document(), data, "binary-first").replace(b'; name="documentId"', b"", 1)
+    send(target, body).expect_json(400, INVALID)
     assert names(target.uploads) == before
     spool_clean(target, marker)
 

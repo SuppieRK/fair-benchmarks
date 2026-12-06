@@ -62,7 +62,7 @@ public final class Main {
         @Override
         public boolean handle(org.eclipse.jetty.server.Request request,
                               org.eclipse.jetty.server.Response response, Callback callback) throws Exception {
-            if ("POST".equals(request.getMethod()) && "/uploads".equals(request.getHttpURI().getPath())) {
+            if ("POST".equals(request.getMethod())) {
                 return ScopedValue.where(UPLOAD_REQUEST, request)
                         .call(() -> super.handle(request, response, callback));
             }
