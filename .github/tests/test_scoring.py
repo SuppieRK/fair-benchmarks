@@ -155,7 +155,7 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
                 "bulk": [20] * 5,
                 "target_cpu": {"0": [2] * 5, "2": [2] * 5},
                 "transfer": {
-                    key: {"verified_bytes": 100, "elapsed_ns": 30_000_000_000}
+                    key: {"streams": 4, "verified_bytes": 100, "elapsed_ns": 30_000_000_000}
                     for key in ("upload", "download")
                 },
                 "generator_cpu": [2] * 5,
@@ -182,6 +182,10 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 115
     assert snapshot_scores(run) == {}
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 100
+    transfer = run["scenarios"]["health"]["reference_path"]["after"]["transfer"]["upload"]
+    transfer["streams"] = 1
+    assert snapshot_scores(run) == {}
+    transfer["streams"] = 4
     target = run["scenarios"]["health"]["reference_path"]["after"]["target_cpu"]
     target["2"] = [4] * 5
     assert snapshot_scores(run) == {}

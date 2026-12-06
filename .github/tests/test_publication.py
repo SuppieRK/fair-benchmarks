@@ -481,7 +481,7 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction):
     reference = {
         phase: {
             "transfer": {
-                key: {"verified_bytes": rate * 30, "elapsed_ns": 30_000_000_000}
+                key: {"streams": 4, "verified_bytes": rate * 30, "elapsed_ns": 30_000_000_000}
                 for key in ("upload", "download")
             }
         }
@@ -542,7 +542,7 @@ def test_version_three_snapshot_excludes_a_saturated_launch_from_the_published_m
     directory = health.rename(tmp_path / "benchmark-json-2")
     cohort = read_json(directory / "cohort.json")
     transfer = {
-        direction: {"verified_bytes": 30_000, "elapsed_ns": 30_000_000_000}
+        direction: {"streams": 4, "verified_bytes": 30_000, "elapsed_ns": 30_000_000_000}
         for direction in ("upload", "download")
     }
     cohort.update(

@@ -5,6 +5,7 @@ from math import isfinite
 NETWORK_SHARE_LIMIT = 0.80
 STEAL_SHARE_LIMIT = 0.05
 TRANSFER_SECONDS = 30
+TRANSFER_STREAMS = 4
 DIRECTIONS = {
     "json": ("upload", "download"),
     "upload": ("upload", "download"),
@@ -14,8 +15,10 @@ DIRECTIONS = {
 
 
 def transfer_rate(phase, direction):
-    transfer = (phase or {}).get("transfer") or {}
-    reading = transfer.get(direction) or {}
+    transfer = phase.get("transfer") if isinstance(phase, dict) else None
+    reading = transfer.get(direction) if isinstance(transfer, dict) else None
+    if not isinstance(reading, dict) or reading.get("streams") != TRANSFER_STREAMS:
+        return None
     count = reading.get("verified_bytes")
     elapsed = reading.get("elapsed_ns")
     if (
