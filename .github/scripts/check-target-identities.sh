@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the same kernel UID/GID mappings and process launch used on a managed VM.
 set -euo pipefail
-root=$(mktemp -d)
+root=$(sudo mktemp -d /opt/fairbench-ci.XXXXXXXX)
+sudo chown "$(id -u):$(id -g)" "$root"
 trap 'sudo rm -rf -- "$root"' EXIT
 uid=$(awk -F: -v user="$(id -un)" '$1==user && $3>=2 {print $2; exit}' /etc/subuid)
 gid=$(awk -F: -v user="$(id -gn)" '$1==user && $3>=2 {print $2; exit}' /etc/subgid)
@@ -15,7 +16,11 @@ printf 'reviewed\n' > "$root/checkout-proof"
 cp harness/target_isolation.py "$root"
 chmod 755 "$root"
 sudo chown -R "$uid:$gid" "$root/state"
-sudo env BENCHMARK_ISOLATED_WORKSPACE="$root/state" \
+sudo systemd-run --quiet --pipe --wait --collect --service-type=exec \
+  --property=ProtectSystem=strict --property=ReadWritePaths="$root/state" \
+  --property=PrivateTmp=yes --property=PrivateDevices=yes --property=TemporaryFileSystem=/dev/shm \
+  --property=NoNewPrivileges=yes --property=RestrictSUIDSGID=yes \
+  --setenv=BENCHMARK_ISOLATED_WORKSPACE="$root/state" \
   setpriv --clear-groups unshare --map-users="0:$uid:2" --map-groups="0:$gid:2" \
   --setuid=0 --setgid=0 --pid --fork --kill-child --mount-proc \
   python3 -I -B - "$root" <<'PY'
@@ -38,7 +43,8 @@ root = Path(sys.argv[1])
 for path in [root / "checkout-proof", root / "target_isolation.py", root / "state/harness-evidence"]:
     try:
         path.write_text("unexpected")
-    except PermissionError:
+    except OSError as error:
+        assert error.errno in {13, 30}, error
         continue
     raise AssertionError(path)
 """

@@ -1275,7 +1275,11 @@ def cycle_target_phases(record, expected):
             or any(type(phase.get(key)) is not int or phase[key] < 0 for key in clocks)
             or phase["started_monotonic_ns"] >= phase["finished_monotonic_ns"]
             or phase.get("status")
-            not in ({"passed", "unavailable"} if name == DOWNLOAD_AUDIT and expected["contract_version"] < 4 else {"passed"})
+            not in (
+                {"passed", "unavailable"}
+                if name == DOWNLOAD_AUDIT and expected["contract_version"] < 4
+                else {"passed"}
+            )
         ):
             return None
         phases[name] = take(phase, ("status", *clocks))
@@ -1403,7 +1407,11 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
         target.pop("_cycle", {}),
         {
             "contract_version": cohort.get("target_contract_version", 2),
-            **({"isolation": "separate-uid-v1"} if cohort.get("target_contract_version") == 4 else {}),
+            **(
+                {"isolation": "separate-uid-v1"}
+                if cohort.get("target_contract_version") == 4
+                else {}
+            ),
             "launch": launch["launch"],
             "order": launch["order"],
             "seeds": cohort["seeds"],
@@ -1530,7 +1538,9 @@ def verify_measured_package(cohort, documents, bundles, control, prepared, deplo
         if set(bundles) != {"candidate", "control"}:
             raise ValueError("Measured launches require both audited run bundles")
         bundle = bundles["control" if control else "candidate"]
-        verify_launch_package(bundle, prepared, deployment, target, cohort["target_contract_version"])
+        verify_launch_package(
+            bundle, prepared, deployment, target, cohort["target_contract_version"]
+        )
         verify_launch_jdk(cohort, target, bundle)
 
 

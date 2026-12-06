@@ -16,9 +16,9 @@ from uuid import UUID
 
 from harness.benchmark_hosting import CONNECTION_FILE, ssh_config
 from harness.benchmark_run import completed_attempt
-from harness.ssh_transport import worker_command
 from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
+from harness.ssh_transport import worker_command
 
 CHECKOUT = "/opt/fair-benchmarks"
 WORKER = "/opt/fair-benchmarks-tools/benchmark-python"

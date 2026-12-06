@@ -191,7 +191,9 @@ class Receipt:
 
 
 def worker_verification(path, worker, latency_limits):
-    return worker_phase_rows(read_rows(path / f"worker-{worker}.window.tsv"), worker, latency_limits)
+    return worker_phase_rows(
+        read_rows(path / f"worker-{worker}.window.tsv"), worker, latency_limits
+    )
 
 
 def worker_phase_rows(rows, worker, latency_limits):
