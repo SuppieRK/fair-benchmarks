@@ -1,4 +1,4 @@
-import { adaptersFor, format, mib, percentage, rankings, scaled, scenarios, scoreFor, startupFor } from "./results.mjs";
+import { adaptersFor, format, mib, rankings, scaled, scenarios, scoreFor, startupFor } from "./results.mjs";
 
 const startupMetrics = {
   readiness_elapsed_ns: { name: "Time to ready", unit: "ms", show: (value) => scaled(value, 1e6) },
@@ -9,22 +9,6 @@ const startupMetrics = {
 
 export const intervalText = (bounds) => bounds ? `${format(bounds[0])}–${format(bounds[1])}` : "—";
 export const excludedFromScoring = (run, workload, id) => run.scoring?.exclusions?.[workload]?.includes(id) ?? false;
-
-export function concurrencySummary(assessment) {
-  if (!assessment) return null;
-  if (assessment.verdict === "incomplete_evidence") return "Incomplete paired measurements.";
-  if (assessment.verdict === "insufficient_launches") {
-    return `Measured ${assessment.launch_count} fresh launches. At least six are needed for a 95% interval.`;
-  }
-  const descriptions = {
-    within_band: "The interval lies inside the 90–110% band.",
-    overlaps_band: "The interval overlaps the 90–110% band.",
-    target_not_saturated: "The scored concurrency left throughput headroom.",
-    throughput_regressed: "Throughput regressed at double concurrency.",
-  };
-  const { interval, median_ratio: ratio } = assessment;
-  return `${descriptions[assessment.verdict]} Double concurrency reached ${percentage(ratio)} of the scored rate (95% interval ${percentage(interval.low)}–${percentage(interval.high)}, ${assessment.launch_count} launches).`;
-}
 
 export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";

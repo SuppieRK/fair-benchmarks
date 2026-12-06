@@ -80,7 +80,7 @@ jobs:
           name: benchmark-connection-${{ github.run_attempt }}
           path: ${{ runner.temp }}/benchmark-handoff/connection.gpg
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
 
   benchmark:
     name: Benchmark ${{ matrix.scenario }}

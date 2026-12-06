@@ -868,25 +868,22 @@ def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_count, probe_ve
 
 
 @pytest.mark.parametrize(
-    ("version", "probe_goodput", "primary_warmed", "expected"),
+    ("probe_goodput", "primary_warmed", "expected"),
     [
-        (6, 105, True, "pass"),
-        (6, 105, False, "warmup_unverified"),
-        (6, 115, True, "target_not_saturated"),
-        (7, 115, True, "pass"),
-        (7, 80, True, "pass"),
-        (7, None, True, "concurrency_probe_inconclusive"),
-        (6, None, True, "concurrency_probe_inconclusive"),
+        (105, True, "pass"),
+        (105, False, "warmup_unverified"),
+        (115, True, "target_not_saturated"),
+        (None, True, "concurrency_probe_inconclusive"),
     ],
 )
 def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
-    tmp_path, version, probe_goodput, primary_warmed, expected
+    tmp_path, probe_goodput, primary_warmed, expected
 ):
     from harness.publication import read_evidence
 
     directory, archive, _ = evidence_tree(tmp_path, versioned=True)
     cohort = read_json(directory / "cohort.json")
-    cohort["methodology_version"] = version
+    cohort["methodology_version"] = 6
     cohort["load_profile"]["seconds"] = 30
     transfer = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
     cohort["reference_path"] = dict.fromkeys(
@@ -929,84 +926,3 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
     _, result = read_evidence(archive, cohort)
     assert result["windows"][0]["verdict"] == expected
     assert result["median_goodput"] == (100 if expected == "pass" else None)
-
-
-@pytest.mark.parametrize(
-    ("centers", "expected", "bounds", "eligible"),
-    [
-        ([70, 96, 98, 99, 100, 101, 102, 104, 150], "within_band", (0.96, 1.04), True),
-        ([85, 88, 98, 99, 100, 101, 102, 112, 150], "overlaps_band", (0.88, 1.12), True),
-        ([110] * 9, "within_band", (1.1, 1.1), True),
-        ([90] * 9, "within_band", (0.9, 0.9), True),
-        ([111] * 9, "target_not_saturated", (1.11, 1.11), False),
-        ([89] * 9, "throughput_regressed", (0.89, 0.89), True),
-        ([100] * 5, "insufficient_launches", None, False),
-    ],
-)
-def test_workload_publication_uses_one_paired_observation_per_fresh_launch(
-    tmp_path, centers, expected, bounds, eligible
-):
-    from harness.publication import publish_launches, read_evidence
-
-    directory, archive, _ = evidence_tree(tmp_path, versioned=True)
-    cohort = read_json(directory / "cohort.json")
-    _, template = read_evidence(archive, cohort)
-    cohort["methodology_version"] = 7
-    cohort["load_profile"]["repeat"] = 3
-    launches = []
-    for index, center in enumerate(centers, 1):
-        windows = []
-        # The probe medians are the centers. Each launch also has two noisy pairs.
-        for primary, probe in ((95, center + 35), (100, center - 30), (105, center)):
-            windows.append(
-                {
-                    "verdict": "pass",
-                    "goodput": primary,
-                    "goodput_count": 30 * primary,
-                    "concurrency_probe": {
-                        "goodput": probe,
-                        "goodput_count": 30 * probe,
-                        "goodput_ratio": probe / primary,
-                    },
-                }
-            )
-        launches.append(
-            dict(
-                template,
-                launch=index,
-                windows=windows,
-                status="measured",
-                median_goodput=100,
-                goodput_range=[95, 105],
-            )
-        )
-    asset = "workload.tar.gz"
-
-    def publish():
-        return publish_launches(
-            tmp_path,
-            asset,
-            cohort,
-            launches,
-            {launch["launch"]: 0 for launch in launches},
-            len(centers),
-        )
-
-    result = publish()
-    assessment = result["concurrency_assessment"]
-    assert assessment["verdict"] == expected
-    assert assessment["launch_count"] == len(centers)
-    assert assessment["median_ratio"] == pytest.approx(sorted(centers)[len(centers) // 2] / 100)
-    interval = assessment["interval"]
-    assert ((interval["low"], interval["high"]) if interval else None) == bounds
-    assert result["eligible_windows"] is eligible
-    assert result["median_goodput"] == 100
-    with tarfile.open(tmp_path / asset) as bundle:
-        assert (
-            json.load(bundle.extractfile("measurement.json"))["concurrency_assessment"]
-            == assessment
-        )
-    launches[0]["windows"][0]["verdict"] = "generator_limited"
-    invalid = publish()
-    assert invalid["eligible_windows"] is False
-    assert invalid["concurrency_assessment"]["verdict"] == "incomplete_evidence"

@@ -304,21 +304,10 @@ test("renders the first server publication and picks up a second release on rebu
   try {
     const first = serverSnapshot("java/javalin", "7.0.0", 3);
     const second = serverSnapshot("python/aiohttp", "4.0", 4);
-    first.methodology_version = 7;
-    for (const scenario of Object.values(first.scenarios)) {
-      scenario.adapters[first.server.id].concurrency_assessment = {
-        verdict: "throughput_regressed", launch_count: 9, median_ratio: 0.85,
-        interval: {low: 0.80, high: 0.89, confidence: 0.95}, median_probe_goodput: 85,
-      };
-    }
     let page = build([first]);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /<span class="sr-only">Rank <\/span>1/);
     assert.doesNotMatch(page, /python · 4\.0/);
-    const detail = readFileSync(join(out, "runs/131-2/java/javalin/index.html"), "utf8");
-    assert.match(detail, /Throughput regressed at double concurrency/);
-    assert.match(detail, /95% interval 80%–89%, 9 launches/);
-    assert.match(detail, /Median at double concurrency/);
     page = build([first, second]);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /python · 4\.0/);

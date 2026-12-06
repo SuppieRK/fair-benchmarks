@@ -1,7 +1,7 @@
 ---
 import Hardware from "./Hardware.astro";
 import { assetURL, format, mib, passingStats, percentage, scaled, scenarios, websocketMetrics } from "../lib/results.mjs";
-import { concurrencySummary, intervalText, workloadStatus } from "../lib/presentation.mjs";
+import { intervalText, workloadStatus } from "../lib/presentation.mjs";
 
 const { run, id, workload } = Astro.props;
 const info = scenarios[workload];
@@ -24,9 +24,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         {status === "Excluded" ? " This workload is excluded from scoring." : status !== "Measured" && ` ${status}.`}
         {result.launch_interval && ` Launch median 95% interval ${intervalText([result.launch_interval.low, result.launch_interval.high])}.`}
       </p>
-      {result.concurrency_assessment && <p>{concurrencySummary(result.concurrency_assessment)}</p>}
       <dl class="fact-grid brief-facts">
-        {result.concurrency_assessment?.median_probe_goodput != null && <div><dt>Median at double concurrency</dt><dd>{format(result.concurrency_assessment.median_probe_goodput)} {info.unit}</dd></div>}
         <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}</dd></div>
         <div><dt>Completed correctly</dt><dd>{percentage(stats.correct_completion_share)}</dd></div>
         <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>

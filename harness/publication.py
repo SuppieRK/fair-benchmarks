@@ -11,19 +11,12 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
-from harness.scoring import (
-    comparison_identity,
-    median_interval,
-    nonnegative,
-    snapshot_scores,
-    workload_probe_assessment,
-)
+from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
 from harness.window_cpu import measured_cpu_share
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
     PLATEAU_MINIMUM_SECONDS,
-    WORKLOAD_PROBE_METHODOLOGY,
     qualify_window,
     steal_shares,
     validate_cpu_floor,
@@ -385,7 +378,6 @@ def public_bundle(path, result, cohort, control=None):
                 "status",
                 "failure",
                 "median_goodput",
-                "concurrency_assessment",
                 "warmups",
                 "generator",
                 "source_sha256",
@@ -462,7 +454,7 @@ def validate_evidence_profile(cohort, profile, deployment, result):
     if any(profile.get(key) != value for key, value in expected.items()) or (
         (
             result["status"] == "measured"
-            or (cohort["methodology_version"] >= 6 and result["windows"])
+            or (cohort["methodology_version"] == 6 and result["windows"])
         )
         and profile.get("seed") != cohort["seed"]
     ):
@@ -498,7 +490,7 @@ def read_evidence(path, cohort, *, control=False):
             load_profile["repeat"],
             details if cohort["methodology_version"] >= 5 else None,
         )
-        if cohort["methodology_version"] >= 6:
+        if cohort["methodology_version"] == 6:
             attach_pair_evidence(windows, documents, details, load_profile, control)
         checked_median(windows, result.get("median_goodput"))
         qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
@@ -649,16 +641,6 @@ def collect_launches(directory, cohort, adapters, expected_launches):
 
 def publish_launches(release, asset, cohort, launches, codes, expected_launches, control=None):
     result = combine_launches(launches, codes, expected_launches)
-    if cohort["methodology_version"] >= WORKLOAD_PROBE_METHODOLOGY and control is None:
-        assessment = {"verdict": "incomplete_evidence"}
-        if result["eligible_windows"]:
-            assessment = workload_probe_assessment(launches)
-            result["eligible_windows"] = assessment["verdict"] in {
-                "within_band",
-                "overlaps_band",
-                "throughput_regressed",
-            }
-        result["concurrency_assessment"] = assessment
     result["telemetry"] = [
         take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
         for record in launches

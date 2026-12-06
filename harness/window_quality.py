@@ -6,7 +6,7 @@ from statistics import median
 
 NETWORK_SHARE_LIMIT = 0.80
 RTT_SHARE_LIMIT = 0.80
-WORKLOAD_PROBE_METHODOLOGY = 7
+PLATEAU_METHODOLOGY = 6
 MINIMUM_WARMUP_SECONDS = 15
 PLATEAU_MINIMUM_SECONDS = 30
 STEAL_SHARE_LIMIT = 0.05
@@ -47,7 +47,6 @@ NETWORK_GATES = {
     4: NetworkGate(TRANSFER_SECONDS, "estimated_transfer_bytes"),
     5: HTTP_BYTES_GATE,
     6: HTTP_BYTES_GATE,
-    7: HTTP_BYTES_GATE,
 }
 
 
@@ -213,22 +212,18 @@ def verified_count(window, seconds, concurrency):
     return None
 
 
-def probe_verdict(window, scenario, references, profile, version):
+def plateau_verdict(window, scenario, references, profile):
     probe = window.get("concurrency_probe")
     concurrency = profile["concurrency"]
     if not probe or not probe.get("verdict") or probe.get("warmup_verdict") != "pass":
         return "concurrency_probe_inconclusive"
-    verdicts = capacity_verdicts(
-        probe, scenario, references, version, {"concurrency": 2 * concurrency}
-    )
+    verdicts = capacity_verdicts(probe, scenario, references, 6, {"concurrency": 2 * concurrency})
     probe["capacity_flags"] = list(dict.fromkeys(v for v in verdicts if v != "pass"))
     primary_count = verified_count(window, profile["seconds"], concurrency)
     probe_count = verified_count(probe, profile["seconds"], 2 * concurrency)
     if probe["capacity_flags"] or not primary_count or not probe_count:
         return "concurrency_probe_inconclusive"
     probe["goodput_ratio"] = probe_count / primary_count
-    if version >= WORKLOAD_PROBE_METHODOLOGY:
-        return "pass"
     if 10 * probe_count < 9 * primary_count:
         return "throughput_regressed"
     return "target_not_saturated" if 10 * probe_count >= 11 * primary_count else "pass"
@@ -243,10 +238,10 @@ def qualify_window(
     verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
     if not control and methodology_version == 5:
         verdicts.append(target_cpu_verdict(window, profile))
-    if methodology_version >= 6 and window.get("warmup_verdict") != "pass":
+    if methodology_version == 6 and window.get("warmup_verdict") != "pass":
         verdicts.append("warmup_unverified")
-    if not control and methodology_version >= 6:
-        verdicts.append(probe_verdict(window, scenario, references, profile, methodology_version))
+    if not control and methodology_version == 6:
+        verdicts.append(plateau_verdict(window, scenario, references, profile))
     flags = list(dict.fromkeys(verdict for verdict in verdicts if verdict != "pass"))
     if methodology_version >= 5:
         window["capacity_flags"] = flags
