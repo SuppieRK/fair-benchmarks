@@ -216,3 +216,22 @@ time.sleep(5)
             raise KeyboardInterrupt
     assert monotonic() - cancelled < 2
     assert not Path("/proc", pid_file.read_text()).exists()
+
+
+def test_upload_window_reset_refuses_to_delete_an_active_writer(tmp_path):
+    from types import SimpleNamespace
+
+    from harness.target_session import LocalTargetSession
+
+    adapter = runtime.Adapter("python", "aiohttp")
+    prepared = runtime.PreparedAdapter(adapter, "test", [sys.executable], {})
+    session = LocalTargetSession(adapter, tmp_path, (), load_cpus=(), prepared=prepared)
+    session.target.uploads.mkdir()
+    session.target.process = SimpleNamespace(pid=os.getpid())
+    file = session.target.uploads / "accepted.bin"
+    with file.open("wb"):
+        with pytest.raises(ValueError, match="still open"):
+            session.reset_uploads()
+        assert file.exists()
+    assert session.reset_uploads() == {"files_removed": 1}
+    assert list(session.target.uploads.iterdir()) == []

@@ -27,6 +27,8 @@ class TargetSession(Protocol):
 
     def warm_download_cache(self) -> dict: ...
 
+    def reset_uploads(self) -> dict: ...
+
     def verify_uploads(self, receipts: list) -> dict: ...
 
 
@@ -105,6 +107,8 @@ def upload_receipts(request):
 
 
 def execute_target_operation(session, command, request):
+    if command == "reset_uploads":
+        return session.reset_uploads()
     if command == "verify_uploads":
         return session.verify_uploads(upload_receipts(request))
     if command == "sample":
@@ -132,6 +136,9 @@ class RemoteOperations:
 
     def warm_download_cache(self):
         return self.call("warm_download_cache")
+
+    def reset_uploads(self):
+        return self.call("reset_uploads")
 
     def verify_uploads(self, receipts):
         failures = {}
