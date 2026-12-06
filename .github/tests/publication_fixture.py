@@ -8,13 +8,16 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness import http_templates
 from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, plan, read_rows
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import prepare_templates, request_id
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
-from harness.peak_messages import prepare_messages, room_report, webhook_report
+from harness.peak_messages import prepare_messages, room_report, signing_key, webhook_report
 from harness.publication import build_snapshot
 from harness.publish_results import restore_checkpoints
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -234,14 +237,19 @@ def native_http_inputs(scenario, seed, name, worker):
         return [row[1].encode() for row in read_rows(path / phase / CORPUS_FILE)]
 
 
-def native_http_receipts(scenario, seed, name, worker, issued):
-    expected = native_http_inputs(scenario, seed, name, worker)
+def native_http_receipts(scenario, seed, name, worker, issued, *, templated):
+    expected = None if templated else native_http_inputs(scenario, seed, name, worker)
     receipts = bytearray()
     stored = bytearray()
     for connection in range(worker - 1, len(issued), 2):
         for sequence in range(issued[connection]):
             if scenario == "upload":
-                id_, size, digest = expected[shard_slot(connection, sequence, len(issued), 2)]
+                if templated:
+                    id_, size, digest, _ = http_templates.expected_upload(
+                        window_seed(seed, Path(name)), connection, sequence
+                    )
+                else:
+                    id_, size, digest = expected[shard_slot(connection, sequence, len(issued), 2)]
                 raw = json.dumps({"id": id_, "bytes": size, "sha256": digest}).encode()
                 stored.extend(f"{id_}\t{size}\t{digest}\n".encode())
             else:
@@ -303,16 +311,27 @@ def download_fixture(files, sample, seed, issued):
     sample["http_message_bytes"]["download"] = transport["measured_response_bytes"]
 
 
-def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
+def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract):
     sec = sample["measured_seconds"]
     with TemporaryDirectory() as temp:
         path = Path(temp)
         rate = 10 if scenario == "webhook" else 8
-        prepare_messages(
-            scenario, path, window_seed(seed, Path(name)), run_seed=seed, rate=rate, seconds=sec
-        )
+        phase_seed = window_seed(seed, Path(name))
+        if contract >= 4:
+            prepare_templates(scenario, path, phase_seed, signing_key(seed), sample["concurrency"])
+        else:
+            prepare_messages(scenario, path, phase_seed, run_seed=seed, rate=rate, seconds=sec)
         dest = path / "measurement" if scenario == "webhook" else path
         rows = read_rows(dest / CORPUS_FILE)
+        if contract >= 4:
+            column = 0 if scenario == "webhook" else 1
+            for sequence, row in enumerate(rows):
+                original = row[column]
+                id_ = request_id(original, 0, sequence)
+                row[column] = id_
+                row[-1] = row[-1].replace(original, id_)
+                if scenario == "webhook":
+                    row[3] = row[3].replace(original, id_)
         admissions, frames, sent = [], [], []
         if scenario == "websocket":
             alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
@@ -337,7 +356,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
             for id_, status, _, body, _ in rows[: sec * 2]:
-                at = start + len(admissions) // sample["concurrency"] * 1000
+                at = start + len(admissions) * 1000
                 admissions.append(f"{id_}\t{at}\n")
                 frames.append(
                     f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{at}\t{at + 1000}\t0\ttrue\t1,1,1,1,0\n"
@@ -388,7 +407,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
     }
 
     if scenario in ("webhook", "websocket"):
-        files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain))
+        files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract))
         if scenario == "websocket" and contract >= 4:
             files["sender.tsv"] = (
                 f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t0\t0\n".encode()
@@ -398,9 +417,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
         sample["generator_resource_limits"] = {"cpu_capacity": 2}
         if contract >= 4 and scenario in ("json", "upload"):
-            from harness.peak_http import fixture_capacity
-
-            sample["fixture_capacity"] = fixture_capacity(scenario, 8 * seconds, issued, 2, 256, 0)
+            sample["fixture_capacity"] = http_templates.capacity(issued, 0)
         files["zrk.json"] = {
             "config": {"launched": conns},
             "errors": {"connect": 0},
@@ -446,7 +463,14 @@ def native_window(scenario, sample, at, name, seed, contract=2):
             responses = sum(issued[worker - 1 :: 2])
             row = (0, responses) if deferred else (responses, 0)
             if deferred:
-                receipts, stored = native_http_receipts(scenario, seed, name, worker, issued)
+                receipts, stored = native_http_receipts(
+                    scenario,
+                    seed,
+                    name,
+                    worker,
+                    issued,
+                    templated=contract >= 4 and scenario == "upload",
+                )
                 files[f"worker-{worker}.receipts"] = receipts
                 if stored:
                     files["files-on-disk.tsv"] += stored
@@ -561,7 +585,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
     }
     if contract >= 4:
         for scenario in ("json", "upload"):
-            cohort["load_profiles"][scenario]["fixture_rows_per_connection"] = 256
+            cohort["load_profiles"][scenario]["fixture_recipe"] = http_templates.RECIPE
+        for scenario in ("webhook", "websocket"):
+            cohort["load_profiles"][scenario]["fixture_recipe"] = MESSAGE_RECIPE
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -755,7 +781,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "seed": cohort["seeds"][scenario],
             }
             if contract >= 4 and scenario in ("json", "upload"):
-                entries[prefix + "profile.json"]["fixture_rows_per_connection"] = 256
+                entries[prefix + "profile.json"]["fixture_recipe"] = http_templates.RECIPE
+            if contract >= 4 and scenario in ("webhook", "websocket"):
+                entries[prefix + "profile.json"]["fixture_recipe"] = MESSAGE_RECIPE
             baseline_rate = RATES.get(scenario, 100)
             entries[prefix + "result.json"] = {
                 "status": "measured",

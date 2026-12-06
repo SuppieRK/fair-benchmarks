@@ -6,6 +6,7 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -101,7 +102,7 @@ final class RoomPeak {
     }
 
     private static final class Peer implements WebSocket.Listener {
-        private final List<Frame> frames = new ArrayList<>();
+        private final PrintWriter receipts;
         private final List<SocketEvent> events = new ArrayList<>();
         private final CompletableFuture<Frame> subscription = new CompletableFuture<>();
         private final StringBuilder fragments = new StringBuilder();
@@ -112,7 +113,8 @@ final class RoomPeak {
         private long captureEnd = Long.MAX_VALUE;
         private boolean sealed;
 
-        Peer(HttpClient client, URI uri, String name, boolean subscriber, PublishSlots publishSlots) {
+        Peer(HttpClient client, URI uri, String name, boolean subscriber, PublishSlots publishSlots, PrintWriter receipts) {
+            this.receipts = receipts;
             this.name = name;
             this.publishSlots = publishSlots;
             awaitingSubscription = subscriber;
@@ -146,7 +148,7 @@ final class RoomPeak {
                 awaitingSubscription = false;
                 subscription.complete(frame);
             } else {
-                frames.add(frame);
+                receipts.println(name + "\t" + time + "\t" + encode(text));
             }
             return frame;
         }
@@ -216,13 +218,14 @@ final class RoomPeak {
         var fixtures = fixtures(directory, roomSizes);
         boolean templated = Files.exists(directory.resolve("message-recipe.txt"));
         var peers = new ArrayList<Peer>();
-        try (var client = HttpClient.newHttpClient()) {
+        try (var client = HttpClient.newHttpClient();
+             var receipts = new PrintWriter(Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8))) {
             try {
                 for (var member : memberships) {
-                    peers.add(new Peer(client, endpoint, member.peer(), true, null));
+                    peers.add(new Peer(client, endpoint, member.peer(), true, null, receipts));
                 }
-                peers.add(new Peer(client, endpoint, "observer", false, null));
-                var publisher = new Peer(client, endpoint, "publisher", false, slots);
+                peers.add(new Peer(client, endpoint, "observer", false, null, receipts));
+                var publisher = new Peer(client, endpoint, "publisher", false, slots, receipts);
                 peers.add(publisher);
                 var subscriptionAcks = new ArrayList<String>();
                 for (int i = 0; i < memberships.size(); i++) {
@@ -276,7 +279,10 @@ final class RoomPeak {
                 peers.forEach(Peer::seal);
                 peers.forEach(peer -> peer.socket.abort());
                 client.shutdownNow();
-                writeReceipts(directory, peers);
+                writeSocketEvents(directory, peers);
+            }
+            if (receipts.checkError()) {
+                throw new IOException("Failed to retain WebSocket frame evidence");
             }
         }
     }
@@ -307,13 +313,9 @@ final class RoomPeak {
         }
     }
 
-    private static void writeReceipts(Path directory, List<Peer> peers) throws IOException {
-        try (var receipts = Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8);
-             var events = Files.newBufferedWriter(directory.resolve("socket-events.tsv"), UTF_8)) {
+    private static void writeSocketEvents(Path directory, List<Peer> peers) throws IOException {
+        try (var events = Files.newBufferedWriter(directory.resolve("socket-events.tsv"), UTF_8)) {
             for (var peer : peers) {
-                for (var frame : peer.frames) {
-                    receipts.write(peer.name + "\t" + frame.receivedAt() + "\t" + encode(frame.text()) + "\n");
-                }
                 for (var event : peer.events) {
                     events.write(peer.name + "\t" + event.occurredAt() + "\t" + event.kind() + "\t" + event.detail() + "\n");
                 }

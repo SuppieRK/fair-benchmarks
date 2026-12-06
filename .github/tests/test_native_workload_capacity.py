@@ -1,7 +1,8 @@
 import pytest
-from publication_fixture import SERVER, WINDOW, qualify_snapshot
+from publication_fixture import RUN, SERVER, WINDOW, qualify_snapshot
 from test_cycle_publication import publish_cycle
 
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.scoring import snapshot_scores
 
 
@@ -54,3 +55,12 @@ def test_native_download_bytes_and_completions_must_match_seeded_files(
 
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
     assert not snapshot["scenarios"]["download"]["adapters"][SERVER]["eligible_windows"]
+
+
+def test_published_message_workloads_identify_the_recipe_used_for_replay(tmp_path, monkeypatch):
+    monkeypatch.setitem(RUN, "target_contract_version", 4)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=4)
+    for key in ("webhook", "websocket"):
+        scenario = snapshot["scenarios"][key]
+        assert scenario["load_profile"]["fixture_recipe"] == MESSAGE_RECIPE
+        assert scenario["adapters"][SERVER]["eligible_windows"]

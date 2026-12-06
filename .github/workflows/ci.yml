@@ -359,6 +359,26 @@ jobs:
           path: ${{ runner.temp }}/http-generator.json
           if-no-files-found: warn
 
+  messages:
+    name: Verify message generators and native receipts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install verified Temurin 27
+        shell: bash
+        run: python -B -m harness.automation setup-java
+      - name: Warm up and replay real webhook and WebSocket traffic
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: python -B .github/scripts/check-message-generators.py "$RUNNER_TEMP/message-generator-check"
+
   sonar:
     name: SonarQube Cloud
     needs: [changes, harness, verify, site]

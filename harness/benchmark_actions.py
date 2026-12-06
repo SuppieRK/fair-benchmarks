@@ -130,6 +130,10 @@ def cycle_profile(scenario, profile):
         selected.pop("fixture_rows_per_connection", None)
         selected["fixture_recipe"] = HTTP_RECIPE
     if scenario in ("webhook", "websocket"):
+        if selected["concurrency"] * 2 > 65536:
+            raise ValueError(
+                f"{scenario} exceeds the message recipe capacity at double concurrency"
+            )
         selected["fixture_recipe"] = MESSAGE_RECIPE
     return {**selected, "load_cpus": cpus}
 

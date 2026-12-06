@@ -167,6 +167,13 @@ def closed_webhook_report(directory, seconds, expected, request_sizes, require_h
     terminals, unexpected, duplicate = webhook_terminals(
         directory, expected, admitted, drained, require_headers
     )
+    if (directory / RECIPE_FILE).is_file():
+        last_terminal = {}
+        for id_, at in admitted.items():
+            lane = id_[-16:-12]
+            if at < last_terminal.get(lane, start):
+                raise ValueError("Webhook client reused an occupied slot")
+            last_terminal[lane] = terminals[id_][0] if id_ in terminals else drained
 
     totals, groups, pooled_p95 = webhook_counts(expected, admitted, terminals, cutoff)
     response_bytes = sum(size for completed, _, size in terminals.values() if completed < cutoff)
@@ -210,17 +217,17 @@ def webhook_report(path, seconds, *, closed=False, require_headers=False):
     directory = path / "measurement"
     templated = closed and (directory / RECIPE_FILE).is_file()
     fixtures = (
-        list(observed_rows(directory, "webhook"))
-        if templated
-        else read_rows(directory / CORPUS_FILE)
+        observed_rows(directory, "webhook") if templated else iter_rows(directory / CORPUS_FILE)
     )
-    expected = {id_: (status, json.loads(body)) for id_, status, _, body, _ in fixtures}
-    if len(expected) != len(fixtures) or any(
-        status not in WEBHOOK_CLASSES for status, _ in expected.values()
-    ):
-        raise ValueError("Invalid webhook fixture IDs or signature classes")
+    expected, request_sizes = {}, {}
+    for id_, status, _, receipt, *request in fixtures:
+        if id_ in expected or status not in WEBHOOK_CLASSES:
+            raise ValueError("Invalid webhook fixture IDs or signature classes")
+        expected[id_] = status, json.loads(receipt)
+        if closed:
+            (body,) = request
+            request_sizes[id_] = len(body.encode("utf-8"))
     if closed:
-        request_sizes = {id_: len(raw.encode("utf-8")) for id_, _, _, _, raw in fixtures}
         result = closed_webhook_report(directory, seconds, expected, request_sizes, require_headers)
         if templated:
             result["corpus_exhausted"] = False
@@ -516,26 +523,29 @@ def room_report(path, seconds, *, closed=False):
         (peer, {"type": "subscribed", "room": room}) for peer, room in memberships
     ], "Room subscription acknowledgments differ from the profile"
     templated = closed and (path / RECIPE_FILE).is_file()
-    fixtures = (
-        list(observed_rows(path, "websocket")) if templated else read_rows(path / CORPUS_FILE)
-    )
-    expected = {
-        id_: json.loads(body, object_pairs_hook=unique_object) for _, id_, _, body in fixtures
-    }
+    fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
+    expected, publish_sizes = {}, {}
+    payloads = {}
+    for _, id_, room, raw in fixtures:
+        body = json.loads(raw, object_pairs_hook=unique_object)
+        if closed:
+            if (
+                id_ in expected
+                or not isinstance(body, dict)
+                or set(body) != {"type", "id", "room", "payload"}
+                or body["type"] != "publish"
+                or body["id"] != id_
+                or body["room"] != room
+                or room not in rooms
+                or not isinstance(body["payload"], str)
+            ):
+                raise ValueError("Invalid WebSocket fixture IDs or rooms")
+            publish_sizes[id_] = len(raw.encode("utf-8"))
+        if templated:
+            # One immutable payload per template; only the identity varies after a wrap.
+            body["payload"] = payloads.setdefault(body["payload"], body["payload"])
+        expected[id_] = body
     if closed:
-        if len(expected) != len(fixtures) or any(
-            not isinstance(body, dict)
-            or set(body) != {"type", "id", "room", "payload"}
-            or body["type"] != "publish"
-            or body["id"] != id_
-            or body["room"] != room
-            or room not in rooms
-            or not isinstance(body["payload"], str)
-            for _, id_, room, _ in fixtures
-            for body in (expected[id_],)
-        ):
-            raise ValueError("Invalid WebSocket fixture IDs or rooms")
-        publish_sizes = {id_: len(raw.encode("utf-8")) for _, id_, _, raw in fixtures}
         result = closed_room_report(path, seconds, rooms, expected, publish_sizes)
         if templated:
             result["corpus_exhausted"] = False
