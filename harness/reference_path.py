@@ -1,7 +1,7 @@
 """Independent HTTP path control on the same route as the benchmark traffic."""
 
 from contextlib import closing, contextmanager
-from hashlib import pbkdf2_hmac
+from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -63,9 +63,13 @@ def sample_reference(endpoint):
 
 def cpu_reference():
     """Elapsed wall time for fixed local compute work, independent of network latency."""
+    block = bytes(1024 * 1024)
     durations = []
     for _ in range(6):
         started = monotonic_ns()
-        pbkdf2_hmac("sha256", b"benchmark", b"cpu-reference-v1", 100_000)
+        digest = sha256()
+        for _block in range(32):
+            digest.update(block)
+        digest.digest()
         durations.append(monotonic_ns() - started)
     return durations[1:]

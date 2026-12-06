@@ -742,6 +742,13 @@ def run_status(measurements, warmups, valid, failure, interruption_status):
     return status
 
 
+def release_prepared_inputs(workspace):
+    for name in ("json-input", "upload-input"):
+        scratch = workspace / name
+        if scratch.exists():
+            shutil.rmtree(scratch)
+
+
 def run_peak(adapter, config, workspace, session_factory):
     """Run a warmed, fixed profile through the target session and record every window."""
     validate_profile(config)
@@ -824,10 +831,7 @@ def run_peak(adapter, config, workspace, session_factory):
     except RUN_FAILURES as error:
         failure = failure_details(error)
     finally:
-        for name in ("json-input", "upload-input"):
-            scratch = workspace / name
-            if scratch.exists():
-                shutil.rmtree(scratch)
+        release_prepared_inputs(workspace)
 
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):

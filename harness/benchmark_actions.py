@@ -174,8 +174,17 @@ def launch_adapter(adapter, output, scenario, target_file, arguments, child_envi
     return result.returncode
 
 
-def run_cohort(environment, *, results=None, credentials=None):
-    deadline = monotonic() + COHORT_BUDGET
+def budget_launches(profile, target_profile):
+    window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
+    if window_budget + 120 >= target_profile.lease_seconds:
+        raise ValueError("Leave at least two minutes of the target lease for setup and evidence")
+    launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
+    if (profile["launches"] + 2) * launch_budget + 300 >= COHORT_BUDGET:
+        raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
+    return launch_budget
+
+
+def check_dispatch(environment):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
     if dispatch != ("workflow_dispatch", "refs/heads/main"):
@@ -183,6 +192,11 @@ def run_cohort(environment, *, results=None, credentials=None):
     runner_details = runner_identity(environment)
     if not runner_details or runner_details["environment"] != "github-hosted":
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
+
+
+def run_cohort(environment, *, results=None, credentials=None):
+    deadline = monotonic() + COHORT_BUDGET
+    check_dispatch(environment)
     scenario = environment["BENCHMARK_SCENARIO"]
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
@@ -225,14 +239,7 @@ def run_cohort(environment, *, results=None, credentials=None):
         target_profile, target_file, ssh_path, markers = configure_target(
             environment, directory, revision
         )
-        window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
-        if window_budget + 120 >= target_profile.lease_seconds:
-            raise ValueError(
-                "Leave at least two minutes of the target lease for setup and evidence"
-            )
-        launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
-        if (profile["launches"] + 2) * launch_budget + 300 >= COHORT_BUDGET:
-            raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
+        launch_budget = budget_launches(profile, target_profile)
         results.mkdir(parents=True, exist_ok=True)
         write_json(manifest, cohort)
         write_json(

@@ -29,41 +29,44 @@ def check_bytes(contents, markers):
         raise ValueError("Benchmark evidence contains private connection information")
 
 
-def audit_stream(stream, markers, *, depth=0):
-    if depth > 12:
-        raise ValueError("Too many nested compressed evidence files")
+def audit_bytes(stream, markers, *, prefix=b"", copy=None):
     overlap = max(map(len, markers)) - 1
-    tail = stream.read(6)
-    if tail.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b")):
-        with TemporaryFile() as child:
-            child.write(tail)
-            while chunk := stream.read(1024 * 1024):
-                child.write(chunk)
-                contents = tail + chunk
-                check_bytes(contents, markers)
-                tail = contents[-overlap:] if overlap else b""
-            child.seek(0)
-            prefix = child.read(6)
-            check_bytes(prefix, markers)
-            child.seek(0)
-            if prefix.startswith(b"PK"):
-                with zipfile.ZipFile(child) as archive:
-                    check_bytes(archive.comment, markers)
-                    for member in archive.infolist():
-                        check_bytes(
-                            member.filename.encode() + member.comment + member.extra, markers
-                        )
-                        with archive.open(member) as data:
-                            audit_member(member.filename, data, markers, depth + 1)
-            else:
-                with gzip.GzipFile(fileobj=child, mode="rb") as data:
-                    audit_stream(data, markers, depth=depth + 1)
-        return
-    check_bytes(tail, markers)
+    tail = prefix
+    check_bytes(prefix, markers)
+    if copy is not None:
+        copy.write(prefix)
     while chunk := stream.read(1024 * 1024):
+        if copy is not None:
+            copy.write(chunk)
         contents = tail + chunk
         check_bytes(contents, markers)
         tail = contents[-overlap:] if overlap else b""
+
+
+def audit_zip(stream, markers, depth):
+    with zipfile.ZipFile(stream) as archive:
+        check_bytes(archive.comment, markers)
+        for member in archive.infolist():
+            check_bytes(member.filename.encode() + member.comment + member.extra, markers)
+            with archive.open(member) as data:
+                audit_member(member.filename, data, markers, depth + 1)
+
+
+def audit_stream(stream, markers, *, depth=0):
+    if depth > 12:
+        raise ValueError("Too many nested compressed evidence files")
+    prefix = stream.read(6)
+    if not prefix.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b")):
+        audit_bytes(stream, markers, prefix=prefix)
+        return
+    with TemporaryFile() as child:
+        audit_bytes(stream, markers, prefix=prefix, copy=child)
+        child.seek(0)
+        if prefix.startswith(b"PK"):
+            audit_zip(child, markers, depth)
+        else:
+            with gzip.GzipFile(fileobj=child, mode="rb") as data:
+                audit_stream(data, markers, depth=depth + 1)
 
 
 def archive_name(name):
@@ -83,6 +86,8 @@ def audit_member(name, data, markers, depth):
 def audit_archive(stream, markers, depth=0):
     if depth > 12:
         raise ValueError("Too many nested compressed evidence files")
+    audit_bytes(stream, markers)
+    stream.seek(0)
     with tarfile.open(fileobj=stream, mode="r|*") as archive:
         for member in archive:
             check_bytes(member.name.encode(), markers)

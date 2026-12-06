@@ -84,7 +84,8 @@ def test_only_current_runner_can_reach_ssh_and_benchmark(monkeypatch):
     monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     lease.authorize_runner()
     method, path, body = provider.requests[-1]
-    assert method == "PUT" and path.endswith(f"/security_groups/{group['id']}/rules")
+    assert method == "PUT"
+    assert path.endswith(f"/security_groups/{group['id']}/rules")
     assert [
         (rule["ip_range"], rule["dest_port_from"], rule["dest_port_to"]) for rule in body["rules"]
     ] == [("1.1.1.1/32", 22, 22), ("1.1.1.1/32", target.PUBLIC_PORT, target.PUBLIC_PORT)]

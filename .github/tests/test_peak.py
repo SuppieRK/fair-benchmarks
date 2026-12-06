@@ -663,3 +663,57 @@ def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
         classify_capacity({**window, "correct": 1, "reported_completions": 1, "goodput_count": 0})
         == "no_completions"
     )
+
+
+def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path, monkeypatch):
+    endpoint = "http://target.example:8080"
+    active = False
+    events = []
+
+    @contextmanager
+    def running(_scenario, *, seed):
+        nonlocal active
+        assert seed == "fixed"
+        active = True
+        events.append("ready")
+        try:
+            yield endpoint
+        finally:
+            active = False
+
+    def prepare(origin, path, _seconds):
+        assert origin == endpoint
+        events.append((path.name, active))
+        path.mkdir()
+        return []
+
+    def measured(_session, _command, path, _seconds):
+        assert active
+        events.append(path.name)
+        return {"verdict": "pass", "goodput": 12}
+
+    config = SimpleNamespace(scenario="health", repeat=2, seconds=10)
+    windows = SimpleNamespace(prepare=prepare, run=measured, seed="fixed")
+    profile = SimpleNamespace(benchmark_endpoint=endpoint, lease_seconds=900)
+    target = SimpleNamespace(running=running)
+    peak.run_windows(config, tmp_path, target, windows, 15, [], [], target=profile)
+    assert events == [
+        ("measurement-1", False),
+        ("warmup-1", False),
+        "ready",
+        "warmup-1",
+        "measurement-1",
+        ("measurement-2", True),
+        ("warmup-2", True),
+        "warmup-2",
+        "measurement-2",
+    ]
+    retry = tmp_path / "short-lease"
+    retry.mkdir()
+    events.clear()
+    times = iter((0, 60, 60, 100))
+    monkeypatch.setattr(peak, "monotonic", lambda: next(times))
+    profile.lease_seconds = 250
+    with pytest.raises(ValueError, match="fixture preparation"):
+        peak.run_windows(config, retry, target, windows, 15, [], [], target=profile)
+    assert events == [("measurement-1", False), ("warmup-1", False), "ready"]
