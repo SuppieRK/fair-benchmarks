@@ -162,6 +162,19 @@ def gatling_command_prefix(directory, java_home):
     return command
 
 
+def prepare_driver(runner):
+    tools = runner / "benchmark-tools"
+    driver = tools / "gatling"
+    if driver.exists():
+        raise ValueError("The JVM driver requires a fresh build directory")
+    java = install_java(tools / "temurin-27")
+    gatling_command_prefix(driver, java)
+    proof = runner / "benchmark-driver-proof" / GENERATOR_METADATA
+    proof.parent.mkdir()
+    shutil.copyfile(driver / GENERATOR_METADATA, proof)
+    return proof
+
+
 def cycle_tools(runner):
     tools = runner / "benchmark-tools"
     binary = tools / "zrk/zrk"
@@ -169,7 +182,12 @@ def cycle_tools(runner):
         build_zrk(binary.parent)
     checked_zrk(binary)
     java = install_java(tools / "temurin-27")
-    return {"zrk": str(binary), "gatling": gatling_command_prefix(tools / "gatling", java)}
+    driver = tools / "gatling"
+    command = gatling_command_prefix(driver, java)
+    if proof := os.environ.get("BENCHMARK_DRIVER_PROOF"):
+        if read_json(driver / GENERATOR_METADATA)["build"] != read_json(Path(proof))["build"]:
+            raise ValueError("Executable JVM driver differs from the pre-measurement build")
+    return {"zrk": str(binary), "gatling": command}
 
 
 def stage_key(scenario, name, seconds):

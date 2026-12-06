@@ -24,6 +24,7 @@ from harness.cycle_inputs import (
     check_fixture_disk,
     cycle_fixture_rate,
     cycle_order,
+    prepare_driver,
     stage_inputs,
     window_plan,
 )
@@ -333,7 +334,9 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
 if __name__ == "__main__":
     require_python()
     action = sys.argv[1] if len(sys.argv) == 2 else "run"
-    if action == "preflight":
+    if action == "build-driver":
+        prepare_driver(Path(os.environ["RUNNER_TEMP"]))
+    elif action == "preflight":
         check_fixture_disk(Path(os.environ["RUNNER_TEMP"]), validate_selection(os.environ))
     else:
         sys.exit(

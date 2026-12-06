@@ -786,7 +786,31 @@ def cycle_artifacts(
             descriptor, manifests[adapter] = bundle_fixture(
                 root / "benchmark-bundles-2", adapter, role
             )
-            cohort["prepared_builds"][adapter] = {**builds, **descriptor}
+            inner = dict(builds)
+            if contract >= 6:
+                files = manifests[adapter]["files"]
+                app, deps = (["app.jar"], ["lib/dep.jar"]) if role == "candidate" else (
+                    ["app.py"], sorted(name for name in files if name.startswith("wheels/"))
+                )
+                for field, names in (("build_sha256", app), ("dependencies_sha256", deps)):
+                    body = "".join(f"{files[name]}  {name}\n" for name in names).encode()
+                    inner[field] = hashlib.sha256(body).hexdigest()
+            cohort["prepared_builds"][adapter] = {**inner, **descriptor}
+    driver_record = {
+        "build": {
+            "java": JAVA_VERSION_OUTPUT if bundles else "fixture JDK",
+            "sources": dict(GATLING_SOURCES),
+            "classes": {
+                "bench/runner/RoomPeak.class": "b" * 64,
+                "bench/runner/WebhookSimulation.class": "c" * 64,
+            },
+            "jars": [["fixture.jar", "c" * 64]],
+        }
+    }
+    if contract >= 6:
+        proof = root / "benchmark-driver-2/generator.json"
+        proof.parent.mkdir()
+        write_json(proof, driver_record)
     phases = {
         "stage": phase_span(0, 1),
         "prepare": phase_span(1, 2),
@@ -910,6 +934,15 @@ def cycle_artifacts(
         deployment = {**json.loads(source["remote-target.json"]), "run_id": run_id}
         if bundles:
             prepared = cohort["prepared_builds"][adapter]
+            if contract >= 6:
+                files = manifests[adapter]["files"]
+                app = "app.py" if i == 0 else "app.jar"
+                deps = sorted(name for name in files if name.startswith(("lib/", "wheels/")))
+                target["application-build.sha256"] = f"{files[app]}  {app}\n".encode()
+                target["runtime-artifacts.txt"] = "".join(f"{files[k]}  {k}\n" for k in deps).encode()
+                for key in ("build_sha256", "dependencies_sha256"):
+                    deployment[key] = prepared[key]
+                    target["target/cycle.json"][key] = prepared[key]
             package = {key: prepared[key] for key in ("bundle_bytes", "bundle_sha256")}
             deployment.update(contract_version=contract, **package)
             target["target/cycle.json"].update(contract_version=contract, **package)
@@ -949,19 +982,9 @@ def cycle_artifacts(
             seconds = 5 if i == 0 else 10
             warmup = 10 if i and order[0] == scenario else 5
             if scenario in ("webhook", "websocket"):
-                entries[prefix + "generator.json"] = {
-                    "build": {
-                        "java": JAVA_VERSION_OUTPUT if bundles else "fixture JDK",
-                        "sources": dict(GATLING_SOURCES),
-                        "classes": {
-                            "bench/runner/RoomPeak.class": "b" * 64,
-                            "bench/runner/WebhookSimulation.class": "c" * 64,
-                        },
-                        "jars": [["fixture.jar", "c" * 64]],
-                    }
-                }
+                entries[prefix + "generator.json"] = json.loads(json.dumps(driver_record))
             else:
-                entries[prefix + "generator-build.json"] = ZRK_BUILD.copy()
+                entries[prefix + "generator-build.json"] = {**ZRK_BUILD, "window_schema": 4 if contract >= 6 else 3}
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
                 "fixture_rate": 1 if scenario == "health" else 8,

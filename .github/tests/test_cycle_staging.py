@@ -139,7 +139,22 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
         return cycle_inputs.gatling_prefix("/tools/java", (classes, *jars))
 
     monkeypatch.setattr(cycle_inputs, "build_gatling", build)
-    cold = cycle_inputs.gatling_command_prefix(gatling, "/tools")
+    monkeypatch.setattr(cycle_inputs, "install_java", lambda _: Path("/tools"))
+    proof = cycle_inputs.prepare_driver(tmp_path)
+    assert proof.read_bytes() == (gatling / "generator.json").read_bytes()
+    with pytest.raises(ValueError, match="fresh build directory"):
+        cycle_inputs.prepare_driver(tmp_path)
+    monkeypatch.setenv("BENCHMARK_DRIVER_PROOF", str(proof))
+    binary = tools / "zrk/zrk"
+    binary.parent.mkdir()
+    binary.touch()
+    monkeypatch.setattr(cycle_inputs, "checked_zrk", lambda _: None)
+    cold = cycle_inputs.cycle_tools(tmp_path)["gatling"]
+    approved = read_json(proof)
+    write_json(proof, {"build": {}})
+    with pytest.raises(ValueError, match="pre-measurement build"):
+        cycle_inputs.cycle_tools(tmp_path)
+    write_json(proof, approved)
     metadata = gatling / "generator.json"
     write_json(metadata, {**read_json(metadata), "flags": ["-Xmx8m"]})
     warm = cycle_inputs.gatling_command_prefix(gatling, "/tools")

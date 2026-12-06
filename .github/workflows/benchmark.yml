@@ -123,14 +123,24 @@ jobs:
         with:
           path: ${{ runner.temp }}/benchmark-tools/zrk
           key: benchmark-zrk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/zrk_build.py', 'harness/third_party/zrk/**', 'harness/measure.py') }}
-      - name: Cache Gatling classes and pinned dependencies
+      - name: Cache JVM toolchain and Gatling dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ${{ runner.temp }}/benchmark-tools/gatling
             ${{ runner.temp }}/benchmark-tools/temurin-27.tar.gz
             ~/.m2/repository
-          key: benchmark-gatling-${{ needs.build-bundles.outputs.jdk_release_sha }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
+          key: benchmark-gatling-deps-${{ needs.build-bundles.outputs.jdk_release_sha }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
+      - name: Compile the JVM load driver and record its executable classpath
+        run: |
+          python -B -m harness.benchmark_actions build-driver
+          echo "BENCHMARK_DRIVER_PROOF=$RUNNER_TEMP/benchmark-driver-proof/generator.json" >> "$GITHUB_ENV"
+      - name: Retain the driver build before starting the target
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-driver-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-driver-proof/generator.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Record the target and attempt before any provider mutation
         id: record
         if: inputs.target_mode != 'external'

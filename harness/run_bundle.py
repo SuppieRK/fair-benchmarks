@@ -22,6 +22,7 @@ from harness.runtime import (
     ROOT,
     Adapter,
     PreparedAdapter,
+    hash_manifest_bytes,
     java_runtime,
     python_pins,
     read_json,
@@ -177,6 +178,19 @@ def read_bundle(path, server, destination=None):
                         output.write(data)
     validate_manifest(manifest, server, files)
     return manifest
+
+
+def installed_build_identity(manifest):
+    files = manifest["files"]
+    if "classpath" in manifest:
+        application, *dependencies = manifest["classpath"]
+    else:
+        application = APP_PY
+        dependencies = [name for name in files if name.startswith("wheels/")]
+    return {
+        label: hashlib.sha256(hash_manifest_bytes({name: files[name] for name in names})).hexdigest()
+        for label, names in (("build_sha256", [application]), ("dependencies_sha256", dependencies))
+    }
 
 
 def inspect_bundle(path, server):

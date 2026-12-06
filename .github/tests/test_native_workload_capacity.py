@@ -167,6 +167,10 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
         "response_bytes": "response_framing_missing",
     }
     assert health["launches"][1]["status"] == expected[change]
+    assert health["launches"][1]["window_failure"] == {"window": "probe-1", "reason": expected[change]}
+    assert health["windows"][1]["verdict"] == "pass"
+    assert health["windows"][1]["concurrency_probe"]["verdict"] == expected[change]
+    assert health["qualification"]["probe_ratio"] is None
     assert snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
 
 

@@ -33,7 +33,7 @@ from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.peak import FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity, verify_request_bytes
 from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
-from harness.run_bundle import inspect_bundle
+from harness.run_bundle import inspect_bundle, installed_build_identity
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import (
     comparison_identity,
@@ -1052,6 +1052,7 @@ def combine_launches(launches, codes, expected_launches):
                 (
                     "launch",
                     "phases",
+                    "window_failure",
                     "status",
                     "failure",
                     "median_goodput",
@@ -1567,7 +1568,8 @@ def native_window_verified(workload, name, arm, phase, profile):
             and observed
             == tuple(arm["window"][key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
         )
-    except TrafficEvidenceError:
+    except TrafficEvidenceError as error:
+        error.window = name
         raise
     except AttributeError, KeyError, TypeError, ValueError:
         return False
@@ -1732,7 +1734,9 @@ def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=No
                 for key in ("target_before", "target_after")
             )
         ):
-            return None
+            error = TrafficEvidenceError("cycle_evidence_unverified", "Window or process evidence is inconsistent")
+            error.window = name
+            raise error
     return phases
 
 
@@ -1848,7 +1852,8 @@ def matches_jvm_build(workload, cohort):
     ):
         return False
     return cohort.get("target_contract_version", 2) < 6 or (
-        GATLING_ENTRYPOINTS.issubset(build.get("classes", {}))
+        build == cohort.get("_driver_build")
+        and GATLING_ENTRYPOINTS.issubset(build.get("classes", {}))
         and build.get("sources") == measured_gatling_sources(cohort["revision"])
     )
 
@@ -1937,6 +1942,11 @@ def verify_launch_jdk(cohort, target, bundle):
 
 def verify_launch_package(bundle, prepared, deployment, target, contract):
     expected = {"bundle_sha256": bundle["sha256"], "bundle_bytes": bundle["bytes"]}
+    if contract >= 6:
+        inner = take(bundle, BUILD_DIGESTS)
+        if take(target, BUILD_DIGESTS) != inner:
+            raise ValueError("Measured file manifests differ from the audited bundle")
+        expected.update(inner)
     if (
         any(
             take(record, expected) != expected
@@ -2069,6 +2079,14 @@ def verify_workload_phases(result, workload, process, probe, phases):
         )
     except TrafficEvidenceError as error:
         phases["windows"] = None
+        name = error.window
+        result["window_failure"] = {"window": name, "reason": error.code}
+        if result["windows"]:
+            baseline = result["windows"][0]
+            failed = baseline.get("concurrency_probe") if "probe" in name else baseline
+            if failed is not None:
+                failed["warmup_verdict" if "warmup" in name else "verdict"] = error.code
+                failed.pop("goodput_ratio", None)
         if result["status"] == "measured":
             result["status"] = error.code
     result["phases"] = phases
@@ -2097,6 +2115,7 @@ def publish_run_bundles(directory, release, server, builds):
             "asset": path.name,
             "server": adapter,
             "version": manifest["version"],
+            **installed_build_identity(manifest),
             "sha256": sha256_file(path),
             "bytes": path.stat().st_size,
             **take(manifest, ("wheelhouse_sha256", "java_runtime_version")),
@@ -2211,6 +2230,8 @@ def collect_cycle(directory, identity, release, *, complete=False):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
     if cohort.get("target_contract_version", 0) >= 6:
+        proof = directory.parent / f"benchmark-driver-{identity['github_run_attempt']}" / GENERATOR_DOCUMENT
+        cohort["_driver_build"] = read_json(proof).get("build") if proof.is_file() else None
         references = cohort.get("reference_path")
         cohort["reference_path"] = (
             {
@@ -2285,6 +2306,7 @@ def collect_cycle(directory, identity, release, *, complete=False):
         }
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
+        **({"jvm_generator_sha256": sha256_file(proof)} if cohort.get("target_contract_version", 0) >= 6 and proof.is_file() else {}),
         **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
         "phases": cycle_schedule_phases(cohort, records),

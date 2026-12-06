@@ -59,14 +59,14 @@ def source_hashes(adapter, output):
     write_hash_manifest(output, ROOT, sources)
 
 
+def hash_manifest_bytes(files):
+    return "".join(f"{digest}  {name}\n" for name, digest in sorted(files.items())).encode()
+
+
 def write_hash_manifest(output, root, files):
-    output.write_text(
-        "".join(
-            f"{sha256_file(file)}  {file.relative_to(root).as_posix()}\n"
-            for file in sorted(set(files))
-        ),
-        encoding="utf-8",
-    )
+    output.write_bytes(hash_manifest_bytes({
+        file.relative_to(root).as_posix(): sha256_file(file) for file in files
+    }))
 
 
 def logged_run(command, log, *, env=None, append=False):

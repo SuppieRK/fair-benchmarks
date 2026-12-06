@@ -554,6 +554,20 @@ def test_measured_launch_must_identify_the_exact_published_bundle(tmp_path, chan
         build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
 
 
+@pytest.mark.parametrize("role", [0, 1])
+def test_launch_manifests_must_match_files_in_downloadable_package(tmp_path, role):
+    def edit(i, scenario, entries, prefix):
+        if i == role and scenario == "health":
+            target = unpack(entries["remote-target.tar.gz"])
+            target["runtime-artifacts.txt"] = b"unrelated manifest"
+            entries["remote-target.tar.gz"] = packed(target)
+
+    cycle_artifacts(tmp_path, contract=6, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="audited bundle"):
+        build_snapshot(tmp_path, tmp_path / "release", RUN)
+
+
 def test_qualified_v3_measurement_is_independent_of_cleanup(tmp_path):
     cycle_artifacts(tmp_path, bundles=True)
     publish_results.restore_checkpoints(tmp_path, 2)
@@ -1011,3 +1025,19 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
     elif defect == "malformed_generator_boot":
         launches = snapshot["scenarios"]["health"]["adapters"][SERVER]["launches"]
         assert all(launch["status"] == "generator_identity_missing" for launch in launches)
+
+
+def test_jvm_window_must_match_independent_driver_build(tmp_path, monkeypatch):
+    from publication_fixture import GATLING_SOURCES, JAVA_VERSION_OUTPUT
+    from harness.publication import matches_jvm_build
+
+    classes = {"bench/runner/RoomPeak.class": "a" * 64, "bench/runner/WebhookSimulation.class": "b" * 64}
+    build = {"java": JAVA_VERSION_OUTPUT, "sources": dict(GATLING_SOURCES),
+             "classes": classes, "jars": [["one.jar", "c" * 64], ["two.jar", "d" * 64]]}
+    def recorded(value):
+        return {"generator.json": json.dumps({"build": value}).encode()}
+    cohort = {"revision": REVISION, "target_contract_version": 6, "_driver_build": build}
+    assert matches_jvm_build(recorded(build), cohort)
+    for changed in ({**build, "jars": build["jars"][::-1]}, {**build, "classes": {**classes, "helper.class": "e" * 64}}):
+        assert not matches_jvm_build(recorded(changed), cohort)
+    assert not matches_jvm_build(recorded(build), {**cohort, "_driver_build": None})
