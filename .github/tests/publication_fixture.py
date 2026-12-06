@@ -172,6 +172,13 @@ def unpack(data):
         }
 
 
+def phase_span(start, end):
+    return {
+        boundary: {"monotonic_ns": seconds * 10**9, "utc_ns": (seconds + 100) * 10**9}
+        for boundary, seconds in (("start", start), ("end", end))
+    }
+
+
 def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
@@ -226,6 +233,11 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
         "launches": [],
         "reference_path": {"before": reference, "after": reference},
     }
+    phases = {
+        "stage": phase_span(0, 1),
+        "prepare": phase_span(1, 2),
+        "reference_before": phase_span(2, 3),
+    }
     for i in range(through + 1):
         order = cycle_order(cohort["order_seed"], i)
         launch = {"launch": i, "order": order, "exit_code": 0}
@@ -234,10 +246,11 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
         directory = root / f"benchmark-cycle-2-{stage}"
         path = directory / stage / "evidence.tar.gz"
         path.parent.mkdir(parents=True)
-        phase = {
-            "start": {"utc_ns": 10, "monotonic_ns": 1},
-            "end": {"utc_ns": 11, "monotonic_ns": 2},
-        }
+        start = 10 + i * 400
+        phases[stage] = phase_span(start, start + 360)
+        phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
+        cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
+        workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
         run_id = f"{i:032x}"
         pid = 1500 + i
         adapter = CONTROL_ID if i == 0 else SERVER
@@ -259,34 +272,27 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                     "name": name,
                     "started_utc_ns": 12,
                     "finished_utc_ns": 11,
-                    "started_monotonic_ns": 20,
-                    "finished_monotonic_ns": 21,
+                    "started_monotonic_ns": index * 10,
+                    "finished_monotonic_ns": index * 10 + 1,
                     "status": "passed",
                 }
-                for name in (
-                    ["fixtures", "startup", "preflight", "postflight", "shutdown"]
+                for index, name in enumerate(
+                    ["fixtures"]
                     + (["full-conformance", "download-audit"] if i < 2 else [])
+                    + ["startup", "preflight", "postflight", "shutdown"]
                 )
             ],
         }
-        cohort["phases"] = dict.fromkeys(
-            [
-                "stage",
-                "prepare",
-                "reference_before",
-                "reference_after",
-                "control",
-                "checkpoint-control",
-                *(f"launch-{n}" for n in range(1, i + 1)),
-                *(f"checkpoint-launch-{n}" for n in range(1, i + 1)),
-            ],
-            phase,
-        )
         entries = {
             "launch.json": {
                 **launch,
                 "order_seed": cohort["order_seed"],
-                "phases": {"session": phase, "workloads": dict.fromkeys(order, phase)},
+                "phases": {
+                    "session": phase_span(start + 1, start + 359),
+                    "workloads": {
+                        key: phase_span(at, at + 45) for key, at in workload_starts.items()
+                    },
+                },
             },
             "generator-host.json": host,
             "remote-target.json": {**json.loads(source["remote-target.json"]), "run_id": run_id},
@@ -359,9 +365,13 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                     "measured_seconds": 5,
                     "goodput_count": 500,
                 }
-            for name in list(entries):
-                if name.startswith(prefix + "windows/") and name.endswith("window.json"):
-                    entries[name.removesuffix("window.json") + "phase.json"] = phase
+            at = workload_starts[scenario]
+            for name in ("warmup-1", "measurement-1", "warmup-probe-1", "probe-1"):
+                directory_name = prefix + f"windows/{name}/"
+                if sample_window := entries.get(directory_name + "window.json"):
+                    end = at + sample_window["measured_seconds"]
+                    entries[directory_name + "phase.json"] = phase_span(at, end)
+                    at = end
             if edit:
                 edit(i, scenario, entries, prefix)
         launch["exit_code"] = entries["launch.json"]["exit_code"]

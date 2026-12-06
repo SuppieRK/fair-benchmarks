@@ -897,10 +897,28 @@ def phase_times(phase):
         ):
             return None
         stamps[boundary] = take(stamp, ("utc_ns", "monotonic_ns"))
-    return stamps if stamps["end"]["monotonic_ns"] >= stamps["start"]["monotonic_ns"] else None
+    return stamps if stamps["end"]["monotonic_ns"] > stamps["start"]["monotonic_ns"] else None
 
 
-TARGET_PHASES = {
+def ordered_phases(records, names, *, parent=None):
+    """Check sequential intervals measured on one host's monotonic clock."""
+    previous_end = parent["start"]["monotonic_ns"] if parent else 0
+    phases = {}
+    for name in names:
+        phase = phase_times(records.get(name))
+        if phase and (
+            phase["start"]["monotonic_ns"] < previous_end
+            or parent
+            and phase["end"]["monotonic_ns"] > parent["end"]["monotonic_ns"]
+        ):
+            phase = None
+        phases[name] = phase
+        if phase:
+            previous_end = phase["end"]["monotonic_ns"]
+    return phases
+
+
+TARGET_PHASES = (
     "fixtures",
     "full-conformance",
     "download-audit",
@@ -908,7 +926,7 @@ TARGET_PHASES = {
     "preflight",
     "postflight",
     "shutdown",
-}
+)
 
 
 def cycle_target_phases(record, expected):
@@ -917,7 +935,7 @@ def cycle_target_phases(record, expected):
     required = (
         TARGET_PHASES
         if expected["launch"] in (0, 1)
-        else TARGET_PHASES - {"full-conformance", "download-audit"}
+        else [name for name in TARGET_PHASES if name not in ("full-conformance", "download-audit")]
     )
     phases = {}
     for phase in record.get("phases", []):
@@ -933,16 +951,21 @@ def cycle_target_phases(record, expected):
         if (
             name in phases
             or any(type(phase.get(key)) is not int or phase[key] < 0 for key in clocks)
-            or phase["started_monotonic_ns"] > phase["finished_monotonic_ns"]
+            or phase["started_monotonic_ns"] >= phase["finished_monotonic_ns"]
             or phase.get("status")
             not in ({"passed", "unavailable"} if name == "download-audit" else {"passed"})
         ):
             return None
         phases[name] = take(phase, ("status", *clocks))
-    return phases if required <= phases.keys() else None
+    if any(name not in phases for name in required) or any(
+        phases[first]["finished_monotonic_ns"] > phases[second]["started_monotonic_ns"]
+        for first, second in zip(required, required[1:])
+    ):
+        return None
+    return phases
 
 
-def cycle_window_phases(workload, process, probe):
+def cycle_window_phases(workload, process, probe, workload_phase):
     if any(
         type(process.get(key)) is not int or process[key] <= 0
         for key in ("pid", "start_time_ticks")
@@ -951,16 +974,25 @@ def cycle_window_phases(workload, process, probe):
     names = ["warmup-1", "measurement-1"]
     if probe:
         names += ["warmup-probe-1", "probe-1"]
-    phases = {}
     raw_names = {name for name in workload if name.endswith("/window.json")}
     if raw_names != {f"windows/{name}/window.json" for name in names}:
         return None
-    for name in names:
+    phases = ordered_phases(
+        {name: document(workload, f"windows/{name}/phase.json") for name in names},
+        names,
+        parent=workload_phase,
+    )
+    for name, phase in phases.items():
         arm = document(workload, f"windows/{name}/window.json")
-        phases[name] = phase_times(document(workload, f"windows/{name}/phase.json"))
-        if not phases[name] or any(
-            take(arm.get(key) or {}, process) != process
-            for key in ("target_before", "target_after")
+        seconds = arm.get("measured_seconds")
+        if (
+            not phase
+            or not nonnegative(seconds)
+            or phase["end"]["monotonic_ns"] - phase["start"]["monotonic_ns"] < seconds * 10**9
+            or any(
+                take(arm.get(key) or {}, process) != process
+                for key in ("target_before", "target_after")
+            )
         ):
             return None
     return phases
@@ -1013,7 +1045,12 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
         else None
     )
     phases = metadata.get("phases") or {}
-    session_phase = phase_times(phases.get("session"))
+    stage = "control" if control else f"launch-{number}"
+    launch_phase = phase_times(cohort.get("phases", {}).get(stage))
+    session_phase = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
+    workload_phases = ordered_phases(
+        phases.get("workloads") or {}, launch["order"], parent=session_phase
+    )
     records = {}
     for position, scenario in enumerate(launch["order"]):
         prefix = f"workloads/{scenario}/"
@@ -1074,8 +1111,8 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
             or workload_host.get("cpu_ids") != profile["load_cpus"]
         ):
             result["status"] = "generator_identity_missing"
-        workload_phase = phase_times((phases.get("workloads") or {}).get(scenario))
-        window_phases = cycle_window_phases(workload, process, number in (2, 5))
+        workload_phase = workload_phases[scenario]
+        window_phases = cycle_window_phases(workload, process, number in (2, 5), workload_phase)
         if result["status"] == "measured" and not all(
             (target_phases, session_phase, workload_phase, window_phases)
         ):
@@ -1186,13 +1223,12 @@ def collect_cycle(directory, identity, release):
         "stage",
         "prepare",
         "reference_before",
-        *stages,
-        *(f"checkpoint-{name}" for name in stages),
+        *(name for stage in stages for name in (stage, f"checkpoint-{stage}")),
         "reference_after",
     )
     return scenarios, {
         "schedule": [take(entry, ("launch", "order", "exit_code")) for entry in schedule],
-        "phases": {name: phase_times(cohort.get("phases", {}).get(name)) for name in phase_names},
+        "phases": ordered_phases(cohort.get("phases", {}), phase_names),
     }
 
 
