@@ -6,7 +6,8 @@ import pytest
 from publication_fixture import REVISION, RUN, SERVER, WINDOW, cycle_artifacts, packed, unpack
 
 from harness import publish_results
-from harness.runtime import read_json, write_json
+from harness.publication import build_snapshot
+from harness.runtime import read_json, sha256_file, write_json
 from harness.scoring import snapshot_scores
 from harness.verify import SCENARIOS
 
@@ -170,6 +171,70 @@ def test_cycle_requires_shared_serving_process_conformance_and_timestamps(
     assert result["asset"]
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "zero",
+        "too_short",
+        "overlap",
+        "outside_workload",
+        "workload_order",
+        "outside_launch",
+        "target_order",
+        "target_zero",
+    ],
+)
+def test_inconsistent_phase_chronology_keeps_evidence_unranked(tmp_path, monkeypatch, change):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        phases = entries["launch.json"]["phases"]
+        measurement = entries[prefix + "windows/measurement-1/phase.json"]
+        if change in {"zero", "too_short"}:
+            measurement["end"] = dict(measurement["start"])
+            measurement["end"]["monotonic_ns"] += int(change == "too_short")
+        elif change == "overlap":
+            measurement["start"] = entries[prefix + "windows/warmup-1/phase.json"]["start"].copy()
+        elif change == "outside_workload":
+            phases["workloads"][key]["end"] = measurement["start"].copy()
+        elif change == "workload_order":
+            order = entries["launch.json"]["order"]
+            first, second = order[:2]
+            spans = phases["workloads"]
+            spans[first], spans[second] = spans[second], spans[first]
+        elif change == "outside_launch":
+            phases["session"]["start"]["monotonic_ns"] = 0
+        else:
+            target = unpack(entries["remote-target.tar.gz"])
+            record = json.loads(target["target/cycle.json"])
+            preflight = next(p for p in record["phases"] if p["name"] == "preflight")
+            if change == "target_zero":
+                preflight["finished_monotonic_ns"] = preflight["started_monotonic_ns"]
+            else:
+                preflight["started_monotonic_ns"] = 0
+            target["target/cycle.json"] = record
+            entries["remote-target.tar.gz"] = packed(target)
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot) == {}
+    assert snapshot["scenarios"]["health"]["adapters"][SERVER]["asset"]
+
+
+def test_controller_cannot_record_reference_after_during_last_launch(tmp_path):
+    cohort = cycle_artifacts(tmp_path)
+    final = tmp_path / "benchmark-cycle-2-launch-6/cohort.json"
+    cohort["phases"]["reference_after"] = cohort["phases"]["launch-6"]
+    write_json(final, cohort)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    release = tmp_path / "release"
+    build_snapshot(tmp_path, release, RUN, read_json(Path("site/scoring.json")), main_sequence=5)
+    snapshot = read_json(release / "snapshot.json")
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot) == {}
+    assert snapshot["cycle"]["phases"]["reference_after"] is None
+
+
 def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypatch):
     cohort = cycle_artifacts(tmp_path / "source", through=0)
     manifest = tmp_path / "benchmark-cycle-2-manifest"
@@ -191,12 +256,28 @@ def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypat
     )
 
 
+def test_consistent_launch_and_manifest_must_match_seeded_order(tmp_path):
+    cohort = cycle_artifacts(tmp_path, through=0)
+    directory = tmp_path / "benchmark-cycle-2-control"
+    cohort["order_seed"] = "0" * 32
+    write_json(directory / "cohort.json", cohort)
+    archive = directory / "control/evidence.tar.gz"
+    contents = unpack(archive.read_bytes())
+    launch = json.loads(contents["launch.json"])
+    launch["order_seed"] = cohort["order_seed"]
+    contents["launch.json"] = launch
+    archive.write_bytes(packed(contents))
+    archive.with_suffix(".gz.sha256").write_text(f"{sha256_file(archive)}  evidence.tar.gz\n")
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="launch schedule"):
+        build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
+
+
 def test_corrupt_cycle_checksum_stops_publication(tmp_path):
     cycle_artifacts(tmp_path, through=0)
     archive = tmp_path / "benchmark-cycle-2-control/control/evidence.tar.gz"
     archive.write_bytes(archive.read_bytes() + b"corrupt")
     publish_results.restore_checkpoints(tmp_path, 2)
-    from harness.publication import build_snapshot
 
     with pytest.raises(ValueError, match="checksum mismatch"):
         build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
