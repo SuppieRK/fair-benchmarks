@@ -61,7 +61,8 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 - Reject a missing or incorrect file-part media type with `400 invalid_upload` and leave the upload directory unchanged. The shared upload suite also rejects two incorrect file-part media types in one part. Measured files always carry one Content-Type field. Conflicting declarations that include a valid type depend on the native multipart parser and fall outside the workload.
 - Consume the complete HTTP body. Limit the file to 16 MiB and the body to 16 MiB + 16 KiB.
 - Hash and write the file in one pass with a 64 KiB buffer. Close and publish it before returning `201` with `id`, `bytes`, and `sha256`.
-- Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Clean up incomplete uploads.
+- Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Compare the original multipart names, including leading path separators. The shared upload verifier sends `/file`, `/documentId`, and `/sample.bin` and checks for a 400 response and an unchanged directory.
+- Stage uploads on the same filesystem and publish the closed file atomically without replacing an existing ID. The verifier sends concurrent submissions for one ID. It also interrupts the shared Java storage writer after its first 64 KiB and retries that ID through the HTTP server.
 
 ### File download (`GET /files/{name}`)
 
@@ -96,6 +97,7 @@ See [REVIEW.md](REVIEW.md) for how maintainers check the workload rules, inspect
 ## Integration exceptions
 
 - **Jooby WebSockets.** Jooby 4.6.0 uses the same callback for text and binary data. The adapter registers Jetty's upgrade handler on the Jooby server so it can distinguish the two and close binary messages with code `1003`. This WebSocket result is unranked.
+- **Linux native libraries.** The verifier resolves executable mappings to their canonical paths. The system-name allowlist applies under `/lib`, `/lib64`, `/usr/lib` and `/usr/lib64`, including multiarch directories. It covers the system loader and standard dependencies such as `libutil.so.1`. The runtime and approved coverage extension have their own checks.
 - **Jooby downloads.** For a zero-byte fixture, the adapter resolves the file and sends an explicit empty response because the native file sender uses chunked framing for that case. The nonempty measured files use Jooby's native file API. [Jooby adapter](java/jooby/src/main/java/bench/adapter/Main.java)
 
 ## Verifying locally

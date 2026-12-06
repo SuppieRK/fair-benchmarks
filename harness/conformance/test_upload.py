@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import socket
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -336,6 +337,30 @@ def files_survive_restart(target, records):
 def reject_after_restart(target, restart_id):
     send(target, multipart(restart_id, b"abc")).expect_json(409, EXISTS)
     uploaded(target, restart_id, BINARY)
+
+
+def test_interrupted_java_copy_can_retry_on_fresh_process(target, tmp_path, records, measurement):
+    if target.adapter.adapter.language != "java" or measurement:
+        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
+    command = target.adapter.command
+    name = document()
+    fixture = Path(__file__).parent / "fixtures/InterruptUpload.java"
+    crashed = subprocess.run(
+        [
+            command[0],
+            f"-Djava.io.tmpdir={tmp_path}",
+            "-cp",
+            command[command.index("-cp") + 1],
+            fixture,
+            target.uploads,
+            name,
+        ],
+        timeout=20,
+        check=False,
+    )
+    assert crashed.returncode == 42
+    assert not (target.uploads / f"{name}.bin").exists()
+    receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
 
 
 def test_receipt_must_be_one_document():

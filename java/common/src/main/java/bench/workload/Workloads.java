@@ -11,7 +11,6 @@ import java.io.InputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.security.DigestOutputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -340,18 +339,21 @@ public final class Workloads {
         var stored = uploads.resolve(id + ".bin");
         var digest = MessageDigest.getInstance("SHA-256");
         long count;
-        boolean created = false;
-        try (input; var output = new DigestOutputStream(
-                Files.newOutputStream(stored, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), digest)) {
-            created = true;
-            count = copyUpload(input, output);
-        } catch (FileAlreadyExistsException _) {
-            throw new Rejection(409, "document_exists");
-        } catch (IOException | Rejection failure) {
-            if (created) {
-                deletePartialUpload(stored, failure);
+        try (input) {
+            // The harness puts java.io.tmpdir on the upload filesystem.
+            var staged = Files.createTempFile("bench-upload-", ".part");
+            try {
+                try (var output = new DigestOutputStream(Files.newOutputStream(staged), digest)) {
+                    count = copyUpload(input, output);
+                }
+                try {
+                    Files.createLink(stored, staged);
+                } catch (FileAlreadyExistsException _) {
+                    throw new Rejection(409, "document_exists");
+                }
+            } finally {
+                Files.delete(staged);
             }
-            throw failure;
         }
         return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
     }
@@ -368,14 +370,6 @@ public final class Workloads {
             output.write(buffer, 0, read);
         }
         return count;
-    }
-
-    private static void deletePartialUpload(Path stored, Exception failure) {
-        try {
-            Files.deleteIfExists(stored);
-        } catch (IOException cleanup) {
-            failure.addSuppressed(cleanup);
-        }
     }
 
     /**

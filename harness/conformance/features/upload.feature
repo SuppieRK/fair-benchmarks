@@ -48,6 +48,9 @@ Feature: Multipart upload
       | missing-file            | 400    | invalid_upload         |
       | duplicate-file          | 400    | invalid_upload         |
       | wrong-file-field        | 400    | invalid_upload         |
+      | slash-file-field        | 400    | invalid_upload         |
+      | slash-id-field          | 400    | invalid_upload         |
+      | slash-filename          | 400    | invalid_upload         |
       | invalid-id              | 400    | invalid_upload         |
       | id-suffix               | 400    | invalid_upload         |
       | invalid-filename        | 400    | invalid_upload         |

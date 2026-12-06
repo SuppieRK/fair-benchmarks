@@ -9,6 +9,7 @@ import stat
 import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from email.message import Message
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
@@ -252,10 +253,17 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int,
         check_upload_length(request.content.total_raw_bytes)
         if not isinstance(part, BodyPartReader):
             raise ValueError("Expected a form part")
-        if part.name == "documentId" and document_id is None and part.filename is None:
+        # aiohttp strips leading path separators from quoted disposition parameters.
+        disposition = Message()
+        disposition["Content-Disposition"] = part.headers.get("Content-Disposition", "")
+        field = disposition.get_param("name", header="Content-Disposition")
+        filename = disposition.get_param("filename", header="Content-Disposition")
+        if field != part.name or filename != part.filename:
+            raise ValueError("Unexpected multipart disposition")
+        if field == "documentId" and document_id is None and part.filename is None:
             document_id = await read_document_id(request, part)
         elif (
-            part.name == "file"
+            field == "file"
             and file is None
             and part.filename is not None
             and UPLOAD_FILENAME.fullmatch(part.filename)

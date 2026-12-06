@@ -35,6 +35,7 @@ def ordered_parts(variant, file, id_part, name, payload, media):
 
 def multipart(name, payload, variant="regular", *, filename="sample.bin", boundary=BOUNDARY):
     filenames = {
+        "slash-filename": "/sample.bin",
         "invalid-filename": "bad name.bin",
         "punctuation-filename": "part+two.bin",
         "longest-filename": "A-_." + "0" * 124,
@@ -47,9 +48,12 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
         "missing-type": None,
         "duplicate-wrong-type": "text/plain\r\nContent-Type: application/json",
     }.get(variant, "application/octet-stream")
-    file_field = "attachment" if variant == "wrong-file-field" else "file"
+    file_field = {"wrong-file-field": "attachment", "slash-file-field": "/file"}.get(
+        variant, "file"
+    )
     file = part(file_field, payload, filenames.get(variant, filename), file_type)
-    id_part = part("documentId", name.encode("ascii"))
+    id_field = "/documentId" if variant == "slash-id-field" else "documentId"
+    id_part = part(id_field, name.encode("ascii"))
     parts = ordered_parts(variant, file, id_part, name, payload, file_type)
     kickoff = b"--" + boundary.encode("ascii")
     return b"".join(kickoff + b"\r\n" + value + b"\r\n" for value in parts) + kickoff + b"--\r\n"
