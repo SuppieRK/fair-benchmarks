@@ -83,7 +83,7 @@ function init(args)
     end
     corpus = {}
     local path = assert(args[1], "pass the JSON corpus path after the URL")
-    if args[2] == "seeded-http-v1" then
+    if args[2] == "seeded-http-v2" then
         local seed = assert(args[3])
         seedA, seedB = tonumber(seed:sub(1, 8), 16), tonumber(seed:sub(9, 16), 16)
     end

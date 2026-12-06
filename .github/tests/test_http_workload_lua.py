@@ -248,6 +248,7 @@ def test_seeded_upload_digest_matches_the_transmitted_file_after_wrap(tmp_path, 
             for p in message.iter_parts()
         }
         document = fields["documentId"].decode()
+        assert fields["file"].startswith(f"{connection:04x}{sequence:08x}".encode())
         digest = hashlib.sha256(fields["file"]).hexdigest()
         expected = expected_upload(seed, connection, sequence)
         actual = (document, len(fields["file"]), digest, len(request))

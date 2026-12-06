@@ -93,8 +93,8 @@ def test_manifest_excludes_submission_and_provider_but_hashes_control_changes(tm
 
 
 def test_rejects_an_incompatible_target_before_workload():
-    check_contract({"contract_version": 4})
-    for version in (None, True, 1, 2, 3):
+    check_contract({"contract_version": 5})
+    for version in (None, True, 1, 2, 3, 4):
         with pytest.raises(ValueError, match="Incompatible benchmark target session contract"):
             check_contract({"contract_version": version})
 

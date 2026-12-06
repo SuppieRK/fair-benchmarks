@@ -9,7 +9,7 @@ from collections import Counter
 from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
 from harness.http import assert_json, unique_object
 from harness.measure import latency
-from harness.message_templates import RECIPE_FILE, observed_rows
+from harness.message_templates import RECIPE, RECIPE_FILE, observed_rows
 from harness.window_quality import http_transfer_bytes
 
 
@@ -162,6 +162,42 @@ def verify_webhook_slots(admitted, terminals, start, drained):
         last_terminal[lane] = terminals[id_][0] if id_ in terminals else drained
 
 
+def webhook_client_load(directory, admitted, terminals, start, cutoff, drained, concurrency):
+    """Measure gaps in each Gatling client's closed loop on the driver's clock."""
+    spans = {}
+    for raw_lane, raw_enter, raw_exit in iter_rows(directory / "lanes.tsv"):
+        lane, enter, exit_ns = map(int, (raw_lane, raw_enter, raw_exit))
+        if lane in spans or not 0 <= lane < concurrency or not 0 <= enter <= exit_ns <= drained:
+            raise ValueError("Invalid webhook client lifecycle")
+        spans[lane] = (enter, exit_ns)
+    busy = Counter()
+    last = {}
+    longest = 0
+    for id_, at in admitted.items():
+        lane = int(id_[-16:-12], 16)
+        enter, exit_ns = spans[lane]
+        terminal = terminals[id_][0] if id_ in terminals else drained
+        if not enter <= at <= terminal <= exit_ns:
+            raise ValueError("Webhook request outside client lifecycle")
+        longest = max(longest, at - last.get(lane, start))
+        last[lane] = terminal
+        busy[lane] += min(cutoff, terminal) - at
+    duration = cutoff - start
+    for lane in range(concurrency):
+        longest = max(longest, cutoff - last.get(lane, start))
+    idle = max(duration - busy[lane] for lane in range(concurrency))
+    return {
+        "configured": concurrency,
+        "active": len(last),
+        "max_idle_gap_ns": longest,
+        "max_idle_share": idle / duration,
+        "qualified": len(last) == concurrency
+        and all(exit_ns >= cutoff for _, exit_ns in spans.values())
+        and longest <= 250_000_000
+        and idle * 5 <= duration,
+    }
+
+
 def closed_webhook_report(directory, seconds, expected, request_sizes, require_headers):
     [boundary] = read_rows(directory / "window.tsv")
     start, cutoff, drained = map(int, boundary)
@@ -176,7 +212,13 @@ def closed_webhook_report(directory, seconds, expected, request_sizes, require_h
     terminals, unexpected, duplicate = webhook_terminals(
         directory, expected, admitted, drained, require_headers
     )
+    client = {}
     if (directory / RECIPE_FILE).is_file():
+        recipe, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
+        if recipe == RECIPE:
+            client["client_load"] = webhook_client_load(
+                directory, admitted, terminals, start, cutoff, drained, int(concurrency)
+            )
         verify_webhook_slots(admitted, terminals, start, drained)
 
     totals, groups, pooled_p95 = webhook_counts(expected, admitted, terminals, cutoff)
@@ -189,6 +231,7 @@ def closed_webhook_report(directory, seconds, expected, request_sizes, require_h
     )
     return {
         **totals,
+        **client,
         "peak_pending": peak_pending(admitted, {id_: t for id_, (t, _, _) in terminals.items()}),
         "estimated_transfer_bytes": traffic,
         "groups": groups,

@@ -2,23 +2,27 @@
 
 from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
 
-RECIPE = "seeded-messages-v1"
+LEGACY_RECIPE = "seeded-messages-v1"
+RECIPE = "seeded-messages-v2"
+RECIPES = (LEGACY_RECIPE, RECIPE)
 RECIPE_FILE = "message-recipe.txt"
 # Eight-row size blocks and five-request signature groups both fit in 120 rows.
 TEMPLATE_COUNT = 120
 
 
-def prepare_templates(workload, root, seed, key, concurrency):
+def prepare_templates(workload, root, seed, key, concurrency, recipe=RECIPE):
     if not 1 <= concurrency <= 65536:
         raise ValueError("Message concurrency exceeds the recipe's client ID space")
     if workload == "webhook":
         directory = root / "measurement"
-        webhook_corpus(directory, seed, TEMPLATE_COUNT, 0, key, inline=True)
+        webhook_corpus(
+            directory, seed, TEMPLATE_COUNT, 0, key, inline=True, event_id_first=recipe == RECIPE
+        )
         (directory / "signing-key.txt").write_text(key.hex())
     else:
         directory = root
         websocket_corpus(directory, seed, TEMPLATE_COUNT, warmup=0, seconds=1)
-    (directory / RECIPE_FILE).write_text(f"{RECIPE}\n{concurrency}\n")
+    (directory / RECIPE_FILE).write_text(f"{recipe}\n{concurrency}\n")
     return directory
 
 
@@ -32,7 +36,7 @@ def observed_rows(directory, workload):
     """Expand only admitted records and reject skipped, repeated or cross-client IDs."""
     recipe, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
     templates = read_rows(directory / CORPUS_FILE)
-    if recipe != RECIPE or len(templates) != TEMPLATE_COUNT:
+    if recipe not in RECIPES or len(templates) != TEMPLATE_COUNT:
         raise ValueError("Unexpected message recipe")
     next_sequence = {}
     webhook = workload == "webhook"

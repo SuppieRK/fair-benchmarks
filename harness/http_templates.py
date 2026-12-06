@@ -10,18 +10,20 @@ from harness.events import wire
 from harness.http_window import cyclic_slot
 from harness.multipart import part
 
-RECIPE = "seeded-http-v1"
+LEGACY_RECIPE = "seeded-http-v1"
+RECIPE = "seeded-http-v2"
+RECIPES = (LEGACY_RECIPE, RECIPE)
 TEMPLATES = 128
 TOKEN_BYTES = 12  # Four hex digits for the connection and eight for its sequence.
 MAX_CONNECTIONS = 2**16
 MAX_SEQUENCE = 2**32 - 1
 
 
-def capacity(issued, exhausted):
+def capacity(issued, exhausted, recipe=RECIPE):
     if len(issued) > MAX_CONNECTIONS or max(issued) > MAX_SEQUENCE + 1:
         raise ValueError("HTTP admissions exceed the recipe identity range")
     return {
-        "recipe": RECIPE,
+        "recipe": recipe,
         "templates": TEMPLATES,
         "busiest_connection_rows": max(issued),
         "exhausted_connections": exhausted,
@@ -48,26 +50,45 @@ def json_templates(directory, seed):
             file.write(body + b"\t" + wire(answer) + b"\n")
 
 
+@lru_cache(maxsize=32)
+def json_length_prefix(seed):
+    sizes = [row.size for row in islice(plan(seed, TEMPLATES, TEMPLATES, 32, EVENTS, 2), TEMPLATES)]
+    prefix = [0]
+    for size in sizes * 2:
+        prefix.append(prefix[-1] + size)
+    return prefix
+
+
+def admitted_json_bytes(seed, issued):
+    prefix = json_length_prefix(seed)
+    total = 0
+    for connection, count in enumerate(issued):
+        start = cyclic_slot(connection, 0, TEMPLATES)
+        cycles, tail = divmod(count, TEMPLATES)
+        total += cycles * prefix[TEMPLATES] + prefix[start + tail] - prefix[start]
+    return total
+
+
 @dataclass(frozen=True)
 class UploadTemplate:
     body: bytes
     media: str
     size: int
     offsets: tuple[int, int]
-    file_prefix_hash: object
+    file_offset: int
 
 
-def upload_template(seed, row):
+def upload_template(seed, row, recipe):
     identity = hashlib.sha256(f"{seed}:{row.slot}".encode()).hexdigest()
     marker = b"0" * TOKEN_BYTES
     document = b"up-" + seed.encode() + marker
     # The document ID grows by 24 bytes versus the original corpus. Shorten each
     # of the three multipart delimiters by eight to preserve total request size.
     boundary = "bench-" + identity[20:44]
-    prefix = hashlib.shake_128(f"{seed}:{row.slot}".encode()).digest(row.size - TOKEN_BYTES)
+    fixed = hashlib.shake_128(f"{seed}:{row.slot}".encode()).digest(row.size - TOKEN_BYTES)
     file = part(
         "file",
-        prefix + marker,
+        fixed + marker if recipe == LEGACY_RECIPE else marker + fixed,
         "sample-" + "x" * (24 + row.envelope) + ".bin",
         "application/octet-stream",
     )
@@ -79,7 +100,11 @@ def upload_template(seed, row):
     offsets = []
     for field in fields:
         body.extend(delimiter + b"\r\n" + field)
-        offsets.append(len(body) - TOKEN_BYTES)
+        if field is file:
+            file_offset = len(body) - row.size
+        offsets.append(
+            file_offset if field is file and recipe == RECIPE else len(body) - TOKEN_BYTES
+        )
         body.extend(b"\r\n")
     body.extend(delimiter + b"--\r\n")
     return UploadTemplate(
@@ -87,14 +112,14 @@ def upload_template(seed, row):
         f"multipart/form-data; boundary={boundary}",
         row.size,
         tuple(offsets),
-        hashlib.sha256(prefix),
+        file_offset,
     )
 
 
 @lru_cache(maxsize=1)
-def upload_templates(seed):
+def upload_templates(seed, recipe=RECIPE):
     rows = islice(plan(seed, TEMPLATES, TEMPLATES, 0, FILES, 64), TEMPLATES)
-    return tuple(upload_template(seed, row) for row in rows)
+    return tuple(upload_template(seed, row, recipe) for row in rows)
 
 
 def write_upload_templates(directory, seed):
@@ -107,11 +132,16 @@ def write_upload_templates(directory, seed):
     write_rows(directory / CORPUS_FILE, rows)
 
 
-def expected_upload(seed, connection, sequence):
+def expected_upload(seed, connection, sequence, recipe=RECIPE):
     if not (0 <= connection < MAX_CONNECTIONS and 0 <= sequence <= MAX_SEQUENCE):
         raise ValueError("Upload identity outside the recipe range")
-    template = upload_templates(seed)[cyclic_slot(connection, sequence, TEMPLATES)]
+    template = upload_templates(seed, recipe)[cyclic_slot(connection, sequence, TEMPLATES)]
     token = f"{connection:04x}{sequence:08x}"
-    digest = template.file_prefix_hash.copy()
-    digest.update(token.encode())
+    file = memoryview(template.body)[template.file_offset : template.file_offset + template.size]
+    if recipe == LEGACY_RECIPE:
+        digest = hashlib.sha256(file[:-TOKEN_BYTES])
+        digest.update(token.encode())
+    else:
+        digest = hashlib.sha256(token.encode())
+        digest.update(file[TOKEN_BYTES:])
     return f"up-{seed}{token}", template.size, digest.hexdigest(), len(template.body)

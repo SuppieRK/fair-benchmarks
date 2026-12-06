@@ -2,7 +2,7 @@ import pytest
 from publication_fixture import RUN, SERVER, WINDOW, qualify_snapshot
 from test_cycle_publication import publish_cycle
 
-from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import LEGACY_RECIPE as MESSAGE_RECIPE
 from harness.scoring import snapshot_scores
 
 
@@ -64,3 +64,54 @@ def test_published_message_workloads_identify_the_recipe_used_for_replay(tmp_pat
         scenario = snapshot["scenarios"][key]
         assert scenario["load_profile"]["fixture_recipe"] == MESSAGE_RECIPE
         assert scenario["adapters"][SERVER]["eligible_windows"]
+
+
+def test_understated_json_bytes_leave_no_scored_window(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i == 1 and key == "json":
+            path = prefix + "windows/measurement-1/"
+            entries[path + "zrk.json"]["closed_window"]["admitted_request_bytes"] = 2000
+            entries[prefix + WINDOW]["http_message_bytes"]["upload"] = 2000
+
+    monkeypatch.setitem(RUN, "target_contract_version", 5)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=5)
+    assert not snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
+    assert snapshot["scenarios"]["webhook"]["adapters"][SERVER]["eligible_windows"]
+
+
+def test_window_fully_occupied_at_cutoff_and_underdriven_webhook_lanes(tmp_path):
+    from harness.peak_messages import webhook_client_load
+
+    start, cutoff, drained = 0, 10_000_000_000, 11_000_000_000
+    (tmp_path / "lanes.tsv").write_text(f"0\t0\t{drained}\n1\t0\t{drained}\n")
+    admissions = {f"{lane:04x}{0:012x}": 0 for lane in (0, 1)}
+    terminals = {id_: (drained, "correct", 100) for id_ in admissions}
+
+    def replay():
+        return webhook_client_load(tmp_path, admissions, terminals, start, cutoff, drained, 2)
+
+    assert replay()["qualified"]
+    id_ = next(iter(admissions))
+    terminals[id_] = (20_000, "correct", 100)
+    assert replay()["max_idle_gap_ns"] == cutoff - 20_000
+    assert not replay()["qualified"]
+    del admissions[id_]
+    assert replay()["active"] == 1
+    assert not replay()["qualified"]
+
+
+def test_json_admitted_bytes_match_serialized_corpus_across_wraps(tmp_path):
+    from harness.corpus import CORPUS_FILE
+    from harness.http_templates import admitted_json_bytes, json_templates
+
+    seed = "ac" * 16
+    fixtures = tmp_path / "pool"
+    json_templates(fixtures, seed)
+    sizes = [len(row.split(b"\t")[0]) for row in (fixtures / CORPUS_FILE).read_bytes().splitlines()]
+    issued = [0, 3, 128, 257, 99]
+    expected = sum(
+        sizes[(8 * lane + i) % len(sizes)]
+        for lane, count in enumerate(issued)
+        for i in range(count)
+    )
+    assert admitted_json_bytes(seed, issued) == expected

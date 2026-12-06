@@ -143,7 +143,7 @@ export function validateSnapshot(run) {
       adaptersFor(run).length !== 1 || adaptersFor(run)[0] !== server.id
     ) throw new Error("Invalid benchmark server release identity");
   }
-  if ([3, 4].includes(run.cycle?.target_contract_version)) validateBundles(run);
+  if ([3, 4, 5].includes(run.cycle?.target_contract_version)) validateBundles(run);
   validateScores(run);
   return run;
 }
@@ -155,7 +155,7 @@ export function adaptersFor(run) {
 }
 
 export function complete(run) {
-  const succeeded = [3, 4].includes(run.cycle?.target_contract_version)
+  const succeeded = [3, 4, 5].includes(run.cycle?.target_contract_version)
     ? run.outcomes?.measurement === "success"
     : run.conclusion === "success";
   return succeeded && adaptersFor(run).every(

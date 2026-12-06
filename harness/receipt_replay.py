@@ -24,7 +24,7 @@ from harness.corpus import (
     websocket_corpus,
 )
 from harness.http import assert_json
-from harness.http_templates import RECIPE, expected_upload
+from harness.http_templates import RECIPES, expected_upload
 from harness.http_window import (
     PHASES,
     Verification,
@@ -34,7 +34,7 @@ from harness.http_window import (
     read_transport,
     shard_slot,
 )
-from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import RECIPES as MESSAGE_RECIPES
 from harness.message_templates import prepare_templates
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes
@@ -146,7 +146,7 @@ def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
 RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
-    r"((?:measurement/)?(?:admitted|received|window)\.tsv|"
+    r"((?:measurement/)?(?:admitted|received|lanes|window)\.tsv|"
     r"(?:subscriptions|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
 )
 
@@ -192,8 +192,8 @@ def http_receipts(path, prefix, documents, workers, transport):
 
 
 def upload_receipt_record(recipe, seed, worker, workers, connections, receipt):
-    if recipe == RECIPE:
-        return expected_upload(seed, receipt.connection, receipt.sequence)[:3]
+    if recipe in RECIPES:
+        return expected_upload(seed, receipt.connection, receipt.sequence, recipe)[:3]
     slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
     return expected_file(seed, worker, slot)
 
@@ -266,7 +266,7 @@ def matches_disk(files, path, request_bytes):
 
 
 def message_report(path, name, profile, arm, require_webhook_headers):
-    if profile.get("fixture_recipe") == MESSAGE_RECIPE:
+    if profile.get("fixture_recipe") in MESSAGE_RECIPES:
         scenario = profile["scenario"]
         prepare_templates(
             scenario,
@@ -274,6 +274,7 @@ def message_report(path, name, profile, arm, require_webhook_headers):
             window_seed(profile["seed"], Path(name)),
             signing_key(profile["seed"]),
             arm["concurrency"],
+            profile["fixture_recipe"],
         )
         if scenario == "webhook":
             return webhook_report(

@@ -59,6 +59,8 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     with (directory / "admitted.tsv").open() as file:
         if not any(int(line.split("\t", 1)[0][-12:], 16) >= TEMPLATE_COUNT for line in file):
             raise ValueError(f"{scenario}/{path.name}: template wrap missing")
+    if scenario == "webhook":
+        print(f"Webhook client participation: {arm['client_load']}", flush=True)
     row = metrics_row(scenario, path, arm, capacity, staged, preparation)
     print(row, flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

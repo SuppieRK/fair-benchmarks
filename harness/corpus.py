@@ -240,7 +240,7 @@ def rejected_webhook_indices(rows, count, inline):
     return set(sorted(range(count), key=lambda index: rows[index].random[29])[: count // 5])
 
 
-def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
+def webhook_corpus(directory, seed, count, offset, key, *, inline=False, event_id_first=False):
     requests = directory / "requests"
     directory.mkdir(parents=True, exist_ok=True)
     if not inline:
@@ -265,6 +265,8 @@ def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
         event["detail"] = '"' + detail[1:] if r[8] % 2 == 0 else detail
         if r[9] % 2 == 0:
             event = dict(reversed(list(event.items())))
+            if event_id_first:
+                event = {"eventId": event_id, **event}
         body = wire(event).ljust(row.size, b" ")
         if not inline:
             (requests / f"{event_id}.json").write_bytes(body)

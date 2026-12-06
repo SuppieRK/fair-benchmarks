@@ -564,6 +564,8 @@ def window_failure(window):
         return "verification_failed"
     if window.get("exit_code"):
         return "execution_failed"
+    if (window.get("client_load") or {}).get("qualified") is False:
+        return "insufficient_client_load"
     if window.get("target_overload") or any(window.get("errors", {}).values()):
         return "failed"
     return None

@@ -163,7 +163,7 @@ if outcome == 'startup_failure':
 if outcome == 'expired':
     os.close(sys.stdin.fileno())
 identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed','prepared_build')}
-print(json.dumps({'ready': True, 'contract_version': 4, **identity}), flush=True)
+print(json.dumps({'ready': True, 'contract_version': 5, **identity}), flush=True)
 if outcome == 'expired':
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
@@ -312,7 +312,7 @@ def test_worker_samples_known_resource_phases():
     session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
     target_worker.serve_target(session, requests, output)
     ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
-    assert ready == {"ready": True, "contract_version": 4}
+    assert ready == {"ready": True, "contract_version": 5}
     assert snapshot["result"]["monotonic_after_ns"] == 11
     assert failure == {"error": "Invalid resource sampling phase"}
     assert seen == ["measurement-end"]
@@ -327,7 +327,7 @@ def test_lease_interrupt_is_not_a_recoverable_target_command_error():
     output = io.BytesIO()
     with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
         target_worker.serve_target(session, request, output)
-    assert output.getvalue() == b'{"ready": true, "contract_version": 4}\n'
+    assert output.getvalue() == b'{"ready": true, "contract_version": 5}\n'
 
 
 @pytest.mark.parametrize("transition", ["launch", "restart"])

@@ -304,6 +304,8 @@ def qualify_cycle_arm(window, scenario, references, profile):
     if "target_steal_bounds" in window:
         verdicts.append(steal_bound_verdict(window["target_steal_bounds"]))
     verdicts.append(generator_cpu_verdict(window, scenario))
+    if (window.get("client_load") or {}).get("qualified") is False:
+        verdicts.append("insufficient_client_load")
     reasons = set(window.get("generator_limit_reasons") or [])
     if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
         verdicts.append("fixture_exhausted")

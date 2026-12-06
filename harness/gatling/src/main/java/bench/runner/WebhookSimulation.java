@@ -43,6 +43,9 @@ public final class WebhookSimulation extends Simulation {
     private final PrintWriter measuredResponses;
     private final PrintWriter admissions;
     private final PrintWriter window;
+    private final PrintWriter lanes;
+    private static final String LANE = "lane";
+    private static final String ENTERED = "entered";
     private final long durationNanos;
     private final AtomicLong startNanos = new AtomicLong(NOT_STARTED);
 
@@ -64,6 +67,9 @@ public final class WebhookSimulation extends Simulation {
                 ? null : new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("admitted.tsv"), UTF_8));
         window = peakSeconds == 0
                 ? null : new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("window.tsv"), UTF_8));
+        lanes = peakSeconds > 0 && Files.exists(measuredDirectory.resolve("message-recipe.txt"))
+                ? new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("lanes.tsv"), UTF_8))
+                : null;
         var request = requests(measuredDirectory, "measured", count, measuredResponses);
         var measured = peakSeconds == 0
                 ? request.injectOpen(rampUsers(rate * duration).during(Duration.ofSeconds(duration)))
@@ -85,7 +91,7 @@ public final class WebhookSimulation extends Simulation {
             window.println(start + "\t" + (start + durationNanos) + "\t" + System.nanoTime());
         }
         var failed = false;
-        for (var writer : new PrintWriter[]{warmupResponses, measuredResponses, admissions, window}) {
+        for (var writer : new PrintWriter[]{warmupResponses, measuredResponses, admissions, window, lanes}) {
             if (writer != null) {
                 writer.close();
                 failed |= writer.checkError();
@@ -107,11 +113,21 @@ public final class WebhookSimulation extends Simulation {
                     .exec(session -> session.set(LEGACY_DISPATCH, monotonicMillis())).exec(send);
         }
         var nextFixture = new AtomicInteger();
-        return scenario(phase).asLongAs(session -> withinWindow(), false).on(
+        var users = scenario(phase).exec(session -> {
+            if (lanes == null) return session;
+            return session.set(LANE, nextFixture.getAndIncrement()).set(ENTERED, System.nanoTime());
+        });
+        return users.asLongAs(session -> withinWindow(), false).on(
                 exec(session -> admit(session, fixtures, nextFixture, signer))
                         .doIfOrElse(session -> session.contains(ADMITTED_AT))
                         .then(send)
-                        .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))));
+                        .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))))
+                .exec(session -> {
+                    if (lanes != null) {
+                        lanes.println(session.getInt(LANE) + "\t" + session.getLong(ENTERED) + "\t" + System.nanoTime());
+                    }
+                    return session;
+                });
     }
 
     private boolean withinWindow() {
@@ -129,7 +145,7 @@ public final class WebhookSimulation extends Simulation {
         var clean = session.removeAll(HEADER_COUNTS).removeAll(ADMITTED_AT, ACTUAL_BODY, ACTUAL_STATUS, LATENCY_MILLIS).markAsSucceeded();
         Map<String, Object> fixture;
         if (signer != null) {
-            int lane = clean.contains("lane") ? clean.getInt("lane") : nextFixture.getAndIncrement();
+            int lane = clean.getInt(LANE);
             long sequence = clean.contains(SEQUENCE) ? clean.getLong(SEQUENCE) : 0;
             var template = fixtures.get((int) ((lane * 8L + sequence) % fixtures.size()));
             var original = (String) template.get(REQUEST_ID);
@@ -139,7 +155,7 @@ public final class WebhookSimulation extends Simulation {
             fixture = Map.of(REQUEST_ID, id, RAW_BODY, body, "signature",
                     MessageTemplate.signature(signer.get(), body, status == 200),
                     EXPECTED_STATUS, status, REQUEST_NAME, template.get(REQUEST_NAME));
-            clean = clean.set("lane", lane).set(SEQUENCE, sequence + 1);
+            clean = clean.set(SEQUENCE, sequence + 1);
         } else {
             var index = nextFixture.getAndIncrement();
             if (index >= fixtures.size()) return clean;

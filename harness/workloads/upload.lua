@@ -18,7 +18,7 @@ function init(args)
     end
     local manifest = assert(args[1], "pass the upload corpus path after the URL")
     local responsePath = assert(args[2], "pass the response evidence path")
-    seeded = args[3] == "seeded-http-v1"
+    seeded = args[3] == "seeded-http-v2"
     if args[3] == "sharded" then
         manifest = manifest .. "/" .. workerId .. "/corpus.tsv"
         responsePath = responsePath .. "/" .. workerId .. ".responses"
