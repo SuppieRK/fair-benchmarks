@@ -185,7 +185,7 @@ test("reads only published benchmark releases and verifies every referenced dige
   const index = { tag: release.tag_name, revision, digest: `sha256:${checksum}` };
   await assert.rejects(collectReleases([release], () => content, null, [{ ...index, tag: "benchmark-100-1" }]), /archived release/);
   await assert.rejects(collectReleases([release], () => content, null, [{ ...index, revision: "b".repeat(40) }]), /committed index/);
-  assert.deepEqual(await collectReleases([release], () => content, null, []), []);
+  await assert.rejects(collectReleases([release], () => content, null, []), /absent from the committed index/);
   await assert.rejects(collectReleases([{ ...release, immutable: false }], () => content), /mutable/);
   await assert.rejects(collectReleases([{ ...release, assets: [] }], () => content), /Invalid snapshot/);
   await assert.rejects(collectReleases([release], () => "bad"), /Snapshot checksum mismatch/);
@@ -299,6 +299,47 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
   }
 });
 
+
+test("renders frozen releases from each historical snapshot schema and methodology", () => {
+  const site = fileURLToPath(new URL("../", import.meta.url));
+  const testResults = join(site, "test-results");
+  mkdirSync(testResults, { recursive: true });
+  const work = mkdtempSync(join(testResults, "history-"));
+  const out = join(work, "dist");
+  const input = join(work, "catalog.json");
+  const formats = [
+    [1, 1, "Fixture CPU"],
+    [2, 1, "7.0.0"],
+    [2, 2, "wrong anchor"],
+    [2, 3, "network limited"],
+    [2, 4, "share of reference throughput (estimated)"],
+    [2, 5, "Required target CPU share"],
+    [2, 6, "Goodput at double concurrency"],
+    [2, 7, "Double-concurrency probe ratio"],
+  ];
+  try {
+    const runs = formats.map(([schema, method]) => {
+      const file = join(site, "test", "fixtures", `schema-${schema}-methodology-${method}.json`);
+      const run = JSON.parse(readFileSync(file, "utf8"));
+      assert.deepEqual([run.schema, run.methodology_version], [schema, method]);
+      return run;
+    });
+    writeFileSync(input, JSON.stringify(runs));
+    execFileSync(process.execPath, ["node_modules/astro/bin/astro.mjs", "build", "--outDir", out], {
+      cwd: site, env: { ...process.env, BENCHMARK_SNAPSHOTS: input, ASTRO_TELEMETRY_DISABLED: "1", NODE_V8_COVERAGE: "" },
+    });
+    for (const [index, run] of runs.entries()) {
+      const directory = join(out, "runs", keyFor(run));
+      const overview = readFileSync(join(directory, "index.html"), "utf8");
+      assert.ok(overview.includes(`Methodology v${run.methodology_version} at this revision`));
+      const detail = readFileSync(join(directory, "java/javalin/index.html"), "utf8");
+      assert.ok(detail.includes(`/releases/download/benchmark-${keyFor(run)}/`));
+      assert.ok(detail.includes(formats[index][2]), `Missing historical evidence for run ${keyFor(run)}`);
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
 
 test("renders the first server publication and picks up a second release on rebuild", () => {
   const site = fileURLToPath(new URL("../", import.meta.url));

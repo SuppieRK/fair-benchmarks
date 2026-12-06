@@ -250,6 +250,21 @@ jobs:
         run: |
           python -B .github/tests/publication_fixture.py "$BENCHMARK_SCHEMA_FIXTURE"
           node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
+      - name: Verify the published release catalog
+        if: github.event_name == 'pull_request'
+        shell: bash
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/published-snapshots.json
+        run: node scripts/fetch-results.mjs
+      - name: Render every published snapshot
+        if: github.event_name == 'pull_request'
+        shell: bash
+        working-directory: site
+        env:
+          BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/published-snapshots.json
+        run: npm run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.REPORT_COVERAGE == 'true'
         with:
