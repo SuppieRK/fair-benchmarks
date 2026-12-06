@@ -236,11 +236,7 @@ def test_worker_archives_inventory_when_adapter_setup_stops(tmp_path, monkeypatc
     monkeypatch.setattr(target_worker, "TARGET_LOCK", tmp_path / "target.lock")
     monkeypatch.setattr(target_worker, "protect_cleanup", lambda: None)
     monkeypatch.setattr(target_worker.signal, "alarm", lambda seconds: None)
-    monkeypatch.setattr(
-        target_worker.subprocess,
-        "check_output",
-        lambda command, **kwargs: "a" * 40 if "rev-parse" in command else b"",
-    )
+    monkeypatch.setenv("BENCHMARK_VERIFIED_REVISION", "a" * 40)
     request = {
         "prepared_build": descriptor,
         "revision": "a" * 40,

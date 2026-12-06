@@ -247,6 +247,54 @@ def public_sample(record):
     }
 
 
+def startup_receipt_matches(record, seed):
+    payload, expected = startup_events(seed, 1)
+    if record["representative_request"] != {
+        "method": "POST",
+        "path": "/events",
+        "content_type": "application/json",
+        "body_hex": payload.hex(),
+        "expected_status": 200,
+        "expected_json": expected,
+    }:
+        return False
+    response = record["representative_response"]
+    body = bytes.fromhex(response["body_prefix_hex"])
+    if len(body) != response["body_bytes"]:
+        return False
+    Response(response["status"], response["headers"], body).expect_json(200, expected)
+    return True
+
+
+def startup_elapsed(record, phase):
+    launch, health, ready = (record[k] for k in ("launch_ns", "health_ns", "representative_ns"))
+    resources = record["resources"]
+    times = [
+        phase["started_monotonic_ns"],
+        launch,
+        health,
+        ready,
+        resources["sample_started_ns"],
+        resources["sample_finished_ns"],
+        phase["finished_monotonic_ns"],
+    ]
+    if not all(type(t) is int and t >= 0 for t in times) or times != sorted(times):
+        return None
+    elapsed = ready - launch
+    derived = {
+        "ready_ns": ready,
+        "deadline_ns": launch + STARTUP_TIMEOUT_NS,
+        "health_elapsed_ns": health - launch,
+        "readiness_elapsed_ns": elapsed,
+        "representative_elapsed_ns": elapsed,
+    }
+    if 0 < elapsed <= STARTUP_TIMEOUT_NS and all(
+        type(record.get(k)) is int and record[k] == value for k, value in derived.items()
+    ):
+        return elapsed
+    return None
+
+
 def verified_startup(record, cycle, seed):
     """Derive readiness only from the verified probe of the measured process."""
     try:
@@ -254,56 +302,15 @@ def verified_startup(record, cycle, seed):
             record["attempt"] != 1
             or record["status"] != "ready"
             or record.get("failure") is not None
-        ):
-            return None
-        resources = record["resources"]
-        if record["pid"] != resources["pid"] or record["pid"] != cycle["pid"]:
-            return None
-        payload, expected = startup_events(seed, 1)
-        if record["representative_request"] != {
-            "method": "POST",
-            "path": "/events",
-            "content_type": "application/json",
-            "body_hex": payload.hex(),
-            "expected_status": 200,
-            "expected_json": expected,
-        }:
-            return None
-        response = record["representative_response"]
-        body = bytes.fromhex(response["body_prefix_hex"])
-        if len(body) != response["body_bytes"]:
-            return None
-        Response(response["status"], response["headers"], body).expect_json(200, expected)
-        [phase] = [p for p in cycle["phases"] if p["name"] == "startup"]
-        launch, health, ready, deadline = (
-            record[k] for k in ("launch_ns", "health_ns", "representative_ns", "deadline_ns")
-        )
-        times = [
-            phase["started_monotonic_ns"],
-            launch,
-            health,
-            ready,
-            resources["sample_started_ns"],
-            resources["sample_finished_ns"],
-            phase["finished_monotonic_ns"],
-        ]
-        if (
-            not all(type(t) is int and t >= 0 for t in times)
-            or times != sorted(times)
-            or ready == launch
-            or deadline != launch + STARTUP_TIMEOUT_NS
-            or ready > deadline
             or record["clock"] != "CLOCK_MONOTONIC"
             or record["readiness_probe"] != "events"
-            or record["ready_ns"] != ready
-            or record["health_elapsed_ns"] != health - launch
-            or any(
-                record[k] != ready - launch
-                for k in ("readiness_elapsed_ns", "representative_elapsed_ns")
-            )
+            or record["pid"] != record["resources"]["pid"]
+            or record["pid"] != cycle["pid"]
+            or not startup_receipt_matches(record, seed)
         ):
             return None
-        return ready - launch
+        [phase] = [p for p in cycle["phases"] if p["name"] == "startup"]
+        return startup_elapsed(record, phase)
     except AssertionError, KeyError, TypeError, ValueError, AttributeError, RecursionError:
         return None
 
@@ -335,7 +342,7 @@ def target_details(spool, *, cycle=False, startup_seed=None):
             details["_process"] = take(resource, ("pid", "start_time_ticks"))
         else:
             for attempt in attempts:
-                if attempt["status"] == "ready":
+                if attempt.get("status") == "ready":
                     attempt.update(status="unverified", readiness_elapsed_ns=None)
         package = document(documents, "bundle.json")
         if package:
