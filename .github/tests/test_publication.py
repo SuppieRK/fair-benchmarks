@@ -84,11 +84,12 @@ def test_secret_audit_reads_nested_archives(tmp_path, secret):
         audit_evidence(tmp_path, markers)
 
 
-def test_audit_distinguishes_ssh_alias_from_public_jar_vocabulary(tmp_path):
+@pytest.mark.parametrize("destination", ["benchmark@target", "target"])
+def test_audit_distinguishes_ssh_alias_from_public_jar_vocabulary(tmp_path, destination):
     markers = secret_markers(
         {
             "BENCHMARK_ENDPOINT": "http://192.0.2.7:8080",
-            "BENCHMARK_SSH_DESTINATION": "benchmark@target",
+            "BENCHMARK_SSH_DESTINATION": destination,
             "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-key-material",
         }
     )
@@ -1042,7 +1043,7 @@ def test_attempt_outcomes_distinguish_measurement_from_cleanup(
 
     monkeypatch.setattr(publish_results, "github", request)
     assert publish_results.attempt_outcomes(REPO, "128", "2") == dict(
-        zip(("measurement", "cleanup"), expected, strict=True)
+        zip(("measurement", "cleanup", "cycle_step"), (*expected, cycle), strict=True)
     )
 
 

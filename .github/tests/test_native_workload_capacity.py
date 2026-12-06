@@ -68,12 +68,20 @@ def test_published_message_workloads_identify_the_recipe_used_for_replay(tmp_pat
         assert scenario["adapters"][SERVER]["eligible_windows"]
 
 
-def test_understated_json_bytes_leave_no_scored_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body_only", [False, True])
+def test_understated_json_bytes_leave_no_scored_window(tmp_path, monkeypatch, body_only):
     def edit(i, key, entries, prefix):
         if i == 1 and key == "json":
             path = prefix + "windows/measurement-1/"
-            entries[path + "zrk.json"]["closed_window"]["admitted_request_bytes"] = 2000
-            entries[prefix + WINDOW]["http_message_bytes"]["upload"] = 2000
+            transport = entries[path + "zrk.json"]["closed_window"]
+            # The fixture includes exactly 100 framing bytes per admission.
+            value = (
+                transport["admitted_request_bytes"] - 100 * transport["issued"]
+                if body_only
+                else 2000
+            )
+            transport["admitted_request_bytes"] = value
+            entries[prefix + WINDOW]["http_message_bytes"]["upload"] = value
 
     monkeypatch.setitem(RUN, "target_contract_version", 5)
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=5)

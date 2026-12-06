@@ -14,7 +14,13 @@ from tempfile import TemporaryDirectory
 
 from harness.benchmark_identity import measured_target_contract, measurement_revision
 from harness.benchmark_run import completed_attempt, github
-from harness.publication import SNAPSHOT, build_snapshot, cycle_stage, matching_contract
+from harness.publication import (
+    SNAPSHOT,
+    build_snapshot,
+    completed_cycle_step,
+    cycle_stage,
+    matching_contract,
+)
 from harness.runtime import read_json, sha256_file
 from harness.verify import SCENARIOS
 
@@ -52,6 +58,7 @@ def attempt_outcomes(repository, run_id, attempt):
         "success" if "success" in cleanup else "skipped",
     )
     measurement = steps.get("Measure and checkpoint all seven workloads", "unknown")
+    cycle_step = measurement
     if measurement == "success":
         audit = steps.pop("Audit the manifest after an interrupted controller", "unknown")
         failures = [status for status in steps.values() if status not in {"success", "skipped"}]
@@ -66,7 +73,7 @@ def attempt_outcomes(repository, run_id, attempt):
         if benchmark_status != "success" and not cleanup_only_failure:
             failures.append(benchmark_status)
         measurement = next(iter(failures), measurement)
-    return {"measurement": measurement, "cleanup": cleanup_outcome}
+    return {"measurement": measurement, "cleanup": cleanup_outcome, "cycle_step": cycle_step}
 
 
 def repository_lookup(repository, selection, value):
@@ -464,9 +471,8 @@ def evidence_artifacts(repository, run_id, attempt):
 
 
 def require_complete_checkpoints(artifacts, run, attempt):
-    outcome = run.get("outcomes", {}).get("measurement", run["conclusion"])
     prefix = f"benchmark-cycle-{attempt}-"
-    if outcome != "success" or not (
+    if not completed_cycle_step(run) or not (
         run.get("target_contract_version", 0) in (3, 4, 5) or any(artifacts.glob(prefix + "*"))
     ):
         return

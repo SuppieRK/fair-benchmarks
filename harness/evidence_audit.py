@@ -19,10 +19,14 @@ def secret_markers(environment):
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
     ssh_host = destination.rsplit("@", 1)[-1]
-    values = {endpoint.hostname, destination}
+    values = {endpoint.hostname}
     # A single-label SSH alias can also be an ordinary word in public libraries.
     # The full SSH destination and the actual benchmark endpoint remain private.
-    if "." in ssh_host or ":" in ssh_host:
+    if "@" in destination:
+        values.add(destination)
+    if "." not in ssh_host and ":" not in ssh_host:
+        values.update((f"@{ssh_host}", f"ssh {ssh_host}", f"hostname {ssh_host}", f"://{ssh_host}"))
+    else:
         values.add(ssh_host)
     material = [
         line.strip()

@@ -75,7 +75,9 @@ class Provider:
             raise ScalewayError(method, 404)
         if method == "DELETE":
             if kind == "servers":
-                assert set(items[identity]["volumes"]) == {"0"}, "Unsafe removal of an attached disk"
+                assert set(items[identity]["volumes"]) == {"0"}, (
+                    "Unsafe removal of an attached disk"
+                )
             self.deleted.append(kind)
             del items[identity]
         if method == "PATCH":
@@ -132,6 +134,7 @@ def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
     lease.create("STANDARD2-A2C-8G")
     extra = provider.add("volumes", project_id=PROJECT, name="recovery", status="available")
     server = next(iter(provider.items["servers"].values()))
+
     def attach_during_shutdown(*_args, **_kwargs):
         server["volumes"]["1"] = {**extra, "volume_type": "sbs_volume"}
 
@@ -139,6 +142,30 @@ def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
     with pytest.raises(RuntimeError, match="unrecognized"):
         lease.teardown()
     assert provider.items["volumes"][extra["id"]]["name"] == "recovery"
+
+
+def test_server_delete_retry_rechecks_attached_volumes(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    lease.create("STANDARD2-A2C-8G")
+    server = next(iter(provider.items["servers"].values()))
+    request = provider.request
+
+    def reconnect(method, path, payload=None):
+        if method == "DELETE" and path.endswith(server["id"]):
+            assert "1" not in server["volumes"]
+            disk = provider.add("volumes", project_id=PROJECT, name="recovery", status="in_use")
+            server["volumes"]["1"] = {**disk, "volume_type": "sbs_volume"}
+            raise OSError("Temporary provider failure")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", reconnect)
+    with pytest.raises(RuntimeError, match="attached volumes"):
+        lease.teardown()
+    assert not provider.deleted
 
 
 def test_recovery_reports_legacy_orphan_without_deleting_it():

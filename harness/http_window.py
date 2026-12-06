@@ -20,6 +20,10 @@ GOODPUT_UNITS = {
 }
 
 
+def minimum_http_request_bytes(body_bytes, issued):
+    return body_bytes + issued * len(b"GET / HTTP/1.1\r\n\r\n")
+
+
 def nonnegative(value):
     if type(value) is not int or value < 0:
         raise ValueError(f"Invalid HTTP window count: {value!r}")

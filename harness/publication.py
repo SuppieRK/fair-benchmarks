@@ -19,6 +19,7 @@ from harness.http import Response, assert_json
 from harness.http_window import (
     Verification,
     generator_utilization,
+    minimum_http_request_bytes,
     read_transport,
     verified_phase_counts,
     worker_phase_rows,
@@ -1322,12 +1323,14 @@ def capacity_matches(prefix, profile, arm, transport, workers):
             transport["input_exhausted_connections"],
             profile["fixture_recipe"],
         )
-        if profile["scenario"] == "json" and transport[
-            "admitted_request_bytes"
-        ] < http_templates.admitted_json_bytes(
-            window_seed(profile["seed"], Path(prefix)), transport["issued_by_connection"]
-        ):
-            return False
+        if profile["scenario"] == "json":
+            body = http_templates.admitted_json_bytes(
+                window_seed(profile["seed"], Path(prefix)), transport["issued_by_connection"]
+            )
+            if transport["admitted_request_bytes"] < minimum_http_request_bytes(
+                body, transport["issued"]
+            ):
+                return False
         return arm.get("fixture_capacity") == expected_capacity
     if "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
         expected_capacity = fixture_capacity(
@@ -2178,6 +2181,11 @@ def add_server_version(snapshot, scenarios, rosters, main_sequence):
         )
 
 
+def completed_cycle_step(run):
+    outcomes = run.get("outcomes", {})
+    return outcomes.get("cycle_step", outcomes.get("measurement", run["conclusion"])) == "success"
+
+
 def collect_snapshot_evidence(artifacts, release, identity, attempt, *, complete=False):
     cycle = artifacts / "cycle"
     if cycle.is_dir():
@@ -2207,7 +2215,7 @@ def build_snapshot(
         release,
         identity,
         run["run_attempt"],
-        complete=run.get("outcomes", {}).get("measurement", run["conclusion"]) == "success",
+        complete=completed_cycle_step(run),
     )
     if not matching_contract(run, cycle_record or {}):
         raise ValueError("Evidence target contract differs from the measured Git tree")

@@ -196,7 +196,7 @@ class TargetLease:
         self.record_boot_volume(server["id"], server["volumes"]["0"])
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
-    def delete(self, root, kind, identity):
+    def delete(self, root, kind, identity, *, boot=None):
         path = f"{root}/{kind}/{UUID(identity)}"
         deadline = monotonic() + API_TIMEOUT
         while monotonic() < deadline:
@@ -204,6 +204,12 @@ class TargetLease:
                 if kind == "volumes" and self.client.request("GET", path)["status"] != "available":
                     sleep(3)
                     continue
+                if kind == "servers":
+                    attachments = self.client.request("GET", path)["server"]["volumes"]
+                    if not boot or {slot: v["id"] for slot, v in attachments.items()} != {
+                        "0": boot
+                    }:
+                        raise RuntimeError("Unexpected attached volumes remain after detachment")
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:
@@ -241,13 +247,14 @@ class TargetLease:
         servers = tuple(self.inventory("servers"))
         for server in servers:
             instance = self.client.instance(server["id"])
+            path = f"{self.client.instances}/servers/{UUID(server['id'])}"
             try:
                 set_power(instance, running=False)
+                server = self.client.request("GET", path)["server"]
             except ScalewayError as error:
                 if error.status != 404:
                     raise
-            path = f"{self.client.instances}/servers/{UUID(server['id'])}"
-            server = self.client.request("GET", path)["server"]
+                continue
             boot = server["volumes"].get("0", {}).get("id")
             if f"boot-server={server['id']}" not in owned.get(boot, {}).get("tags", ()):
                 unresolved.append(server["id"])
@@ -255,10 +262,7 @@ class TargetLease:
             data_disks = [v["id"] for slot, v in server["volumes"].items() if slot != "0"]
             for disk in data_disks:
                 self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(disk))})
-            fresh = self.client.request("GET", path)["server"]
-            if {slot: volume["id"] for slot, volume in fresh["volumes"].items()} != {"0": boot}:
-                raise RuntimeError("Unexpected attached volumes remain after detachment")
-            self.delete(self.client.instances, "servers", server["id"])
+            self.delete(self.client.instances, "servers", server["id"], boot=boot)
         return unresolved
 
     def delete_remaining(self):

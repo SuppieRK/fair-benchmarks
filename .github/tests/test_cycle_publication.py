@@ -203,6 +203,7 @@ def test_successful_measurement_requires_every_checkpoint_before_restore(tmp_pat
     release = tmp_path / "release"
     monkeypatch.setattr(publish_results, "measurement_revision", lambda _: "b" * 64)
     monkeypatch.setattr(publish_results, "main_sequence", lambda _: 5)
+    run["outcomes"].update(cycle_step="success", measurement="failure")
     with pytest.raises(ValueError, match="launch-4"):
         publish_results.prepare_release(tmp_path, release, run, None, REVISION, 2)
     assert not release.exists()

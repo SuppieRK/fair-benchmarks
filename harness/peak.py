@@ -24,7 +24,12 @@ from harness.host_inventory import (
     resource_limits,
     workload_protocol,
 )
-from harness.http_window import FILE_BOUNDS, file_admissions, reconcile_http_window
+from harness.http_window import (
+    FILE_BOUNDS,
+    file_admissions,
+    minimum_http_request_bytes,
+    reconcile_http_window,
+)
 from harness.measure import (
     LOAD,
     ZRK_LOG,
@@ -506,8 +511,8 @@ class ZrkWindows:
                 )
             self.record_offered_inputs(path, details)
             body_bytes = details.get("input", {}).get("request_body_bytes", 0)
-            if details["http_message_bytes"]["upload"] < body_bytes + details["issued"] * len(
-                b"GET / HTTP/1.1\r\n\r\n"
+            if details["http_message_bytes"]["upload"] < minimum_http_request_bytes(
+                body_bytes, details["issued"]
             ):
                 raise ValueError("Invalid zrk admitted HTTP request bytes for the offered fixtures")
             summary = {
