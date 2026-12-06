@@ -43,6 +43,12 @@ export function readSnapshots(path = process.env.BENCHMARK_SNAPSHOTS) {
   return runs.map(validateSnapshot).toSorted((a, b) => b.run_id - a.run_id || b.attempt - a.attempt);
 }
 
+function validateEvidence(record, filename) {
+  if (record.asset !== undefined && (record.asset !== filename || !/^[0-9a-f]{64}$/.test(record.sha256))) {
+    throw new Error(`Invalid evidence reference for ${filename}`);
+  }
+}
+
 function validateAdapter(id, adapter, result) {
   const parts = adapter.split("/");
   if (parts.length !== 2 || parts.some((part) => !slug.test(part))) {
@@ -51,10 +57,7 @@ function validateAdapter(id, adapter, result) {
   if (!object(result) || typeof result.status !== "string") {
     throw new Error(`Invalid adapter result for ${id}/${adapter}`);
   }
-  if (result.asset !== undefined && (
-    result.asset !== `${id}--${parts.join("--")}.tar.gz` ||
-    !/^[0-9a-f]{64}$/.test(result.sha256)
-  )) throw new Error(`Invalid evidence reference for ${id}/${adapter}`);
+  validateEvidence(result, `${id}--${parts.join("--")}.tar.gz`);
   if (result.median_goodput != null && !nonnegative(result.median_goodput)) {
     throw new Error(`Invalid median goodput for ${id}/${adapter}`);
   }
@@ -91,6 +94,10 @@ export function validateSnapshot(run) {
   for (const [id, scenario] of Object.entries(run.scenarios)) {
     if (scenario === null) continue;
     if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
+    for (const [phase, control] of Object.entries(scenario.anchor ?? {})) {
+      if (!["before", "after"].includes(phase) || !object(control)) throw new Error("Invalid control evidence");
+      validateEvidence(control, `anchor-${phase}--${id}.tar.gz`);
+    }
     for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
   }
   if (run.schema === 2) {

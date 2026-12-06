@@ -70,7 +70,7 @@ def verify_published(repository, release, run):
         result["asset"]: f"sha256:{result['sha256']}"
         for scenario in snapshot["scenarios"].values()
         if scenario
-        for result in scenario["adapters"].values()
+        for result in (*scenario["adapters"].values(), *(scenario.get("anchor") or {}).values())
         if "asset" in result
     }
     expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()

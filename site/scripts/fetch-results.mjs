@@ -31,7 +31,8 @@ export async function collectReleases(releases, download, requiredTag, index = n
     }
     const assets = new Map(release.assets.map(({ name, digest }) => [name, digest]));
     for (const scenario of Object.values(run.scenarios)) {
-      for (const result of Object.values(scenario?.adapters ?? {})) {
+      const evidence = [...Object.values(scenario?.adapters ?? {}), ...Object.values(scenario?.anchor ?? {})];
+      for (const result of evidence) {
         if (result.asset && assets.get(result.asset) !== `sha256:${result.sha256}`) {
           throw new Error(`Missing or changed evidence asset ${result.asset} on ${release.tag_name}`);
         }

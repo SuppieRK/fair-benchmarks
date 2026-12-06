@@ -441,6 +441,16 @@ def test_publisher_verifies_control_build_boot_and_workload_from_evidence(tmp_pa
     controls = snapshot["scenarios"]["health"]["anchor"]
     assert controls["after"]["status"] == "wrong_anchor"
     assert controls["before"]["status"] == "measured"
+    for phase, control in controls.items():
+        asset = tmp_path / "release" / f"anchor-{phase}--health.tar.gz"
+        assert control["asset"] == asset.name
+        assert control["sha256"] == sha256_file(asset)
+        with tarfile.open(asset) as public:
+            assert "unused.log" not in public.getnames()
+            assert "remote-target.tar.gz" not in public.getnames()
+            assert "interfaces" not in json.load(public.extractfile("target.json"))
+            assert json.load(public.extractfile("control.json"))["status"] == control["status"]
+            assert json.load(public.extractfile("windows.json"))[0]["goodput"] == 12
     assert controls["before"]["goodput"] == 12
     assert controls["before"]["build_sha256"] == snapshot["server"]["build_sha256"]
 

@@ -301,7 +301,7 @@ def checked_median(windows, reported):
     return measured
 
 
-def public_bundle(path, result, cohort):
+def public_bundle(path, result, cohort, control=None):
     documents = {
         "measurement.json": take(
             result,
@@ -329,6 +329,8 @@ def public_bundle(path, result, cohort):
             for launch in result["launches"]
         ],
     }
+    if control is not None:
+        documents["control.json"] = control
     with tarfile.open(path, "w:gz") as archive:
         for name, document_data in documents.items():
             contents = (json.dumps(document_data, indent=2, allow_nan=False) + "\n").encode()
@@ -518,7 +520,22 @@ def collect_launches(directory, cohort, adapters, expected_launches):
     return results
 
 
-def collect_anchor(directory, cohort, candidates):
+def publish_launches(release, asset, cohort, launches, codes, expected_launches, control=None):
+    result = combine_launches(launches, codes, expected_launches)
+    result["telemetry"] = [
+        take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
+        for record in launches
+    ]
+    for name in ("target_timeline", "runner_timelines", "replay"):
+        result.pop(name, None)
+    checksum = public_bundle(release / asset, result, cohort, control)
+    del result["telemetry"]
+    for window in result["windows"]:
+        window.pop("latency_histograms", None)
+    return {**result, "asset": asset, "sha256": checksum}
+
+
+def collect_anchor(directory, cohort, candidates, release):
     phases = {}
     boots = {
         launch.get("target_boot_sha256") for launches in candidates.values() for launch in launches
@@ -556,6 +573,12 @@ def collect_anchor(directory, cohort, candidates):
             "goodput": record["median_goodput"],
             **take(record, ("build_sha256", "dependencies_sha256", "source_sha256")),
         }
+        asset = f"anchor-{phase}--{cohort['scenario']}.tar.gz"
+        control = {**phases[phase], "phase": phase, "expected_id": CONTROL_ID}
+        published = publish_launches(
+            release, asset, cohort, [{**record, "launch": 1}], {1: code}, 1, control
+        )
+        phases[phase].update(take(published, ("asset", "sha256")))
     return phases
 
 
@@ -572,19 +595,10 @@ def collect_scenario(directory, scenario, identity, release):
             if identifier == adapter
         }
         if launches:
-            result = combine_launches(launches, codes, expected_launches)
             asset = f"{scenario}--{adapter.replace('/', '--')}.tar.gz"
-            result["telemetry"] = [
-                take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
-                for record in launches
-            ]
-            for name in ("target_timeline", "runner_timelines", "replay"):
-                result.pop(name, None)
-            checksum = public_bundle(release / asset, result, cohort)
-            del result["telemetry"]
-            for window in result["windows"]:
-                window.pop("latency_histograms", None)
-            published[adapter] = {**result, "asset": asset, "sha256": checksum}
+            published[adapter] = publish_launches(
+                release, asset, cohort, launches, codes, expected_launches
+            )
         else:
             published[adapter] = {
                 "status": "missing",
@@ -601,7 +615,7 @@ def collect_scenario(directory, scenario, identity, release):
         "harness_revision": cohort.get("harness_revision"),
         "server_roster": cohort.get("server_roster"),
         "reference_path": cohort.get("reference_path"),
-        "anchor": collect_anchor(directory, cohort, results),
+        "anchor": collect_anchor(directory, cohort, results, release),
         "methodology_version": cohort["methodology_version"],
         "methodology_sha256": cohort["methodology_sha256"],
         "adapters": published,

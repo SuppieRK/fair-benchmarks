@@ -166,10 +166,13 @@ test("validates source identities and evidence paths", () => {
 
 test("reads only published benchmark releases and verifies every referenced digest", async () => {
   const run = snapshot();
+  const control = { status: "failed", asset: "anchor-before--health.tar.gz", sha256: digest };
+  run.scenarios.health.anchor = { before: control };
   const content = Buffer.from(`\uFEFF${JSON.stringify(run)}`);
   const checksum = createHash("sha256").update(content).digest("hex");
   const assets = Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario.adapters)
     .map((result) => ({ name: result.asset, digest: `sha256:${result.sha256}` })));
+  assets.push({ name: control.asset, digest: `sha256:${control.sha256}` });
   const release = {
     tag_name: "benchmark-128-2", draft: false, immutable: true,
     assets: [{ id: 1, name: "snapshot.json", digest: `sha256:${checksum}` }, ...assets],
@@ -239,6 +242,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(html("methodology"), /id="workloads"/);
     assert.match(html("methodology"), /verified subscriber deliveries per second/);
     const run = snapshot();
+    run.scenarios.health.anchor = { after: {status: "failed", asset: "anchor-after--health.tar.gz", sha256: digest} };
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
     if (external) {
       const fixture = readSnapshots(external).find(({ schema }) => schema === 2);
@@ -264,6 +268,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(html("runs", "128-2", "compare"), /Passing windows \(median\)/);
     assert.match(html("runs", "128-2", "compare"), /80–120/);
     const detail = html("runs", "128-2", "java", "javalin");
+    assert.match(detail, /benchmark-128-2\/anchor-after--health\.tar\.gz/);
     assert.match(detail, /benchmark-128-2\/health--java--javalin\.tar\.gz/);
     assert.match(detail, /9\.09<small> of 18<\/small>/);
     assert.match(detail, /8\.8–9\.4/);

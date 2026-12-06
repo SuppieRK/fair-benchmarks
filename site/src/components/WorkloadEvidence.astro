@@ -40,20 +40,6 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         </details>
       </div>
       {workload === "websocket" && <p class="status">{websocketMetrics}</p>}
-      {Object.keys(cohort?.anchor ?? {}).length > 0 && (
-        <details open data-collapsed class="disclosure">
-          <summary>Workload control <small>Before and after the candidate launches</small></summary>
-          <dl class="fact-grid disclosure-body">
-            {["before", "after"].map((phase) => {
-              const control = cohort.anchor[phase];
-              return <div><dt>{phase === "before" ? "Before" : "After"}</dt><dd>
-                {control?.status === "measured" ? `${format(control.goodput)} ${info.unit}` :
-                  (control?.status ?? "missing").replaceAll("_", " ")}
-              </dd></div>;
-            })}
-          </dl>
-        </details>
-      )}
       <details open data-collapsed class="disclosure">
         <summary>Measurement windows <small>{passing} of {windows.length} passing</small></summary>
         <div class="disclosure-body">
@@ -107,6 +93,10 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
               <li>
                 <strong>Window {window.repetition ?? index + 1}{window.launch && ` · launch ${window.launch}`}</strong>
                 <dl class="fact-grid">
+                  {Object.entries(window.network_share ?? {}).map(([direction, share]) => (
+                    <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput</dt><dd>{percentage(share)}</dd></div>
+                  ))}
+                  {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
                   <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>
                   <div><dt>Target peak RSS</dt><dd>{withUnit(window.target_after?.peak_rss_kib, "MiB", 1024)}</dd></div>
                   <div><dt>Generator CPU share</dt><dd>{percentage(window.generator_busy)}</dd></div>
@@ -132,6 +122,21 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
   )}
   {result?.failure?.type && <p class="status">Failure type <code>{result.failure.type}</code>{result.failure.stage && ` · ${result.failure.stage}`}</p>}
 
+  {Object.keys(cohort?.anchor ?? {}).length > 0 && (
+    <details open data-collapsed class="disclosure">
+      <summary>Workload control <small>Before and after the candidate launches</small></summary>
+      <dl class="fact-grid disclosure-body">
+        {["before", "after"].map((phase) => {
+          const control = cohort.anchor[phase];
+          return <div><dt>{phase === "before" ? "Before" : "After"}</dt><dd>
+            {control?.status === "measured" ? `${format(control.goodput)} ${info.unit}` :
+              (control?.status ?? "missing").replaceAll("_", " ")}
+            {control?.asset && <p><a href={assetURL(run, control.asset)}>Download {phase} control evidence</a></p>}
+          </dd></div>;
+        })}
+      </dl>
+    </details>
+  )}
   {(result?.asset || generator?.architecture) && (
     <details open data-collapsed class="disclosure">
       <summary>Machines <small>Benchmark target and load generator</small></summary>
