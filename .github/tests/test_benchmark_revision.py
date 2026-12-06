@@ -72,12 +72,19 @@ def test_manifest_excludes_submission_and_provider_but_hashes_control_changes(tm
     control.write_text("fixed control")
     original = commit()
     (tmp_path / "harness/scaleway_target.py").write_text("different machine")
+    (tmp_path / "harness/benchmark_hosting.py").write_text("different upload and timeout")
+    uploader = tmp_path / ".github/benchmark-artifacts/upload.mjs"
+    uploader.parent.mkdir(parents=True)
+    uploader.write_text("changed upload client")
     candidate = tmp_path / "python/aiohttp/app.py"
     candidate.parent.mkdir(parents=True)
     candidate.write_text("upgraded submission")
     assert commit() == original
+    (tmp_path / "harness/benchmark_actions.py").write_text("different launch order")
+    changed_order = commit()
+    assert changed_order != original
     control.write_text("changed measurement")
-    assert commit() != original
+    assert commit() != changed_order
 
 
 def test_rejects_an_incompatible_target_before_workload():

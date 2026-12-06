@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,14 +12,14 @@ from time import monotonic
 
 from harness.automation import adapter_matrix, install_java
 from harness.benchmark_hosting import (
-    CHECKPOINT_TIMEOUT,
-    COHORT_BUDGET,
+    COHORT_FILE,
+    GENERATOR_INVENTORY,
+    budget_launches,
     configure_target,
-    connection_settings,
+    run_action,
 )
 from harness.benchmark_identity import measurement_revision
 from harness.corpus import fixed_seed
-from harness.evidence_audit import audit_evidence, secret_markers
 from harness.host_inventory import (
     check_cpu_cores,
     host_inventory,
@@ -37,9 +36,6 @@ PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
 METHODOLOGY_VERSION = 2
-COHORT_FILE = "cohort.json"
-GENERATOR_INVENTORY = "generator-host.json"
-ARTIFACT_CREDENTIALS = ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL", "ACTIONS_RESULTS_URL")
 
 
 def load_cpu_ids(profile, scenario):
@@ -119,30 +115,6 @@ def launch_schedule(adapters, launches, seed):
     ]
 
 
-def checkpoint_launch(results, output, cohort, markers, credentials):
-    files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
-    files.extend(sorted(output.glob("*.log")))
-    for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
-        files.extend(sorted(output.glob(f"*/{name}")))
-    audit_evidence(output, markers)
-    audit_evidence(results / COHORT_FILE, markers)
-    audit_evidence(results / GENERATOR_INVENTORY, markers)
-    artifact = f"benchmark-{cohort['scenario']}-{cohort['github_run_attempt']}-{output.name}"
-    subprocess.run(
-        [
-            "node",
-            ROOT / ".github/benchmark-artifacts/upload.mjs",
-            artifact,
-            results,
-            *files,
-        ],
-        check=True,
-        timeout=CHECKPOINT_TIMEOUT,
-        env={**os.environ, **credentials},
-    )
-    shutil.rmtree(output)
-
-
 def launch_adapter(adapter, output, scenario, target_file, arguments, child_environment):
     name = f"{adapter['language']}-{adapter['adapter']}"
     print(f"Running {scenario} for {name}, {output.name}", flush=True)
@@ -174,16 +146,6 @@ def launch_adapter(adapter, output, scenario, target_file, arguments, child_envi
     return result.returncode
 
 
-def budget_launches(profile, target_profile):
-    window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
-    if window_budget + 120 >= target_profile.lease_seconds:
-        raise ValueError("Leave at least two minutes of the target lease for setup and evidence")
-    launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
-    if (profile["launches"] + 2) * launch_budget + 300 >= COHORT_BUDGET:
-        raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
-    return launch_budget
-
-
 def check_dispatch(environment):
     # Actions expressions compare strings without regard to case.
     dispatch = (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF"))
@@ -194,8 +156,8 @@ def check_dispatch(environment):
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
 
 
-def run_cohort(environment, *, results=None, credentials=None):
-    deadline = monotonic() + COHORT_BUDGET
+def run_cohort(environment, *, results=None, checkpoint=None, budget=budget_launches):
+    started = monotonic()
     check_dispatch(environment)
     scenario = environment["BENCHMARK_SCENARIO"]
     if scenario not in SCENARIOS:
@@ -239,7 +201,7 @@ def run_cohort(environment, *, results=None, credentials=None):
         target_profile, target_file, ssh_path, markers = configure_target(
             environment, directory, revision
         )
-        launch_budget = budget_launches(profile, target_profile)
+        job = budget(profile, target_profile, started)
         results.mkdir(parents=True, exist_ok=True)
         write_json(manifest, cohort)
         write_json(
@@ -265,44 +227,35 @@ def run_cohort(environment, *, results=None, credentials=None):
         write_json(manifest, cohort)
 
         def run_anchor(phase):
-            started = monotonic()
-            if started + launch_budget + 120 >= deadline:
-                raise TimeoutError("Insufficient job time for the anchor and final path check")
-            output = results / f"anchor-{phase}"
-            output.mkdir()
-            cohort["anchor_exit_codes"][phase] = launch_adapter(
-                {"language": "python", "adapter": CONTROL_ADAPTER},
-                output,
-                scenario,
-                target_file,
-                arguments,
-                child_environment,
-            )
-            write_json(manifest, cohort)
-            if credentials:
-                checkpoint_launch(results, output, cohort, markers, credentials)
-            return monotonic() - started
+            with job.launch(anchor=True):
+                output = results / f"anchor-{phase}"
+                output.mkdir()
+                cohort["anchor_exit_codes"][phase] = launch_adapter(
+                    {"language": "python", "adapter": CONTROL_ADAPTER},
+                    output,
+                    scenario,
+                    target_file,
+                    arguments,
+                    child_environment,
+                )
+                write_json(manifest, cohort)
+                if checkpoint:
+                    checkpoint(results, output, cohort, markers)
 
         cohort["anchor_exit_codes"] = {}
-        anchor_budget = max(launch_budget, run_anchor("before"))
-        candidate_budget = launch_budget
+        run_anchor("before")
         for number, order in enumerate(rounds, start=1):
-            started = monotonic()
-            if started + candidate_budget + anchor_budget + 120 >= deadline:
-                raise TimeoutError(
-                    "Insufficient job time for another launch and audited checkpoint"
-                )
-            output = results / f"launch-{number}"
-            output.mkdir()
-            for adapter in order:
-                code = launch_adapter(
-                    adapter, output, scenario, target_file, arguments, child_environment
-                )
-                cohort["outcomes"].append({**adapter, "launch": number, "exit_code": code})
-                write_json(manifest, cohort)
-            if credentials:
-                checkpoint_launch(results, output, cohort, markers, credentials)
-            candidate_budget = max(candidate_budget, monotonic() - started)
+            with job.launch(anchor=False):
+                output = results / f"launch-{number}"
+                output.mkdir()
+                for adapter in order:
+                    code = launch_adapter(
+                        adapter, output, scenario, target_file, arguments, child_environment
+                    )
+                    cohort["outcomes"].append({**adapter, "launch": number, "exit_code": code})
+                    write_json(manifest, cohort)
+                if checkpoint:
+                    checkpoint(results, output, cohort, markers)
         run_anchor("after")
         cohort["reference_path"]["after"] = check_reference_path(
             target_profile, environment=child_environment
@@ -314,34 +267,6 @@ def run_cohort(environment, *, results=None, credentials=None):
     )
 
 
-def run_action(action, environment):
-    runner = Path(environment["RUNNER_TEMP"])
-    settings = connection_settings(environment, runner)
-    scenario = settings["BENCHMARK_SCENARIO"]
-    if scenario not in SCENARIOS:
-        raise ValueError(f"Unknown benchmark scenario {scenario}")
-    results = runner / "benchmark-evidence" / scenario
-    if action == "audit":
-        audit_evidence(results, secret_markers(settings))
-        return 0
-    if action != "run":
-        raise ValueError("Expected run or audit")
-    for name in (
-        "BENCHMARK_SSH_DESTINATION",
-        "BENCHMARK_ENDPOINT",
-        "BENCHMARK_SSH_PRIVATE_KEY",
-        "BENCHMARK_SSH_HOST_KEYS",
-        "BENCHMARK_TARGET_PROFILE",
-    ):
-        environment.pop(name, None)
-    credentials = {name: environment.pop(name, "") for name in ARTIFACT_CREDENTIALS}
-    for name in credentials:
-        settings.pop(name, None)
-    if not credentials["ACTIONS_RUNTIME_TOKEN"] or not credentials["ACTIONS_RESULTS_URL"]:
-        raise ValueError("Run the workload through the checkpointing Actions adapter")
-    return run_cohort(settings, results=results, credentials=credentials)
-
-
 if __name__ == "__main__":
     require_python()
-    sys.exit(run_action(sys.argv[1] if len(sys.argv) == 2 else "run", os.environ))
+    sys.exit(run_action(sys.argv[1] if len(sys.argv) == 2 else "run", os.environ, run_cohort))

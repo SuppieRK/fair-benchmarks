@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import benchmark_actions, host_inventory
+from harness import benchmark_actions, benchmark_hosting, host_inventory
 from harness.benchmark_hosting import CONNECTION_FILE
 from harness.remote_target import TargetProfile
 from harness.runtime import read_json
@@ -105,7 +105,16 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
     evidence = tmp_path / "benchmark-evidence"
     if nested_results:
         evidence /= "health"
-    assert benchmark_actions.run_cohort(runner, results=evidence) == 1
+    checkpoints = []
+
+    def checkpoint(results, output, cohort, markers):
+        assert results == evidence
+        assert read_json(results / "cohort.json") == cohort
+        assert markers
+        checkpoints.append(output.name)
+
+    assert benchmark_actions.run_cohort(runner, results=evidence, checkpoint=checkpoint) == 1
+    assert checkpoints == ["anchor-before", "launch-1", "launch-2", "anchor-after"]
     cohort = read_json(evidence / "cohort.json")
     assert cohort["revision"] == "a" * 40
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
@@ -159,8 +168,8 @@ def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohor
     runner["ACTIONS_RUNTIME_TOKEN"] = "fixture-token"
     runner["ACTIONS_RESULTS_URL"] = "https://fixture"
 
-    def cohort(env, *, results, credentials):
-        assert credentials["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
+    def cohort(env, *, results, checkpoint):
+        assert callable(checkpoint)
         assert "ACTIONS_RUNTIME_TOKEN" not in env
         assert "ACTIONS_RUNTIME_TOKEN" not in runner
         assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
@@ -169,12 +178,11 @@ def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohor
         (results / "generator.log").write_text(settings["BENCHMARK_ENDPOINT"])
         return 0
 
-    monkeypatch.setattr(benchmark_actions, "run_cohort", cohort)
-    assert benchmark_actions.run_action("run", runner) == 0
+    assert benchmark_hosting.run_action("run", runner, cohort) == 0
     with pytest.raises(ValueError, match="private connection"):
-        benchmark_actions.run_action("audit", runner)
+        benchmark_hosting.run_action("audit", runner, cohort)
     runner["BENCHMARK_SCENARIO"] = "json"
-    assert benchmark_actions.run_action("audit", runner) == 0
+    assert benchmark_hosting.run_action("audit", runner, cohort) == 0
 
 
 @pytest.mark.parametrize(
@@ -299,14 +307,14 @@ def test_checkpoint_only_releases_disk_after_audited_evidence_is_uploaded(tmp_pa
         assert log.is_file()
         uploads.append(command[2:])
 
-    monkeypatch.setattr(benchmark_actions.subprocess, "run", upload)
+    monkeypatch.setattr(benchmark_hosting.subprocess, "run", upload)
     cohort = {"scenario": "health", "github_run_attempt": "1"}
     credentials = {"ACTIONS_RUNTIME_TOKEN": "fixture-token"}
     with pytest.raises(ValueError, match="private connection"):
-        benchmark_actions.checkpoint_launch(tmp_path, output, cohort, (b"completed",), credentials)
+        benchmark_hosting.checkpoint_launch(tmp_path, output, cohort, (b"completed",), credentials)
     assert log.exists()
     assert not uploads
-    benchmark_actions.checkpoint_launch(tmp_path, output, cohort, (b"secret",), credentials)
+    benchmark_hosting.checkpoint_launch(tmp_path, output, cohort, (b"secret",), credentials)
     assert uploads == [
         [
             "benchmark-health-1-launch-1",
@@ -317,3 +325,13 @@ def test_checkpoint_only_releases_disk_after_audited_evidence_is_uploaded(tmp_pa
         ]
     ]
     assert not output.exists()
+
+
+def test_slow_control_is_reserved_before_starting_a_candidate(monkeypatch):
+    now = 0
+    monkeypatch.setattr(benchmark_hosting, "monotonic", lambda: now)
+    budget = benchmark_hosting.budget_launches(PROFILE, SimpleNamespace(lease_seconds=900), now)
+    with budget.launch(anchor=True):
+        now = benchmark_hosting.COHORT_BUDGET // 2
+    with pytest.raises(TimeoutError, match="another launch"), budget.launch(anchor=False):
+        pytest.fail("Started a candidate without reserving the observed control time")
