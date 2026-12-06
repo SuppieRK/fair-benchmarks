@@ -185,16 +185,32 @@ def public_timeline(data):
     return points
 
 
-def target_details(spool):
+def target_details(spool, *, cycle=False):
     if spool.tell() == 0:
         return {}
     spool.seek(0)
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
-        documents = evidence_documents(target, TARGET_DOCUMENTS.__contains__)
+        selected = TARGET_DOCUMENTS | {"target/cycle.json"} if cycle else TARGET_DOCUMENTS
+        documents = evidence_documents(target, selected.__contains__)
     host = document(documents, TARGET_HOST)
     build = documents.get("application-build.sha256")
     dependencies = documents.get("runtime-artifacts.txt")
+    details = {}
+    if cycle:
+        records = [
+            json.loads(line) for line in documents.get("target/startup.ndjson", b"").splitlines()
+        ]
+        startup = records[0] if len(records) == 1 else {}
+        resource = startup.get("resources") or {}
+        if (
+            startup.get("attempt") == 1
+            and startup.get("status") == "ready"
+            and startup.get("pid") == resource.get("pid")
+        ):
+            details["_process"] = take(resource, ("pid", "start_time_ticks"))
+        details["_cycle"] = document(documents, "target/cycle.json")
     return {
+        **details,
         "build_sha256": hashlib.sha256(build).hexdigest() if build else None,
         "dependencies_sha256": hashlib.sha256(dependencies).hexdigest() if dependencies else None,
         "target": public_host(host),
@@ -481,13 +497,13 @@ def workload_document(name):
     )
 
 
-def verified_documents(path, selected):
+def verified_documents(path, selected, *, cycle=False):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(archive, selected, spool)
-        details = target_details(spool)
+        details = target_details(spool, cycle=cycle)
     return documents, details, checksum[0]
 
 
@@ -580,6 +596,7 @@ def combine_launches(launches, codes, expected_launches):
                 launch,
                 (
                     "launch",
+                    "phases",
                     "status",
                     "failure",
                     "median_goodput",
@@ -604,7 +621,7 @@ def check_cohort(cohort, scenario, identity):
     load_profile = cohort["load_profile"]
     if (
         type(cohort.get("methodology_version")) is not int
-        or cohort["methodology_version"] < 1
+        or not 1 <= cohort["methodology_version"] <= 6
         or not re.fullmatch(r"[a-f\d]{64}", cohort.get("methodology_sha256", ""), re.ASCII)
     ):
         raise ValueError(f"{scenario} does not identify a versioned methodology")
@@ -811,6 +828,7 @@ def check_cycle(cohort, identity):
         or not re.fullmatch(r"[a-f0-9]{64}", cohort.get("methodology_sha256", ""))
         or not re.fullmatch(r"[a-f0-9]{64}", cohort.get("harness_revision", ""))
         or len(cohort["adapters"]) != 1
+        or not re.fullmatch(r"[a-f0-9]{32}", cohort.get("order_seed", ""))
         or set(cohort["load_profiles"]) != set(SCENARIOS)
         or set(cohort["seeds"]) != set(SCENARIOS)
         or not all(re.fullmatch(r"[0-9a-f]{32}", seed) for seed in cohort["seeds"].values())
@@ -821,8 +839,10 @@ def check_cycle(cohort, identity):
             profile["launches"] != 6
             or profile["repeat"] != 1
             or profile["seconds"] != 10
-            or profile["warmup_seconds"] != 10
-            or profile["later_warmup_seconds"] != 5
+            or type(profile.get("warmup_seconds")) is not int
+            or profile["warmup_seconds"] < 10
+            or type(profile.get("later_warmup_seconds")) is not int
+            or profile["later_warmup_seconds"] < 5
             or type(profile.get("concurrency")) is not int
             or profile["concurrency"] < 1
             or not profile.get("load_cpus")
@@ -849,12 +869,93 @@ def cycle_document(name):
         len(parts) == 3
         and parts[0] == "workloads"
         and parts[1] in SCENARIOS
-        and workload_document(parts[2])
+        and (
+            workload_document(parts[2])
+            or re.fullmatch(
+                r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/phase\.json", parts[2]
+            )
+        )
     )
 
 
-def read_cycle_launch(path, cohort, launch, server, host):
-    documents, target, digest = verified_documents(path, cycle_document)
+def phase_times(phase):
+    if not isinstance(phase, dict):
+        return None
+    stamps = {}
+    for boundary in ("start", "end"):
+        stamp = phase.get(boundary)
+        if not isinstance(stamp, dict) or any(
+            type(stamp.get(key)) is not int or stamp[key] < 0 for key in ("monotonic_ns", "utc_ns")
+        ):
+            return None
+        stamps[boundary] = take(stamp, ("utc_ns", "monotonic_ns"))
+    return stamps if stamps["end"]["monotonic_ns"] >= stamps["start"]["monotonic_ns"] else None
+
+
+TARGET_PHASES = {
+    "fixtures",
+    "full-conformance",
+    "download-audit",
+    "startup",
+    "preflight",
+    "postflight",
+    "shutdown",
+}
+
+
+def cycle_target_phases(record, expected):
+    if any(record.get(key) != value for key, value in expected.items()):
+        return None
+    required = (
+        TARGET_PHASES
+        if expected["launch"] in (0, 1)
+        else TARGET_PHASES - {"full-conformance", "download-audit"}
+    )
+    phases = {}
+    for phase in record.get("phases", []):
+        name = phase.get("name")
+        if name not in TARGET_PHASES:
+            continue
+        start, end = phase.get("started_utc_ns"), phase.get("finished_utc_ns")
+        if (
+            name in phases
+            or type(start) is not int
+            or type(end) is not int
+            or not 0 <= start <= end
+            or phase.get("status")
+            not in ({"passed", "unavailable"} if name == "download-audit" else {"passed"})
+        ):
+            return None
+        phases[name] = take(phase, ("status", "started_utc_ns", "finished_utc_ns"))
+    return phases if required <= phases.keys() else None
+
+
+def cycle_window_phases(workload, process, probe):
+    if any(
+        type(process.get(key)) is not int or process[key] <= 0
+        for key in ("pid", "start_time_ticks")
+    ):
+        return None
+    names = ["warmup-1", "measurement-1"]
+    if probe:
+        names += ["warmup-probe-1", "probe-1"]
+    phases = {}
+    raw_names = {name for name in workload if name.endswith("/window.json")}
+    if raw_names != {f"windows/{name}/window.json" for name in names}:
+        return None
+    for name in names:
+        arm = document(workload, f"windows/{name}/window.json")
+        phases[name] = phase_times(document(workload, f"windows/{name}/phase.json"))
+        if not phases[name] or any(
+            take(arm.get(key) or {}, process) != process
+            for key in ("target_before", "target_after")
+        ):
+            return None
+    return phases
+
+
+def read_cycle_launch(path, cohort, launch, server, host, processes):
+    documents, target, digest = verified_documents(path, cycle_document, cycle=True)
     metadata = document(documents, "launch.json")
     number = launch["launch"]
     if (
@@ -868,6 +969,39 @@ def read_cycle_launch(path, cohort, launch, server, host):
     control = number == 0
     expected = CONTROL_ID if control else server
     prepared = cohort.get("prepared_builds", {}).get(expected, {})
+    process = target.pop("_process", {})
+    process_id = (
+        target.get("target_boot_sha256"),
+        process.get("pid"),
+        process.get("start_time_ticks"),
+    )
+    if all(process_id) and process_id in processes:
+        raise ValueError("Cycle reused a serving process across launches")
+    processes.add(process_id)
+    deployment = document(documents, "remote-target.json")
+    run_id = deployment.get("run_id")
+    language, name = expected.split("/")
+    target_phases = (
+        cycle_target_phases(
+            target.pop("_cycle", {}),
+            {
+                "contract_version": 2,
+                "launch": number,
+                "order": launch["order"],
+                "seeds": cohort["seeds"],
+                "run_id": run_id,
+                "revision": cohort["revision"],
+                "language": language,
+                "adapter": name,
+                "pid": process.get("pid"),
+                **take(prepared, ("build_sha256", "dependencies_sha256")),
+            },
+        )
+        if isinstance(run_id, str) and re.fullmatch(r"[a-f0-9]{32}", run_id)
+        else None
+    )
+    phases = metadata.get("phases") or {}
+    session_phase = phase_times(phases.get("session"))
     records = {}
     for position, scenario in enumerate(launch["order"]):
         prefix = f"workloads/{scenario}/"
@@ -921,6 +1055,18 @@ def read_cycle_launch(path, cohort, launch, server, host):
             or workload_host.get("cpu_ids") != profile["load_cpus"]
         ):
             result["status"] = "generator_identity_missing"
+        workload_phase = phase_times((phases.get("workloads") or {}).get(scenario))
+        window_phases = cycle_window_phases(workload, process, number in (2, 5))
+        if result["status"] == "measured" and not all(
+            (target_phases, session_phase, workload_phase, window_phases)
+        ):
+            result["status"] = "cycle_evidence_unverified"
+        result["phases"] = {
+            "session": session_phase,
+            "workload": workload_phase,
+            "windows": window_phases,
+            "target": target_phases,
+        }
         records[scenario] = {**result, "launch": number}
     return records
 
@@ -930,6 +1076,7 @@ def collect_cycle(directory, identity, release):
     server = check_cycle(cohort, identity)
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
     records = {}
+    processes = set()
     schedule = cohort["launches"]
     codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
     for launch in schedule:
@@ -937,7 +1084,7 @@ def collect_cycle(directory, identity, release):
         stage = "control" if number == 0 else f"launch-{number}"
         path = directory / stage / "evidence.tar.gz"
         if path.is_file():
-            records[number] = read_cycle_launch(path, cohort, launch, server, host)
+            records[number] = read_cycle_launch(path, cohort, launch, server, host, processes)
     scenarios = {}
     for scenario in SCENARIOS:
         profile = cohort["load_profiles"][scenario]
@@ -1011,11 +1158,23 @@ def collect_cycle(directory, identity, release):
                 ),
             ),
             "generator_host": public_host(host.get("by_workload", {}).get(scenario, {})),
-            "rounds": [row["order"] for row in schedule if row["launch"]],
+            "rounds": [[server] for row in schedule if row["launch"]],
             "anchor": {"before": before},
             "adapters": {server: result},
         }
-    return scenarios
+    stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
+    phase_names = (
+        "stage",
+        "prepare",
+        "reference_before",
+        *stages,
+        *(f"checkpoint-{name}" for name in stages),
+        "reference_after",
+    )
+    return scenarios, {
+        "schedule": [take(entry, ("launch", "order", "exit_code")) for entry in schedule],
+        "phases": {name: phase_times(cohort.get("phases", {}).get(name)) for name in phase_names},
+    }
 
 
 def check_target_consistency(scenarios):
@@ -1164,11 +1323,12 @@ def build_snapshot(
         "github_run_attempt": str(run["run_attempt"]),
     }
     release.mkdir()
+    cycle_record = None
     cycle = artifacts / "cycle"
     if cycle.is_dir():
         if any((artifacts / f"benchmark-{key}-{run['run_attempt']}").exists() for key in SCENARIOS):
             raise ValueError("Mixed scenario and cycle evidence in one attempt")
-        scenarios = collect_cycle(cycle, identity, release)
+        scenarios, cycle_record = collect_cycle(cycle, identity, release)
     else:
         scenarios = {}
         for scenario in SCENARIOS:
@@ -1207,6 +1367,8 @@ def build_snapshot(
         "methodology_sha256": methodology_sha256,
         "scenarios": scenarios,
     }
+    if cycle_record is not None:
+        snapshot["cycle"] = cycle_record
     add_server_version(snapshot, scenarios, rosters, main_sequence)
     if snapshot["schema"] == 2:
         snapshot["target_capability"] = capability

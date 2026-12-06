@@ -89,6 +89,43 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             "start": {"utc_ns": 10, "monotonic_ns": 1},
             "end": {"utc_ns": 11, "monotonic_ns": 2},
         }
+        run_id = f"{i:032x}"
+        pid = 1500 + i
+        adapter = CONTROL_ID if i == 0 else SERVER
+        target["target/startup.ndjson"].update(pid=pid)
+        target["target/startup.ndjson"]["resources"].update(pid=pid, start_time_ticks=1000 + i)
+        target["target/cycle.json"] = {
+            "contract_version": 2,
+            "run_id": run_id,
+            "revision": REVISION,
+            "language": adapter.split("/")[0],
+            "adapter": adapter.split("/")[1],
+            "launch": i,
+            "order": order,
+            "seeds": cohort["seeds"],
+            **builds,
+            "pid": pid,
+            "phases": [
+                {"name": name, "started_utc_ns": 10, "finished_utc_ns": 11, "status": "passed"}
+                for name in (
+                    ["fixtures", "startup", "preflight", "postflight", "shutdown"]
+                    + (["full-conformance", "download-audit"] if i < 2 else [])
+                )
+            ],
+        }
+        cohort["phases"] = dict.fromkeys(
+            [
+                "stage",
+                "prepare",
+                "reference_before",
+                "reference_after",
+                "control",
+                "checkpoint-control",
+                *(f"launch-{n}" for n in range(1, i + 1)),
+                *(f"checkpoint-launch-{n}" for n in range(1, i + 1)),
+            ],
+            phase,
+        )
         entries = {
             "launch.json": {
                 **launch,
@@ -96,7 +133,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 "phases": {"session": phase, "workloads": dict.fromkeys(order, phase)},
             },
             "generator-host.json": host,
-            "remote-target.json": source["remote-target.json"],
+            "remote-target.json": {**json.loads(source["remote-target.json"]), "run_id": run_id},
             "remote-target.tar.gz": packed(target),
         }
         for scenario in order:
@@ -138,6 +175,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             for field, ticks in [("target_before", 0), ("target_after", 100)]:
                 sample[field] = {
                     "allocated_cpus": [0, 1],
+                    "pid": pid,
+                    "start_time_ticks": 1000 + i,
                     "host_cpu_ticks": {
                         cpu: [ticks, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
                     },
@@ -162,6 +201,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                     "measured_seconds": 5,
                     "goodput_count": 500,
                 }
+            for name in list(entries):
+                if name.startswith(prefix + "windows/") and name.endswith("window.json"):
+                    entries[name.removesuffix("window.json") + "phase.json"] = phase
             if edit:
                 edit(i, scenario, entries, prefix)
         path.write_bytes(packed(entries))
@@ -301,3 +343,65 @@ def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatc
     assert result["status"] == "incomplete_launches"
     assert result["qualification"]["flags"]
     assert snapshot["scores"] == {}
+
+
+@pytest.mark.parametrize(
+    "reason", ["wrong_process", "missing_postflight", "wrong_seed", "missing_phase"]
+)
+def test_cycle_requires_shared_serving_process_conformance_and_timestamps(
+    tmp_path, monkeypatch, reason
+):
+    def edit(i, key, entries, prefix):
+        if i != 5 or key != "webhook":
+            return
+        if reason == "wrong_process":
+            entries[prefix + "windows/probe-1/window.json"]["target_before"]["pid"] += 10
+        elif reason == "missing_phase":
+            del entries[prefix + "windows/probe-1/phase.json"]
+        else:
+            target = unpack(entries["remote-target.tar.gz"])
+            record = json.loads(target["target/cycle.json"])
+            if reason == "wrong_seed":
+                record["seeds"]["health"] = "0" * 31 + "a"
+            else:
+                record["phases"] = [p for p in record["phases"] if p["name"] != "postflight"]
+            target["target/cycle.json"] = record
+            entries["remote-target.tar.gz"] = packed(target)
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    result = snapshot["scenarios"]["webhook"]["adapters"][SERVER]
+    assert not result["eligible_windows"]
+    assert snapshot["scores"] == {}
+    assert result["asset"]
+
+
+def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypatch):
+    cohort = cycle_artifacts(tmp_path / "source", through=0)
+    manifest = tmp_path / "benchmark-cycle-2-manifest"
+    manifest.mkdir()
+    cohort.update(launches=[], prepared_builds={}, reference_path={})
+    write_json(manifest / "cohort.json", cohort)
+    monkeypatch.setattr(
+        publish_results, "measurement_revision", lambda revision: cohort["harness_revision"]
+    )
+    monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
+    publish_results.prepare_release(
+        tmp_path, tmp_path / "release", RUN, read_json(Path("site/scoring.json")), REVISION, 2
+    )
+    snapshot = read_json(tmp_path / "release/snapshot.json")
+    assert snapshot["server"]["version"] is None
+    assert snapshot["scores"] == {}
+    assert all(
+        row["adapters"][SERVER]["status"] == "missing" for row in snapshot["scenarios"].values()
+    )
+
+
+def test_corrupt_cycle_checksum_stops_publication(tmp_path):
+    cycle_artifacts(tmp_path, through=0)
+    archive = tmp_path / "benchmark-cycle-2-control/control/evidence.tar.gz"
+    archive.write_bytes(archive.read_bytes() + b"corrupt")
+    publish_results.restore_checkpoints(tmp_path, 2)
+    from harness.publication import build_snapshot
+
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
