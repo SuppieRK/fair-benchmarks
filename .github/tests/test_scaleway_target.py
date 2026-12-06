@@ -338,7 +338,8 @@ def test_host_key_waits_for_scaleway_fingerprints_before_scanning(monkeypatch):
 def test_provision_persists_connection_only_after_pinned_ssh_preflight(monkeypatch, tmp_path):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
-    instance = provider.instance(str(UUID(int=2)))
+    server = provider.add("servers", tags=[LABEL])
+    instance = provider.instance(server["id"])
     calls = []
 
     def command(argv, **kwargs):

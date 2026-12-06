@@ -251,8 +251,8 @@ class TargetLease:
                 raise
 
         info = retry(created_volume)
-        if info["project_id"] != self.project:
-            raise ValueError("The boot volume belongs to a different Scaleway project")
+        if info["id"] != volume["id"] or info["project_id"] != self.project:
+            raise ValueError("The boot volume does not match the created ID and project")
         tags = [self.label, f"boot-volume={volume['id']}", f"boot-server={UUID(server_id)}"]
         retry(self.client.request, "PATCH", path, {"name": self.label, "tags": tags})
 
@@ -511,7 +511,12 @@ def provision(lease, environment, runner):
         config = cloud_init(
             repository, revision, address, key.with_suffix(".pub").read_text().strip()
         )
-        retry(instance.client.request, "PATCH", f"{instance.path}/user_data/cloud-init", config)
+
+        def configure_instance():
+            lease.owned_resource("servers", instance.path)
+            instance.client.request("PATCH", f"{instance.path}/user_data/cloud-init", config)
+
+        retry(configure_instance)
         set_power(
             instance,
             running=True,
