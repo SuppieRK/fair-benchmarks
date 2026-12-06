@@ -254,6 +254,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       : { ...snapshot(), run_id: 129, conclusion: "failure" };
     later.scenarios.json = null;
     later.scores = {};
+    const cycle = external && readSnapshots(external).find(({methodology_version}) => methodology_version === 7);
     writeFileSync(input, JSON.stringify([run, later]));
     assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
     build(input);
@@ -280,6 +281,14 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(runDetail, /id="run-machines"/);
     assert.match(runDetail, /benchmark-128-2\/snapshot\.json/);
     assert.match(runDetail, /blob\/a{40}\/site\/METHODOLOGY\.md/);
+    if (cycle) {
+      writeFileSync(input, JSON.stringify([{...cycle, run_id: 127}]));
+      build(input);
+      const cyclePage = html("runs","127-2","java","javalin");
+      assert.match(cyclePage, /Not run/);
+      assert.match(cyclePage, /Double-concurrency probe ratio/);
+      assert.match(cyclePage, /Unranked/);
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
