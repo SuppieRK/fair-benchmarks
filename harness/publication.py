@@ -17,6 +17,7 @@ from harness.window_cpu import measured_cpu_share
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
     PLATEAU_MINIMUM_SECONDS,
+    cycle_qualification,
     qualify_window,
     steal_shares,
     validate_cpu_floor,
@@ -71,6 +72,9 @@ WINDOW_FIELDS = (
     "target_sample_seconds",
     "verified_body_bytes",
     "generator_limit_reasons",
+    "measurement_cpu_share_upper_bound",
+    "verification_thread_share",
+    "diagnostic_flags",
 )
 
 
@@ -342,7 +346,7 @@ def warmup_verdict(documents, name, seconds, concurrency):
     return verdict
 
 
-def attach_pair_evidence(windows, documents, details, profile, control):
+def attach_pair_evidence(windows, documents, details, profile, control, probe_warmup=None):
     seconds = profile["warmup_seconds"]
     concurrency = profile["concurrency"]
     for index, window in enumerate(windows, 1):
@@ -355,7 +359,10 @@ def attach_pair_evidence(windows, documents, details, profile, control):
         raw = document(documents, name)
         probe = public_window(documents, name, raw, details) if raw else {}
         probe["warmup_verdict"] = warmup_verdict(
-            documents, f"windows/warmup-probe-{index}/window.json", seconds, 2 * concurrency
+            documents,
+            f"windows/warmup-probe-{index}/window.json",
+            probe_warmup or seconds,
+            2 * concurrency,
         )
         window["concurrency_probe"] = probe
 
@@ -398,6 +405,8 @@ def public_bundle(path, result, cohort, control=None):
             for launch in result["launches"]
         ],
     }
+    if "qualification" in result:
+        documents["qualification.json"] = result["qualification"]
     if control is not None:
         documents["control.json"] = control
     return write_public_documents(path, documents)
@@ -454,70 +463,81 @@ def validate_evidence_profile(cohort, profile, deployment, result):
     if any(profile.get(key) != value for key, value in expected.items()) or (
         (
             result["status"] == "measured"
-            or (cohort["methodology_version"] == 6 and result["windows"])
+            or (cohort["methodology_version"] >= 6 and result["windows"])
         )
         and profile.get("seed") != cohort["seed"]
     ):
         raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
 
 
-def read_evidence(path, cohort, *, control=False):
+def workload_document(name):
+    return (
+        name in CONTROLLER_DOCUMENTS
+        or PAIR_EVIDENCE.fullmatch(name)
+        or INVOCATION.fullmatch(name)
+        or WINDOW.fullmatch(name)
+        or SAMPLE.fullmatch(name)
+        or REPLAY.fullmatch(name)
+    )
+
+
+def verified_documents(path, selected):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
-        documents = evidence_documents(
-            archive,
-            lambda name: (
-                name in CONTROLLER_DOCUMENTS
-                or PAIR_EVIDENCE.fullmatch(name)
-                or INVOCATION.fullmatch(name)
-                or WINDOW.fullmatch(name)
-                or SAMPLE.fullmatch(name)
-                or REPLAY.fullmatch(name)
-            ),
-            spool,
-        )
-        profile = document(documents, PROFILE_DOCUMENT)
-        deployment = document(documents, "remote-target.json")
-        result = document(documents, "result.json")
-        validate_evidence_profile(cohort, profile, deployment, result)
-        load_profile = cohort["load_profile"]
+        documents = evidence_documents(archive, selected, spool)
         details = target_details(spool)
-        windows = measured_windows(
-            documents,
-            result,
-            load_profile["repeat"],
-            details if cohort["methodology_version"] >= 5 else None,
+    return documents, details, checksum[0]
+
+
+def read_evidence(path, cohort, *, control=False):
+    documents, details, digest = verified_documents(path, workload_document)
+    return workload_result(documents, details, digest, cohort, control=control)
+
+
+def workload_result(
+    documents, details, digest, cohort, *, control, include_probe=True, probe_warmup=None
+):
+    profile = document(documents, PROFILE_DOCUMENT)
+    deployment = document(documents, "remote-target.json")
+    result = document(documents, "result.json")
+    validate_evidence_profile(cohort, profile, deployment, result)
+    load_profile = cohort["load_profile"]
+    windows = measured_windows(
+        documents,
+        result,
+        load_profile["repeat"],
+        details if cohort["methodology_version"] >= 5 else None,
+    )
+    if cohort["methodology_version"] >= 6:
+        attach_pair_evidence(
+            windows, documents, details, load_profile, control or not include_probe, probe_warmup
         )
-        if cohort["methodology_version"] == 6:
-            attach_pair_evidence(windows, documents, details, load_profile, control)
-        checked_median(windows, result.get("median_goodput"))
-        qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
-        passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
-        return profile["adapter"], {
-            "status": result["status"],
-            "failure": take(result.get("failure") or {}, ("type", "stage")),
-            "median_goodput": median(passing) if passing else None,
-            "goodput_range": [min(passing), max(passing)] if passing else None,
-            "windows": windows,
-            "warmups": [sample["verdict"] for sample in result["warmups"]],
-            "generator": profile.get("generator"),
-            "deployment": take(
-                deployment, ("declared_machine", "traffic_protocol", "traffic_path")
-            ),
-            "generator_host": public_host(document(documents, GENERATOR_HOST)),
-            "source_sha256": checksum[0],
-            "runner_timelines": {
-                name: public_timeline(data)
-                for name, data in documents.items()
-                if SAMPLE.fullmatch(name)
-            },
-            "replay": {
-                name: json.loads(data) for name, data in documents.items() if REPLAY.fullmatch(name)
-            },
-            **details,
-        }
+    checked_median(windows, result.get("median_goodput"))
+    qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
+    passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
+    return profile["adapter"], {
+        "status": result["status"],
+        "failure": take(result.get("failure") or {}, ("type", "stage")),
+        "median_goodput": median(passing) if passing else None,
+        "goodput_range": [min(passing), max(passing)] if passing else None,
+        "windows": windows,
+        "warmups": [sample["verdict"] for sample in result["warmups"]],
+        "generator": profile.get("generator"),
+        "deployment": take(deployment, ("declared_machine", "traffic_protocol", "traffic_path")),
+        "generator_host": public_host(document(documents, GENERATOR_HOST)),
+        "source_sha256": digest,
+        "runner_timelines": {
+            name: public_timeline(data)
+            for name, data in documents.items()
+            if SAMPLE.fullmatch(name)
+        },
+        "replay": {
+            name: json.loads(data) for name, data in documents.items() if REPLAY.fullmatch(name)
+        },
+        **details,
+    }
 
 
 def adapter_id(adapter):
@@ -641,6 +661,9 @@ def collect_launches(directory, cohort, adapters, expected_launches):
 
 def publish_launches(release, asset, cohort, launches, codes, expected_launches, control=None):
     result = combine_launches(launches, codes, expected_launches)
+    if cohort["methodology_version"] == 7 and control is None:
+        result["qualification"] = cycle_qualification(result["windows"])
+        result["eligible_windows"] &= not result["qualification"]["flags"]
     result["telemetry"] = [
         take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
         for record in launches
@@ -779,6 +802,220 @@ def collect_scenario(directory, scenario, identity, release):
         "methodology_sha256": cohort["methodology_sha256"],
         "adapters": published,
     }
+
+
+def check_cycle(cohort, identity):
+    if (
+        cohort.get("methodology_version") != 7
+        or any(cohort.get(key) != value for key, value in identity.items())
+        or not re.fullmatch(r"[a-f0-9]{64}", cohort.get("methodology_sha256", ""))
+        or not re.fullmatch(r"[a-f0-9]{64}", cohort.get("harness_revision", ""))
+        or len(cohort["adapters"]) != 1
+        or set(cohort["load_profiles"]) != set(SCENARIOS)
+        or set(cohort["seeds"]) != set(SCENARIOS)
+        or not all(re.fullmatch(r"[0-9a-f]{32}", seed) for seed in cohort["seeds"].values())
+    ):
+        raise ValueError("Invalid benchmark cycle identity or workload roster")
+    for profile in cohort["load_profiles"].values():
+        if (
+            profile["launches"] != 6
+            or profile["repeat"] != 1
+            or profile["seconds"] != 10
+            or profile["warmup_seconds"] != 10
+            or profile["later_warmup_seconds"] != 5
+            or type(profile.get("concurrency")) is not int
+            or profile["concurrency"] < 1
+            or not profile.get("load_cpus")
+        ):
+            raise ValueError("Invalid benchmark cycle load profile")
+    numbers = [launch["launch"] for launch in cohort["launches"]]
+    if numbers != sorted(set(numbers)) or any(
+        type(record["launch"]) is not int
+        or not 0 <= record["launch"] <= 6
+        or type(record["exit_code"]) is not int
+        or len(record["order"]) != len(SCENARIOS)
+        or set(record["order"]) != set(SCENARIOS)
+        for record in cohort["launches"]
+    ):
+        raise ValueError("Invalid benchmark cycle launch schedule")
+    return adapter_id(cohort["adapters"][0])
+
+
+def cycle_document(name):
+    if name in {GENERATOR_HOST, "launch.json", "remote-target.json"}:
+        return True
+    parts = name.split("/", 2)
+    return (
+        len(parts) == 3
+        and parts[0] == "workloads"
+        and parts[1] in SCENARIOS
+        and workload_document(parts[2])
+    )
+
+
+def read_cycle_launch(path, cohort, launch, server, host):
+    documents, target, digest = verified_documents(path, cycle_document)
+    metadata = document(documents, "launch.json")
+    number = launch["launch"]
+    if (
+        any(metadata.get(key) != launch[key] for key in ("launch", "order"))
+        or metadata.get("order_seed") != cohort["order_seed"]
+    ):
+        raise ValueError("Cycle launch evidence disagrees with recorded workload order")
+    generator = document(documents, GENERATOR_HOST)
+    if generator.get("boot_id_sha256") != host.get("boot_id_sha256"):
+        raise ValueError("Benchmark cycle used different load generator hosts")
+    control = number == 0
+    expected = CONTROL_ID if control else server
+    prepared = cohort.get("prepared_builds", {}).get(expected, {})
+    records = {}
+    for position, scenario in enumerate(launch["order"]):
+        prefix = f"workloads/{scenario}/"
+        workload = {
+            key[len(prefix) :]: data for key, data in documents.items() if key.startswith(prefix)
+        }
+        if not workload.get(PROFILE_DOCUMENT) or not workload.get("result.json"):
+            continue
+        workload_host = document(workload, GENERATOR_HOST)
+        expected_host = host.get("by_workload", {}).get(scenario, {})
+        if public_host(workload_host) != public_host(expected_host) or workload_host.get(
+            "boot_id_sha256"
+        ) != generator.get("boot_id_sha256"):
+            raise ValueError("Workload evidence disagrees with the recorded generator inventory")
+        if "remote-target.json" in documents:
+            workload["remote-target.json"] = documents["remote-target.json"]
+        profile = cohort["load_profiles"][scenario].copy()
+        profile["warmup_seconds"] = (
+            5
+            if control
+            else profile["later_warmup_seconds"]
+            if position
+            else profile["warmup_seconds"]
+        )
+        if control:
+            profile["seconds"] = 5
+        arm = {
+            **cohort,
+            "scenario": scenario,
+            "seed": cohort["seeds"][scenario],
+            "load_profile": profile,
+        }
+        adapter, result = workload_result(
+            workload,
+            target,
+            digest,
+            arm,
+            control=control,
+            include_probe=number in (2, 5),
+            probe_warmup=5,
+        )
+        if adapter != expected:
+            raise ValueError("Unexpected adapter in cycle launch evidence")
+        if result["status"] == "measured" and any(
+            not target.get(key) or target[key] != prepared.get(key)
+            for key in ("build_sha256", "dependencies_sha256")
+        ):
+            raise ValueError("Cycle launch does not match the prepared build")
+        if (
+            not generator.get("boot_id_sha256")
+            or workload_host.get("cpu_ids") != profile["load_cpus"]
+        ):
+            result["status"] = "generator_identity_missing"
+        records[scenario] = {**result, "launch": number}
+    return records
+
+
+def collect_cycle(directory, identity, release):
+    cohort = read_json(directory / "cohort.json")
+    server = check_cycle(cohort, identity)
+    host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
+    records = {}
+    schedule = cohort["launches"]
+    codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
+    for launch in schedule:
+        number = launch["launch"]
+        stage = "control" if number == 0 else f"launch-{number}"
+        path = directory / stage / "evidence.tar.gz"
+        if path.is_file():
+            records[number] = read_cycle_launch(path, cohort, launch, server, host)
+    scenarios = {}
+    for scenario in SCENARIOS:
+        profile = cohort["load_profiles"][scenario]
+        arm = {
+            **cohort,
+            "load_profile": profile,
+            "seed": cohort["seeds"][scenario],
+            "scenario": scenario,
+        }
+        launches = [row[scenario] for n, row in records.items() if n and scenario in row]
+        candidate_codes = {n: code for n, code in codes.items() if n}
+        if launches:
+            result = publish_launches(
+                release,
+                f"{scenario}--{server.replace('/', '--')}.tar.gz",
+                arm,
+                launches,
+                candidate_codes,
+                6,
+            )
+        else:
+            result = {
+                "status": "missing",
+                "exit_code": next((code for code in candidate_codes.values() if code), None),
+            }
+        asset = f"anchor-before--{scenario}.tar.gz"
+        control = records.get(0, {}).get(scenario)
+        code = codes.get(0)
+        if control:
+            status = control_status(
+                CONTROL_ID,
+                control,
+                code,
+                {launch.get("target_boot_sha256") for launch in launches},
+                {target_fingerprint(launch) for launch in launches},
+            )
+            before = {
+                "status": status,
+                "id": CONTROL_ID,
+                "exit_code": code,
+                "goodput": control["median_goodput"],
+                **take(control, ("build_sha256", "dependencies_sha256", "source_sha256")),
+            }
+            document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
+            control_arm = {**arm, "load_profile": {**profile, "seconds": 5, "warmup_seconds": 5}}
+            published = publish_launches(
+                release, asset, control_arm, [control], {0: code}, 1, document_info
+            )
+            before.update(take(published, ("asset", "sha256")))
+        else:
+            before = {"status": "missing", "exit_code": code}
+            digest = missing_control_asset(
+                release / asset,
+                directory / "control",
+                arm,
+                {**before, "phase": "before", "expected_id": CONTROL_ID},
+            )
+            before.update(asset=asset, sha256=digest)
+        scenarios[scenario] = {
+            **take(
+                arm,
+                (
+                    "load_profile",
+                    "seed",
+                    "order_seed",
+                    "harness_revision",
+                    "server_roster",
+                    "reference_path",
+                    "methodology_version",
+                    "methodology_sha256",
+                ),
+            ),
+            "generator_host": public_host(host.get("by_workload", {}).get(scenario, {})),
+            "rounds": [row["order"] for row in schedule if row["launch"]],
+            "anchor": {"before": before},
+            "adapters": {server: result},
+        }
+    return scenarios
 
 
 def check_target_consistency(scenarios):
@@ -927,12 +1164,20 @@ def build_snapshot(
         "github_run_attempt": str(run["run_attempt"]),
     }
     release.mkdir()
-    scenarios = {}
-    for scenario in SCENARIOS:
-        directory = artifacts / f"benchmark-{scenario}-{run['run_attempt']}"
-        scenarios[scenario] = (
-            collect_scenario(directory, scenario, identity, release) if directory.is_dir() else None
-        )
+    cycle = artifacts / "cycle"
+    if cycle.is_dir():
+        if any((artifacts / f"benchmark-{key}-{run['run_attempt']}").exists() for key in SCENARIOS):
+            raise ValueError("Mixed scenario and cycle evidence in one attempt")
+        scenarios = collect_cycle(cycle, identity, release)
+    else:
+        scenarios = {}
+        for scenario in SCENARIOS:
+            directory = artifacts / f"benchmark-{scenario}-{run['run_attempt']}"
+            scenarios[scenario] = (
+                collect_scenario(directory, scenario, identity, release)
+                if directory.is_dir()
+                else None
+            )
     if not any(scenario and scenario["adapters"] for scenario in scenarios.values()):
         raise ValueError("This attempt has no cohort evidence to publish")
     rosters = {frozenset(scenario["adapters"]) for scenario in scenarios.values() if scenario}

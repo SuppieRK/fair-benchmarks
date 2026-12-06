@@ -57,10 +57,14 @@ def check_policy(policy):
         raise ValueError("Invalid benchmark scoring formula or weights")
 
 
+def weighted_points(value, reference, weight, formula, lower_is_better):
+    favored = reference if lower_is_better else value
+    return (formula["floor"] + formula["span"] * favored / (value + reference)) * weight
+
+
 def contribution(key, measurement, samples, reference, weight, formula, *, lower_is_better):
     def points(value):
-        favored = reference if lower_is_better else value
-        return (formula["floor"] + formula["span"] * favored / (value + reference)) * weight
+        return weighted_points(value, reference, weight, formula, lower_is_better)
 
     lower, upper = zip(*samples, strict=True)
     interval = median_interval(
@@ -80,6 +84,62 @@ def contribution(key, measurement, samples, reference, weight, formula, *, lower
     }
 
 
+def cycle_score(results, startup, policy):
+    numbers = range(1, 7)
+    qualification = policy["qualification"]
+    if qualification["minimum_launches"] != 6 or set(results) != set(SCENARIOS):
+        return None
+
+    metrics = [
+        ("workloads", key, result["launches"], "median_goodput") for key, result in results.items()
+    ] + [("startup", key, startup, key) for key in policy["startup"]]
+    totals = dict.fromkeys(numbers, 0.0)
+    parts = {"workloads": [], "startup": []}
+    for group, key, samples, field in metrics:
+        values = {entry.get("launch"): entry.get(field) for entry in samples}
+        reference = qualification["references"][group].get(key)
+        if (
+            len(samples) != len(numbers)
+            or set(values) != set(numbers)
+            or not all(nonnegative(value) for value in values.values())
+            or not nonnegative(reference)
+            or reference == 0
+        ):
+            return None
+        weight = policy["shares"][group] * policy[group][key]
+        points = {
+            i: weighted_points(value, reference, weight, policy["formula"], group == "startup")
+            for i, value in values.items()
+        }
+        for i in numbers:
+            totals[i] += points[i]
+        parts[group].append(
+            {
+                "id": key,
+                "reference": reference,
+                "measurement": median(values.values()),
+                "points_by_launch": points,
+            }
+        )
+
+    ordered = sorted(numbers, key=totals.get)
+    middle = ordered[2:4]
+    for group in parts.values():
+        for part in group:
+            points = part.pop("points_by_launch")
+            part["contribution"] = median(points[i] for i in middle)
+    total = median(totals.values())
+    return {
+        "total": total,
+        "displayed": round(total, policy["precision"]),
+        "precision": policy["precision"],
+        "workload": parts["workloads"],
+        "startup": parts["startup"],
+        "bounds": [totals[ordered[0]], totals[ordered[-1]]],
+        "launch_scores": [{"launch": i, "total": totals[i]} for i in numbers],
+    }
+
+
 def qualified_score(results, policy):
     qualification = policy["qualification"]
     refs = qualification["references"]
@@ -95,6 +155,8 @@ def qualified_score(results, policy):
             or sample.get("resource_scope") == "adapter PID and its threads"
         )
     ]
+    if policy["methodology_version"] == 7:
+        return cycle_score(results, startup, policy)
     metrics = {
         "workloads": {
             key: (
@@ -203,7 +265,7 @@ def valid_band(limits):
     )
 
 
-def qualified_anchor(records, qualification, workload):
+def qualified_anchor(records, qualification, workload, version):
     identity = qualification.get("anchor_build") or {}
     limits = qualification.get("anchor_goodput", {}).get(workload)
     drift = qualification.get("anchor_max_relative_drift")
@@ -214,9 +276,10 @@ def qualified_anchor(records, qualification, workload):
             for key in ("build_sha256", "dependencies_sha256")
         )
         or not valid_band(limits)
-        or not nonnegative(drift)
+        or version < 7
+        and not nonnegative(drift)
         or not records
-        or set(records) != {"before", "after"}
+        or set(records) != ({"before"} if version == 7 else {"before", "after"})
     ):
         return False
     rates = []
@@ -231,7 +294,7 @@ def qualified_anchor(records, qualification, workload):
         if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
             return False
         rates.append(rate)
-    return max(rates) - min(rates) <= drift * min(rates)
+    return version == 7 or max(rates) - min(rates) <= drift * min(rates)
 
 
 def runner_capability(host):
@@ -259,11 +322,15 @@ def qualified_environment(snapshot, qualification):
             scenario and scenario["load_profile"] == expected_profiles.get(key)
             for key, scenario in scenarios.items()
         )
+    version = snapshot["methodology_version"]
+    minimum = qualification.get("minimum_launches")
     bounds = qualification.get("reference_duration_ns")
     if (
         qualification.get("harness_revision") != snapshot["harness_revision"]
-        or type(qualification.get("minimum_launches")) is not int
-        or qualification["minimum_launches"] < 9
+        or type(minimum) is not int
+        or (minimum != 6 if version == 7 else minimum < 9)
+        or version == 7
+        and snapshot.get("conclusion") != "success"
         or not isinstance(bounds, dict)
         or set(bounds) != {"small", "bulk", "target_cpu", "generator_cpu"}
         or not all(valid_band(limits) for limits in bounds.values())
@@ -279,7 +346,7 @@ def qualified_environment(snapshot, qualification):
             profile != expected_profiles.get(workload)
             or not expected_runner.get(workload)
             or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
-            or not qualified_anchor(scenario.get("anchor"), qualification, workload)
+            or not qualified_anchor(scenario.get("anchor"), qualification, workload, version)
             or not bounded_reference(scenario, bounds, snapshot["methodology_version"])
         ):
             return False
