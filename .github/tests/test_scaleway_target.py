@@ -40,6 +40,10 @@ class Provider:
         parts = path.split("/")[5:]
         kind = parts[0]
         items = self.items[kind]
+        if method == "POST" and path.endswith("/detach-volume"):
+            server = items[parts[1]]
+            server["volumes"] = {k: v for k, v in server["volumes"].items() if v["id"] != payload["volume_id"]}
+            return {}
         if method == "POST":
             if kind == "servers":
                 assert "name" not in payload["volumes"]["0"]
@@ -102,16 +106,31 @@ def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(
     stopped = []
     monkeypatch.setattr(target, "set_power", lambda instance, *, running: stopped.append(running))
 
-    own.teardown()
-    own.teardown()
-
-    assert stopped == [False]
-    assert provider.deleted == ["servers", "ips", "volumes", "security_groups"]
-    assert provider.items["volumes"] == {other["id"]: other}
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="ownership unverified"):
+            own.teardown()
+    assert stopped == [False, False]
+    assert provider.deleted == ["ips", "security_groups"]
+    assert other["id"] in provider.items["volumes"]
+    assert len(provider.items["volumes"]) == 2
     assert (
         sum(method == "POST" and url.endswith("/servers") for method, url, _ in provider.requests)
         == 1
     )
+
+
+def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+    lease.create("STANDARD2-A2C-8G")
+    extra = provider.add("volumes", project_id=PROJECT, name="recovery", status="available")
+    server = next(iter(provider.items["servers"].values()))
+    server["volumes"]["1"] = {**extra, "volume_type": "sbs_volume"}
+    with pytest.raises(RuntimeError, match="unrecognized"):
+        lease.teardown()
+    assert provider.items["volumes"][extra["id"]]["name"] == "recovery"
 
 
 def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkeypatch):
@@ -150,7 +169,7 @@ def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatc
     lease.teardown()
 
     requests = [method for method, path, _ in provider.requests if path.endswith(disk["id"])]
-    assert requests == ["GET", "PATCH", "GET", "DELETE", "GET"]
+    assert requests == ["GET", "DELETE", "GET"]
     assert not provider.items["volumes"]
 
 
@@ -159,6 +178,7 @@ def test_teardown_waits_for_detachment_even_if_ipv4_deletion_fails(monkeypatch):
     lease = target.TargetLease(provider, PROJECT, LABEL)
     provider.add("ips", tags=[LABEL])
     volume = provider.add("volumes", project_id=PROJECT, name=LABEL, status="in_use")
+    volume["tags"] = [LABEL, f"boot-volume={volume['id']}"]
     request = provider.request
     reads = []
 

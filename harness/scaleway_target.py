@@ -83,6 +83,9 @@ class TargetLease:
     def owns(self, kind, item):
         if kind == "ips":
             return self.label in item.get("tags", ())
+        if kind == "volumes":
+            tags = item.get("tags", ())
+            return self.label in tags and f"boot-volume={item['id']}" in tags
         return item.get("name") == self.label
 
     def inventory(self, kind, *, owned_only=True):
@@ -190,7 +193,7 @@ class TargetLease:
             },
         )["server"]
         # Scaleway assigns the name when creating a boot disk from a Marketplace image.
-        if self.claim_boot_volume(server["volumes"]["0"]) is None:
+        if self.record_boot_volume(server["id"], server["volumes"]["0"]) is None:
             raise RuntimeError("Scaleway has not exposed the new benchmark boot disk")
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
@@ -213,7 +216,7 @@ class TargetLease:
             sleep(3)
         raise TimeoutError(f"Scaleway {kind} deletion could not be verified")
 
-    def claim_boot_volume(self, volume):
+    def record_boot_volume(self, server_id, volume):
         if volume["volume_type"] != "sbs_volume":
             raise ValueError("Unexpected storage attached to the disposable target")
         path = f"{self.client.block}/volumes/{UUID(volume['id'])}"
@@ -225,12 +228,13 @@ class TargetLease:
             raise
         if info["project_id"] != self.project:
             raise ValueError("The boot volume belongs to a different Scaleway project")
-        if info["name"] != self.label:
-            retry(self.client.request, "PATCH", path, {"name": self.label})
+        tags = [self.label, f"boot-volume={volume['id']}", f"boot-server={UUID(server_id)}"]
+        retry(self.client.request, "PATCH", path, {"name": self.label, "tags": tags})
         return volume["id"]
 
     def delete_servers(self):
-        attached = set()
+        owned = {v["id"]: v for v in self.inventory("volumes")}
+        unresolved = []
         # Snapshot the paginated results before removing any entries.
         servers = tuple(self.inventory("servers"))
         for server in servers:
@@ -240,13 +244,22 @@ class TargetLease:
             except ScalewayError as error:
                 if error.status != 404:
                     raise
-            for volume in server["volumes"].values():
-                if identity := self.claim_boot_volume(volume):
-                    attached.add(identity)
+            boot = server["volumes"].get("0", {}).get("id")
+            if f"boot-server={server['id']}" not in owned.get(boot, {}).get("tags", ()):
+                unresolved.append(server["id"])
+                continue
+            path = f"{self.client.instances}/servers/{UUID(server['id'])}"
+            for slot, volume in server["volumes"].items():
+                if slot != "0":
+                    self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(volume["id"]))})
+            if len(server["volumes"]) > 1:
+                fresh = self.client.request("GET", path)["server"]
+                if {v["id"] for v in fresh["volumes"].values()} != {boot}:
+                    raise RuntimeError("Unexpected attached volumes remain after detachment")
             self.delete(self.client.instances, "servers", server["id"])
-        return attached
+        return unresolved
 
-    def delete_remaining(self, attached):
+    def delete_remaining(self):
         root = self.client.instances
         failures = []
         for kind, location in (
@@ -259,8 +272,6 @@ class TargetLease:
             except (OSError, ValueError) as error:
                 failures.append(error)
                 identities = set()
-            if kind == "volumes":
-                identities.update(attached)
             for identity in sorted(identities):
                 try:
                     self.delete(location, kind, identity)
@@ -269,8 +280,10 @@ class TargetLease:
         return failures
 
     def teardown(self):
-        attached = self.delete_servers()
-        failures = self.delete_remaining(attached)
+        unresolved = self.delete_servers()
+        failures = self.delete_remaining()
+        if unresolved:
+            raise RuntimeError(f"Boot disk ownership unverified for stopped servers {unresolved}; inspect retained resources")
         if failures:
             raise RuntimeError(
                 "Could not delete all benchmark resources. " + " ".join(map(str, failures))

@@ -82,6 +82,21 @@ def test_secret_audit_reads_nested_archives(tmp_path, secret):
         audit_evidence(tmp_path, markers)
 
 
+def test_audit_distinguishes_ssh_alias_from_public_jar_vocabulary(tmp_path):
+    markers = secret_markers({
+        "BENCHMARK_ENDPOINT": "http://192.0.2.7:8080",
+        "BENCHMARK_SSH_DESTINATION": "benchmark@target",
+        "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-key-material",
+    })
+    path = tmp_path / "outer.tar.gz"
+    path.write_bytes(packed({"target/host.json": b'{"role":"target"}'}))
+    audit_evidence(path, markers)
+    for private in (b"benchmark@target", b"192.0.2.7", b"synthetic-private-key-material"):
+        path.write_bytes(packed({"nested.tar.gz": packed({"log": private})}))
+        with pytest.raises(ValueError, match="private connection"):
+            audit_evidence(path, markers)
+
+
 def test_evidence_accepts_public_pem_labels_and_detects_private_payload(tmp_path):
     payload = "synthetic-material-for-nested-archive"
     begin, end = "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----"

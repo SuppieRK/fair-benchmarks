@@ -60,7 +60,8 @@ def verify_blob(path, mode, digest):
         contents = path.read_bytes()
     else:
         raise ValueError("Invalid reviewed tree member")
-    actual = hashlib.sha1(b"blob %d\0" % len(contents) + contents, usedforsecurity=False)
+    algorithm = "sha256" if len(digest) == 64 else "sha1"
+    actual = hashlib.new(algorithm, b"blob %d\0" % len(contents) + contents, usedforsecurity=False)
     if actual_mode != mode or actual.hexdigest().encode() != digest:
         raise ValueError("Working tree differs from reviewed commit")
 
@@ -91,7 +92,7 @@ def verify_tree(checkout, revision):
 
 
 def prepare(revision, repository, checkout, workspace, *, verify_installation=None):
-    if not re.fullmatch(r"[a-f0-9]{40}", revision) or not re.fullmatch(
+    if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision) or not re.fullmatch(
         r"[\w.-]+/[\w.-]+", repository, re.ASCII
     ):
         raise ValueError("Expected a repository and exact reviewed revision")
@@ -107,7 +108,7 @@ def prepare(revision, repository, checkout, workspace, *, verify_installation=No
     with tempfile.TemporaryDirectory(dir=checkout.parent) as temp:
         fresh = Path(temp) / "checkout"
         fresh.mkdir()
-        git(fresh, "init", "--quiet")
+        git(fresh, "init", "--quiet", "--object-format=" + ("sha256" if len(revision) == 64 else "sha1"))
         git(fresh, "fetch", "--quiet", "--no-tags", "--depth=1", source_url(repository), revision)
         git(fresh, "checkout", "--quiet", "--detach", revision)
         verify_tree(fresh, revision)

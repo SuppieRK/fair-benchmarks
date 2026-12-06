@@ -18,7 +18,12 @@ def secret_markers(environment):
         raise ValueError("Invalid benchmark endpoint for the evidence audit") from None
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
-    values = {endpoint.hostname, destination, destination.rsplit("@", 1)[-1]}
+    ssh_host = destination.rsplit("@", 1)[-1]
+    values = {endpoint.hostname, destination}
+    # A single-label SSH alias can also be an ordinary word in public libraries.
+    # The full SSH destination and the actual benchmark endpoint remain private.
+    if "." in ssh_host or ":" in ssh_host:
+        values.add(ssh_host)
     material = [
         line.strip()
         for line in key_lines

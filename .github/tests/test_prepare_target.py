@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/prepare-benchmark-target
 
 
 @pytest.fixture
-def prepare(tmp_path, monkeypatch):
+def prepare(tmp_path, monkeypatch, request):
     import runpy
 
     command = runpy.run_path(str(SCRIPT))["prepare"]
@@ -26,7 +26,7 @@ def prepare(tmp_path, monkeypatch):
             env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
         ).strip()
 
-    git("init", "-q", origin)
+    git("init", "-q", "--object-format=" + getattr(request, "param", "sha1"), origin)
     (origin / "application").write_text("reviewed")
     git("-C", origin, "add", "application")
     git(
@@ -78,6 +78,7 @@ def test_worker_rejects_an_index_that_omits_tracked_files(prepare, monkeypatch, 
         command.__globals__["verify_tree"](checkout, revision)
 
 
+@pytest.mark.parametrize("prepare", ["sha1", "sha256"], indirect=True)
 def test_external_launcher_verifies_files_before_loading_worker(prepare):
     import shlex
     import sys
