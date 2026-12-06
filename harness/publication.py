@@ -285,7 +285,7 @@ def read_resource_journal(file):
 def public_timeline(data):
     if isinstance(data, list):
         return data
-    return read_resource_journal(io.BytesIO(data))
+    return read_resource_journal(io.BytesIO(data.encode() if isinstance(data, str) else data))
 
 
 def public_sample(record):
@@ -625,6 +625,7 @@ def native_resource_shares(documents, name, window, context, invocation, summary
                 (native["start_ns"], native["cutoff_ns"]) if interval else None,
                 capacity,
                 include_tick_error=context.get("target_contract_version", 0) >= 6,
+                cpu_width=len(profile["load_cpus"]),
             )
     summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
     summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
@@ -643,6 +644,7 @@ def public_window(documents, name, window, cpu_context):
             cpu_context.get("target_timeline", []),
             cpu_context.get("target") or {},
             window.get("measured_seconds"),
+            strict=cpu_context.get("target_contract_version", 0) >= 6,
         )
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
         traffic = window.get(field)
