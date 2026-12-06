@@ -150,7 +150,7 @@ RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
     r"((?:measurement/)?(?:admitted|received|lanes|signatures|window)\.tsv|"
-    r"(?:subscriptions|sender-loop|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
+    r"(?:subscriptions|sender|sender-loop|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
 )
 
 

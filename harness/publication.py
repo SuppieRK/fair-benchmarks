@@ -886,6 +886,8 @@ def expected_load_fields(cohort, profile):
         ),
         "repetitions": load_profile["repeat"],
     }
+    if cohort.get("target_contract_version", 0) >= 6:
+        expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
     if cohort.get("target_contract_version", 0) >= 5 and scenario in FIXTURE_RECIPES:
         required = FIXTURE_RECIPES[scenario]
         if (
@@ -898,8 +900,6 @@ def expected_load_fields(cohort, profile):
     )
     if cohort["methodology_version"] == 7:
         rate = cycle_fixture_rate(scenario, load_profile)
-    if cohort.get("target_contract_version", 0) >= 6:
-        expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
         expected["fixture_rate"] = rate
@@ -1520,6 +1520,15 @@ def native_http_window(workload, prefix, arm, profile):
             raise TrafficEvidenceError(
                 "inactive_http_connection", "Missing HTTP connection admissions"
             )
+        load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
+        if not load["qualified"]:
+            raise TrafficEvidenceError(
+                "insufficient_client_load", "HTTP connections did not sustain the declared load"
+            )
+        if arm.get("client_load") != load:
+            raise TrafficEvidenceError(
+                "http_occupancy_mismatch", "HTTP occupancy differs from native evidence"
+            )
         if profile["scenario"] in {"health", "json", "download"}:
             verify_request_bytes(
                 profile["scenario"],
@@ -1532,15 +1541,6 @@ def native_http_window(workload, prefix, arm, profile):
     if workers != profile.get("workers") or not native_generator_matches(
         workload, report, transport, arm, workers
     ):
-        load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
-        if not load["qualified"]:
-            raise TrafficEvidenceError(
-                "insufficient_client_load", "HTTP connections did not sustain the declared load"
-            )
-        if arm.get("client_load") != load:
-            raise TrafficEvidenceError(
-                "http_occupancy_mismatch", "HTTP occupancy differs from native evidence"
-            )
         return None
     if not native_http_responses(workload, prefix, workers, profile, transport, arm):
         return None

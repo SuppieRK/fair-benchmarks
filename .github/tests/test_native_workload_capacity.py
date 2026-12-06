@@ -305,6 +305,10 @@ def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_pat
                     fields[index] = str(start + (int(fields[index]) - start) // 1_000_000)
                 rows.append("\t".join(fields))
             entries[path + file] = ("\n".join(rows) + "\n").encode()
+        writes = entries[path + "send-outcomes.tsv"].splitlines()
+        sample = entries[path + "sender.tsv"].decode().split()
+        sample[4] = str(sum(int(row.split()[1]) - int(row.split()[3]) for row in writes))
+        entries[path + "sender.tsv"] = ("\t".join(sample) + "\n").encode()
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
@@ -398,6 +402,7 @@ def test_websocket_replay_measures_continuous_and_accumulated_sender_idle(tmp_pa
         ("catalog", "zrk.json", "insufficient_client_load"),
         ("json", "zrk.json", "missing_http_occupancy"),
         ("webhook", "measurement/signatures.tsv", "webhook_signature_mismatch"),
+        ("websocket", "sender.tsv", "websocket_write_wait_mismatch"),
     ],
 )
 def test_current_publisher_replays_occupancy_and_webhook_signatures(
@@ -413,6 +418,10 @@ def test_current_publisher_replays_occupancy_and_webhook_signatures(
             lane.update(idle_ns=250_000_001, longest_gap_ns=250_000_001)
         elif key == "json":
             del entries[path]["closed_window"]["occupancy_by_connection"]
+        elif key == "websocket":
+            sample = entries[path].decode().split()
+            sample[4] = "0"
+            entries[path] = ("\t".join(sample) + "\n").encode()
         else:
             body = entries[path].decode().splitlines()
             first_lane = body[0].split("\t")[0]
