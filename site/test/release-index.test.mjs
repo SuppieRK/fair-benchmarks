@@ -38,13 +38,22 @@ test("only the committed index supplies a withdrawal and the release remains rea
 
 test("rejects a hidden release, conflicting index entries and invalid withdrawal records", async () => {
   await assert.rejects(catalog(() => []), /benchmark-34-1.*absent from the committed index/);
+  await assert.rejects(catalog((entry) => [{ ...entry, tag: [entry.tag] }]), /invalid tags/);
   await assert.rejects(catalog((entry) => [entry, { ...entry, withdrawal }]), /Duplicate.*benchmark-34-1/);
   for (const invalid of [
     null, { ...withdrawal, date: "2025-02-29" }, { ...withdrawal, reason: " " },
     { ...withdrawal, reason: "a\nb" }, { ...withdrawal, reason: "a".repeat(501) },
+    { ...withdrawal, reason: "\uFEFFhidden" },
   ]) {
     await assert.rejects(catalog((entry) => [{ ...entry, withdrawal: invalid }]), /Invalid withdrawal.*benchmark-34-1/);
   }
+});
+
+test("rechecks index membership when a release was indexed during pagination", async () => {
+  let reads = 0;
+  const [run] = await catalog((entry) => (++reads === 1 ? [] : [entry]));
+  assert.equal(reads, 2);
+  assert.equal(run.run_id, 34);
 });
 
 test("identifies which immutable release today's validator cannot read", async () => {

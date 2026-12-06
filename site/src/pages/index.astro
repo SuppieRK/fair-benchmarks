@@ -40,7 +40,7 @@ const previews = latestServerRuns(runs);
     </section>
   ) : latest ? (
     <>
-      <RunOverview run={latest} hasNewerRuns={latest !== runs[0]} />
+      <RunOverview run={latest} hasNewerRuns={latest !== legacy[0]} />
       <p class="run-details-link">
         <a href={route(`${runPath(latest)}#run-details`)}>Run details and evidence <span aria-hidden="true">→</span></a>
       </p>

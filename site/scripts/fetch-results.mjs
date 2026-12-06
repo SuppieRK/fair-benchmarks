@@ -4,6 +4,9 @@ import { pathToFileURL } from "node:url";
 import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
 const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
+const indexFields = { tag: releaseTag, revision: /^[0-9a-f]{40}$/, digest: /^sha256:[0-9a-f]{64}$/ };
+
+class MembershipError extends Error {}
 
 function validWithdrawal(value) {
   if (!value || Object.keys(value).length !== 2) return false;
@@ -19,8 +22,9 @@ function releaseIndex(index) {
   if (!Array.isArray(index)) throw new Error("Expected a published release index array");
   const expected = new Map();
   for (const record of index) {
-    if (!releaseTag.test(record?.tag) || !/^[0-9a-f]{40}$/.test(record?.revision) ||
-      !/^sha256:[0-9a-f]{64}$/.test(record?.digest)) throw new Error("The published release index contains invalid tags");
+    if (!Object.entries(indexFields).every(([key, pattern]) => typeof record?.[key] === "string" && pattern.test(record[key]))) {
+      throw new Error("The published release index contains invalid tags or digests");
+    }
     if (expected.has(record.tag)) throw new Error(`Duplicate release index entry for ${record.tag}`);
     if (Object.hasOwn(record, "withdrawal") && !validWithdrawal(record.withdrawal)) {
       throw new Error(`Invalid withdrawal for ${record.tag}`);
@@ -41,17 +45,17 @@ function readSnapshot(contents, tag) {
   }
 }
 
-export async function collectReleases(releases, download, requiredTag, index = null) {
+export async function collectReleases(releases, download, requiredTag, index) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
-    throw new Error(`The published release ${requiredTag} is missing from the catalog`);
+    throw new MembershipError(`The published release ${requiredTag} is missing from the catalog`);
   }
-  const expected = releaseIndex(index ?? []);
+  const expected = releaseIndex(index === undefined ? [] : index);
   for (const tag of expected.keys()) {
-    if (!published.some((release) => release.tag_name === tag)) throw new Error(`The archived release ${tag} is missing`);
+    if (!published.some((release) => release.tag_name === tag)) throw new MembershipError(`The archived release ${tag} is missing`);
   }
   const unindexed = index && published.find((release) => !expected.has(release.tag_name));
-  if (unindexed) throw new Error(`The release ${unindexed.tag_name} is absent from the committed index`);
+  if (unindexed) throw new MembershipError(`The release ${unindexed.tag_name} is absent from the committed index`);
   return Promise.all(published.map(async (release) => {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
@@ -89,12 +93,21 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
     if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`);
     return response;
   }
+  try {
+    return await readCatalog(root, endpoint, get, requiredTag);
+  } catch (error) {
+    if (!(error instanceof MembershipError)) throw error;
+    // Publication may have advanced the index while the release list was being fetched.
+    return readCatalog(root, endpoint, get, requiredTag);
+  }
+}
+
+async function readCatalog(root, endpoint, get, requiredTag) {
   const index = await get(
     `${root}/contents/benchmark-releases.json?ref=benchmark-release-index`,
     "application/vnd.github.raw+json", true,
   );
   const expectedTags = index ? await index.json() : [];
-  if (!Array.isArray(expectedTags)) throw new Error("Expected a published release index array");
   const releases = [];
   for (let page = 1; ; page++) {
     const response = await get(`${endpoint}?per_page=100&page=${page}`, "application/vnd.github+json");
@@ -103,7 +116,7 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
     if (items.length < 100) break;
   }
   if (!index && (requiredTag || releases.some((release) => !release.draft && releaseTag.test(release.tag_name)))) {
-    throw new Error("The published benchmark release index is missing");
+    throw new MembershipError("The published benchmark release index is missing");
   }
   return collectReleases(releases, async (id) => {
     const response = await get(`${endpoint}/assets/${id}`, "application/octet-stream");

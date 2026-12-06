@@ -1,5 +1,6 @@
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -28,11 +29,16 @@ def index(monkeypatch):
     def github(*args):
         if args == ("api", "repos/org/project/git/matching-refs/heads/benchmark-release-index"):
             return b'[{"ref":"refs/heads/benchmark-release-index"}]'
-        if args == ("api", ENDPOINT + "?ref=benchmark-release-index"):
+        if args[:2] == ("api", ENDPOINT + "?ref=benchmark-release-index"):
+            if state.get("large"):
+                return json.dumps({"encoding": "none", "sha": "current-blob", "content": ""})
             content = base64.b64encode(json.dumps(state["records"]).encode()).decode()
             return json.dumps({"content": content, "sha": "current-blob"})
+        if args[:2] == ("api", "repos/org/project/git/blobs/current-blob"):
+            return json.dumps(state["records"]).encode()
         assert args[:4] == ("api", "--method", "PUT", ENDPOINT)
-        fields = dict(arg.split("=", 1) for arg in args[5::2])
+        assert args[4] == "--input"
+        fields = json.loads(Path(args[5]).read_bytes())
         assert fields["sha"] == "current-blob"
         assert fields["branch"] == "benchmark-release-index"
         state["records"] = json.loads(base64.b64decode(fields["content"]))
@@ -61,6 +67,14 @@ def test_withdrawal_retry_accepts_only_the_original_decision(index):
             publish_results.main({**DISPATCH, field: change}, "withdraw")
     assert len(index["commits"]) == 1
     assert index["records"][1]["withdrawal"] == {"reason": REASON, "date": DATE}
+
+
+def test_withdrawal_updates_an_index_larger_than_one_megabyte(index):
+    history = [{**RECORD, "tag": f"benchmark-{i}-1"} for i in range(1, 7001)]
+    index.update(records=[*history, RECORD], large=True)
+    publish_results.main(DISPATCH, "withdraw")
+    assert index["records"][:-1] == history
+    assert index["records"][-1]["withdrawal"] == {"date": DATE, "reason": REASON}
 
 
 def test_republishing_preserves_withdrawal_and_rejects_replaced_evidence(index):
@@ -97,6 +111,7 @@ def test_republishing_preserves_withdrawal_and_rejects_replaced_evidence(index):
         ("BENCHMARK_WITHDRAWAL_REASON", "\x1breason", "reason"),
         ("BENCHMARK_WITHDRAWAL_REASON", "reason\u2029change", "reason"),
         ("BENCHMARK_WITHDRAWAL_REASON", "\u00a0reason", "reason"),
+        ("BENCHMARK_WITHDRAWAL_REASON", "\ufeffreason", "reason"),
         ("BENCHMARK_WITHDRAWAL_DATE", "2025-02-29", "date"),
         ("BENCHMARK_WITHDRAWAL_DATE", "20240229", "date"),
         ("BENCHMARK_WITHDRAWAL_DATE", "0000-01-01", "date"),

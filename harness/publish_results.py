@@ -140,8 +140,24 @@ def ensure_release_index(repository):
 
 def read_release_index(repository):
     endpoint = f"repos/{repository}/contents/{INDEX_FILE}"
-    current = json.loads(github("api", f"{endpoint}?ref={INDEX_BRANCH}"))
-    records = json.loads(base64.b64decode(current["content"]))
+    current = json.loads(
+        github(
+            "api",
+            f"{endpoint}?ref={INDEX_BRANCH}",
+            "-H",
+            "Accept: application/vnd.github.object+json",
+        )
+    )
+    if current.get("encoding") == "none":
+        contents = github(
+            "api",
+            f"repos/{repository}/git/blobs/{current['sha']}",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+        )
+    else:
+        contents = base64.b64decode(current["content"])
+    records = json.loads(contents)
     if not isinstance(records, list):
         raise ValueError("The release index must contain a list of records")
     tags = set()
@@ -164,20 +180,23 @@ def read_release_index(repository):
 
 def commit_release_index(repository, sha, records, message):
     contents = base64.b64encode((json.dumps(records, indent=2) + "\n").encode())
-    github(
-        "api",
-        "--method",
-        "PUT",
-        f"repos/{repository}/contents/{INDEX_FILE}",
-        "-f",
-        f"branch={INDEX_BRANCH}",
-        "-f",
-        f"message={message}",
-        "-f",
-        f"sha={sha}",
-        "-f",
-        f"content={contents.decode('ascii')}",
-    )
+    body = {
+        "branch": INDEX_BRANCH,
+        "message": message,
+        "sha": sha,
+        "content": contents.decode("ascii"),
+    }
+    with TemporaryDirectory() as work:
+        path = Path(work) / "index-update.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        github(
+            "api",
+            "--method",
+            "PUT",
+            f"repos/{repository}/contents/{INDEX_FILE}",
+            "--input",
+            str(path),
+        )
 
 
 def withdrawal_decision(reason, day):
@@ -185,6 +204,8 @@ def withdrawal_decision(reason, day):
         not isinstance(reason, str)
         or not 1 <= len(reason) <= 500
         or reason != reason.strip()
+        or reason.startswith("\ufeff")
+        or reason.endswith("\ufeff")
         or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", reason)
     ):
         raise ValueError("Provide a single-line withdrawal reason of 1 to 500 characters")

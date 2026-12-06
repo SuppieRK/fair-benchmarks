@@ -59,7 +59,9 @@ test("current rankings and comparisons fall back to the last qualifying server v
 });
 
 test("withdrawn legacy results keep evidence routes and leave the preceding run on the homepage", (t) => {
-  const page = build(t, [snapshot(1, 1), { ...snapshot(2, 1), withdrawal }]);
+  const page = build(t, [{ ...snapshot(1, 1), conclusion: "failure" }, { ...snapshot(2, 1), withdrawal }]);
+  assert.ok(!page().includes("Latest complete run"));
+  assert.match(page(), /UTC · Incomplete/);
   assert.ok(page().includes("/runs/1-1/java/javalin/"));
   for (const path of ["runs/2-1", "runs/2-1/compare", "runs/2-1/java/javalin"]) {
     const html = page(path);
