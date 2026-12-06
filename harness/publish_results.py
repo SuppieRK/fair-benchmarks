@@ -115,6 +115,13 @@ def verify_published(repository, release, run):
         snapshot.get("cycle", {}).get("target_contract_version") == 3
     ):
         raise ValueError("Published target contract differs from the measured Git tree")
+    expected = expected_evidence_assets(snapshot, run)
+    expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
+    if published_assets(release) != expected:
+        raise ValueError("The published release does not match its evidence digests")
+
+
+def expected_evidence_assets(snapshot, run):
     results = [
         record
         for scenario in snapshot["scenarios"].values()
@@ -139,9 +146,7 @@ def verify_published(repository, release, run):
         if role not in {"candidate", "control"} or bundle["asset"] != f"{role}.tar.gz":
             raise ValueError("Invalid bundle name in release manifest")
         expected[bundle["asset"]] = f"sha256:{bundle['sha256']}"
-    expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
-    if published_assets(release) != expected:
-        raise ValueError("The published release does not match its evidence digests")
+    return expected
 
 
 def ensure_release_index(repository):

@@ -183,13 +183,15 @@ def test_external_cli_assembles_only_complete_target_inputs(tmp_path, monkeypatc
     home_seen = []
 
     def install(archive, home, expected):
-        assert expected == release and archive.read_bytes() == b"target-jdk"
+        assert expected == release
+        assert archive.read_bytes() == b"target-jdk"
         home_seen.append(str(home))
         return home
 
     def build(args, *, check, env):
         assert args[1:6] == ["-B", "-m", "harness.run_bundle", "--server", "java/javalin"]
-        assert check and env["JAVA_HOME"] == env["PILOT_JAVA_HOME"] == home_seen[0]
+        assert check
+        assert env["JAVA_HOME"] == env["PILOT_JAVA_HOME"] == home_seen[0]
         for role in ("control", "candidate", "conformance"):
             (Path(args[-1]) / f"{role}.tar.gz").write_bytes(role.encode())
 

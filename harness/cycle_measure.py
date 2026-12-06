@@ -17,6 +17,8 @@ from harness.remote_target import RemoteTargetSession
 from harness.resource_timeline import phase
 from harness.runtime import read_json, write_json
 
+RESULT_DOCUMENT = "result.json"
+
 
 def cycle_window_verdict(window):
     """Preserve hard failures even when CPU saturation was the first legacy verdict."""
@@ -89,7 +91,7 @@ def measure_cycle_window(session, driver, prepared, directory, profile, spec):
 
 def measure_workload(session, endpoint, inputs, directory, profile, specs):
     scenario = profile["scenario"]
-    outcome = read_json(directory / "result.json")
+    outcome = read_json(directory / RESULT_DOCUMENT)
     warmups, measurements = outcome["warmups"], outcome["windows"]
     probes = []
     verdicts = {}
@@ -127,7 +129,7 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
         outcome["failure"] = {"type": type(error).__name__, "stage": scenario}
         raise
     finally:
-        write_json(directory / "result.json", outcome)
+        write_json(directory / RESULT_DOCUMENT, outcome)
 
 
 def measure_launch(
@@ -175,7 +177,7 @@ def measure_launch(
             write_json(directory / "profile.json", workload)
             write_json(directory / "generator-host.json", generator_host["by_workload"][scenario])
             write_json(
-                directory / "result.json",
+                directory / RESULT_DOCUMENT,
                 {
                     "status": "not_run",
                     "warmups": [],

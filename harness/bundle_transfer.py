@@ -78,8 +78,11 @@ def verify_bundles(directory, expected):
 
 def build_inputs(server, directory):
     """Assemble a complete offline transfer on a machine matching the target architecture."""
+    from harness.automation import select_server
     from harness.jdk import current_release, fetch_archive, install_archive
 
+    adapter = select_server(server)
+    selected = f"{adapter['language']}/{adapter['adapter']}"
     directory = directory.absolute()
     directory.parent.mkdir(parents=True, exist_ok=True)
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
@@ -94,11 +97,20 @@ def build_inputs(server, directory):
         archive = archive_path(inputs, "jdk")
         fetch_archive(release, archive)
         environment = {**os.environ, "BENCHMARK_JDK_RELEASE_FILE": str(record)}
-        if server.startswith("java/"):
+        if adapter["language"] == "java":
             home = install_archive(archive, scratch / "jdk", release)
             environment.update(JAVA_HOME=str(home), PILOT_JAVA_HOME=str(home))
         subprocess.run(
-            [sys.executable, "-B", "-m", "harness.run_bundle", "--server", server, "--out", inputs],
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "harness.run_bundle",
+                "--server",
+                selected,
+                "--out",
+                inputs,
+            ],
             check=True,
             env=environment,
         )

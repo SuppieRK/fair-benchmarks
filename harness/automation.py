@@ -347,6 +347,14 @@ def adapter_matrix(root, changed=None):
     return matrix(adapters if changed is None else selected)
 
 
+def select_server(selected):
+    adapters = adapter_matrix(ROOT)["include"]
+    for adapter in adapters:
+        if f"{adapter['language']}/{adapter['adapter']}" == selected:
+            return adapter
+    raise ValueError(f"Unknown benchmark server {selected!r}")
+
+
 def matrix(adapters):
     return {
         "include": [{"language": language, "adapter": name} for language, name in sorted(adapters)]

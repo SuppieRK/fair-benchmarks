@@ -37,6 +37,10 @@ MAX_FILES = 256
 HEADER = tarfile.BLOCKSIZE
 WHEEL = r"wheels/[A-Za-z0-9._+-]+\.whl"
 LIB = r"lib/[A-Za-z0-9._+-]+\.jar"
+APP_JAR = "app.jar"
+REQUIREMENTS = "requirements.lock"
+APP_PY = "app.py"
+MANIFEST = "manifest.json"
 
 
 def wheelhouse_digest(files):
@@ -46,6 +50,38 @@ def wheelhouse_digest(files):
         if name.startswith("wheels/")
     )
     return hashlib.sha256("".join(rows).encode()).hexdigest()
+
+
+def check_java_layout(manifest, files):
+    jars = {name for name in files if re.fullmatch(LIB, name)}
+    order = manifest.get("classpath")
+    if (
+        not jars
+        or set(files) != {APP_JAR, "LICENSE", *jars}
+        or not isinstance(order, list)
+        or not all(isinstance(name, str) for name in order)
+        or len(order) != len(jars) + 1
+        or order[0] != APP_JAR
+        or set(order[1:]) != jars
+    ):
+        raise ValueError("Invalid Java package classpath")
+    if not isinstance(manifest.get("java_runtime_version"), str) or not re.fullmatch(
+        BUILD_PATTERN, manifest["java_runtime_version"]
+    ):
+        raise ValueError("Invalid JDK release build")
+
+
+def check_python_layout(manifest, files, server):
+    wheels = {name for name in files if re.fullmatch(WHEEL, name)}
+    required = {"LICENSE", REQUIREMENTS, *wheels}
+    if server != "conformance":
+        required.add(APP_PY)
+    if (
+        not wheels
+        or files.keys() != required
+        or manifest.get("wheelhouse_sha256") != wheelhouse_digest(files)
+    ):
+        raise ValueError("Invalid Python package layout or wheelhouse SHA-256")
 
 
 def validate_manifest(manifest, server, files):
@@ -63,37 +99,60 @@ def validate_manifest(manifest, server, files):
         raise ValueError("Invalid package version")
     fields = {"server", "schema", "files", "version"}
     if server.startswith("java/"):
-        jars = {name for name in files if re.fullmatch(LIB, name)}
-        order = manifest.get("classpath")
-        if (
-            not jars
-            or set(files) != {"app.jar", "LICENSE", *jars}
-            or not isinstance(order, list)
-            or not all(isinstance(name, str) for name in order)
-            or len(order) != len(jars) + 1
-            or order[0] != "app.jar"
-            or set(order[1:]) != jars
-        ):
-            raise ValueError("Invalid Java package classpath")
-        if not isinstance(manifest.get("java_runtime_version"), str) or not re.fullmatch(
-            BUILD_PATTERN, manifest["java_runtime_version"]
-        ):
-            raise ValueError("Invalid JDK release build")
+        check_java_layout(manifest, files)
         fields.update({"classpath", "java_runtime_version"})
     else:
-        wheels = {name for name in files if re.fullmatch(WHEEL, name)}
-        required = {"LICENSE", "requirements.lock", *wheels}
-        if server != "conformance":
-            required.add("app.py")
-        if (
-            not wheels
-            or files.keys() != required
-            or manifest.get("wheelhouse_sha256") != wheelhouse_digest(files)
-        ):
-            raise ValueError("Invalid Python package layout or wheelhouse SHA-256")
+        check_python_layout(manifest, files, server)
         fields.add("wheelhouse_sha256")
     if set(manifest) != fields:
         raise ValueError("Unexpected package metadata")
+
+
+def public_member(header, seen):
+    if len(header) != HEADER:
+        raise ValueError("Truncated package")
+    try:
+        entry = tarfile.TarInfo.frombuf(header, "ascii", "strict")
+    except (tarfile.HeaderError, UnicodeError) as error:
+        raise ValueError("Invalid package header") from error
+    name = entry.name
+    if (
+        entry.type != tarfile.REGTYPE
+        or name in seen
+        or not (
+            name in {MANIFEST, "LICENSE", APP_JAR, APP_PY, REQUIREMENTS}
+            or re.fullmatch(LIB, name)
+            or re.fullmatch(WHEEL, name)
+        )
+    ):
+        raise ValueError(f"Unexpected or duplicate package member {name!r}")
+    return entry
+
+
+def member_data(stream, entry):
+    data = stream.read(entry.size)
+    if len(data) != entry.size or stream.read(-entry.size % HEADER) != bytes(-entry.size % HEADER):
+        raise ValueError("Truncated or malformed package member")
+    return data
+
+
+def bundle_members(stream):
+    seen = set()
+    total = 0
+    # Read regular USTAR headers directly. Extended headers, sparse files and links
+    # have no place in this format and must never direct filesystem operations.
+    while (header := stream.read(HEADER)) != bytes(HEADER):
+        entry = public_member(header, seen)
+        name = entry.name
+        seen.add(name)
+        total += entry.size
+        limit = 1024 * 1024 if name == MANIFEST else MAX_FILE
+        if not 0 <= entry.size <= limit or total > MAX_BUNDLE or len(seen) > MAX_FILES + 1:
+            raise ValueError("Package exceeds the size limit")
+        yield name, member_data(stream, entry)
+    padding = stream.read(tarfile.RECORDSIZE + 1)
+    if len(padding) < HEADER or len(padding) > tarfile.RECORDSIZE or any(padding):
+        raise ValueError("Invalid package terminator")
 
 
 def read_bundle(path, server, destination=None):
@@ -103,39 +162,9 @@ def read_bundle(path, server, destination=None):
         raise ValueError("Package exceeds the size limit")
     files = {}
     manifest = None
-    total = 0
-    # Read regular USTAR headers directly. Extended headers, sparse files and links
-    # have no place in this format and must never direct filesystem operations.
     with gzip.open(path, "rb") as stream:
-        while (header := stream.read(HEADER)) != bytes(HEADER):
-            if len(header) != HEADER:
-                raise ValueError("Truncated package")
-            try:
-                entry = tarfile.TarInfo.frombuf(header, "ascii", "strict")
-            except (tarfile.HeaderError, UnicodeError) as error:
-                raise ValueError("Invalid package header") from error
-            name = entry.name
-            if (
-                entry.type != tarfile.REGTYPE
-                or name in files
-                or (name == "manifest.json" and manifest is not None)
-                or not (
-                    name in {"manifest.json", "LICENSE", "app.jar", "app.py", "requirements.lock"}
-                    or re.fullmatch(LIB, name)
-                    or re.fullmatch(WHEEL, name)
-                )
-            ):
-                raise ValueError(f"Unexpected or duplicate package member {name!r}")
-            total += entry.size
-            limit = 1024 * 1024 if name == "manifest.json" else MAX_FILE
-            if not 0 <= entry.size <= limit or total > MAX_BUNDLE or len(files) >= MAX_FILES:
-                raise ValueError("Package exceeds the size limit")
-            data = stream.read(entry.size)
-            if len(data) != entry.size or stream.read(-entry.size % HEADER) != bytes(
-                -entry.size % HEADER
-            ):
-                raise ValueError("Truncated or malformed package member")
-            if name == "manifest.json":
+        for name, data in bundle_members(stream):
+            if name == MANIFEST:
                 manifest = json.loads(data)
                 if not isinstance(manifest, dict):
                     raise ValueError("Invalid package manifest")
@@ -146,9 +175,6 @@ def read_bundle(path, server, destination=None):
                     file.parent.mkdir(parents=True, exist_ok=True)
                     with file.open("xb") as output:
                         output.write(data)
-        padding = stream.read(tarfile.RECORDSIZE + 1)
-        if len(padding) < HEADER or len(padding) > tarfile.RECORDSIZE or any(padding):
-            raise ValueError("Invalid package terminator")
     validate_manifest(manifest, server, files)
     return manifest
 
@@ -183,7 +209,7 @@ def install_bundle(path, adapter, workspace):
             application = jars[0]
         else:
             interpreter = install_wheels(build, build / "venv")
-            application = build / "app.py"
+            application = build / APP_PY
             flags = ["-I"]
             command = [interpreter, *flags, application]
             runtime = f"Python {PYTHON_VERSION}"
@@ -229,7 +255,7 @@ def install_wheels(directory, venv):
     wheels = sorted((directory / "wheels").iterdir())
     # Only ordinary exact pins with SHA-256 are allowed, even if an input archive
     # supplies a requirements file containing a remote URL or a pip directive.
-    approved = python_pins(directory / "requirements.lock")
+    approved = python_pins(directory / REQUIREMENTS)
     for wheel in wheels:
         if sha256_file(wheel) not in approved.pop(wheel_pin(wheel), set()):
             raise ValueError(f"Unmatched pinned wheel {wheel.name}")
@@ -252,7 +278,7 @@ def install_wheels(directory, venv):
             "--find-links",
             directory / "wheels",
             "-r",
-            directory / "requirements.lock",
+            directory / REQUIREMENTS,
         ],
         check=True,
         env=environment,
@@ -320,16 +346,16 @@ def write_package(path, server, version, files, **profile):
     with (
         path.open("wb") as file,
         gzip.GzipFile(filename="", fileobj=file, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as archive,
     ):
-        with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as archive:
-            info = tarfile.TarInfo("manifest.json")
-            info.size = len(metadata)
-            archive.addfile(info, io.BytesIO(metadata))
-            for name in sorted(files):
-                info = tarfile.TarInfo(name)
-                info.size = files[name].stat().st_size
-                with files[name].open("rb") as source:
-                    archive.addfile(info, source)
+        info = tarfile.TarInfo(MANIFEST)
+        info.size = len(metadata)
+        archive.addfile(info, io.BytesIO(metadata))
+        for name in sorted(files):
+            info = tarfile.TarInfo(name)
+            info.size = files[name].stat().st_size
+            with files[name].open("rb") as source:
+                archive.addfile(info, source)
     inspect_bundle(path, server)
 
 
@@ -338,7 +364,7 @@ def package_java(adapter, path, scratch):
     classes, *jars = map(
         Path, prepared.command[prepared.command.index("-cp") + 1].split(os.pathsep)
     )
-    jar = scratch / "app.jar"
+    jar = scratch / APP_JAR
     with zipfile.ZipFile(jar, "w") as archive:
         for entry in sorted(classes.rglob("*")):
             name = entry.relative_to(classes).as_posix()
@@ -350,8 +376,8 @@ def package_java(adapter, path, scratch):
                 archive.writestr(zipfile.ZipInfo(name), entry.read_bytes())
             else:
                 raise ValueError(f"Unexpected compiled application resource {name}")
-    files = {"app.jar": jar, "LICENSE": ROOT / "LICENSE"}
-    classpath = ["app.jar"]
+    files = {APP_JAR: jar, "LICENSE": ROOT / "LICENSE"}
+    classpath = [APP_JAR]
     for dependency in jars:
         name = f"lib/{dependency.name}"
         if name in files:
@@ -411,16 +437,16 @@ def package_python(adapter, path, scratch):
             raise ValueError(f"Multiple wheels for {name}")
         pins[name] = (version, sha256_file(wheel))
         files[f"wheels/{wheel.name}"] = wheel
-    lock = scratch / "requirements.lock"
+    lock = scratch / REQUIREMENTS
     lock.write_text(
         "".join(
             f"{name}=={version} --hash=sha256:{digest}\n"
             for name, (version, digest) in sorted(pins.items())
         )
     )
-    files["requirements.lock"] = lock
+    files[REQUIREMENTS] = lock
     if adapter:
-        files["app.py"] = adapter.directory / "app.py"
+        files[APP_PY] = adapter.directory / APP_PY
         framework = adapter.directory.name
         if framework not in pins:
             raise ValueError(f"Expected a pinned wheel for {framework}")

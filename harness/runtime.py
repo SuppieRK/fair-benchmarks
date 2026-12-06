@@ -312,7 +312,7 @@ def prepare_python(adapter, workspace, dependencies_only):
     environment = os.environ.copy()
     environment.pop("AIOHTTP_NOSENDFILE", None)
     requirements = adapter.manifest
-    pins = list(python_pins(requirements))
+    pins = python_pins(requirements)
     venv = build / "venv"
     log = evidence / "dependency-resolution.log"
     logged_run([sys.executable, "-I", "-m", "venv", venv], log, env=environment)

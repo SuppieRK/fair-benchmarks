@@ -37,7 +37,9 @@ def check_updates(proc=Path("/proc")):
             capture_output=True,
             check=False,
         )
-        fields = dict(line.split("=", 1) for line in state.stdout.splitlines())
+        fields = {
+            key: value for key, value in (line.split("=", 1) for line in state.stdout.splitlines())
+        }
         if fields.get("LoadState") == "not-found" and fields.get("ActiveState") == "inactive":
             continue
         if state.returncode or (

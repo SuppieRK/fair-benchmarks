@@ -10,6 +10,7 @@ from harness.runtime import CONTROL_ID
 from harness.verify import SCENARIOS
 from harness.window_quality import NETWORK_GATES, transfer_rate
 
+SHA256 = re.compile(r"[a-f0-9]{64}")
 LEGACY_STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
 STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_rss_kib"}
 
@@ -256,7 +257,7 @@ def stable_target_environment(reference):
         and before == after
         and bool(before.get("kernel"))
         and isinstance(before.get("packages_sha256"), str)
-        and bool(re.fullmatch(r"[a-f0-9]{64}", before["packages_sha256"]))
+        and bool(SHA256.fullmatch(before["packages_sha256"]))
     )
 
 
@@ -290,7 +291,7 @@ def qualified_anchor(records, qualification, workload, version):
     if (
         identity.get("id") != CONTROL_ID
         or not all(
-            re.fullmatch(r"[a-f0-9]{64}", identity.get(key) or "")
+            SHA256.fullmatch(identity.get(key) or "")
             for key in ("build_sha256", "dependencies_sha256")
         )
         or not valid_band(limits)
@@ -368,6 +369,18 @@ def matches_measurement_policy(snapshot, qualification):
     )
 
 
+def qualified_control_bundle(snapshot, qualification):
+    if snapshot.get("cycle", {}).get("target_contract_version") != 3:
+        return True
+    wheelhouse = (qualification.get("anchor_build") or {}).get("wheelhouse_sha256")
+    control = snapshot.get("bundles", {}).get("control", {})
+    return (
+        isinstance(wheelhouse, str)
+        and bool(SHA256.fullmatch(wheelhouse))
+        and wheelhouse == control.get("wheelhouse_sha256")
+    )
+
+
 def qualified_environment(snapshot, qualification):
     scenarios = snapshot["scenarios"]
     expected_profiles = qualification.get("load_profiles", {})
@@ -377,13 +390,8 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
-    if snapshot.get("cycle", {}).get("target_contract_version") == 3:
-        wheelhouse = (qualification.get("anchor_build") or {}).get("wheelhouse_sha256")
-        control = snapshot.get("bundles", {}).get("control", {})
-        if not isinstance(wheelhouse, str) or not re.fullmatch(r"[a-f0-9]{64}", wheelhouse):
-            return False
-        if wheelhouse != control.get("wheelhouse_sha256"):
-            return False
+    if not qualified_control_bundle(snapshot, qualification):
+        return False
     if not matches_measurement_policy(snapshot, qualification):
         return False
     bounds = qualification["reference_duration_ns"]

@@ -1,6 +1,5 @@
 """Resolve a Temurin 27 GA release once and verify its archives before use."""
 
-import argparse
 import hashlib
 import json
 import os
@@ -70,10 +69,19 @@ def archive_digest(release):
 def fetch_archive(release, path):
     from harness.automation import release_asset
 
-    url = release["packages"][platform.machine()]["url"]
-    if not url.startswith("https://github.com/adoptium/temurin27-binaries/releases/download/"):
-        raise ValueError("Unexpected Temurin download origin")
-    release_asset(url, archive_digest(release), path)
+    digest = archive_digest(release)
+    version, sequence = release["build"].split("+")
+    version = ".".join(str(int(part)) for part in version.split("."))
+    sequence = int(sequence)
+    architecture = {"x86_64": "x64", "aarch64": "aarch64"}[platform.machine()]
+    url = (
+        "https://github.com/adoptium/temurin27-binaries/releases/download/"
+        f"jdk-{version}%2B{sequence}/OpenJDK27U-jdk_{architecture}_linux_hotspot_"
+        f"{version}_{sequence}.tar.gz"
+    )
+    if url != release["packages"][platform.machine()]["url"]:
+        raise ValueError("Unexpected Temurin download origin or asset")
+    release_asset(url, digest, path)
 
 
 def verify_archive(archive, release):
@@ -122,23 +130,8 @@ def install_archive(archive, home, release):
         home.parent.mkdir(exist_ok=True, parents=True)
         with TemporaryDirectory(dir=home.parent) as temp, tarfile.open(archive, "r:gz") as tar:
             tar.extractall(temp, filter="data")
-            (Path(temp) / f"jdk-{release['build']}").rename(home)
+            [root] = Path(temp).iterdir()
+            if root.name != f"jdk-{release['build']}" or root.is_symlink() or not root.is_dir():
+                raise ValueError("Unexpected Temurin archive root")
+            root.rename(home)
     return home
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("resolve").add_argument("--out", type=Path, required=True)
-    archive = commands.add_parser("archive")
-    archive.add_argument("--release", type=Path, required=True)
-    archive.add_argument("--out", type=Path, required=True)
-    args = parser.parse_args()
-    if args.command == "resolve":
-        args.out.write_text(json.dumps(resolve_release(), sort_keys=True) + "\n")
-    else:
-        fetch_archive(json.loads(args.release.read_bytes()), args.out)
-
-
-if __name__ == "__main__":
-    main()

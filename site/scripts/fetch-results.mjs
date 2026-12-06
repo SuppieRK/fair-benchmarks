@@ -45,6 +45,24 @@ function readSnapshot(contents, tag) {
   }
 }
 
+function verifyAssets(release, run) {
+  const assets = new Map(release.assets.map(({ name, digest }) => [name, digest]));
+  for (const scenario of Object.values(run.scenarios)) {
+    const evidence = [...Object.values(scenario?.adapters ?? {}), ...Object.values(scenario?.anchor ?? {})];
+    for (const result of evidence) {
+      if (result.asset && assets.get(result.asset) !== `sha256:${result.sha256}`) {
+        throw new Error(`Missing or changed evidence asset ${result.asset} on ${release.tag_name}`);
+      }
+    }
+  }
+  for (const bundle of Object.values(run.bundles ?? {})) {
+    const file = release.assets.find((asset) => asset.name === bundle.asset);
+    if (file?.digest !== `sha256:${bundle.sha256}` || file.size !== bundle.bytes) {
+      throw new Error(`Missing or changed bundle ${bundle.asset} on ${release.tag_name}`);
+    }
+  }
+}
+
 export async function collectReleases(releases, download, requiredTag, index) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
@@ -69,21 +87,7 @@ export async function collectReleases(releases, download, requiredTag, index) {
     if (record && (record.revision !== run.revision || record.digest !== manifest.digest)) {
       throw new Error(`The release ${release.tag_name} differs from the committed index`);
     }
-    const assets = new Map(release.assets.map(({ name, digest }) => [name, digest]));
-    for (const scenario of Object.values(run.scenarios)) {
-      const evidence = [...Object.values(scenario?.adapters ?? {}), ...Object.values(scenario?.anchor ?? {})];
-      for (const result of evidence) {
-        if (result.asset && assets.get(result.asset) !== `sha256:${result.sha256}`) {
-          throw new Error(`Missing or changed evidence asset ${result.asset} on ${release.tag_name}`);
-        }
-      }
-    }
-    for (const bundle of Object.values(run.bundles ?? {})) {
-      const file = release.assets.find((asset) => asset.name === bundle.asset);
-      if (file?.digest !== `sha256:${bundle.sha256}` || file.size !== bundle.bytes) {
-        throw new Error(`Missing or changed bundle ${bundle.asset} on ${release.tag_name}`);
-      }
-    }
+    verifyAssets(release, run);
     return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
   }));
 }

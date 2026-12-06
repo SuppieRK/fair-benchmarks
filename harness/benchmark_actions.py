@@ -7,7 +7,7 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from harness.automation import adapter_matrix
+from harness.automation import adapter_matrix, select_server
 from harness.benchmark_hosting import (
     COHORT_FILE,
     GENERATOR_INVENTORY,
@@ -61,14 +61,6 @@ def load_cpu_ids(profile, scenario):
     ):
         raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
     return cpus
-
-
-def select_server(selected):
-    adapters = adapter_matrix(ROOT)["include"]
-    for adapter in adapters:
-        if f"{adapter['language']}/{adapter['adapter']}" == selected:
-            return adapter
-    raise ValueError(f"Unknown benchmark server {selected!r}")
 
 
 def check_dispatch(environment):

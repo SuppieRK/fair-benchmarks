@@ -87,6 +87,7 @@ WINDOW_FIELDS = (
     "verification_thread_share",
     "diagnostic_flags",
 )
+RUNTIME_JDK = "runtime-jdk.json"
 
 
 def take(record, fields):
@@ -200,7 +201,7 @@ def target_details(spool, *, cycle=False):
     spool.seek(0)
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
         selected = (
-            TARGET_DOCUMENTS | {"target/cycle.json", "bundle.json", "runtime-jdk.json"}
+            TARGET_DOCUMENTS | {"target/cycle.json", "bundle.json", RUNTIME_JDK}
             if cycle
             else TARGET_DOCUMENTS
         )
@@ -223,9 +224,9 @@ def target_details(spool, *, cycle=False):
         if package:
             details["bundle_sha256"] = package.get("package_sha256")
             details.update(take(package, ("wheelhouse_sha256",)))
-        if "runtime-jdk.json" in documents:
+        if RUNTIME_JDK in documents:
             details["jdk"] = take(
-                document(documents, "runtime-jdk.json"), ("build", "architecture", "archive_sha256")
+                document(documents, RUNTIME_JDK), ("build", "architecture", "archive_sha256")
             )
         details["_cycle"] = document(documents, "target/cycle.json")
     return {
@@ -1390,15 +1391,10 @@ def verify_launch_package(bundle, prepared, deployment, target):
         raise ValueError("Measured launch does not match the audited bundle")
 
 
-def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
-    documents, target, digest = verified_documents(path, cycle_document, cycle=True)
-    metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
-    number = launch["launch"]
-    control = number == 0
-    expected = CONTROL_ID if control else server
-    prepared = cohort.get("prepared_builds", {}).get(expected, {})
-    deployment = document(documents, REMOTE_TARGET)
-    if cohort.get("target_contract_version") == 3 and any(
+def verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target):
+    if cohort.get("target_contract_version") != 3:
+        return
+    if any(
         name.endswith("/result.json") and json.loads(data).get("status") == "measured"
         for name, data in documents.items()
     ):
@@ -1407,6 +1403,25 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         bundle = bundles["control" if control else "candidate"]
         verify_launch_package(bundle, prepared, deployment, target)
         verify_launch_jdk(cohort, target, bundle)
+
+
+def cycle_probe_phases(split_probe, session_phase, workload_phases, phases, launch):
+    if not split_probe or not session_phase or not all(workload_phases.values()):
+        return {}
+    order = launch["order"]
+    probe_parent = {**session_phase, "start": workload_phases[order[-1]]["end"]}
+    return ordered_phases(phases.get("probes") or {}, order, parent=probe_parent)
+
+
+def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
+    documents, target, digest = verified_documents(path, cycle_document, cycle=True)
+    metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
+    number = launch["launch"]
+    control = number == 0
+    expected = CONTROL_ID if control else server
+    prepared = cohort.get("prepared_builds", {}).get(expected, {})
+    deployment = document(documents, REMOTE_TARGET)
+    verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target)
     process = cycle_serving_process(target, processes)
     target_phases = recorded_target_phases(
         target, deployment, cohort, launch, expected, prepared, process
@@ -1420,12 +1435,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     records = {}
     probe = number in (2, 5)
     split_probe = probe and cohort.get("target_contract_version") == 3
-    probe_phases = {}
-    if split_probe and session_phase and all(workload_phases.values()):
-        probe_parent = {**session_phase, "start": workload_phases[launch["order"][-1]]["end"]}
-        probe_phases = ordered_phases(
-            phases.get("probes") or {}, launch["order"], parent=probe_parent
-        )
+    probe_phases = cycle_probe_phases(split_probe, session_phase, workload_phases, phases, launch)
     for position, scenario in enumerate(launch["order"]):
         workload = cycle_workload_documents(documents, scenario)
         if not workload:
