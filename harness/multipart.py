@@ -42,9 +42,11 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
         "empty-filename": "",
         "binary-first": "binary.bin",
     }
-    file_type = {"wrong-type": "text/plain", "missing-type": None}.get(
-        variant, "application/octet-stream"
-    )
+    file_type = {
+        "wrong-type": "text/plain",
+        "missing-type": None,
+        "duplicate-wrong-type": "text/plain\r\nContent-Type: application/json",
+    }.get(variant, "application/octet-stream")
     file_field = "attachment" if variant == "wrong-file-field" else "file"
     file = part(file_field, payload, filenames.get(variant, filename), file_type)
     id_part = part("documentId", name.encode("ascii"))

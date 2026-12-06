@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from aiohttp import BodyPartReader, WSMsgType, web
+from aiohttp.http_exceptions import BadHttpMessage
 
 MAX_BATCH_BYTES = 128 * 1024
 COPY_BUFFER_BYTES = 64 * 1024
@@ -317,7 +318,7 @@ async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Respon
             document_id, size, digest = await read_upload(request, staged)
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
-        except ValueError, AssertionError, ConnectionError, web.HTTPBadRequest:
+        except ValueError, AssertionError, ConnectionError, web.HTTPBadRequest, BadHttpMessage:
             return web.json_response({"error": "invalid_upload"}, status=400, headers=NO_STORE)
         try:
             await asyncio.to_thread(publish_upload, staged, uploads / f"{document_id}.bin")

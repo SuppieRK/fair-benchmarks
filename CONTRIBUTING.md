@@ -58,7 +58,7 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 ### Multipart upload (`POST /uploads`)
 
 - Require `multipart/form-data`. Use the native parser and accept one `documentId` text field and one `file` part of type `application/octet-stream`, in either order.
-- Reject a missing or incorrect file-part media type with `400 invalid_upload` and leave the upload directory unchanged. The shared upload suite checks both cases.
+- Reject a missing or incorrect file-part media type with `400 invalid_upload` and leave the upload directory unchanged. The shared upload suite also rejects two incorrect file-part media types in one part. Measured files always carry one Content-Type field. Conflicting declarations that include a valid type depend on the native multipart parser and fall outside the workload.
 - Consume the complete HTTP body. Limit the file to 16 MiB and the body to 16 MiB + 16 KiB.
 - Hash and write the file in one pass with a 64 KiB buffer. Close and publish it before returning `201` with `id`, `bytes`, and `sha256`.
 - Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Clean up incomplete uploads.

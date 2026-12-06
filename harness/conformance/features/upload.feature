@@ -56,6 +56,7 @@ Feature: Multipart upload
       | empty-filename          | 400    | invalid_upload         |
       | wrong-type              | 400    | invalid_upload         |
       | missing-type            | 400    | invalid_upload         |
+      | duplicate-wrong-type    | 400    | invalid_upload         |
       | wrong-boundary          | 400    | invalid_upload         |
       | missing-boundary        | 400    | invalid_upload         |
       | unsupported-media       | 415    | unsupported_media_type |
