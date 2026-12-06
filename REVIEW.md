@@ -74,6 +74,8 @@ Collect the full raw body within the 128 KiB limit, then bind all eight events t
 
 Use the native parser with its default spooling threshold and the supplied spool directory. Enforce the raw limit through any epilogue. Hash and write the entire file in one pass, then close and publish it before acknowledging success.
 
+The verifier sends an `inline` disposition on the text field and an `attachment` disposition on the file. Both must return 400 and leave the upload directory unchanged. A separate untimed replay found that Jooby and Javalin accept some conflicting repeated `name` or `filename` parameters within one disposition header, while aiohttp rejects them. Measured requests contain one field name and at most one filename per part. The shared duplicate-field checks cover repeated parts.
+
 | Prohibited behavior | How maintainers check it |
 | --- | --- |
 | Returning a successful receipt without writing the exact bytes to a regular file in `BENCH_UPLOAD_DIR`. | **Automated (pytest-bdd and timed validation).** Compare each receipt with the source fixture. pytest-bdd compares saved files byte for byte before and after an application restart, using fresh IDs and random binary content. The timed verifier independently checks the saved file's type, size, and SHA-256 for every acknowledged upload. [Conformance checks](harness/conformance/test_upload.py) |

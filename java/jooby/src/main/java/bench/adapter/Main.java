@@ -97,12 +97,12 @@ public final class Main {
         var jetty = app.getServices().get(org.eclipse.jetty.server.Server.class);
         var context = (ContextHandler) jetty.getHandler();
         // Jooby's form() discards part headers. Keep route dispatch in Jooby and expose the raw
-        // request only to the upload handler so it can validate Jetty's native parsed parts.
+        // request to the upload handler so it can validate Jetty's native parsed parts.
         context.insertHandler(new Handler.Wrapper() {
             @Override
             public boolean handle(Request request, Response response, org.eclipse.jetty.util.Callback callback)
                     throws Exception {
-                if ("POST".equals(request.getMethod()) && "/uploads".equals(request.getHttpURI().getPath())) {
+                if ("POST".equals(request.getMethod())) {
                     return ScopedValue.where(UPLOAD_REQUEST, request)
                             .call(() -> super.handle(request, response, callback));
                 }
