@@ -2,7 +2,9 @@
 
 import json
 import os
-from contextlib import contextmanager
+import subprocess
+import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ PROFILE = {
 def runner(tmp_path, monkeypatch):
     values = {
         "GITHUB_ACTIONS": "true",
+        "BENCHMARK_STARTED": str(monotonic()),
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_REF": "refs/heads/main",
         "BENCHMARK_RUNNER_ENVIRONMENT": "github-hosted",
@@ -363,13 +366,72 @@ exec sleep 20
         assert not stat.exists(), "Reference check left the SSH child running"
 
 
-def test_deadline_interrupts_a_blocked_launch_and_restores_the_handler():
-    import signal
+def test_shared_deadline_stops_the_command_and_its_detached_workers(tmp_path):
+    pid_file = tmp_path / "worker.pid"
+    script = """
+import os, subprocess, sys
+from pathlib import Path
+from time import sleep
+worker = subprocess.Popen([sys.executable, "-c", "from time import sleep; sleep(30)"],
+                          start_new_session=True)
+Path(sys.argv[1]).write_text(str(worker.pid))
+sleep(30)
+"""
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "harness.benchmark_hosting",
+        sys.executable,
+        "-c",
+        script,
+    ]
+    env = {**os.environ, "BENCHMARK_STARTED": str(monotonic() - 2399)}
+    result = subprocess.run([*command, pid_file], env=env, capture_output=True, timeout=5)
+    assert result.returncode == 124, result.stderr
+    assert not Path(f"/proc/{pid_file.read_text()}").exists()
 
-    previous = signal.getsignal(signal.SIGALRM)
-    job = benchmark_hosting.LaunchBudget([0], monotonic())
-    job.deadline = monotonic() + 0.05
-    with pytest.raises(benchmark_hosting.CycleDeadline), job.enforce_deadline():
-        sleep(1)
-    assert signal.getsignal(signal.SIGALRM) == previous
-    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)
+    # The next step inherits the original clock and cannot start another worker.
+    pid_file.unlink()
+    result = subprocess.run([*command, pid_file], env=env, capture_output=True, timeout=5)
+    assert result.returncode == 124, result.stderr
+    assert not pid_file.exists()
+
+
+def test_checkpointing_action_uses_the_same_deadline(tmp_path):
+    runner = {
+        **os.environ,
+        "BENCHMARK_PYTHON": sys.executable,
+        "BENCHMARK_STARTED": str(monotonic() - 2401),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    result = subprocess.run(
+        ["node", ".github/benchmark-artifacts/run.cjs"], env=runner, capture_output=True, timeout=5
+    )
+    assert result.returncode == 124, result.stderr
+
+
+def test_interrupted_manifest_write_preserves_the_auditable_checkpoint(
+    runner, tmp_path, monkeypatch
+):
+    results = staged_runner(runner, tmp_path)
+    manifest = results / "cohort.json"
+    write_text = Path.write_text
+
+    def interrupt_update(path, data, **kwargs):
+        if path.parent == results and manifest.exists():
+            write_text(path, data[:4], **kwargs)
+            raise KeyboardInterrupt
+        return write_text(path, data, **kwargs)
+
+    monkeypatch.setattr(
+        benchmark_actions, "prepared_target_builds", lambda *a, **k: nullcontext({})
+    )
+    monkeypatch.setattr(Path, "write_text", interrupt_update)
+    with pytest.raises(KeyboardInterrupt):
+        benchmark_actions.run_cycle(runner.copy(), results=results, checkpoint=lambda *args: None)
+
+    assert read_json(manifest)["reference_path"] == {}
+    runner["GITHUB_OUTPUT"] = str(tmp_path / "outputs")
+    benchmark_hosting.run_action("audit", runner, None)
+    assert (tmp_path / "outputs").read_text() == "ready=true\n"

@@ -13,7 +13,6 @@ from harness.benchmark_hosting import (
     GENERATOR_INVENTORY,
     budget_launches,
     configure_target,
-    phase,
     run_action,
     run_reference_check,
 )
@@ -32,6 +31,7 @@ from harness.host_inventory import (
     select_guest_cpus,
 )
 from harness.remote_target import prepared_target_builds
+from harness.resource_timeline import phase
 from harness.runtime import (
     CONTROL_ADAPTER,
     ROOT,
@@ -180,6 +180,12 @@ def cycle_manifest(environment, selected, profiles, staged, phases):
     }
 
 
+def write_manifest(path, cohort):
+    pending = path.with_suffix(".pending")
+    write_json(pending, cohort)
+    pending.replace(path)
+
+
 def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
     from harness.cycle_measure import measure_launch
 
@@ -207,18 +213,17 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
     with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-private.") as temporary:
         directory = Path(temporary)
         profile, target_file, ssh_path, markers = configure_target(environment, directory, revision)
-        job = budget(durations, profile, staged["phase"]["start"]["monotonic_ns"] / 1e9)
+        job = budget(durations, profile, float(environment["BENCHMARK_STARTED"]))
         results.mkdir(parents=True)
         inventory = generator_inventory(results, profiles, environment)
         write_json(results / GENERATOR_INVENTORY, inventory)
         phases = {"stage": staged["phase"]}
         cohort = cycle_manifest(environment, selected, profiles, staged, phases)
         manifest = results / COHORT_FILE
-        write_json(manifest, cohort)
+        write_manifest(manifest, cohort)
         reference_env = {**environment, "BENCHMARK_SSH_CONFIG": str(ssh_path)}
         try:
             with ExitStack() as stack:
-                stack.enter_context(job.enforce_deadline())
                 with phase(phases, "prepare"):
                     builds = stack.enter_context(
                         prepared_target_builds(profile, [control, candidate], ssh_config=ssh_path)
@@ -233,7 +238,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                     cohort["reference_path"]["before"] = run_reference_check(
                         target_file, environment=reference_env
                     )
-                write_json(manifest, cohort)
+                write_manifest(manifest, cohort)
                 for number, order in enumerate(orders):
                     job.check(number)
                     name = f"launch-{number}" if number else "control"
@@ -256,7 +261,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                     generator_host=inventory,
                                 )
                         finally:
-                            write_json(manifest, cohort)
+                            write_manifest(manifest, cohort)
                             if (work / "evidence.tar.gz.sha256").is_file():
                                 out = results / name
                                 out.mkdir()
@@ -271,7 +276,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                         target_file, environment=reference_env
                     )
         finally:
-            write_json(manifest, cohort)
+            write_manifest(manifest, cohort)
             checkpoint(results, None, cohort, markers)
             (runner / "benchmark-manifest-uploaded").touch()
         return int(any(row["exit_code"] for row in cohort["launches"]))
