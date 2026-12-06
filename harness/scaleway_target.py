@@ -392,6 +392,7 @@ def verify_connection(
             {
                 "checkout": CHECKOUT,
                 "python": WORKER,
+                "managed_worker": True,
                 "workspace_dir": WORKSPACE,
                 "revision": revision,
                 "backend_port": BACKEND_PORT,

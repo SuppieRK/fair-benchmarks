@@ -4,6 +4,7 @@
 import hashlib
 import os
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -136,7 +137,13 @@ def verify_worker(checkout, revision):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--installation-manifest"]:
+    if len(sys.argv) == 3 and sys.argv[1] == "--external-worker":
+        checkout = Path.cwd()
+        verify_tree(checkout, sys.argv[2])
+        os.environ["BENCHMARK_VERIFIED_REVISION"] = sys.argv[2]
+        sys.path.insert(0, str(checkout))
+        runpy.run_module("harness.target_worker", run_name="__main__")
+    elif sys.argv[1:] == ["--installation-manifest"]:
         sys.stdout.buffer.write(installation_manifest(CHECKOUT, TOOLS))
     elif sys.argv[1:] == ["--verify"]:
         verify_worker(CHECKOUT, (CONFIG / "ready").read_text().strip())

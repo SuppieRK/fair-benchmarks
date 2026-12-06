@@ -100,9 +100,8 @@ def check_revision(request):
         if Path("/etc/fair-benchmarks/ready").read_text().strip() != request["revision"]:
             raise ValueError("Isolated checkout has another revision")
         return
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
-        raise ValueError(f"Use a clean checkout of {request['revision']} on the target machine")
+    if os.environ.get("BENCHMARK_VERIFIED_REVISION") != request["revision"]:
+        raise ValueError("Start the external worker through the checkout-verifying SSH launcher")
 
 
 def check_port(request):

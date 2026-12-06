@@ -59,17 +59,23 @@ def test_target_profile_separates_ssh_from_benchmark_traffic(tmp_path):
     assert command[-2] == "benchmark-target"
     assert "StrictHostKeyChecking=yes" in command
     assert "ClearAllForwardings=yes" in command
-    assert shlex.split(command[-1]) == [
-        "cd",
-        PROFILE["checkout"],
-        "&&",
-        "exec",
-        PROFILE["python"],
-        "-B",
-        "-m",
-        "harness.target_worker",
-    ]
+    args = shlex.split(command[-1])
+    assert args[:4] == ["cd", PROFILE["checkout"], "&&", "exec"]
+    assert args[4:7] == [PROFILE["python"], "-IB", "-c"]
+    assert args[-1] == PROFILE["revision"]
     assert "load.example" not in command[-1]
+
+
+def test_control_frame_limit_independent_of_pipe_chunk_boundaries(monkeypatch):
+    from harness import ssh_transport
+
+    channel = ssh_transport.ControlChannel(None)
+    chunks = iter([b'{"inventory":"' + b"a" * 65536, b'"}\n'])
+    monkeypatch.setattr(channel, "read_chunk", lambda _: channel.pending.extend(next(chunks)))
+    assert len(channel.reply()["inventory"]) == 65536
+    channel.pending.extend(b" " * (ssh_transport.MAX_CONTROL_BYTES + 1) + b"{}\n")
+    with pytest.raises(ValueError, match="oversized"):
+        channel.reply()
 
 
 def test_profile_machine_metadata_allows_only_public_fields(tmp_path):

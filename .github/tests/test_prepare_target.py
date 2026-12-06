@@ -78,6 +78,46 @@ def test_worker_rejects_an_index_that_omits_tracked_files(prepare, monkeypatch, 
         command.__globals__["verify_tree"](checkout, revision)
 
 
+def test_external_launcher_verifies_files_before_loading_worker(prepare):
+    import shlex
+    import sys
+
+    from harness.ssh_transport import worker_command
+
+    _, checkout, _, _ = prepare
+    package = checkout / "harness"
+    package.mkdir()
+    worker = package / "target_worker.py"
+    worker.write_text("print('verified worker')\n")
+    subprocess.run(["git", "add", "harness"], cwd=checkout, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qm",
+            "test worker",
+        ],
+        cwd=checkout,
+        check=True,
+    )
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+    ).strip()
+    command = shlex.split(
+        worker_command(str(checkout), sys.executable, external_revision=revision)
+    )[4:]
+    first = subprocess.run(command, cwd=checkout, capture_output=True, check=True)
+    assert first.stdout.strip() == b"verified worker"
+    worker.write_text("print('modified worker')\n")
+    second = subprocess.run(command, cwd=checkout, capture_output=True)
+    assert second.returncode != 0 and not second.stdout
+    assert b"differs from reviewed commit" in second.stderr
+
+
 def test_preparation_refuses_a_redirected_workspace(prepare, tmp_path):
     command, checkout, workspace, revision = prepare
     other = tmp_path / "sibling"

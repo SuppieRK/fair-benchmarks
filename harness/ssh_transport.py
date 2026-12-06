@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from harness.host_inventory import machine_labels
 from harness.process_control import CHILD_SIGNALS, process_transition
-from harness.runtime import read_json
+from harness.runtime import ROOT, read_json
 from harness.target_contract import (
     CLEANUP_SECONDS,
     CONTROL_SECONDS,
@@ -51,8 +51,17 @@ def validate_http_origin(origin):
         )
 
 
-def worker_command(checkout, python):
-    worker = shlex.join((python, "-B", "-m", "harness.target_worker"))
+MAX_CONTROL_BYTES = 2 * 1024**2
+
+
+def worker_command(checkout, python, *, external_revision=None):
+    if external_revision is None:
+        worker = shlex.join((python, "-B", "-m", "harness.target_worker"))
+    else:
+        # Send trusted controller code. The external interpreter imports the checkout
+        # only after the tracked bytes and modes match the requested revision.
+        verifier = (ROOT / ".github/scripts/prepare-benchmark-target.py").read_text()
+        worker = shlex.join((python, "-IB", "-c", verifier, "--external-worker", external_revision))
     return f"cd {shlex.quote(checkout)} && exec {worker}"
 
 
@@ -68,17 +77,20 @@ class TargetProfile:
     traffic_path: str
     lease_seconds: int
     machine: dict | None = None
+    managed_worker: bool = False
 
     @classmethod
     def read(cls, path):
         value = read_json(path)
-        required = cls.__annotations__.keys() - {"machine"}
+        required = cls.__annotations__.keys() - {"machine", "managed_worker"}
         if (
             not isinstance(value, dict)
             or not required <= value.keys() <= cls.__annotations__.keys()
         ):
             raise ValueError(f"Set these target profile fields: {', '.join(sorted(required))}")
         profile = cls(**value)
+        if type(profile.managed_worker) is not bool:
+            raise ValueError("managed_worker must be a boolean")
         machine_labels(profile.machine)
         for key in ("checkout", "python", "workspace_dir"):
             validate_target_path(key, getattr(profile, key))
@@ -122,7 +134,11 @@ class TargetProfile:
             "ServerAliveCountMax=3",
             "--",
             self.ssh_destination,
-            worker_command(self.checkout, self.python),
+            worker_command(
+                self.checkout,
+                self.python,
+                external_revision=None if self.managed_worker else self.revision,
+            ),
         ]
 
 
@@ -161,9 +177,11 @@ class ControlChannel:
     def reply(self, timeout=CONTROL_SECONDS):
         deadline = monotonic() + timeout
         while (end := self.pending.find(b"\n")) < 0:
-            if len(self.pending) > 65536:
+            if len(self.pending) > MAX_CONTROL_BYTES:
                 raise ValueError("Target sent an oversized control response")
             self.read_chunk(deadline)
+        if end > MAX_CONTROL_BYTES:
+            raise ValueError("Target sent an oversized control response")
         with process_transition(CHILD_SIGNALS):
             payload = json.loads(self.pending[:end])
             del self.pending[: end + 1]
