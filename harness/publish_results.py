@@ -1,5 +1,6 @@
-"""Publish reviewed Actions evidence as one GitHub Release."""
+"""Publish reviewed benchmark releases and record withdrawals in their index."""
 
+import argparse
 import base64
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -18,6 +20,12 @@ from harness.verify import SCENARIOS
 
 INDEX_BRANCH = "benchmark-release-index"
 INDEX_FILE = "benchmark-releases.json"
+RELEASE_TAG = re.compile(r"benchmark-[1-9][0-9]*-[1-9][0-9]*")
+INDEX_IDENTITY = {
+    "tag": RELEASE_TAG,
+    "revision": re.compile(r"[0-9a-f]{40}"),
+    "digest": re.compile(r"sha256:[0-9a-f]{64}"),
+}
 
 
 def run_attempt(repository, run_id, attempt):
@@ -130,11 +138,84 @@ def ensure_release_index(repository):
         )
 
 
-def record_release(repository, tag, run, release):
-    ensure_release_index(repository)
+def read_release_index(repository):
     endpoint = f"repos/{repository}/contents/{INDEX_FILE}"
     current = json.loads(github("api", f"{endpoint}?ref={INDEX_BRANCH}"))
-    tags = json.loads(base64.b64decode(current["content"]))
+    records = json.loads(base64.b64decode(current["content"]))
+    if not isinstance(records, list):
+        raise ValueError("The release index must contain a list of records")
+    tags = set()
+    for record in records:
+        if not isinstance(record, dict) or any(
+            not isinstance(record.get(key), str) or not pattern.fullmatch(record[key])
+            for key, pattern in INDEX_IDENTITY.items()
+        ):
+            raise ValueError("Invalid benchmark release index identity")
+        if record["tag"] in tags:
+            raise ValueError("The release index contains duplicate tags")
+        tags.add(record["tag"])
+        if "withdrawal" in record:
+            decision = record["withdrawal"]
+            if not isinstance(decision, dict) or decision.keys() != {"reason", "date"}:
+                raise ValueError("Invalid withdrawal in benchmark release index")
+            withdrawal_decision(decision["reason"], decision["date"])
+    return current["sha"], records
+
+
+def commit_release_index(repository, sha, records, message):
+    contents = base64.b64encode((json.dumps(records, indent=2) + "\n").encode())
+    github(
+        "api",
+        "--method",
+        "PUT",
+        f"repos/{repository}/contents/{INDEX_FILE}",
+        "-f",
+        f"branch={INDEX_BRANCH}",
+        "-f",
+        f"message={message}",
+        "-f",
+        f"sha={sha}",
+        "-f",
+        f"content={contents.decode('ascii')}",
+    )
+
+
+def withdrawal_decision(reason, day):
+    if (
+        not isinstance(reason, str)
+        or not 1 <= len(reason) <= 500
+        or reason != reason.strip()
+        or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", reason)
+    ):
+        raise ValueError("Provide a single-line withdrawal reason of 1 to 500 characters")
+    try:
+        canonical_day = date.fromisoformat(day).isoformat()
+    except TypeError, ValueError:
+        raise ValueError("Provide a valid withdrawal date in YYYY-MM-DD format") from None
+    if day != canonical_day:
+        raise ValueError("Provide a valid withdrawal date in YYYY-MM-DD format")
+    return {"date": day, "reason": reason}
+
+
+def withdraw_release(repository, tag, reason, day):
+    if not RELEASE_TAG.fullmatch(tag):
+        raise ValueError("Provide an exact benchmark release tag")
+    decision = withdrawal_decision(reason.strip(" "), day)
+    sha, records = read_release_index(repository)
+    record = next((item for item in records if item["tag"] == tag), None)
+    if record is None:
+        raise ValueError(f"{tag} is not indexed")
+    if "withdrawal" in record:
+        if record["withdrawal"] != decision:
+            raise ValueError(f"{tag} was already withdrawn with a different date or reason")
+        return
+    record["withdrawal"] = decision
+    commit_release_index(repository, sha, records, f"Withdraw {tag} on {day}: {decision['reason']}")
+
+
+def record_release(repository, tag, run, release):
+    ensure_release_index(repository)
+    sha, tags = read_release_index(repository)
     entry = {
         "tag": tag,
         "revision": run["head_sha"],
@@ -142,25 +223,14 @@ def record_release(repository, tag, run, release):
     }
     indexed = next((item for item in tags if item["tag"] == tag), None)
     if indexed is not None:
-        if indexed != entry:
+        if any(indexed[key] != value for key, value in entry.items()):
             raise ValueError("The published snapshot differs from the committed release index")
         return
-    contents = base64.b64encode(
-        (json.dumps(sorted([*tags, entry], key=lambda item: item["tag"]), indent=2) + "\n").encode()
-    )
-    github(
-        "api",
-        "--method",
-        "PUT",
-        endpoint,
-        "-f",
-        f"branch={INDEX_BRANCH}",
-        "-f",
-        f"message=Record published {tag}",
-        "-f",
-        f"sha={current['sha']}",
-        "-f",
-        f"content={contents.decode('ascii')}",
+    commit_release_index(
+        repository,
+        sha,
+        sorted([*tags, entry], key=lambda item: item["tag"]),
+        f"Record published {tag}",
     )
 
 
@@ -369,12 +439,20 @@ def publish(repository, run_id, attempt, policy_file, revision):
         print(f"Published {tag}")
 
 
-def main(environment):
+def main(environment, operation="publish"):
     if (environment.get("GITHUB_EVENT_NAME"), environment.get("GITHUB_REF")) != (
         "workflow_dispatch",
         "refs/heads/develop",
     ):
-        raise ValueError("Dispatch publication manually from develop")
+        raise ValueError(f"Dispatch {operation} manually from develop")
+    if operation == "withdraw":
+        withdraw_release(
+            environment["GITHUB_REPOSITORY"],
+            environment["BENCHMARK_RELEASE_TAG"],
+            environment["BENCHMARK_WITHDRAWAL_REASON"],
+            environment["BENCHMARK_WITHDRAWAL_DATE"],
+        )
+        return
     publish(
         environment["GITHUB_REPOSITORY"],
         environment["BENCHMARK_RUN_ID"],
@@ -385,4 +463,6 @@ def main(environment):
 
 
 if __name__ == "__main__":
-    main(os.environ)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("publish", "withdraw"), default="publish", nargs="?")
+    main(os.environ, parser.parse_args().operation)
