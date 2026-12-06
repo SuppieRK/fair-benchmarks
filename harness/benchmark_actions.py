@@ -1,16 +1,13 @@
-"""Run one comparable scenario cohort on a GitHub-hosted Actions runner."""
+"""Measure one reviewed server in six fresh launches on a GitHub-hosted runner."""
 
-import hashlib
 import json
-import os
-import subprocess
 import sys
+import os
 import tempfile
-from argparse import Namespace
+from contextlib import ExitStack
 from pathlib import Path
-from time import monotonic
 
-from harness.automation import adapter_matrix, install_java
+from harness.automation import adapter_matrix
 from harness.benchmark_hosting import (
     COHORT_FILE,
     GENERATOR_INVENTORY,
@@ -18,30 +15,36 @@ from harness.benchmark_hosting import (
     configure_target,
     run_action,
     run_reference_check,
+    phase,
 )
 from harness.benchmark_identity import measurement_revision
-from harness.corpus import fixed_seed
+from harness.cycle_inputs import (
+    CANDIDATE_LAUNCHES,
+    StagedInputs,
+    cycle_order,
+    window_plan,
+    stage_inputs,
+)
 from harness.host_inventory import (
     check_cpu_cores,
     host_inventory,
     runner_identity,
     select_guest_cpus,
 )
-from harness.peak import validate_profile
-from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, write_json
-from harness.verify import SCENARIOS
-from harness.window_quality import (
-    MINIMUM_WARMUP_SECONDS,
-    PLATEAU_METHODOLOGY,
-    PLATEAU_MINIMUM_SECONDS,
-    validate_cpu_floor,
+from harness.remote_target import prepared_target_builds
+from harness.runtime import (
+    Adapter,
+    CONTROL_ADAPTER,
+    ROOT,
+    require_python,
+    read_json,
+    sha256_file,
+    write_json,
 )
-from harness.zrk_build import build_zrk
+from harness.verify import SCENARIOS
 
-PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
+METHODOLOGY_VERSION = 7
 CPU_OPTIONS = {"load_cpus", "load_cores"}
-DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = PLATEAU_METHODOLOGY
 
 
 def load_cpu_ids(profile, scenario):
@@ -58,121 +61,12 @@ def load_cpu_ids(profile, scenario):
     return cpus
 
 
-def profile_arguments(scenario, raw_profiles):
-    profiles = json.loads(raw_profiles)
-    if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
-        raise ValueError(f"Configure a load profile for every scenario: {', '.join(SCENARIOS)}")
-    profile = profiles[scenario]
-    if (
-        not isinstance(profile, dict)
-        or not set(PROFILE_OPTIONS) <= profile.keys()
-        or len(profile.keys() & CPU_OPTIONS) != 1
-        or (
-            profile.keys()
-            - {*PROFILE_OPTIONS, *CPU_OPTIONS, "fixture_rate", "launches", "minimum_target_busy"}
-        )
-    ):
-        raise ValueError(
-            f"Set {', '.join(PROFILE_OPTIONS)} and one of load_cpus or load_cores for {scenario}"
-        )
-    launches = profile.get("launches", DEFAULT_LAUNCHES)
-    if type(launches) is not int or launches < 2:
-        raise ValueError(f"Set launches to an integer of at least two for {scenario}")
-    profile["launches"] = launches
-    if "minimum_target_busy" in profile:
-        validate_cpu_floor(profile.pop("minimum_target_busy"))  # Superseded v5 setting.
-    cpus = load_cpu_ids(profile, scenario)
-    profile["load_cpus"] = cpus
-    profile.pop("load_cores", None)
-    check_cpu_cores(cpus)
-    arguments = ["--load-cpus", ",".join(map(str, cpus))]
-    for name in (*PROFILE_OPTIONS, "fixture_rate"):
-        if name in profile:
-            value = profile[name]
-            if type(value) is not int:
-                raise ValueError(f"Set {name} to an integer for {scenario}")
-            arguments.extend((f"--{name.replace('_', '-')}", str(value)))
-    validate_profile(Namespace(**{"fixture_rate": None, **profile}))
-    check_publication_durations(profile, scenario)
-    return profile, arguments
-
-
-def check_publication_durations(profile, scenario):
-    for key, minimum in (
-        ("warmup_seconds", MINIMUM_WARMUP_SECONDS),
-        ("seconds", PLATEAU_MINIMUM_SECONDS),
-    ):
-        value = profile.get(key)
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{scenario} requires {key} of at least {minimum}")
-
-
-def validate_selection(environment):
-    select_server(environment["BENCHMARK_SERVER"])
-    profiles = json.loads(environment["BENCHMARK_LOAD_PROFILES"])
-    for scenario in SCENARIOS:
-        check_publication_durations(profiles[scenario], scenario)
-
-
-def install_generator(scenario, directory):
-    if scenario in {"webhook", "websocket"}:
-        return {"PILOT_JAVA_HOME": str(install_java(directory / "temurin-27"))}
-    return {"PILOT_ZRK": str(build_zrk(directory / "zrk-build"))}
-
-
 def select_server(selected):
     adapters = adapter_matrix(ROOT)["include"]
     for adapter in adapters:
         if f"{adapter['language']}/{adapter['adapter']}" == selected:
             return adapter
     raise ValueError(f"Unknown benchmark server {selected!r}")
-
-
-def launch_schedule(adapters, launches, seed):
-    order = sorted(
-        adapters,
-        key=lambda a: hashlib.sha256(f"{seed}:{a['language']}/{a['adapter']}".encode()).digest(),
-    )
-    count = len(order)
-    # Alternate forward and backward offsets so leaders and predecessors change together.
-    positions = [
-        0,
-        *((index + 1) // 2 if index % 2 else count - index // 2 for index in range(1, count)),
-    ]
-    return [
-        [order[(position + offset) % count] for position in positions] for offset in range(launches)
-    ]
-
-
-def launch_adapter(adapter, output, scenario, target_file, arguments, child_environment):
-    name = f"{adapter['language']}-{adapter['adapter']}"
-    print(f"Running {scenario} for {name}, {output.name}", flush=True)
-    with (output / f"{name}.log").open("wb") as log:
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                "-m",
-                "harness",
-                "run",
-                "--scenario",
-                scenario,
-                "--language",
-                adapter["language"],
-                "--adapter",
-                adapter["adapter"],
-                "--out",
-                str(output),
-                "--target-profile",
-                str(target_file),
-                *arguments,
-            ],
-            env=child_environment,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-    return result.returncode
 
 
 def check_dispatch(environment):
@@ -185,126 +79,199 @@ def check_dispatch(environment):
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
 
 
-def run_cohort(environment, *, results=None, checkpoint=None, budget=budget_launches):
-    started = monotonic()
+def cycle_profiles(raw):
+    profiles = json.loads(raw)
+    if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
+        raise ValueError("Configure all seven workload profiles")
+    result = {}
+    fixed = {"seconds": 10, "repeat": 1, "launches": CANDIDATE_LAUNCHES}
+    for scenario, profile in profiles.items():
+        supported = {
+            *fixed,
+            *CPU_OPTIONS,
+            "warmup_seconds",
+            "later_warmup_seconds",
+            "fixture_rate",
+            "concurrency",
+        }
+        if (
+            not isinstance(profile, dict)
+            or len(profile.keys() & CPU_OPTIONS) != 1
+            or profile.keys() - supported
+        ):
+            raise ValueError(
+                f"Configure one CPU selection and supported profile settings for {scenario}"
+            )
+        selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile}
+        if any(selected[k] != v for k, v in fixed.items()):
+            raise ValueError(
+                f"{scenario} requires six launches, one repetition and ten-second measurements"
+            )
+        for key in selected.keys() - CPU_OPTIONS:
+            if type(selected[key]) is not int or selected[key] < 1:
+                raise ValueError(f"{scenario} requires a positive integer for {key}")
+        if (
+            "concurrency" not in profile
+            or selected["warmup_seconds"] < 10
+            or selected["later_warmup_seconds"] < 5
+        ):
+            raise ValueError(f"{scenario} requires concurrency and sufficient warm-up")
+        cpus = load_cpu_ids(profile, scenario)
+        check_cpu_cores(cpus)
+        selected.pop("load_cores", None)
+        result[scenario] = {**selected, "load_cpus": cpus}
+    return result
+
+
+def validate_selection(environment):
+    select_server(environment["BENCHMARK_SERVER"])
+    return cycle_profiles(environment["BENCHMARK_LOAD_PROFILES"])
+
+
+def stage_identity(environment):
+    return {
+        key: environment[key]
+        for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SHA", "BENCHMARK_SERVER")
+    }
+
+
+def stage(environment):
     check_dispatch(environment)
-    scenario = environment["BENCHMARK_SCENARIO"]
-    if scenario not in SCENARIOS:
-        raise ValueError(f"Unknown benchmark scenario {scenario}")
-    profile, arguments = profile_arguments(scenario, environment.pop("BENCHMARK_LOAD_PROFILES"))
+    stage_inputs(
+        Path(environment["RUNNER_TEMP"]),
+        validate_selection(environment),
+        stage_identity(environment),
+    )
+    return 0
+
+
+def generator_inventory(results, profiles, environment):
+    by_workload = {
+        workload: host_inventory(
+            results, profile["load_cpus"], role="generator", environment=environment
+        )
+        for workload, profile in profiles.items()
+    }
+    return {**by_workload["health"], "by_workload": by_workload}
+
+
+def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
+    from harness.cycle_measure import measure_launch
+
+    check_dispatch(environment)
+    profiles = validate_selection(environment)
     revision = environment["GITHUB_SHA"]
     runner = Path(environment["RUNNER_TEMP"])
-    if results is None:
-        results = runner / "benchmark-evidence"
-    seed_key = f"BENCH_{scenario.upper()}_SEED"
-    seed = fixed_seed(scenario)
-    adapters = [select_server(environment.get("BENCHMARK_SERVER"))]
-    harness_revision = measurement_revision(revision)
-    order_seed = (
-        f"{revision}:{environment['GITHUB_RUN_ID']}:{environment['GITHUB_RUN_ATTEMPT']}:{scenario}"
-    )
-    rounds = launch_schedule(adapters, profile["launches"], order_seed)
-    cohort = {
-        "scenario": scenario,
-        "revision": revision,
-        "harness_revision": harness_revision,
-        "server_roster": sorted(
-            f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
-        ),
-        "github_run_id": environment["GITHUB_RUN_ID"],
-        "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
-        "runner": environment.get("RUNNER_NAME"),
-        "runner_image": environment.get("ImageVersion"),
-        "load_profile": profile,
-        "methodology_version": METHODOLOGY_VERSION,
-        "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
-        "seed": seed,
-        "adapters": adapters,
-        "order_seed": order_seed,
-        "rounds": rounds,
-        "outcomes": [],
-    }
-    manifest = results / COHORT_FILE
-    with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-tools.") as temporary:
+    selected = select_server(environment["BENCHMARK_SERVER"])
+    candidate = Adapter(selected["language"], selected["adapter"])
+    control = Adapter("python", CONTROL_ADAPTER)
+    root = runner / "benchmark-stage"
+    staged = read_json(root / "stage.json")
+    if staged["identity"] != stage_identity(environment) or staged["profiles"] != profiles:
+        raise ValueError("Staged inputs do not match this dispatch and its profiles")
+    inputs = StagedInputs(root, staged)
+    orders = [cycle_order(staged["order_seed"], n) for n in range(CANDIDATE_LAUNCHES + 1)]
+    durations = [
+        sum(
+            seconds
+            for pos, work in enumerate(order)
+            for _, seconds, _ in window_plan(profiles[work], number, pos)
+        )
+        for number, order in enumerate(orders)
+    ]
+    with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-private.") as temporary:
         directory = Path(temporary)
-        target_profile, target_file, ssh_path, markers = configure_target(
-            environment, directory, revision
-        )
-        job = budget(profile, target_profile, started)
-        results.mkdir(parents=True, exist_ok=True)
-        write_json(manifest, cohort)
-        write_json(
-            results / GENERATOR_INVENTORY,
-            host_inventory(
-                results, profile["load_cpus"], role="generator", environment=environment
+        profile, target_file, ssh_path, markers = configure_target(environment, directory, revision)
+        job = budget(durations, profile, staged["phase"]["start"]["monotonic_ns"] / 1e9)
+        results.mkdir(parents=True)
+        inventory = generator_inventory(results, profiles, environment)
+        write_json(results / GENERATOR_INVENTORY, inventory)
+        phases = {"stage": staged["phase"]}
+        cohort = {
+            "revision": revision,
+            "harness_revision": measurement_revision(revision),
+            "methodology_version": METHODOLOGY_VERSION,
+            "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
+            "github_run_id": environment["GITHUB_RUN_ID"],
+            "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
+            "runner": environment.get("RUNNER_NAME"),
+            "runner_image": environment.get("ImageVersion"),
+            "adapters": [selected],
+            "server_roster": sorted(
+                f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
             ),
-        )
-        generator = install_generator(scenario, directory)
-        child_environment = {
-            **{
-                name: value
-                for name, value in environment.items()
-                if not name.startswith("ACTIONS_")
-            },
-            **generator,
-            "BENCHMARK_SSH_CONFIG": str(ssh_path),
-            seed_key: seed,
+            "seeds": staged["seeds"],
+            "order_seed": staged["order_seed"],
+            "load_profiles": profiles,
+            "launches": [],
+            "reference_path": {},
+            "prepared_builds": {},
+            "phases": phases,
         }
-        cohort["reference_path"] = {
-            "before": run_reference_check(target_file, environment=child_environment),
-        }
+        manifest = results / COHORT_FILE
         write_json(manifest, cohort)
-
-        def run_anchor(phase):
-            with job.launch(anchor=True):
-                output = results / f"anchor-{phase}"
-                output.mkdir()
-                cohort["anchor_exit_codes"][phase] = launch_adapter(
-                    {"language": "python", "adapter": CONTROL_ADAPTER},
-                    output,
-                    scenario,
-                    target_file,
-                    arguments,
-                    child_environment,
-                )
-                write_json(manifest, cohort)
-                if checkpoint:
-                    checkpoint(results, output, cohort, markers)
-
-        cohort["anchor_exit_codes"] = {}
-        run_anchor("before")
-        for number, order in enumerate(rounds, start=1):
-            with job.launch(anchor=False):
-                output = results / f"launch-{number}"
-                output.mkdir()
-                for adapter in order:
-                    code = launch_adapter(
-                        adapter,
-                        output,
-                        scenario,
-                        target_file,
-                        [
-                            *arguments,
-                            "--probe-order",
-                            "baseline-first" if number % 2 else "probe-first",
-                        ],
-                        child_environment,
+        reference_env = {**environment, "BENCHMARK_SSH_CONFIG": str(ssh_path)}
+        try:
+            with ExitStack() as stack:
+                with phase(phases, "prepare"):
+                    builds = stack.enter_context(
+                        prepared_target_builds(profile, [control, candidate], ssh_config=ssh_path)
                     )
-                    cohort["outcomes"].append({**adapter, "launch": number, "exit_code": code})
-                    write_json(manifest, cohort)
-                if checkpoint:
-                    checkpoint(results, output, cohort, markers)
-        run_anchor("after")
-        cohort["reference_path"]["after"] = run_reference_check(
-            target_file, environment=child_environment
-        )
-        write_json(manifest, cohort)
-    return int(
-        any(cohort["anchor_exit_codes"].values())
-        or any(outcome["exit_code"] for outcome in cohort["outcomes"])
-    )
+                    cohort["prepared_builds"] = {
+                        name: {
+                            key: identity[key] for key in ("build_sha256", "dependencies_sha256")
+                        }
+                        for name, identity in builds.items()
+                    }
+                with phase(phases, "reference_before"):
+                    cohort["reference_path"]["before"] = run_reference_check(
+                        target_file, environment=reference_env
+                    )
+                write_json(manifest, cohort)
+                for number, order in enumerate(orders):
+                    job.check(number)
+                    name = f"launch-{number}" if number else "control"
+                    adapter = candidate if number else control
+                    with tempfile.TemporaryDirectory(dir=directory, prefix=f"{name}.") as workspace:
+                        work = Path(workspace)
+                        row = {"launch": number, "order": order, "exit_code": 1}
+                        cohort["launches"].append(row)
+                        try:
+                            with phase(phases, name):
+                                row["exit_code"] = measure_launch(
+                                    adapter,
+                                    work,
+                                    profile,
+                                    inputs,
+                                    builds[f"{adapter.language}/{adapter.name}"],
+                                    number,
+                                    order,
+                                    ssh_config=ssh_path,
+                                    generator_host=inventory,
+                                )
+                        finally:
+                            write_json(manifest, cohort)
+                            if (work / "evidence.tar.gz.sha256").is_file():
+                                out = results / name
+                                out.mkdir()
+                                for filename in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
+                                    (work / filename).rename(out / filename)
+                                with phase(phases, f"checkpoint-{name}"):
+                                    checkpoint(results, out, cohort, markers)
+                    if row["exit_code"]:
+                        break
+                with phase(phases, "reference_after"):
+                    cohort["reference_path"]["after"] = run_reference_check(
+                        target_file, environment=reference_env
+                    )
+        finally:
+            write_json(manifest, cohort)
+            checkpoint(results, None, cohort, markers)
+            (runner / "benchmark-manifest-uploaded").touch()
+        return int(any(row["exit_code"] for row in cohort["launches"]))
 
 
 if __name__ == "__main__":
     require_python()
-    sys.exit(run_action(sys.argv[1] if len(sys.argv) == 2 else "run", os.environ, run_cohort))
+    action = sys.argv[1] if len(sys.argv) == 2 else "run"
+    sys.exit(stage(os.environ) if action == "stage" else run_action(action, os.environ, run_cycle))

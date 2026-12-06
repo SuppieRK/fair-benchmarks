@@ -14,11 +14,11 @@ from time import monotonic
 from harness.evidence_audit import audit_evidence, secret_markers
 from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, read_json, write_json
-from harness.verify import SCENARIOS
+from harness.resource_timeline import clock_anchor
 
 REFERENCE_BUDGET = 120
 CHECKPOINT_TIMEOUT = 240
-COHORT_BUDGET = 170 * 60
+COHORT_BUDGET = 40 * 60
 
 COHORT_FILE = "cohort.json"
 GENERATOR_INVENTORY = "generator-host.json"
@@ -88,13 +88,13 @@ def configure_target(environment, directory, revision):
 
 def checkpoint_launch(results, output, cohort, markers, credentials):
     files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
-    files.extend(sorted(output.glob("*.log")))
-    for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
-        files.extend(sorted(output.glob(f"*/{name}")))
-    audit_evidence(output, markers)
-    audit_evidence(results / COHORT_FILE, markers)
-    audit_evidence(results / GENERATOR_INVENTORY, markers)
-    artifact = f"benchmark-{cohort['scenario']}-{cohort['github_run_attempt']}-{output.name}"
+    if output is not None:
+        audit_evidence(output, markers)
+        files.extend(output / name for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"))
+    for path in files[:2]:
+        audit_evidence(path, markers)
+    part = output.name if output is not None else "manifest"
+    artifact = f"benchmark-cycle-{cohort['github_run_attempt']}-{part}"
     subprocess.run(
         [
             "node",
@@ -107,7 +107,8 @@ def checkpoint_launch(results, output, cohort, markers, credentials):
         timeout=CHECKPOINT_TIMEOUT,
         env={**os.environ, **credentials},
     )
-    shutil.rmtree(output)
+    if output is not None:
+        shutil.rmtree(output)
 
 
 def run_reference_check(target_file, *, environment):
@@ -130,55 +131,52 @@ def run_reference_check(target_file, *, environment):
         return json.loads(stdout)
 
 
+@contextmanager
+def phase(phases, name):
+    record = {"start": clock_anchor()}
+    phases[name] = record
+    try:
+        yield
+    finally:
+        record["end"] = clock_anchor()
+
+
 class LaunchBudget:
-    def __init__(self, deadline, estimate, candidate_estimate):
-        self.deadline = deadline
-        self.estimate = estimate
-        self.anchor_seconds = estimate
-        self.candidate_seconds = candidate_estimate
+    def __init__(self, durations, started):
+        self.durations = durations
+        self.deadline = started + COHORT_BUDGET
 
-    @contextmanager
-    def launch(self, *, anchor):
-        started = monotonic()
-        # Every launch must leave room for the final path check. Candidates also owe a control.
-        required = self.estimate if anchor else self.candidate_seconds + self.anchor_seconds
-        if started + required + REFERENCE_BUDGET >= self.deadline:
-            phase = (
-                "the anchor and final path check"
-                if anchor
-                else "another launch and audited checkpoint"
+    def check(self, launch):
+        remaining = self.durations[launch:]
+        # Startup, conformance and checkpoints share the balance of the job budget.
+        if monotonic() + sum(remaining) + REFERENCE_BUDGET >= self.deadline:
+            raise TimeoutError(
+                "Insufficient time for the remaining launches and final reference check"
             )
-            raise TimeoutError(f"Insufficient job time for {phase}")
-        try:
-            yield
-        finally:
-            elapsed = monotonic() - started
-            if anchor:
-                self.anchor_seconds = max(self.anchor_seconds, elapsed)
-            else:
-                self.candidate_seconds = max(self.candidate_seconds, elapsed)
 
 
-def budget_launches(profile, target_profile, started):
-    window_budget = profile["repeat"] * (profile["seconds"] + profile["warmup_seconds"])
-    if 2 * window_budget + 120 >= target_profile.lease_seconds:
+def budget_launches(durations, profile, started):
+    if max(durations) + 120 >= profile.lease_seconds:
         raise ValueError("Leave at least two minutes of the target lease for setup and evidence")
-    launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
-    candidate_budget = launch_budget + window_budget
-    if profile["launches"] * candidate_budget + 2 * launch_budget + 300 >= COHORT_BUDGET:
-        raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
-    return LaunchBudget(started + COHORT_BUDGET, launch_budget, candidate_budget)
+    job = LaunchBudget(durations, started)
+    job.check(0)
+    return job
 
 
-def run_action(action, environment, run_cohort):
+def run_action(action, environment, controller):
     runner = Path(environment["RUNNER_TEMP"])
+    results = runner / "benchmark-evidence/cycle"
+    if action == "audit" and (
+        (runner / "benchmark-manifest-uploaded").exists()
+        or not all((results / name).is_file() for name in (COHORT_FILE, GENERATOR_INVENTORY))
+    ):
+        return 0
     settings = connection_settings(environment, runner)
-    scenario = settings["BENCHMARK_SCENARIO"]
-    if scenario not in SCENARIOS:
-        raise ValueError(f"Unknown benchmark scenario {scenario}")
-    results = runner / "benchmark-evidence" / scenario
     if action == "audit":
-        audit_evidence(results, secret_markers(settings))
+        for name in (COHORT_FILE, GENERATOR_INVENTORY):
+            audit_evidence(results / name, secret_markers(settings))
+        with open(environment["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write("ready=true\n")
         return 0
     if action != "run":
         raise ValueError("Expected run or audit")
@@ -195,7 +193,7 @@ def run_action(action, environment, run_cohort):
         settings.pop(name, None)
     if not credentials["ACTIONS_RUNTIME_TOKEN"] or not credentials["ACTIONS_RESULTS_URL"]:
         raise ValueError("Run the workload through the checkpointing Actions adapter")
-    return run_cohort(
+    return controller(
         settings,
         results=results,
         budget=budget_launches,

@@ -315,18 +315,18 @@ def record_window_input(path, command, seed, endpoint):
 
 
 class MessageWindows:
-    def __init__(self, config, workspace):
+    def __init__(self, config, workspace, *, seed=None, gatling=None):
         check_cpu_cores(config.load_cpus)
         self.config = config
         self.threads = None
         self.connections = 5 if config.scenario == "websocket" else None
         self.seed = fixed_seed(
-            config.scenario, os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
+            config.scenario, seed or os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
         )
         affinity = ("taskset", "-c", ",".join(map(str, config.load_cpus)))
         evidence = workspace / "evidence"
         self.version = "Gatling 3.16.1" if config.scenario == "webhook" else "JDK WebSocket client"
-        self.prefix = (*affinity, *build_gatling(os.environ, workspace, evidence))
+        self.prefix = (*affinity, *(gatling or build_gatling(os.environ, workspace, evidence)))
 
     def doubled_load(self):
         probe = copy(self)
@@ -396,7 +396,8 @@ class MessageWindows:
 
 
 class ZrkWindows:
-    def __init__(self, config, workspace):
+    def __init__(self, config, workspace, *, seed=None, staged=False, executable=None):
+        self.staged = staged
         check_cpu_cores(config.load_cpus)
         self.config = config
         self.workspace = workspace
@@ -405,16 +406,16 @@ class ZrkWindows:
         self.cpu_limits = resource_limits(config.load_cpus)
         self.cpu_capacity = min(self.threads, self.cpu_limits["cpu_capacity"] or self.threads)
         self.seed = fixed_seed(
-            config.scenario, os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
+            config.scenario, seed or os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
         )
-        executable, provenance = checked_zrk(os.environ.get("PILOT_ZRK", "zrk"))
+        executable, provenance = checked_zrk(executable or os.environ.get("PILOT_ZRK", "zrk"))
         self.version = provenance["zrk"]
         evidence = workspace / "evidence"
         evidence.mkdir(exist_ok=True)
         write_json(evidence / "generator-build.json", provenance)
         self.prefix = ("taskset", "-c", ",".join(map(str, config.load_cpus)), executable)
         self.fixtures = (
-            HttpFixtures(config.scenario, workspace, self.seed)
+            HttpFixtures(config.scenario, workspace, self.seed, staged=staged)
             if config.scenario in {"upload", "download", "catalog"}
             else None
         )
@@ -540,9 +541,9 @@ class ZrkWindows:
             ]
             return finish_window(summary, path)
         finally:
-            if config.scenario == "json":
+            if not self.staged and config.scenario == "json":
                 shutil.rmtree(self.workspace / "json-input" / path.name, ignore_errors=True)
-            if self.fixtures:
+            if not self.staged and self.fixtures:
                 self.fixtures.release_inputs(path)
 
     def record_offered_inputs(self, path, details):

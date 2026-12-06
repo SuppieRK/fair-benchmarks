@@ -86,10 +86,12 @@ def offered_upload(path, issued, workers, counts):
 
 
 class HttpFixtures:
-    def __init__(self, scenario, workspace, seed):
+    def __init__(self, scenario, workspace, seed, *, staged=False):
         self.scenario = scenario
         self.workspace = workspace
         self.base = workspace / "evidence/generator-fixtures"
+        if staged:
+            return
         if scenario == "download":
             file_corpus(self.base, seed, 128, 128, 0, served=self.base / "files")
         elif scenario == "catalog":

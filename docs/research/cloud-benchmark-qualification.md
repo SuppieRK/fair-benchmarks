@@ -1,5 +1,11 @@
 # Cloud benchmark qualification and dispatch
 
+## Qualification for methodology 7
+
+The runner, target boot and route are shared across all seven workloads in one dispatch. Validate the ten- and five-second warm-ups against longer runs on the control and a fast candidate. Check both five-second directional transfer screens against longer transfers at different times of day. Select the shared concurrency using the workload's median achieved goodput and its response to doubling concurrency. Freeze the accepted profiles, controls, references and capability before ranking. Compare independent dispatches to quantify drift between days. The six-launch score interval describes within-dispatch variation only. [Measurement sequence and gate boundaries](../../site/METHODOLOGY.md)
+
+## Earlier per-workload design and supporting research
+
 Sources checked 6 December 2026 for the disposable Scaleway target and standard GitHub-hosted load generator. The `STANDARD2-A2C-8G` has two dedicated Arm vCPUs, 8 GiB of RAM, and a documented public bandwidth of 400 Mbit/s. A standard `ubuntu-24.04` job in a public repository receives a fresh x64 VM with four vCPUs. The workload job is therefore the unit that shares both machines and their traffic path. [Scaleway datasheet](https://www.scaleway.com/en/docs/instances/reference-content/instances-datasheet/#standard2-a2c-8g) · [GitHub runner specifications](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
 
 ## Qualify the machines and network
