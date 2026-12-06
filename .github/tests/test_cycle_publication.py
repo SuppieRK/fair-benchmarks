@@ -593,6 +593,27 @@ def test_native_receipt_contents_must_agree_with_score(tmp_path, monkeypatch, sc
     assert not snapshot_scores(snapshot)
 
 
+@pytest.mark.parametrize("observed", [None, "2,1,1,1,0", "1,1,2,1,0", "1,1,1,1,1"])
+def test_webhook_credit_requires_single_valid_response_headers(tmp_path, observed):
+    def edit(i, key, entries, prefix):
+        if i != 1 or key != "webhook":
+            return
+        path = prefix + "windows/measurement-1/measurement/received.tsv"
+        rows = entries[path].splitlines()
+        first = rows[0].split(b"\t")[:7]
+        assert first[-1] == b"true"
+        if observed is not None:
+            first.append(observed.encode())
+        rows[0] = b"\t".join(first)
+        entries[path] = b"\n".join(rows) + b"\n"
+
+    cycle_artifacts(tmp_path, contract=4, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 4})
+    run = read_json(tmp_path / "release/snapshot.json")
+    assert not run["scenarios"]["webhook"]["adapters"][SERVER]["eligible_windows"]
+
+
 def test_qualification_rejects_limited_doubled_probe(tmp_path, monkeypatch):
     def edit(i, key, entries, prefix):
         if i == 2 and key == "health":

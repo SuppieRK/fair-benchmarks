@@ -756,7 +756,9 @@ def verified_documents(path, selected, *, cycle_contract=None, startup_seed=None
         documents = evidence_documents(archive, selected, spool)
         details = target_details(spool, cycle=cycle_contract is not None, startup_seed=startup_seed)
     if cycle_contract is not None:
-        documents.update(native_replays(path, documents, require_webhook_headers=cycle_contract >= 4))
+        documents.update(
+            native_replays(path, documents, require_webhook_headers=cycle_contract >= 4)
+        )
     return documents, details, checksum[0]
 
 
@@ -1680,8 +1682,10 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
 
 def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
     documents, target, digest = verified_documents(
-        path, cycle_document, cycle_contract=cohort.get("target_contract_version", 2),
-        startup_seed=cohort["seeds"]["json"]
+        path,
+        cycle_document,
+        cycle_contract=cohort.get("target_contract_version", 2),
+        startup_seed=cohort["seeds"]["json"],
     )
     metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
     number = launch["launch"]
