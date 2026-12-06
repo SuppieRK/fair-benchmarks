@@ -369,7 +369,7 @@ def test_publisher_verifies_control_build_boot_and_workload_from_evidence(tmp_pa
         profile = json.loads(entries["profile.json"])
         entries["profile.json"] = {
             **profile,
-            "adapter": "python/aiohttp" if phase == "before" else "java/javalin",
+            "adapter": "python/aiohttp-control" if phase == "before" else "java/javalin",
         }
         control = dest / archive.name
         control.write_bytes(packed(entries))

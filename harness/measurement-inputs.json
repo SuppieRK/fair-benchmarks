@@ -1,5 +1,5 @@
 {
-  "inputs": ["harness", ".python-version", "requirements-test.txt", "java/common", "java/pom.xml"],
+  "inputs": ["harness", "controls", ".python-version", "requirements-test.txt", "java/common", "java/pom.xml"],
   "excluded": [
     "harness/benchmark_handoff.py",
     "harness/benchmark_hosting.py",

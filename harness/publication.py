@@ -10,7 +10,7 @@ import tarfile
 from statistics import median
 from tempfile import TemporaryFile
 
-from harness.runtime import read_json, sha256_file, write_json
+from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, snapshot_scores
 from harness.verify import SCENARIOS
 
@@ -528,7 +528,7 @@ def collect_anchor(directory, cohort, candidates):
         identifier, record = read_evidence(archives[0], cohort)
         fingerprint = target_fingerprint(record)
         status = record["status"]
-        if identifier != "python/aiohttp":
+        if identifier != CONTROL_ID:
             status = "wrong_anchor"
         elif (
             not fingerprint

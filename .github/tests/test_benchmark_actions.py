@@ -111,10 +111,10 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
     assert [cmd[cmd.index("--adapter") + 1] for cmd, _ in calls] == [
-        "aiohttp",
+        "aiohttp-control",
         "javalin",
         "javalin",
-        "aiohttp",
+        "aiohttp-control",
     ]
     assert {env["BENCH_HEALTH_SEED"] for _, env in calls} == {cohort["seed"]}
     assert cohort["anchor_exit_codes"] == {"before": 0, "after": 0}

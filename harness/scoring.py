@@ -6,6 +6,7 @@ import math
 import re
 from statistics import median
 
+from harness.runtime import CONTROL_ID
 from harness.verify import SCENARIOS
 
 LEGACY_STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
@@ -179,7 +180,7 @@ def qualified_anchor(records, qualification, workload):
     limits = qualification.get("anchor_goodput", {}).get(workload)
     drift = qualification.get("anchor_max_relative_drift")
     if (
-        identity.get("id") != "python/aiohttp"
+        identity.get("id") != CONTROL_ID
         or not all(
             re.fullmatch(r"[a-f0-9]{64}", identity.get(key) or "")
             for key in ("build_sha256", "dependencies_sha256")

@@ -43,8 +43,7 @@ def test_publication_reads_the_measured_commits_input_policy(tmp_path):
     assert benchmark_identity.measurement_revision("HEAD", root=tmp_path) == expected
 
 
-def test_manifest_excludes_transport_and_hashes_measurement_changes(tmp_path):
-    import json
+def test_manifest_excludes_submission_and_provider_but_hashes_control_changes(tmp_path):
 
     def commit():
         subprocess.run(["git", "add", "."], cwd=tmp_path, check=True)
@@ -67,13 +66,17 @@ def test_manifest_excludes_transport_and_hashes_measurement_changes(tmp_path):
     subprocess.run(["git", "init", "--quiet"], cwd=tmp_path, check=True)
     (tmp_path / "harness").mkdir()
     manifest = tmp_path / "harness/measurement-inputs.json"
-    manifest.write_text(json.dumps({"inputs": ["harness"], "excluded": ["harness/provider.py"]}))
-    policy = tmp_path / "harness/contract.py"
-    policy.write_text("fixed")
+    manifest.write_bytes((benchmark_identity.ROOT / benchmark_identity.MANIFEST).read_bytes())
+    control = tmp_path / "controls/aiohttp/app.py"
+    control.parent.mkdir(parents=True)
+    control.write_text("fixed control")
     original = commit()
-    (tmp_path / "harness/provider.py").write_text("different machine")
+    (tmp_path / "harness/scaleway_target.py").write_text("different machine")
+    candidate = tmp_path / "python/aiohttp/app.py"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_text("upgraded submission")
     assert commit() == original
-    policy.write_text("changed measurement")
+    control.write_text("changed measurement")
     assert commit() != original
 
 

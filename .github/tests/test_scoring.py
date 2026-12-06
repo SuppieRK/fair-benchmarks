@@ -116,7 +116,7 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     capability = {"architecture": "x86_64", "cpu_capacity": 2, "label": "ubuntu-24.04"}
     qualification["runner_profiles"] = dict.fromkeys(SCENARIOS, capability)
     qualification["anchor_build"] = {
-        "id": "python/aiohttp",
+        "id": "python/aiohttp-control",
         "build_sha256": "a" * 64,
         "dependencies_sha256": "b" * 64,
     }

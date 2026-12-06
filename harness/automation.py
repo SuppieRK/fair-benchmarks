@@ -348,7 +348,7 @@ def adapter_matrix(root, changed=None):
             "requirements-test.txt",
             "compose.yaml",
             ".github/workflows/ci.yml",
-        } or path.startswith(("harness/", ".github/scripts/")):
+        } or path.startswith(("harness/", "controls/", ".github/scripts/")):
             return matrix(adapters)
         if len(parts) < 2 or parts[0] not in MANIFESTS:
             continue

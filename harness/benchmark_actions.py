@@ -29,7 +29,7 @@ from harness.host_inventory import (
 )
 from harness.peak import validate_profile
 from harness.remote_target import check_reference_path
-from harness.runtime import ROOT, require_python, sha256_file, write_json
+from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
 
@@ -264,7 +264,7 @@ def run_cohort(environment, *, results=None, credentials=None):
             output = results / f"anchor-{phase}"
             output.mkdir()
             cohort["anchor_exit_codes"][phase] = launch_adapter(
-                select_server("python/aiohttp"),
+                {"language": "python", "adapter": CONTROL_ADAPTER},
                 output,
                 scenario,
                 target_file,

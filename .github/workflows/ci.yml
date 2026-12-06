@@ -121,6 +121,10 @@ jobs:
           import sys
 
           subprocess.run([sys.executable, "-m", "harness.automation", "verify-ci"], check=True)
+      - name: Verify the frozen workload control
+        if: matrix.language == 'python' && matrix.adapter == 'aiohttp'
+        shell: bash
+        run: python -B -m harness verify --all --language python --adapter aiohttp-control --out "$RUNNER_TEMP/control-conformance"
       - name: Export coverage
         if: env.REPORT_COVERAGE == 'true'
         run: |

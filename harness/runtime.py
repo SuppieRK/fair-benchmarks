@@ -19,6 +19,8 @@ JAVA_VERSION = "27.0.1.1+4"
 MANIFESTS = {"java": "pom.xml", "python": "requirements.txt"}
 SHARED_JAVA_MODULE = ("java", "common")
 PYTHON_ENTRY = "app.py"
+CONTROL_ADAPTER = "aiohttp-control"
+CONTROL_ID = f"python/{CONTROL_ADAPTER}"
 
 
 def require_python():
@@ -93,6 +95,8 @@ class Adapter:
 
     @property
     def directory(self):
+        if self.language == "python" and self.name == CONTROL_ADAPTER:
+            return ROOT / "controls/aiohttp"
         return ROOT / self.language / self.name
 
     def prepare(self, workspace, *, dependencies_only=False):
@@ -320,8 +324,9 @@ def prepare_python(adapter, workspace, dependencies_only):
         )
     )
     versions = {re.sub(r"[-_.]+", "-", item["name"].lower()): item["version"] for item in installed}
-    if adapter.name not in versions:
-        raise ValueError(f"{requirements} must install the framework package {adapter.name!r}")
+    framework = adapter.directory.name
+    if framework not in versions:
+        raise ValueError(f"{requirements} must install the framework package {framework!r}")
     installed_pins = [f"{name}=={version}" for name, version in versions.items()]
     if sorted(pins) != sorted(installed_pins):
         raise ValueError(
@@ -347,8 +352,8 @@ def prepare_python(adapter, workspace, dependencies_only):
         {
             "language": "python",
             "version": f"Python {PYTHON_VERSION}",
-            "framework_version": versions[adapter.name],
+            "framework_version": versions[framework],
             "flags": ["-I"],
         },
     )
-    return PreparedAdapter(adapter, versions[adapter.name], [interpreter, "-I", entry], environment)
+    return PreparedAdapter(adapter, versions[framework], [interpreter, "-I", entry], environment)
