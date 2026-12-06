@@ -3,3 +3,6 @@
 harness/conformance/*.tsv text eol=lf
 python/**/requirements.txt text eol=lf
 harness/third_party/zrk/*.patch text eol=lf whitespace=-blank-at-eol
+harness/gatling/**/*.java text eol=lf
+harness/gatling/pom.xml text eol=lf
+harness/gatling/src/main/resources/*.xml text eol=lf
