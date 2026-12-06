@@ -452,6 +452,10 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 sent.append(f"{id_}\t{write_end}\tsent{writing}\n")
             if contract >= 6:
                 (dest / "sender-loop.tsv").write_text(f"cutoff\t{cutoff - 1}\t{cutoff}\n")
+                write_wait = sum(int(row.split()[1]) - int(row.split()[3]) for row in sent)
+                (dest / "sender.tsv").write_text(
+                    f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t{write_wait}\t0\n"
+                )
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
             clients = sample["concurrency"]
@@ -459,6 +463,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 (dest / "lanes.tsv").write_text(
                     "".join(f"{lane}\t{start}\t{cutoff}\n" for lane in range(clients))
                 )
+            signatures = {lane: hashlib.sha256() for lane in range(clients)}
             total = sec * fixture_goodput("webhook", contract)
             for index, (id_, status, _, body, request) in enumerate(rows[:total]):
                 if contract >= 6:
@@ -472,7 +477,6 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                     )
                 at = start + index * 1000
                 completed = at + 1000
-            signatures = {lane: hashlib.sha256() for lane in range(clients)}
                 if contract >= 5:
                     count = len(range(index % clients, total, clients))
                     at = start + (cutoff - start) * (index // clients) // count
@@ -481,27 +485,27 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 frames.append(
                     f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{at}\t{completed}\t{(completed - at) // 1_000_000}\ttrue\t1,1,1,1,0\n"
                 )
-        (dest / "window.tsv").write_text(f"{start}\t{cutoff}\t{drain}\n")
-        (dest / "admitted.tsv").write_text("".join(admissions))
-        (dest / "received.tsv").write_text("".join(frames))
-        report = webhook_report if scenario == "webhook" else room_report
             if contract >= 6:
                 (dest / "signatures.tsv").write_text(
                     "".join(
                         f"{lane}\t{digest.hexdigest()}\n" for lane, digest in signatures.items()
                     )
                 )
+        (dest / "window.tsv").write_text(f"{start}\t{cutoff}\t{drain}\n")
+        (dest / "admitted.tsv").write_text("".join(admissions))
+        (dest / "received.tsv").write_text("".join(frames))
+        report = webhook_report if scenario == "webhook" else room_report
         params = (
             {"concurrency": sample["concurrency"]}
             if scenario == "websocket" and contract >= 6
             else {}
         )
+        if scenario == "webhook":
+            params["verify_signatures"] = contract >= 6
         sample.update(report(path, sec, closed=True, **params))
         return {
             f.relative_to(path).as_posix(): f.read_bytes()
             for f in dest.glob("*.tsv")
-        if scenario == "webhook":
-            params["verify_signatures"] = contract >= 6
             if f.name not in (CORPUS_FILE, "rooms.tsv")
         }
 
@@ -546,7 +550,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
 
     if scenario in ("webhook", "websocket"):
         files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract))
-        if scenario == "websocket" and contract >= 4:
+        if scenario == "websocket" and 4 <= contract < 6:
             files["sender.tsv"] = (
                 f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t0\t0\n".encode()
             )
@@ -629,16 +633,6 @@ def native_window(scenario, sample, at, name, seed, contract=2):
             ).encode()
         if contract >= 6:
             transport = files["zrk.json"]["closed_window"]
-            transport.update(
-                measured_response_body_bytes=count * response_size,
-                drain_response_bytes=0,
-                drain_response_body_bytes=0,
-            )
-        if scenario == "download":
-            download_fixture(files, sample, seed, issued)
-        if deferred:
-            transport = files["zrk.json"]["closed_window"]
-            saved = files.get("files-on-disk.tsv", b"").splitlines()
             transport["schema"] = 4
             transport["occupancy_by_connection"] = [
                 {"idle_ns": 10, "longest_gap_ns": 10, "through_cutoff": True} for _ in issued
@@ -650,6 +644,16 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 "max_idle_share": 10 / (cutoff - start),
                 "max_idle_gap_ns": 10,
             }
+            transport.update(
+                measured_response_body_bytes=count * response_size,
+                drain_response_bytes=0,
+                drain_response_body_bytes=0,
+            )
+        if scenario == "download":
+            download_fixture(files, sample, seed, issued)
+        if deferred:
+            transport = files["zrk.json"]["closed_window"]
+            saved = files.get("files-on-disk.tsv", b"").splitlines()
             upload = sum(int(line.split(b"\t")[1]) for line in saved) + count * (
                 1024 if contract >= 6 else 512
             )
@@ -792,6 +796,9 @@ def cycle_artifacts(
         "launches": [],
         "reference_path": {"before": reference, "after": reference},
     }
+    if contract >= 6:
+        for selected in cohort["load_profiles"].values():
+            selected.update(max_client_idle_percent=20, max_client_idle_gap_ns=250_000_000)
     if contract >= 4:
         for scenario in ("json", "upload"):
             cohort["load_profiles"][scenario]["fixture_recipe"] = http_recipe(contract)
@@ -864,9 +871,6 @@ def cycle_artifacts(
             for side, base in (("before", 2), ("after", start + 361)):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
                 cohort["reference_path"][side] = reference_fixture(base, reference)
-    if contract >= 6:
-        for selected in cohort["load_profiles"].values():
-            selected.update(max_client_idle_percent=20, max_client_idle_gap_ns=250_000_000)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
         probe_starts = {}
         if bundles and i in (2, 5):
@@ -1039,6 +1043,10 @@ def cycle_artifacts(
                 "concurrency": 4,
                 "seed": cohort["seeds"][scenario],
             }
+            if contract >= 6:
+                entries[prefix + "profile.json"].update(
+                    max_client_idle_percent=20, max_client_idle_gap_ns=250_000_000
+                )
             if contract >= 4 and scenario in ("json", "upload"):
                 entries[prefix + "profile.json"]["fixture_recipe"] = http_recipe(contract)
             if contract >= 4 and scenario in ("webhook", "websocket"):
@@ -1126,10 +1134,6 @@ def cycle_artifacts(
 
 
 def qualify_snapshot(snapshot):
-            if contract >= 6:
-                entries[prefix + "profile.json"].update(
-                    max_client_idle_percent=20, max_client_idle_gap_ns=250_000_000
-                )
     from harness.scoring import comparison_inputs
 
     contract = snapshot["cycle"].get("target_contract_version", 2)

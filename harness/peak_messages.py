@@ -562,6 +562,17 @@ def websocket_sender_load(
     }
 
 
+def verify_sender_writes(path, start, cutoff, writes, outcomes):
+    [sample] = read_rows(path / "sender.tsv")
+    observed_start, observed_cutoff, _, _, write_wait, _ = map(int, sample)
+    elapsed = sum(max(0, min(cutoff, outcomes[id_][0]) - begin) for id_, begin in writes.items())
+    if (observed_start, observed_cutoff, write_wait) != (start, cutoff, elapsed):
+        raise TrafficEvidenceError(
+            "websocket_write_wait_mismatch",
+            "WebSocket sender write time differs from the measured portions of its writes",
+        )
+
+
 def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
@@ -590,6 +601,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrenc
     )
     load = {}
     if concurrency is not None:
+        verify_sender_writes(path, start, cutoff, writes, send_outcomes)
         load["client_load"] = websocket_sender_load(
             path,
             issued,
