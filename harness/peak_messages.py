@@ -286,6 +286,21 @@ def verify_lane_signatures(directory, digests):
         raise TrafficEvidenceError("webhook_signature_mismatch", "Missing webhook lane signatures")
 
 
+def webhook_expectations(fixtures, closed, digests):
+    expected, request_sizes = {}, {}
+    for id_, status, signature, receipt, *request in fixtures:
+        if id_ in expected or status not in WEBHOOK_CLASSES:
+            raise ValueError("Invalid webhook fixture IDs or signature classes")
+        expected[id_] = status, json.loads(receipt)
+        if closed:
+            (body,) = request
+            request_sizes[id_] = len(body.encode("utf-8"))
+        if digests is not None:
+            lane = int(id_[-16:-12], 16)
+            digests[lane].update(f"{id_}\t{signature}\n".encode())
+    return expected, request_sizes
+
+
 def webhook_report(
     path,
     seconds,
@@ -297,26 +312,15 @@ def webhook_report(
 ):
     directory = path / "measurement"
     templated = closed and (directory / RECIPE_FILE).is_file()
-    verify_signatures = verify_signatures and templated
     fixtures = (
         observed_rows(directory, "webhook") if templated else iter_rows(directory / CORPUS_FILE)
     )
-    expected, request_sizes = {}, {}
-    if verify_signatures:
+    digests = None
+    if verify_signatures and templated:
         _, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
         digests = {lane: hashlib.sha256() for lane in range(int(concurrency))}
-    for id_, status, signature, receipt, *request in fixtures:
-        if id_ in expected or status not in WEBHOOK_CLASSES:
-            raise ValueError("Invalid webhook fixture IDs or signature classes")
-        expected[id_] = status, json.loads(receipt)
-        if closed:
-            (body,) = request
-            wire = body.encode("utf-8")
-            request_sizes[id_] = len(wire)
-            if verify_signatures:
-                lane = int(id_[-16:-12], 16)
-                digests[lane].update(f"{id_}\t{signature}\n".encode())
-    if verify_signatures:
+    expected, request_sizes = webhook_expectations(fixtures, closed, digests)
+    if digests is not None:
         verify_lane_signatures(directory, digests)
     if closed:
         result = closed_webhook_report(
@@ -451,6 +455,17 @@ def record_room_ack(id_, time, body, recipients, acknowledgments, discrepancies)
     acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
 
 
+def room_frame_discrepancy(body, time, issued, writes):
+    if body is None:
+        return "malformed_frame"
+    id_ = body.get("id")
+    if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
+        return "frame_without_admission"
+    if writes is not None and time < writes[id_]:
+        return "frame_before_write"
+    return None
+
+
 def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveries, *, writes=None):
     start, cutoff, drain_end = boundary
     download_bytes = 0
@@ -465,16 +480,10 @@ def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveri
         body, size = decode_room_frame(raw)
         if start <= time < cutoff and size is not None:
             download_bytes += websocket_frame_bytes(size, masked=False)
-        if body is None:
-            discrepancies["malformed_frame"] += 1
+        if problem := room_frame_discrepancy(body, time, issued, writes):
+            discrepancies[problem] += 1
             continue
-        id_ = body.get("id")
-        if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
-            discrepancies["frame_without_admission"] += 1
-            continue
-        if writes is not None and time < writes[id_]:
-            discrepancies["frame_before_write"] += 1
-            continue
+        id_ = body["id"]
         if body.get("type") == "message":
             record_room_delivery(
                 (id_, peer), time, body, expected, wanted_deliveries, deliveries, discrepancies
@@ -546,9 +555,8 @@ def websocket_sender_load(
         release_acknowledged_slots(pending, admitted)
         heapq.heappush(pending, acks.get(id_, drain))
 
-    if reason == "cutoff":
-        if not completed <= wait <= end or end < cutoff:
-            raise ValueError("WebSocket sender cutoff contradicts the final operation")
+    if reason == "cutoff" and (not completed <= wait <= end or end < cutoff):
+        raise ValueError("WebSocket sender cutoff contradicts the final operation")
     tail = max(0, cutoff - next_sender_slot(pending, completed, concurrency))
     longest = max(longest, tail)
     idle += tail

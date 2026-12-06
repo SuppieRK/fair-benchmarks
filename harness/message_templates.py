@@ -34,6 +34,13 @@ def request_id(base, lane, sequence):
     return f"{base[:-16]}{lane:04x}{sequence:012x}"
 
 
+def webhook_signature(key, body, expected_status):
+    digest = bytearray(hmac.digest(key, body.encode("utf-8"), "sha256"))
+    if expected_status == "403":
+        digest[0] ^= 1
+    return "sha256=" + digest.hex()
+
+
 def observed_rows(directory, workload):
     """Expand only admitted records and reject skipped, repeated or cross-client IDs."""
     recipe, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
@@ -44,9 +51,10 @@ def observed_rows(directory, workload):
     webhook = workload == "webhook"
     key = bytes.fromhex((directory / "signing-key.txt").read_text()) if webhook else None
     column = 0 if webhook else 1
+    lane_count = int(concurrency) if webhook else 1
     for id_, _ in iter_rows(directory / "admitted.tsv"):
         lane, sequence = int(id_[-16:-12], 16), int(id_[-12:], 16)
-        if lane >= (int(concurrency) if webhook else 1) or sequence != next_sequence.get(lane, 0):
+        if lane >= lane_count or sequence != next_sequence.get(lane, 0):
             raise ValueError("Unexpected message sequence in admission log")
         next_sequence[lane] = sequence + 1
         row = templates[(lane * 8 + sequence) % TEMPLATE_COUNT].copy()
@@ -56,9 +64,6 @@ def observed_rows(directory, workload):
         row[column] = id_
         row[-1] = row[-1].replace(original, id_)
         if webhook:
-            digest = bytearray(hmac.digest(key, row[-1].encode("utf-8"), "sha256"))
-            if row[1] == "403":
-                digest[0] ^= 1
-            row[2] = "sha256=" + digest.hex()
+            row[2] = webhook_signature(key, row[-1], row[1])
             row[3] = row[3].replace(original, id_)
         yield row

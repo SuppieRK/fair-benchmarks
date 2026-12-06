@@ -31,6 +31,7 @@ public final class WebhookSimulation extends Simulation {
     private static final String JSON_MEDIA = "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$";
     private static final String[] HEADER_COUNTS = {"typeCount", "jsonCount", "cacheCount", "noStoreCount", "encodingCount"};
     private static final String RAW_BODY = "rawBody";
+    private static final String SIGNATURE = "signature";
     private static final String SEQUENCE = "sequence";
     private static final String EXPECTED_STATUS = "expectedStatus";
     private static final String REQUEST_NAME = "requestName";
@@ -162,7 +163,7 @@ public final class WebhookSimulation extends Simulation {
             var id = MessageTemplate.id(original, lane, sequence);
             var body = ((String) template.get(RAW_BODY)).replace(original, id);
             var status = (int) template.get(EXPECTED_STATUS);
-            fixture = Map.of(REQUEST_ID, id, RAW_BODY, body, "signature",
+            fixture = Map.of(REQUEST_ID, id, RAW_BODY, body, SIGNATURE,
                     MessageTemplate.signature(signer.get(), body, status == 200),
                     EXPECTED_STATUS, status, REQUEST_NAME, template.get(REQUEST_NAME));
             clean = clean.set(SEQUENCE, sequence + 1);
@@ -186,7 +187,7 @@ public final class WebhookSimulation extends Simulation {
     }
 
     private static String signatureHeader(Session session) {
-        String signature = session.getString("signature");
+        String signature = session.getString(SIGNATURE);
         if (session.contains(SIGNATURE_DIGEST)) {
             MessageDigest digest = session.get(SIGNATURE_DIGEST);
             digest.update((session.getString(REQUEST_ID) + "\t" + signature + "\n").getBytes(UTF_8));
@@ -218,7 +219,7 @@ public final class WebhookSimulation extends Simulation {
         for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
             var fields = line.split("\t", 5);
             var status = Integer.parseInt(fields[1]);
-            fixtures.add(Map.of(REQUEST_ID, fields[0], EXPECTED_STATUS, status, "signature", fields[2],
+            fixtures.add(Map.of(REQUEST_ID, fields[0], EXPECTED_STATUS, status, SIGNATURE, fields[2],
                     RAW_BODY, fields.length == 5 ? fields[4]
                         : Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
                     REQUEST_NAME, phase + (status == 200 ? "_valid" : "_invalid")));

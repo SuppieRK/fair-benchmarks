@@ -383,7 +383,8 @@ def test_websocket_replay_measures_continuous_and_accumulated_sender_idle(tmp_pa
         return websocket_sender_load(tmp_path, issued, outcomes, writes, acks, timeline, 2, limits)
 
     eligible = replay()
-    assert eligible["qualified"] and eligible["max_idle_share"] == 0.2
+    assert eligible["qualified"]
+    assert eligible["max_idle_share"] == 0.2
     assert eligible["max_idle_gap_ns"] == 20_000_000
     writes[0] += 1
     acks[0] += 1
@@ -462,7 +463,8 @@ def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_pa
         {("p", "subscriber"): 70},
         writes={"p": when + 1},
     )
-    assert not acks and not deliveries
+    assert not acks
+    assert not deliveries
     assert discrepancies == {"frame_before_write": 1}
 
 
@@ -543,5 +545,6 @@ def test_each_workload_freezes_both_idle_limits_into_qualified_board_identity(
         assert comparison_identity(snapshot, policy) is None
         recorded[field] += 1
         updated = comparison_identity(snapshot, policy)
-        assert updated and updated != original
+        assert updated
+        assert updated != original
         original = updated
