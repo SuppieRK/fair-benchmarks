@@ -333,6 +333,25 @@ def test_consistent_launch_and_manifest_must_match_seeded_order(tmp_path):
         build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
 
 
+def test_snapshot_rejects_mixed_cycle_and_scenario_evidence(tmp_path):
+    cycle_artifacts(tmp_path, through=0)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    (tmp_path / "benchmark-health-2").mkdir()
+
+    with pytest.raises(ValueError, match="Mixed scenario and cycle evidence"):
+        build_snapshot(tmp_path, tmp_path / "release", RUN)
+
+
+def test_cycle_rejects_a_workload_host_from_another_boot(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if key == "health":
+            path = prefix + "generator-host.json"
+            entries[path] = {**entries[path], "boot_id_sha256": "f" * 64}
+
+    with pytest.raises(ValueError, match="recorded generator inventory"):
+        publish_cycle(tmp_path, monkeypatch, through=0, edit=edit)
+
+
 def test_corrupt_cycle_checksum_stops_publication(tmp_path):
     cycle_artifacts(tmp_path, through=0)
     archive = tmp_path / "benchmark-cycle-2-control/control/evidence.tar.gz"
