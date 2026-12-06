@@ -1,0 +1,2055 @@
+{
+  "scoring": {
+    "version": "v2",
+    "methodology_version": 2,
+    "qualification": {
+      "methodology_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "minimum_launches": 9,
+      "load_profiles": {
+        "health": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "json": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "download": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "catalog": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "webhook": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "websocket": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        },
+        "upload": {
+          "seconds": 20,
+          "warmup_seconds": 30,
+          "load_cores": 2
+        }
+      },
+      "references": {
+        "workloads": {
+          "health": 100,
+          "json": 100,
+          "download": 100,
+          "catalog": 100,
+          "webhook": 100,
+          "websocket": 100,
+          "upload": 100
+        },
+        "startup": {
+          "readiness_elapsed_ns": 200000000,
+          "cpu_seconds": 0.1,
+          "peak_rss_kib": 2048
+        }
+      },
+      "target_capability": "qualified VM plan and route",
+      "harness_revision": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "runner_profiles": {
+        "health": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "json": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "download": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "catalog": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "webhook": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "websocket": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        },
+        "upload": {
+          "architecture": "x86_64",
+          "cpu_capacity": 2,
+          "label": "ubuntu-24.04"
+        }
+      },
+      "anchor_build": {
+        "id": "python/aiohttp-control",
+        "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "anchor_goodput": {
+        "health": [
+          80,
+          120
+        ],
+        "json": [
+          80,
+          120
+        ],
+        "download": [
+          80,
+          120
+        ],
+        "catalog": [
+          80,
+          120
+        ],
+        "webhook": [
+          80,
+          120
+        ],
+        "websocket": [
+          80,
+          120
+        ],
+        "upload": [
+          80,
+          120
+        ]
+      },
+      "anchor_max_relative_drift": 0.1,
+      "reference_duration_ns": {
+        "small": [
+          9,
+          11
+        ],
+        "bulk": [
+          19,
+          21
+        ],
+        "target_cpu": [
+          1,
+          3
+        ],
+        "generator_cpu": [
+          1,
+          3
+        ]
+      }
+    },
+    "precision": 2,
+    "formula": {
+      "normalization": "bounded-ratio",
+      "aggregation": "weighted-arithmetic",
+      "floor": 1,
+      "span": 99
+    },
+    "shares": {
+      "workloads": 0.9,
+      "startup": 0.1
+    },
+    "workloads": {
+      "health": 0.05,
+      "json": 0.2,
+      "catalog": 0.2,
+      "upload": 0.15,
+      "download": 0.1,
+      "webhook": 0.15,
+      "websocket": 0.15
+    },
+    "startup": {
+      "readiness_elapsed_ns": 0.5,
+      "cpu_seconds": 0.25,
+      "peak_rss_kib": 0.25
+    },
+    "exclusions": {
+      "websocket": [
+        "java/jooby"
+      ]
+    }
+  },
+  "methodology_version": 2,
+  "methodology_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target_fingerprint": "dedicated-machine",
+  "scenarios": {
+    "health": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "json": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "download": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "catalog": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "webhook": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "websocket": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    },
+    "upload": {
+      "load_profile": {
+        "seconds": 20,
+        "warmup_seconds": 30,
+        "load_cpus": [
+          0,
+          2
+        ]
+      },
+      "adapters": {
+        "java/javalin": {
+          "eligible_windows": true,
+          "median_goodput": 100,
+          "launches": [
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            },
+            {
+              "median_goodput": 100,
+              "goodput_range": [
+                100,
+                100
+              ]
+            }
+          ],
+          "startup": [
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            },
+            {
+              "status": "ready",
+              "resource_scope": "adapter PID and its threads",
+              "attempt": 1,
+              "readiness_elapsed_ns": 200000000,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 2048
+            }
+          ],
+          "status": "measured"
+        }
+      },
+      "generator_host": {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "updated",
+        "cpu_models": {
+          "0": "another CPU"
+        },
+        "runner": {
+          "label": "ubuntu-24.04",
+          "environment": "github-hosted",
+          "image_version": "new"
+        }
+      },
+      "anchor": {
+        "before": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        },
+        "after": {
+          "id": "python/aiohttp-control",
+          "build_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "dependencies_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "goodput": 100,
+          "status": "measured"
+        }
+      },
+      "reference_path": {
+        "before": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        },
+        "after": {
+          "small": [
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "bulk": [
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "target_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "generator_cpu": [
+            2,
+            2,
+            2,
+            2,
+            2
+          ]
+        }
+      }
+    }
+  },
+  "schema": 2,
+  "harness_revision": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "target_capability": "qualified VM plan and route",
+  "server": {
+    "id": "java/javalin",
+    "version": "7.0.0",
+    "build_sha256": "282b2cea844f8cb9e00e6e35a6d7a744910824b65ea85033495f540bf132ecdd",
+    "dependencies_sha256": "f6211fe8d8ac929a1b5dff51d9164603e5c282ba70515ababf7c65777ff16877"
+  },
+  "server_roster": [
+    "java/javalin",
+    "python/aiohttp"
+  ],
+  "main_sequence": 5,
+  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "started_at": "2026-12-05T10:00:00Z",
+  "attempt": 2,
+  "run_id": 208,
+  "conclusion": "success",
+  "comparison_id": "45f5e90bc23d3e2aa3ca374f3800922542661872dd96d19883385a38f9368bef",
+  "scores": {
+    "java/javalin": {
+      "total": 50.50000000000001,
+      "displayed": 50.5,
+      "precision": 2,
+      "workload": [
+        {
+          "id": "health",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 2.2725000000000004,
+          "bounds": [
+            2.2725000000000004,
+            2.2725000000000004
+          ]
+        },
+        {
+          "id": "json",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 9.090000000000002,
+          "bounds": [
+            9.090000000000002,
+            9.090000000000002
+          ]
+        },
+        {
+          "id": "download",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 4.545000000000001,
+          "bounds": [
+            4.545000000000001,
+            4.545000000000001
+          ]
+        },
+        {
+          "id": "catalog",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 9.090000000000002,
+          "bounds": [
+            9.090000000000002,
+            9.090000000000002
+          ]
+        },
+        {
+          "id": "webhook",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 6.817500000000001,
+          "bounds": [
+            6.817500000000001,
+            6.817500000000001
+          ]
+        },
+        {
+          "id": "websocket",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 6.817500000000001,
+          "bounds": [
+            6.817500000000001,
+            6.817500000000001
+          ]
+        },
+        {
+          "id": "upload",
+          "measurement": 100,
+          "reference": 100,
+          "contribution": 6.817500000000001,
+          "bounds": [
+            6.817500000000001,
+            6.817500000000001
+          ]
+        }
+      ],
+      "startup": [
+        {
+          "id": "readiness_elapsed_ns",
+          "measurement": 200000000,
+          "reference": 200000000,
+          "contribution": 2.5250000000000004,
+          "bounds": [
+            2.5250000000000004,
+            2.5250000000000004
+          ]
+        },
+        {
+          "id": "cpu_seconds",
+          "measurement": 0.1,
+          "reference": 0.1,
+          "contribution": 1.2625000000000002,
+          "bounds": [
+            1.2625000000000002,
+            1.2625000000000002
+          ]
+        },
+        {
+          "id": "peak_rss_kib",
+          "measurement": 2048,
+          "reference": 2048,
+          "contribution": 1.2625000000000002,
+          "bounds": [
+            1.2625000000000002,
+            1.2625000000000002
+          ]
+        }
+      ],
+      "bounds": [
+        50.50000000000001,
+        50.50000000000001
+      ]
+    }
+  }
+}
