@@ -11,6 +11,7 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_order
+from harness.http_window import read_transport
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
@@ -510,6 +511,8 @@ def verified_documents(path, selected, *, cycle=False):
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(archive, selected, spool)
         details = target_details(spool, cycle=cycle)
+    if cycle:
+        documents.update(native_record_counts(path, documents))
     return documents, details, checksum[0]
 
 
@@ -879,11 +882,202 @@ def cycle_document(name):
         and parts[1] in SCENARIOS
         and (
             workload_document(parts[2])
+            or parts[2] in {"generator-build.json", "generator.json"}
+            or re.fullmatch(
+                r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
+                r"(?:generator-invocation\.json|zrk\.json|worker-[1-9]\d*\.window\.tsv|(?:measurement/)?window\.tsv)",
+                parts[2],
+            )
             or re.fullmatch(
                 r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/phase\.json", parts[2]
             )
         )
     )
+
+
+def native_record_counts(path, documents):
+    # Read high-volume TSVs one row at a time after the compact native timing files
+    # are available. The archive's member order has no bearing on the measurement.
+    expected = {}
+    for name, data in documents.items():
+        if not name.endswith("/window.tsv"):
+            continue
+        try:
+            start, cutoff, drain = map(int, data.split())
+        except ValueError:
+            continue
+        directory = name.removesuffix("window.tsv")
+        for file in ("admitted.tsv", "received.tsv"):
+            expected["evidence/" + directory + file] = (start, cutoff, drain)
+    counts = {}
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            name = member.name.removeprefix("evidence/")
+            keyed = re.fullmatch(
+                r"workloads/(?:upload|catalog)/windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
+                r"(worker-[1-9]\d*\.receipts|files-on-disk\.tsv)",
+                name,
+            )
+            if member.name not in expected and not keyed:
+                continue
+            if name in counts or not member.isfile():
+                raise ValueError(f"Duplicate or invalid native evidence file {name}")
+            try:
+                with archive.extractfile(member) as file:
+                    if keyed:
+                        delimiter = b"\0" if name.endswith(".receipts") else b"\n"
+                        counts[name] = sum(
+                            chunk.count(delimiter) for chunk in iter(lambda: file.read(65536), b"")
+                        )
+                    else:
+                        counts[name] = count_message_rows(file, name, *expected[member.name])
+            except ValueError:
+                counts[name] = None
+    return counts
+
+
+def count_message_rows(file, name, start, cutoff, drain):
+    admitted = name.endswith("/admitted.tsv")
+    webhook = name.startswith("workloads/webhook/")
+    on_time = acknowledgments = 0
+    # Both formats store at most one bounded response/frame per line.
+    for line in iter(lambda: file.readline(131072), b""):
+        if not line.endswith(b"\n"):
+            return None
+        fields = line.rstrip(b"\r\n").split(b"\t")
+        if admitted:
+            if len(fields) != 2 or not start <= int(fields[1]) < cutoff:
+                return None
+            on_time += 1
+        elif webhook:
+            if (
+                len(fields) != 7
+                or fields[1] not in {b"200", b"403"}
+                or fields[-1] != b"true"
+                or not start <= int(fields[3]) < cutoff
+                or not int(fields[3]) <= int(fields[4]) <= drain
+            ):
+                return None
+            on_time += int(fields[4]) < cutoff
+        else:
+            if (
+                len(fields) != 3
+                or fields[0] not in {b"a", b"b", b"c", b"publisher"}
+                or not start <= int(fields[1]) < drain
+            ):
+                return None
+            if int(fields[1]) < cutoff:
+                if fields[0] == b"publisher":
+                    acknowledgments += 1
+                else:
+                    on_time += 1
+    return on_time, acknowledgments
+
+
+def cycle_generator(workload, scenario):
+    if scenario in ("webhook", "websocket"):
+        record = document(workload, "generator.json")
+        build = record.get("build", {})
+        if not build.get("java") or not all(
+            build.get(key) for key in ("sources", "classes", "jars")
+        ):
+            return None
+        digests = [
+            *build["sources"].values(),
+            *build["classes"].values(),
+            *(digest for _, digest in build["jars"]),
+        ]
+    else:
+        record = document(workload, "generator-build.json")
+        if (
+            record.get("zrk") != document(workload, PROFILE_DOCUMENT).get("generator")
+            or not record.get("zrk")
+            or record.get("window_schema") != 3
+            or not re.fullmatch(r"[a-f0-9]{40}", record.get("revision", ""))
+        ):
+            return None
+        digests = [record.get("binary_sha256"), record.get("patch_sha256")]
+    if not all(
+        isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) for digest in digests
+    ):
+        return None
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+
+
+def native_http_window(workload, prefix, arm, profile):
+    transport = read_transport(
+        document(workload, prefix + "zrk.json"), arm["measured_seconds"], arm["concurrency"]
+    )
+    if (
+        not transport["drain_complete"]
+        or transport["issued"] != arm.get("issued")
+        or transport["measured"]["responses"] != arm["goodput_count"]
+        or arm["goodput_count"] != arm.get("correct")
+        or (arm.get("http_message_bytes") or {})
+        != {
+            "upload": transport["admitted_request_bytes"],
+            "download": transport["measured_response_bytes"],
+        }
+    ):
+        return None
+    workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+    if workers != profile.get("workers"):
+        return None
+    deferred = profile["scenario"] in {"catalog", "upload"}
+    if profile["scenario"] == "upload" and workload.get(prefix + "files-on-disk.tsv") != (
+        arm["correct"] + arm["late_correct"]
+    ):
+        return None
+    responses = 0
+    for worker in range(1, workers + 1):
+        data = workload[prefix + f"worker-{worker}.window.tsv"]
+        [fields] = [
+            row.split(b"\t") for row in data.splitlines() if row.startswith(b"measured\t0\t")
+        ]
+        correct, incorrect, pending = map(int, fields[2:5])
+        if min(correct, pending) < 0 or incorrect or (correct if deferred else pending):
+            return None
+        if deferred:
+            [late] = [
+                row.split(b"\t") for row in data.splitlines() if row.startswith(b"drain\t0\t")
+            ]
+            if workload.get(prefix + f"worker-{worker}.receipts", 0) != pending + int(late[4]):
+                return None
+        responses += correct + pending
+    if responses != arm["goodput_count"]:
+        return None
+    return tuple(transport[key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
+
+
+def native_window_verified(workload, name, arm, phase, profile):
+    prefix = f"windows/{name}/"
+    try:
+        invocation = phase_times(document(workload, prefix + "generator-invocation.json"))
+        if not invocation:
+            return False
+        scenario = profile["scenario"]
+        if scenario in ("webhook", "websocket"):
+            native = prefix + ("measurement/" if scenario == "webhook" else "")
+            observed = tuple(map(int, workload[native + "window.tsv"].split()))
+            if workload.get(native + "admitted.tsv") != (arm["issued"], 0):
+                return False
+            acks = arm["groups"]["acknowledgments"]["correct"] if scenario == "websocket" else 0
+            if workload.get(native + "received.tsv") != (arm["goodput_count"], acks):
+                return False
+        else:
+            observed = native_http_window(workload, prefix, arm, profile)
+        if not observed:
+            return False
+        start, cutoff, drain = observed
+        return (
+            phase["start"]["monotonic_ns"] <= invocation["start"]["monotonic_ns"] <= start
+            and cutoff - start == arm["measured_seconds"] * 10**9
+            and cutoff <= drain <= invocation["end"]["monotonic_ns"] <= phase["end"]["monotonic_ns"]
+            and observed
+            == tuple(arm["window"][key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
+        )
+    except AttributeError, KeyError, TypeError, ValueError:
+        return False
 
 
 def phase_times(phase):
@@ -989,6 +1183,9 @@ def cycle_window_phases(workload, process, probe, workload_phase):
             not phase
             or not nonnegative(seconds)
             or phase["end"]["monotonic_ns"] - phase["start"]["monotonic_ns"] < seconds * 10**9
+            or not native_window_verified(
+                workload, name, arm, phase, document(workload, PROFILE_DOCUMENT)
+            )
             or any(
                 take(arm.get(key) or {}, process) != process
                 for key in ("target_before", "target_after")
@@ -998,7 +1195,7 @@ def cycle_window_phases(workload, process, probe, workload_phase):
     return phases
 
 
-def read_cycle_launch(path, cohort, launch, server, host, processes):
+def read_cycle_launch(path, cohort, launch, server, host, processes, generators):
     documents, target, digest = verified_documents(path, cycle_document, cycle=True)
     metadata = document(documents, "launch.json")
     number = launch["launch"]
@@ -1111,10 +1308,19 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
             or workload_host.get("cpu_ids") != profile["load_cpus"]
         ):
             result["status"] = "generator_identity_missing"
+        try:
+            generator_build = cycle_generator(workload, scenario)
+        except AttributeError, TypeError, ValueError:
+            generator_build = None
+        generator_type = "java" if scenario in ("webhook", "websocket") else "zrk"
+        same_generator = (
+            generator_build
+            and generators.setdefault(generator_type, generator_build) == generator_build
+        )
         workload_phase = workload_phases[scenario]
         window_phases = cycle_window_phases(workload, process, number in (2, 5), workload_phase)
         if result["status"] == "measured" and not all(
-            (target_phases, session_phase, workload_phase, window_phases)
+            (target_phases, session_phase, workload_phase, window_phases, same_generator)
         ):
             result["status"] = "cycle_evidence_unverified"
         result["phases"] = {
@@ -1133,6 +1339,7 @@ def collect_cycle(directory, identity, release):
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
     records = {}
     processes = set()
+    generators = {}
     schedule = cohort["launches"]
     codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
     for launch in schedule:
@@ -1140,7 +1347,9 @@ def collect_cycle(directory, identity, release):
         stage = "control" if number == 0 else f"launch-{number}"
         path = directory / stage / "evidence.tar.gz"
         if path.is_file():
-            records[number] = read_cycle_launch(path, cohort, launch, server, host, processes)
+            records[number] = read_cycle_launch(
+                path, cohort, launch, server, host, processes, generators
+            )
     scenarios = {}
     for scenario in SCENARIOS:
         profile = cohort["load_profiles"][scenario]

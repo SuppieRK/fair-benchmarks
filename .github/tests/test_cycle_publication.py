@@ -113,6 +113,9 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
         window = entries[prefix + WINDOW]
         if key == "health" and 1 <= i <= flagged:
             window["http_message_bytes"]["upload"] = 900_000
+            entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"][
+                "admitted_request_bytes"
+            ] = 900_000
             window["measurement_cpu_share_upper_bound"] = 0.95
             window["target_after"]["host_cpu_ticks"]["cpu1"] = [91, 0, 0, 0, 0, 0, 0, 9]
             if missing:
@@ -219,6 +222,63 @@ def test_inconsistent_phase_chronology_keeps_evidence_unranked(tmp_path, monkeyp
     qualify_snapshot(snapshot)
     assert snapshot_scores(snapshot) == {}
     assert snapshot["scenarios"]["health"]["adapters"][SERVER]["asset"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "missing"),
+    [
+        ("catalog", "generator-build.json"),
+        ("health", "windows/warmup-1/worker-1.window.tsv"),
+        ("upload", "windows/measurement-1/zrk.json"),
+        ("upload", "windows/measurement-1/files-on-disk.tsv"),
+        ("catalog", "windows/probe-1/worker-1.receipts"),
+        ("webhook", "generator.json"),
+        ("webhook", "windows/probe-1/measurement/admitted.tsv"),
+        ("websocket", "windows/warmup-probe-1/received.tsv"),
+        ("json", "windows/measurement-1/generator-invocation.json"),
+    ],
+)
+def test_ranking_requires_native_generator_evidence(tmp_path, monkeypatch, scenario, missing):
+    def edit(i, key, entries, prefix):
+        if i == 2 and key == scenario:
+            entries.pop(prefix + missing, None)
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    result = snapshot["scenarios"][scenario]["adapters"][SERVER]
+    assert result["asset"]
+    assert not result["eligible_windows"]
+
+
+@pytest.mark.parametrize(
+    "change", ["zrk_count", "webhook_credit", "websocket_credit", "invocation", "changed_build"]
+)
+def test_native_counts_bounds_and_tool_build_must_match(tmp_path, monkeypatch, change):
+    def edit(i, key, entries, prefix):
+        if i != 2:
+            return
+        window = prefix + "windows/probe-1/"
+        if change == "zrk_count" and key == "download":
+            proof = window + "worker-1.window.tsv"
+            entries[proof] = entries[proof].replace(b"measured\t0\t", b"measured\t0\t9")
+        elif change == "changed_build" and key == "catalog":
+            entries[prefix + "generator-build.json"]["binary_sha256"] = "9" * 64
+        elif change == "invocation" and key == "webhook":
+            end = entries[window + "generator-invocation.json"]["end"]
+            end["monotonic_ns"] -= 1
+        elif change == "webhook_credit" and key == "webhook":
+            proof = window + "measurement/received.tsv"
+            rows = entries[proof].splitlines(keepends=True)
+            fields = rows[0].split(b"\t")
+            fields[4] = str(entries[window + "window.json"]["window"]["cutoff_ns"]).encode()
+            rows[0] = b"\t".join(fields)
+            entries[proof] = b"".join(rows)
+        elif change == "websocket_credit" and key == "websocket":
+            proof = window + "received.tsv"
+            entries[proof] = entries[proof].replace(b"a\t", b"publisher\t", 1)
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot) == {}
 
 
 def test_controller_cannot_record_reference_after_during_last_launch(tmp_path):
