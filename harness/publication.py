@@ -12,7 +12,7 @@ from tempfile import TemporaryFile
 
 from harness import http_templates
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
-from harness.http import Response
+from harness.http import Response, assert_json
 from harness.http_window import (
     Verification,
     generator_utilization,
@@ -22,6 +22,7 @@ from harness.http_window import (
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.peak_http import fixture_capacity
 from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
@@ -247,7 +248,7 @@ def public_sample(record):
     }
 
 
-def startup_receipt_matches(record, seed):
+def startup_receipt_matches(record, seed, contract):
     payload, expected = startup_events(seed, 1)
     if record["representative_request"] != {
         "method": "POST",
@@ -262,7 +263,12 @@ def startup_receipt_matches(record, seed):
     body = bytes.fromhex(response["body_prefix_hex"])
     if len(body) != response["body_bytes"]:
         return False
-    Response(response["status"], response["headers"], body).expect_json(200, expected)
+    if contract < 4 and "headers" not in response:
+        if response["status"] != 200:
+            return False
+        assert_json(body, expected)
+    else:
+        Response(response["status"], response["headers"], body).expect_json(200, expected)
     return True
 
 
@@ -295,7 +301,7 @@ def startup_elapsed(record, phase):
     return None
 
 
-def verified_startup(record, cycle, seed):
+def verified_startup(record, cycle, seed, contract):
     """Derive readiness only from the verified probe of the measured process."""
     try:
         if (
@@ -306,7 +312,7 @@ def verified_startup(record, cycle, seed):
             or record["readiness_probe"] != "events"
             or record["pid"] != record["resources"]["pid"]
             or record["pid"] != cycle["pid"]
-            or not startup_receipt_matches(record, seed)
+            or not startup_receipt_matches(record, seed, contract)
         ):
             return None
         [phase] = [p for p in cycle["phases"] if p["name"] == "startup"]
@@ -315,14 +321,14 @@ def verified_startup(record, cycle, seed):
         return None
 
 
-def target_details(spool, *, cycle=False, startup_seed=None):
+def target_details(spool, *, cycle_contract=None, startup_seed=None):
     if spool.tell() == 0:
         return {}
     spool.seek(0)
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
         selected = (
             TARGET_DOCUMENTS | {"target/cycle.json", "bundle.json", RUNTIME_JDK}
-            if cycle
+            if cycle_contract is not None
             else TARGET_DOCUMENTS
         )
         documents = evidence_documents(target, selected.__contains__)
@@ -331,12 +337,12 @@ def target_details(spool, *, cycle=False, startup_seed=None):
     dependencies = documents.get("runtime-artifacts.txt")
     details = {}
     attempts = startup_attempts(documents)
-    if cycle:
+    if cycle_contract is not None:
         records = [json.loads(line) for line in documents.get(TARGET_STARTUP, b"").splitlines()]
         startup = records[0] if len(records) == 1 else {}
         resource = startup.get("resources") or {}
         details["_cycle"] = document(documents, "target/cycle.json")
-        readiness = verified_startup(startup, details["_cycle"], startup_seed)
+        readiness = verified_startup(startup, details["_cycle"], startup_seed, cycle_contract)
         if readiness is not None:
             attempts[0]["readiness_elapsed_ns"] = readiness
             details["_process"] = take(resource, ("pid", "start_time_ticks"))
@@ -698,6 +704,12 @@ def expected_load_fields(cohort, profile):
         ),
         "repetitions": load_profile["repeat"],
     }
+    if (
+        scenario in ("webhook", "websocket")
+        and ("fixture_recipe" in load_profile or "fixture_recipe" in profile)
+        and load_profile.get("fixture_recipe") != MESSAGE_RECIPE
+    ):
+        raise ValueError(f"Unknown or unmatched message fixture recipe for {scenario}")
     if cohort.get("target_contract_version", 0) >= 4 and scenario in {"json", "upload"}:
         if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
             if (
@@ -760,7 +772,7 @@ def verified_documents(path, selected, *, cycle_contract=None, startup_seed=None
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(archive, selected, spool)
-        details = target_details(spool, cycle=cycle_contract is not None, startup_seed=startup_seed)
+        details = target_details(spool, cycle_contract=cycle_contract, startup_seed=startup_seed)
     if cycle_contract is not None:
         documents.update(
             native_replays(path, documents, require_webhook_headers=cycle_contract >= 4)
@@ -1185,6 +1197,7 @@ def native_http_totals(workload, prefix, workers, transport, profile):
         phase: transport[key] - transport["start_ns"]
         for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
     }
+    legacy = document(workload, REMOTE_TARGET).get("contract_version", 2) < 4
     for worker in range(1, workers + 1):
         rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
@@ -1193,7 +1206,7 @@ def native_http_totals(workload, prefix, workers, transport, profile):
             worker,
             workers,
             transport["issued_by_connection"],
-            workload.get(prefix + f"worker-{worker}.drain.tsv", b""),
+            workload.get(prefix + f"worker-{worker}.drain.tsv", None if legacy else b""),
             evidence,
         ):
             raise ValueError("Seeded download sizes differ from the worker evidence")

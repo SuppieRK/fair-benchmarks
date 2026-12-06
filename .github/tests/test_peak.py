@@ -89,7 +89,7 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
 
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java",))
-    monkeypatch.setattr(peak, "prepare_messages", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(peak, "run_generator", run)
     config = SimpleNamespace(scenario="webhook", load_cpus=(1,), concurrency=6, fixture_rate=10)
     driver = peak.MessageWindows(config, tmp_path)
@@ -652,7 +652,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
 def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path, monkeypatch):
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java", "-cp", "message-drivers"))
-    monkeypatch.setattr(peak, "prepare_messages", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
     config = SimpleNamespace(scenario="websocket", load_cpus=(2,), concurrency=11, fixture_rate=80)
     driver = peak.MessageWindows(config, tmp_path)
     path = tmp_path / "measurement-1"

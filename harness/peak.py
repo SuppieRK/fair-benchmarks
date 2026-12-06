@@ -37,7 +37,7 @@ from harness.measure import (
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import prepare_templates
 from harness.peak_http import HttpFixtures, offered_json
-from harness.peak_messages import prepare_messages, room_report, signing_key, webhook_report
+from harness.peak_messages import room_report, signing_key, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
@@ -322,14 +322,7 @@ class MessageWindows:
         seed = window_seed(self.seed, path)
         group_size = 8 if config.scenario == "websocket" else 5
         input_rate = ceil(fixture_rate(config) / group_size) * group_size
-        if getattr(config, "fixture_recipe", None) == MESSAGE_RECIPE:
-            prepare_templates(
-                config.scenario, path, seed, signing_key(self.seed), config.concurrency
-            )
-        else:
-            prepare_messages(
-                config.scenario, path, seed, run_seed=self.seed, rate=input_rate, seconds=seconds
-            )
+        prepare_templates(config.scenario, path, seed, signing_key(self.seed), config.concurrency)
         if config.scenario == "webhook":
             command = gatling_command(
                 self.prefix,
@@ -848,6 +841,8 @@ def run_peak(adapter, config, workspace, session_factory):
         profile["traffic_path"] = "loopback"
     if config.scenario in {"json", "upload"}:
         profile["fixture_recipe"] = http_templates.RECIPE
+    elif generator is MessageWindows:
+        profile["fixture_recipe"] = MESSAGE_RECIPE
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
     measurements, warmups, probes = [], [], []

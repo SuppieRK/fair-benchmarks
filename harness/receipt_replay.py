@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import math
 import re
 import shutil
 import tarfile
 from collections import Counter
 from functools import lru_cache
+from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -85,9 +87,44 @@ def download_band_counts(counts):
     return requests, payload
 
 
+def legacy_download_drain(sizes, worker, workers, issued, rows):
+    """Recover a phase split consistent with each band's count and exact byte total."""
+    possible = {}
+    for connection in range(worker - 1, len(issued), workers):
+        if issued[connection]:
+            size = sizes[cyclic_slot(connection, issued[connection] - 1, len(sizes))]
+            possible.setdefault(file_band(size), []).append((connection, size))
+    drain = set()
+    for (phase, band), row in rows.items():
+        if phase != "drain" or not band or not row.correct:
+            continue
+        options = possible.get(band, [])
+        # Older transcripts omit drain IDs. Leave the window unverified when
+        # reconstructing them would require an unbounded combinatorial search.
+        if row.correct > len(options) or math.comb(len(options), row.correct) > 4096:
+            raise ValueError("Cannot establish the legacy download drain from its counters")
+        match = next(
+            (
+                choice
+                for choice in combinations(options, row.correct)
+                if sum(size for _, size in choice) == row.payload_bytes
+            ),
+            None,
+        )
+        if match is None:
+            raise ValueError("Legacy download drain bytes differ from the seeded files")
+        drain.update(connection for connection, _ in match)
+    return drain
+
+
 def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
-    drain = download_drain_connections(worker, workers, issued, drain_ids)
-    expected = download_size_counts(download_sizes(seed), worker, workers, issued, drain)
+    sizes = download_sizes(seed)
+    drain = (
+        legacy_download_drain(sizes, worker, workers, issued, rows)
+        if drain_ids is None
+        else download_drain_connections(worker, workers, issued, drain_ids)
+    )
+    expected = download_size_counts(sizes, worker, workers, issued, drain)
     for phase in PHASES:
         counts, payload = download_band_counts(expected[phase])
         observed = {band: row for (p, band), row in rows.items() if p == phase}
@@ -291,12 +328,15 @@ def valid_admissions(observed, fixtures, clients, webhook):
 def replay_messages(path, name, profile, arm, require_webhook_headers):
     result = message_report(path, name, profile, arm, require_webhook_headers)
     count = result.get("goodput_count", result["correct"])
+    pending = result["peak_pending"]
+    if "peak_pending" not in arm:
+        del result["peak_pending"]  # Older summaries retain the admissions and terminal records.
     # These are the native counters, distributions and traffic estimates consumed
     # by the window verdict, scoring gates and report. Also reject a claimed pass
     # when the native records contain a bad response or recipient.
     return (
         count == arm.get("goodput_count")
-        and result["peak_pending"] <= arm["concurrency"]
+        and pending <= arm["concurrency"]
         and not result["wrong"]
         and not result["corpus_exhausted"]
         and not result.get("incomplete_workload_mix")

@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from harness.host_inventory import select_guest_cpus
-from harness.http_templates import staged_http_bytes
+from harness.http_templates import TEMPLATES, staged_http_bytes
 from harness.peak import ZrkWindows, prepare_window
 from harness.runtime import CONTROL_ADAPTER, Adapter, write_json
 from harness.target_session import LocalTargetSession
@@ -57,6 +57,7 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
                 "seconds": seconds,
                 "connections": arm.connections,
                 "issued": report["issued"],
+                "busiest_connection_requests": max(report["issued_by_connection"]),
                 "verified_per_second": report["goodput"],
                 "generator_cpu_share": report["measurement_cpu_share_upper_bound"],
                 "generator_cpu_headroom": 1 - report["measurement_cpu_share_upper_bound"],
@@ -71,6 +72,8 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
         arm["fixture_storage"] != evidence[0]["fixture_storage"] for arm in evidence[1:]
     ):
         raise ValueError(f"{scenario} needs matching fixture storage with increased admissions")
+    if max(arm["busiest_connection_requests"] for arm in evidence) <= TEMPLATES:
+        raise ValueError(f"{scenario} smoke did not verify a second use of the template pool")
     return evidence
 
 

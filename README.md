@@ -72,7 +72,7 @@ python -m harness run --language python --adapter aiohttp --scenario health \
 
 The runner stages the input pair and warms up the target at the configured concurrency before each measurement. Clients issue new work as responses complete. The default window is four seconds. Use `--repeat N` to measure the same profile N times and report the median verified throughput of valid windows. Latency and errors stay in the evidence. WebSocket concurrency is the maximum number of publishes awaiting a valid acknowledgment on a single publisher.
 
-Each run writes `evidence/profile.json`, `evidence/result.json`, and the warm-up and measurement evidence under `evidence/windows/`. Window evidence includes timestamps for input preparation, the phase, and the generator invocation. The full fixed measurement window supplies the goodput denominator. For HTTP, the runner verifies that the native monotonic cutoff matches that window. The closed-window HTTP generators derive unique requests from seeded templates. The legacy message generator uses `--fixture-rate` to size its pregenerated inputs.
+Each run writes `evidence/profile.json`, `evidence/result.json`, and the warm-up and measurement evidence under `evidence/windows/`. Window evidence includes timestamps for input preparation, the phase, and the generator invocation. The full fixed measurement window supplies the goodput denominator. For HTTP, the runner verifies that the native monotonic cutoff matches that window. The closed-window HTTP and message generators derive request identities from seeded templates, including during local rehearsal.
 
 | Workload | Load and verification |
 | --- | --- |

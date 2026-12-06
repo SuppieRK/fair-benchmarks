@@ -155,6 +155,30 @@ def test_failed_readiness_evidence_cannot_score(tmp_path, monkeypatch, change):
     assert snapshot["scenarios"]["health"]["adapters"][SERVER]["asset"]
 
 
+def test_legacy_replay_derives_readiness_and_concurrency_from_original_records(
+    tmp_path, monkeypatch
+):
+    def edit(i, key, entries, prefix):
+        if i != 1:
+            return
+        if key == "health":
+            target = unpack(entries["remote-target.tar.gz"])
+            record = json.loads(target["target/startup.ndjson"])
+            del record["representative_response"]["headers"]
+            target["target/startup.ndjson"] = record
+            entries["remote-target.tar.gz"] = packed(target)
+        if key == "download":
+            for name in ("warmup-1", "measurement-1"):
+                del entries[prefix + f"windows/{name}/worker-1.drain.tsv"]
+        if key in {"webhook", "websocket"}:
+            for name in ("warmup-1", "measurement-1"):
+                entries[prefix + f"windows/{name}/window.json"].pop("peak_pending")
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
+
+
 def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatch):
     snapshot = publish_cycle(tmp_path, monkeypatch, through=2)
     result = snapshot["scenarios"]["health"]["adapters"][SERVER]
