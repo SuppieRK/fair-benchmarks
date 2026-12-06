@@ -467,7 +467,8 @@ def validate_evidence_profile(cohort, profile, deployment, result):
     if (
         profile.get("scenario") != scenario
         or profile.get("target_mode") != "external"
-        or deployment.get("revision") != revision
+        or (deployment or cohort["methodology_version"] < 7)
+        and deployment.get("revision") != revision
         or not result
     ):
         raise ValueError(f"Evidence does not match the cohort for {scenario}")
@@ -916,17 +917,21 @@ def cycle_target_phases(record, expected):
         name = phase.get("name")
         if name not in TARGET_PHASES:
             continue
-        start, end = phase.get("started_utc_ns"), phase.get("finished_utc_ns")
+        clocks = (
+            "started_utc_ns",
+            "finished_utc_ns",
+            "started_monotonic_ns",
+            "finished_monotonic_ns",
+        )
         if (
             name in phases
-            or type(start) is not int
-            or type(end) is not int
-            or not 0 <= start <= end
+            or any(type(phase.get(key)) is not int or phase[key] < 0 for key in clocks)
+            or phase["started_monotonic_ns"] > phase["finished_monotonic_ns"]
             or phase.get("status")
             not in ({"passed", "unavailable"} if name == "download-audit" else {"passed"})
         ):
             return None
-        phases[name] = take(phase, ("status", "started_utc_ns", "finished_utc_ns"))
+        phases[name] = take(phase, ("status", *clocks))
     return phases if required <= phases.keys() else None
 
 
@@ -959,7 +964,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
     metadata = document(documents, "launch.json")
     number = launch["launch"]
     if (
-        any(metadata.get(key) != launch[key] for key in ("launch", "order"))
+        any(metadata.get(key) != launch[key] for key in ("launch", "order", "exit_code"))
         or metadata.get("order_seed") != cohort["order_seed"]
     ):
         raise ValueError("Cycle launch evidence disagrees with recorded workload order")
@@ -1045,11 +1050,19 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
         )
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")
-        if result["status"] == "measured" and any(
-            not target.get(key) or target[key] != prepared.get(key)
-            for key in ("build_sha256", "dependencies_sha256")
+        if not result["failure"]:
+            result["failure"] = take(metadata.get("failure") or {}, ("type", "stage"))
+        build_fields = ("build_sha256", "dependencies_sha256")
+        if any(
+            target.get(key) and prepared.get(key) and target[key] != prepared[key]
+            for key in build_fields
         ):
             raise ValueError("Cycle launch does not match the prepared build")
+        if result["status"] == "measured" and (
+            not all(target.get(key) and prepared.get(key) for key in build_fields)
+            or not target.get("runtime", {}).get("framework_version")
+        ):
+            result["status"] = "target_identity_missing"
         if (
             not generator.get("boot_id_sha256")
             or workload_host.get("cpu_ids") != profile["load_cpus"]

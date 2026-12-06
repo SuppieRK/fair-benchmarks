@@ -1,4 +1,5 @@
 import json
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -199,3 +200,30 @@ def test_corrupt_cycle_checksum_stops_publication(tmp_path):
 
     with pytest.raises(ValueError, match="checksum mismatch"):
         build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
+
+
+def test_cycle_start_failure_before_target_connection_keeps_every_not_run_workload(
+    tmp_path, monkeypatch
+):
+    def edit(i, key, entries, prefix):
+        entries.pop("remote-target.tar.gz", None)
+        entries.pop("remote-target.json", None)
+        entries[prefix + "result.json"] = {
+            "status": "not_run",
+            "windows": [],
+            "warmups": [],
+            "median_goodput": None,
+            "failure": None,
+        }
+        entries["launch.json"].update(exit_code=1, failure={"type": "OSError", "stage": "session"})
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, through=0)
+    assert snapshot["scores"] == {}
+    for scenario in snapshot["scenarios"].values():
+        before = scenario["anchor"]["before"]
+        assert before["status"] in {"failed", "not_run", "target_mismatch"}
+        with tarfile.open(tmp_path / "release" / before["asset"]) as asset:
+            assert json.load(asset.extractfile("measurement.json"))["failure"] == {
+                "type": "OSError",
+                "stage": "session",
+            }
