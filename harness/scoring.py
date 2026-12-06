@@ -409,6 +409,30 @@ def comparison_inputs(snapshot):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def qualified_workload(snapshot, qualification, workload):
+    scenario = snapshot["scenarios"][workload]
+    if not scenario:
+        return False
+    profile = dict(scenario["load_profile"])
+    load_cpus = profile.pop("load_cpus")
+    profile["load_cores"] = len(load_cpus)
+    expected_runner = qualification.get("runner_profiles", {}).get(workload)
+    version = snapshot["methodology_version"]
+    check_selected_cores = snapshot.get("cycle", {}).get("target_contract_version", 0) >= 4
+    return (
+        profile == qualification.get("load_profiles", {}).get(workload)
+        and bool(expected_runner)
+        and runner_capability(scenario.get("generator_host") or {}) == expected_runner
+        and qualified_anchor(scenario.get("anchor"), qualification, workload, version)
+        and bounded_reference(
+            scenario,
+            qualification["reference_duration_ns"],
+            version,
+            load_cpus if check_selected_cores else None,
+        )
+    )
+
+
 def qualified_environment(snapshot, qualification):
     scenarios = snapshot["scenarios"]
     expected_profiles = qualification.get("load_profiles", {})
@@ -427,29 +451,7 @@ def qualified_environment(snapshot, qualification):
         return False
     if not matches_measurement_policy(snapshot, qualification):
         return False
-    bounds = qualification["reference_duration_ns"]
-    expected_runner = qualification.get("runner_profiles", {})
-    for workload, scenario in scenarios.items():
-        if not scenario:
-            return False
-        profile = dict(scenario["load_profile"])
-        profile["load_cores"] = len(profile.pop("load_cpus"))
-        if (
-            profile != expected_profiles.get(workload)
-            or not expected_runner.get(workload)
-            or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
-            or not qualified_anchor(scenario.get("anchor"), qualification, workload, version)
-            or not bounded_reference(
-                scenario,
-                bounds,
-                snapshot["methodology_version"],
-                scenario["load_profile"]["load_cpus"]
-                if snapshot.get("cycle", {}).get("target_contract_version", 0) >= 4
-                else None,
-            )
-        ):
-            return False
-    return True
+    return all(qualified_workload(snapshot, qualification, workload) for workload in scenarios)
 
 
 def matching_qualification(snapshot, policy):

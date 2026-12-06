@@ -277,8 +277,7 @@ CYCLE_DIAGNOSTICS = {
 }
 
 
-def qualify_cycle_arm(window, scenario, references, profile):
-    verdicts = capacity_verdicts(window, scenario, references, 7, profile)
+def generator_cpu_verdict(window, scenario):
     cpu_fields = (
         ("generator_busy",)
         if scenario in {"webhook", "websocket"}
@@ -287,14 +286,17 @@ def qualify_cycle_arm(window, scenario, references, profile):
     readings = [window.get(key) for key in cpu_fields]
     if "sender_cpu_share" in window:
         readings.append(window["sender_cpu_share"])
+    if not all(numeric(value) and value >= 0 for value in readings):
+        return "generator_evidence_missing"
+    window["generator_share"] = max(readings)
+    return "generator_limited" if window["generator_share"] >= GENERATOR_SHARE_LIMIT else "pass"
+
+
+def qualify_cycle_arm(window, scenario, references, profile):
+    verdicts = capacity_verdicts(window, scenario, references, 7, profile)
     if "target_steal_bounds" in window:
         verdicts.append(steal_bound_verdict(window["target_steal_bounds"]))
-    if all(numeric(value) and value >= 0 for value in readings):
-        window["generator_share"] = max(readings)
-        if max(readings) >= GENERATOR_SHARE_LIMIT:
-            verdicts.append("generator_limited")
-    else:
-        verdicts.append("generator_evidence_missing")
+    verdicts.append(generator_cpu_verdict(window, scenario))
     reasons = set(window.get("generator_limit_reasons") or [])
     if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
         verdicts.append("fixture_exhausted")
@@ -314,22 +316,8 @@ def qualify_cycle_arm(window, scenario, references, profile):
     )
 
 
-def cycle_qualification(windows):
-    flags = []
-    summary = {"flags": flags, "probe_ratio": None}
-    exhausted = any(
-        arm.get("verdict") == "fixture_exhausted"
-        or arm.get("warmup_verdict") == "fixture_exhausted"
-        for window in windows
-        for arm in (window, window.get("concurrency_probe") or {})
-    )
-    if exhausted:
-        flags.append("fixture_exhausted")
-    if [w["launch"] for w in windows] != list(range(1, 7)) or any(
-        w["verdict"] != "pass" for w in windows
-    ):
-        flags.append("incomplete_baseline_evidence")
-        return summary
+def summarize_baseline_capacity(windows, summary):
+    flags = summary["flags"]
     bandwidth = {
         direction: median(w["network_share"][direction] for w in windows)
         for direction in ("upload", "download")
@@ -358,6 +346,25 @@ def cycle_qualification(windows):
             flags.append(verdict)
     elif steal >= STEAL_SHARE_LIMIT:
         flags.append("target_cpu_steal")
+
+
+def cycle_qualification(windows):
+    flags = []
+    summary = {"flags": flags, "probe_ratio": None}
+    exhausted = any(
+        arm.get("verdict") == "fixture_exhausted"
+        or arm.get("warmup_verdict") == "fixture_exhausted"
+        for window in windows
+        for arm in (window, window.get("concurrency_probe") or {})
+    )
+    if exhausted:
+        flags.append("fixture_exhausted")
+    if [w["launch"] for w in windows] != list(range(1, 7)) or any(
+        w["verdict"] != "pass" for w in windows
+    ):
+        flags.append("incomplete_baseline_evidence")
+        return summary
+    summarize_baseline_capacity(windows, summary)
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(
         probe and probe.get("verdict") == "pass" and probe.get("capacity_flags") == []
