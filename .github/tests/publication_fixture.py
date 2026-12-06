@@ -249,24 +249,24 @@ def observed_exchange(at):
     }
 
 
-def resource_samples(start, end, process=None):
+def resource_samples(start, end, process=None, *, frequency=1):
     return b"".join(
         json.dumps(
             {
-                "clock": {"monotonic_ns": tick * 10**9},
-                "sample_finished_monotonic_ns": tick * 10**9,
+                "clock": {"monotonic_ns": tick * 10**9 // frequency},
+                "sample_finished_monotonic_ns": tick * 10**9 // frequency,
                 "clock_ticks_per_second": 100,
                 "phase": "measurement-start",
                 "values": {
-                    "workload_process": {**(process or {}), "cpu_seconds": tick / 10},
+                    "workload_process": {**(process or {}), "cpu_seconds": tick / (10 * frequency)},
                     "host_cpu_ticks": {
-                        cpu: [tick * 100, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
+                        cpu: [tick * 100 // frequency, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
                     },
                 },
             }
         ).encode()
         + b"\n"
-        for tick in range(start, end + 1)
+        for tick in range(start * frequency, end * frequency + 1)
     )
 
 
@@ -520,7 +520,7 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         })
     files = {
         "generator-invocation.json": invocation,
-        "generator-resources.ndjson": resource_samples(at, end, process),
+        "generator-resources.ndjson": resource_samples(at, end, process, frequency=4 if contract >= 6 else 1),
     }
 
     if scenario in ("webhook", "websocket"):
@@ -955,7 +955,7 @@ def cycle_artifacts(
             if i == 0:
                 target["bundle.json"]["wheelhouse_sha256"] = manifests[adapter]["wheelhouse_sha256"]
         if bundles:
-            target["target/target-resources.ndjson"] = resource_samples(start, start + 360)
+            target["target/target-resources.ndjson"] = resource_samples(start, start + 360, frequency=4 if contract >= 6 else 1)
         entries = {
             "launch.json": {
                 **launch,
