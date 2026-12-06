@@ -50,9 +50,26 @@ def git(root, *args):
     )
 
 
+def verify_blob(path, mode, digest):
+    permissions = path.lstat().st_mode
+    if stat.S_ISLNK(permissions):
+        actual_mode, contents = b"120000", os.fsencode(os.readlink(path))
+    elif stat.S_ISREG(permissions):
+        actual_mode = b"100755" if permissions & stat.S_IXUSR else b"100644"
+        contents = path.read_bytes()
+    else:
+        raise ValueError("Invalid reviewed tree member")
+    actual = hashlib.sha1(b"blob %d\0" % len(contents) + contents, usedforsecurity=False)
+    if actual_mode != mode or actual.hexdigest().encode() != digest:
+        raise ValueError("Working tree differs from reviewed commit")
+
+
 def verify_tree(checkout, revision):
     if git(checkout, "rev-parse", "HEAD").decode().strip() != revision:
         raise ValueError("Unexpected target revision")
+    entries = git(checkout, "ls-files", "-v", "-z", "--cached").split(b"\0")
+    if any(entry and not entry.startswith(b"H ") for entry in entries):
+        raise ValueError("The target index must include all tracked files without ignore flags")
     expected = set()
     for entry in git(checkout, "ls-tree", "-rz", revision).split(b"\0"):
         if not entry:
@@ -60,22 +77,12 @@ def verify_tree(checkout, revision):
         attributes, name = entry.split(b"\t", 1)
         mode, _, digest = attributes.split()
         path = checkout / os.fsdecode(name)
-        permissions = path.lstat().st_mode
-        if stat.S_ISLNK(permissions):
-            actual_mode, contents = b"120000", os.fsencode(os.readlink(path))
-        elif stat.S_ISREG(permissions):
-            actual_mode = b"100755" if permissions & stat.S_IXUSR else b"100644"
-            contents = path.read_bytes()
-        else:
-            raise ValueError("Invalid reviewed tree member")
-        actual = hashlib.sha1(b"blob %d\0" % len(contents) + contents, usedforsecurity=False)
-        if actual_mode != mode or actual.hexdigest().encode() != digest:
-            raise ValueError("Working tree differs from reviewed commit")
+        verify_blob(path, mode, digest)
         expected.add(path)
     actual_files = {
         file
         for file in checkout.rglob("*")
-        if ".git" not in file.relative_to(checkout).parts
+        if file.relative_to(checkout).parts[0] != ".git"
         and (file.is_symlink() or not file.is_dir())
     }
     if expected != actual_files:
@@ -105,11 +112,11 @@ def prepare(revision, repository, checkout, workspace, *, verify_installation=No
         verify_tree(fresh, revision)
         if verify_installation:
             verify_installation(fresh)
-        checkout.rename(Path(temp) / "previous")
+        previous = checkout.rename(Path(temp) / "previous")
         try:
             fresh.rename(checkout)
         except OSError:
-            (Path(temp) / "previous").rename(checkout)
+            previous.rename(checkout)
             raise
     subprocess.run(["find", "-P", workspace, "-xdev", "-mindepth", "1", "-delete"], check=True)
     return revision

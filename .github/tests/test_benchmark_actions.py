@@ -286,7 +286,8 @@ def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp
     uploaded = []
 
     def upload(cmd, *, env, check, timeout):
-        assert check and timeout > 0
+        assert check
+        assert timeout > 0
         assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
         assert "BENCHMARK_SSH_PRIVATE_KEY" not in env
         name, directory, *files = cmd[2:]

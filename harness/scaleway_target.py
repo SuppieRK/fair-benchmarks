@@ -656,26 +656,29 @@ def record_receipt(environment, receipt, label):
     )
 
 
+def receipt_label(action, environment):
+    run_id = environment["GITHUB_RUN_ID"]
+    attempt = environment["GITHUB_RUN_ATTEMPT"]
+    if action in {"verify-recovery", "recover"}:
+        run_id = environment["BENCHMARK_SOURCE_RUN_ID"]
+        attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
+        completed_attempt(environment["GITHUB_REPOSITORY"], run_id, attempt)
+    elif action == "teardown" and environment.get("BENCHMARK_SOURCE_ATTEMPT"):
+        if environment.get("BENCHMARK_SOURCE_RUN_ID") != run_id:
+            raise ValueError("Cleanup must verify a lease from this workflow run")
+        attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
+    return run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
+
+
 def run(action, environment):
     if (environment["GITHUB_EVENT_NAME"], environment["GITHUB_REF"]) != (
         "workflow_dispatch",
         "refs/heads/main",
     ):
         raise ValueError("Dispatch benchmark provisioning and cleanup from main")
-    if action in {"verify-recovery", "recover"}:
-        run_id = environment["BENCHMARK_SOURCE_RUN_ID"]
-        attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
-        completed_attempt(environment["GITHUB_REPOSITORY"], run_id, attempt)
-        if action == "verify-recovery":
-            return
-    else:
-        run_id = environment["GITHUB_RUN_ID"]
-        attempt = environment["GITHUB_RUN_ATTEMPT"]
-        if action == "teardown" and environment.get("BENCHMARK_SOURCE_ATTEMPT"):
-            if environment.get("BENCHMARK_SOURCE_RUN_ID") != run_id:
-                raise ValueError("Cleanup must verify a lease from this workflow run")
-            attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
-    label = run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
+    label = receipt_label(action, environment)
+    if action == "verify-recovery":
+        return
     runner = Path(environment["RUNNER_TEMP"])
     receipt = runner / RECEIPT
     if action == "record":

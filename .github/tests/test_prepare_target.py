@@ -63,6 +63,21 @@ def test_preparation_discards_stale_state_inside_the_dedicated_paths_only(prepar
     assert (outside / "keep").read_text() == "preserved"
 
 
+@pytest.mark.parametrize("index_entry", [b"S application", b"h application"])
+def test_worker_rejects_an_index_that_omits_tracked_files(prepare, monkeypatch, index_entry):
+    command, checkout, _, revision = prepare
+    git = command.__globals__["git"]
+
+    def inspect(root, *args):
+        if args[0] == "ls-files":
+            return index_entry + b"\0"
+        return git(root, *args)
+
+    monkeypatch.setitem(command.__globals__, "git", inspect)
+    with pytest.raises(ValueError, match="tracked files"):
+        command.__globals__["verify_tree"](checkout, revision)
+
+
 def test_preparation_refuses_a_redirected_workspace(prepare, tmp_path):
     command, checkout, workspace, revision = prepare
     other = tmp_path / "sibling"
