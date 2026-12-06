@@ -189,6 +189,40 @@ jobs:
           fi
           docker compose run --build --rm -T "${options[@]}" "$LANGUAGE" --adapter "$ADAPTER" --all
 
+  artifact-checkpoint:
+    name: Verify checkpoint upload and download
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: site/.node-version
+          cache: npm
+          cache-dependency-path: .github/benchmark-artifacts/package-lock.json
+      - name: Install the checkpoint client and create a binary fixture
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --prefix .github/benchmark-artifacts
+          mkdir "$RUNNER_TEMP/checkpoint-source"
+          cd "$RUNNER_TEMP/checkpoint-source"
+          head -c 128 /dev/urandom > probe.bin
+          sha256sum probe.bin > "$RUNNER_TEMP/probe.sha256"
+      - name: Upload through the benchmark checkpoint client
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_ARTIFACT_SELFTEST: '1'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: checkpoint-selftest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkpoint-received
+      - name: Verify downloaded bytes
+        shell: bash
+        working-directory: ${{ runner.temp }}/checkpoint-received
+        run: sha256sum --check "$RUNNER_TEMP/probe.sha256"
+
   site:
     name: Verify results site
     runs-on: ubuntu-24.04
@@ -205,12 +239,6 @@ jobs:
           node-version-file: site/.node-version
           cache: npm
           cache-dependency-path: site/package-lock.json
-      - name: Verify the benchmark artifact client
-        shell: bash
-        run: |
-          npm ci --ignore-scripts --prefix .github/benchmark-artifacts
-          node --check .github/benchmark-artifacts/run.cjs
-          node --check .github/benchmark-artifacts/upload.mjs
       - name: Install pinned site dependencies
         shell: bash
         run: npm ci --ignore-scripts --prefix site
