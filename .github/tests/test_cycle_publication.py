@@ -949,6 +949,7 @@ def test_clock_rate_drift_can_qualify_but_mismatched_reference_kernel_cannot(
         "overlapping_transfers",
         "missing_reference",
         "malformed_transfer",
+        "unexpected_reference",
     ],
 )
 def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkeypatch, defect):
@@ -979,7 +980,7 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
         "missing_reference",
         "malformed_transfer",
     }
-    if defect in reference_defects:
+    if defect in reference_defects or defect == "unexpected_reference":
         for path in tmp_path.glob("benchmark-cycle-2-*/cohort.json"):
             cohort = read_json(path)
             if defect == "reference_span":
@@ -990,6 +991,8 @@ def test_contract_six_physical_evidence_is_required_for_ranking(tmp_path, monkey
                 transfer["download"] = transfer["upload"].copy()
             elif defect == "missing_reference":
                 del cohort["reference_path"]
+            elif defect == "unexpected_reference":
+                cohort["reference_path"]["extra"] = "malformed"
             else:
                 cohort["reference_path"]["before"]["transfer"] = ["upload", "download"]
             write_json(path, cohort)

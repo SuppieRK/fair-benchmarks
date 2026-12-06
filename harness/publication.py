@@ -2103,7 +2103,10 @@ def collect_cycle(directory, identity, release, *, complete=False):
     if cohort.get("target_contract_version", 0) >= 6:
         references = cohort.get("reference_path")
         cohort["reference_path"] = (
-            {side: reading if isinstance(reading, dict) else {} for side, reading in references.items()}
+            {
+                side: reading if isinstance(reading, dict) else {}
+                for side, reading in references.items()
+            }
             if isinstance(references, dict)
             else {}
         )
