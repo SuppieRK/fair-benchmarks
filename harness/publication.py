@@ -328,11 +328,14 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     if profile.get("scenario") in ("webhook", "websocket"):
         summary["generator_invocation_busy"] = summary.get("generator_busy")
         timeline = public_timeline(documents.get(prefix + "generator-resources.ndjson", b""))
-        summary["generator_busy"] = traffic_cpu_share(
-            timeline,
-            (native["start_ns"], native["cutoff_ns"]) if interval else None,
-            len(profile["load_cpus"]),
+        capacity = (
+            document(documents, GENERATOR_HOST).get("resource_limits", {}).get("cpu_capacity")
         )
+        summary["generator_busy"] = None
+        if nonnegative(capacity) and 0 < capacity <= len(profile["load_cpus"]):
+            summary["generator_busy"] = traffic_cpu_share(
+                timeline, (native["start_ns"], native["cutoff_ns"]) if interval else None, capacity
+            )
     return shares
 
 
