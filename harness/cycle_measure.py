@@ -1,5 +1,6 @@
 """Measure one fresh external process across the seven staged workloads."""
 
+from harness.client_load import IdleLimits
 from harness.cycle_inputs import cycle_fixture_rate, window_plan
 from harness.host_inventory import (
     allocated_inventories,
@@ -66,6 +67,7 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "target_cpus": None,
         "load_cpus": load["load_cpus"],
         "concurrency": load["concurrency"],
+        **vars(IdleLimits.from_profile(load)),
         "fixture_rate": cycle_fixture_rate(scenario, load),
         **({"fixture_recipe": load["fixture_recipe"]} if "fixture_recipe" in load else {}),
         "seconds": specs[1][1],

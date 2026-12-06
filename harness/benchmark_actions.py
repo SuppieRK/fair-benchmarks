@@ -18,6 +18,7 @@ from harness.benchmark_hosting import (
 )
 from harness.benchmark_identity import measurement_revision
 from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
+from harness.client_load import IdleLimits
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
@@ -99,6 +100,7 @@ def cycle_profile(scenario, profile):
     fixed = {"seconds": 10, "repeat": 1, "launches": CANDIDATE_LAUNCHES}
     supported = {
         *fixed,
+        *vars(IdleLimits()),
         *CPU_OPTIONS,
         *({"fixture_rows_per_connection"} if scenario in ("json", "upload") else set()),
         "warmup_seconds",
@@ -114,12 +116,13 @@ def cycle_profile(scenario, profile):
         raise ValueError(
             f"Configure one CPU selection and supported profile settings for {scenario}"
         )
-    selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile}
+    limits = IdleLimits.from_profile(profile)
+    selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile, **vars(limits)}
     if any(selected[k] != v for k, v in fixed.items()):
         raise ValueError(
             f"{scenario} requires six launches, one repetition and ten-second measurements"
         )
-    for key in selected.keys() - CPU_OPTIONS:
+    for key in selected.keys() - CPU_OPTIONS - vars(limits).keys():
         if type(selected[key]) is not int or selected[key] < 1:
             raise ValueError(f"{scenario} requires a positive integer for {key}")
     if (

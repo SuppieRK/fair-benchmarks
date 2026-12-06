@@ -12,6 +12,7 @@ from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness.client_load import IdleLimits
 from harness.corpus import (
     CORPUS_FILE,
     FILES,
@@ -148,7 +149,7 @@ def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
 RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
-    r"((?:measurement/)?(?:admitted|received|lanes|window)\.tsv|"
+    r"((?:measurement/)?(?:admitted|received|lanes|signatures|window)\.tsv|"
     r"(?:subscriptions|sender-loop|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
 )
 
@@ -299,13 +300,19 @@ def message_report(path, name, profile, arm, require_webhook_headers, strict):
         )
         if scenario == "webhook":
             return webhook_report(
-                path, arm["measured_seconds"], closed=True, require_headers=require_webhook_headers
+                path,
+                arm["measured_seconds"],
+                closed=True,
+                require_headers=require_webhook_headers,
+                verify_signatures=strict,
+                idle_limits=IdleLimits.from_profile(profile, required=strict),
             )
         return room_report(
             path,
             arm["measured_seconds"],
             closed=True,
             concurrency=arm["concurrency"] if strict else None,
+            idle_limits=IdleLimits.from_profile(profile, required=strict),
         )
     return legacy_message_report(path, name, profile, arm, require_webhook_headers)
 
@@ -367,6 +374,10 @@ def replay_messages(path, name, profile, arm, require_webhook_headers, *, strict
         raise TrafficEvidenceError(
             "insufficient_client_load", "Sender did not sustain the declared load"
         )
+    return matches_message_receipts(result, arm)
+
+
+def matches_message_receipts(result, arm):
     count = result.get("goodput_count", result["correct"])
     pending = result["peak_pending"]
     if "peak_pending" not in arm:

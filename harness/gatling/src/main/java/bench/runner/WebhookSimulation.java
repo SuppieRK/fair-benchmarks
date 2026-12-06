@@ -9,9 +9,12 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +47,8 @@ public final class WebhookSimulation extends Simulation {
     private final PrintWriter admissions;
     private final PrintWriter window;
     private final PrintWriter lanes;
+    private final PrintWriter signatures;
+    private static final String SIGNATURE_DIGEST = "signatureDigest";
     private static final String LANE = "lane";
     private static final String ENTERED = "entered";
     private final long durationNanos;
@@ -70,6 +75,8 @@ public final class WebhookSimulation extends Simulation {
         lanes = peakSeconds > 0 && Files.exists(measuredDirectory.resolve("message-recipe.txt"))
                 ? new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("lanes.tsv"), UTF_8))
                 : null;
+        signatures = lanes == null ? null
+                : new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("signatures.tsv"), UTF_8));
         var request = requests(measuredDirectory, "measured", count, measuredResponses);
         var measured = peakSeconds == 0
                 ? request.injectOpen(rampUsers(rate * duration).during(Duration.ofSeconds(duration)))
@@ -91,7 +98,7 @@ public final class WebhookSimulation extends Simulation {
             window.println(start + "\t" + (start + durationNanos) + "\t" + System.nanoTime());
         }
         var failed = false;
-        for (var writer : new PrintWriter[]{warmupResponses, measuredResponses, admissions, window, lanes}) {
+        for (var writer : new PrintWriter[]{warmupResponses, measuredResponses, admissions, window, lanes, signatures}) {
             if (writer != null) {
                 writer.close();
                 failed |= writer.checkError();
@@ -115,7 +122,8 @@ public final class WebhookSimulation extends Simulation {
         var nextFixture = new AtomicInteger();
         var users = scenario(phase).exec(session -> {
             if (lanes == null) return session;
-            return session.set(LANE, nextFixture.getAndIncrement()).set(ENTERED, System.nanoTime());
+            return session.set(LANE, nextFixture.getAndIncrement()).set(ENTERED, System.nanoTime())
+                    .set(SIGNATURE_DIGEST, newSignatureDigest());
         });
         return users.asLongAs(session -> withinWindow(), false).on(
                 exec(session -> admit(session, fixtures, nextFixture, signer))
@@ -124,6 +132,8 @@ public final class WebhookSimulation extends Simulation {
                         .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))))
                 .exec(session -> {
                     if (lanes != null) {
+                        MessageDigest digest = session.get(SIGNATURE_DIGEST);
+                        signatures.println(session.getInt(LANE) + "\t" + HexFormat.of().formatHex(digest.digest()));
                         lanes.println(session.getInt(LANE) + "\t" + session.getLong(ENTERED) + "\t" + System.nanoTime());
                     }
                     return session;
@@ -167,9 +177,26 @@ public final class WebhookSimulation extends Simulation {
         return clean.setAll(fixture).set(ADMITTED_AT, now);
     }
 
+    private static MessageDigest newSignatureDigest() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    private static String signatureHeader(Session session) {
+        String signature = session.getString("signature");
+        if (session.contains(SIGNATURE_DIGEST)) {
+            MessageDigest digest = session.get(SIGNATURE_DIGEST);
+            digest.update((session.getString(REQUEST_ID) + "\t" + signature + "\n").getBytes(UTF_8));
+        }
+        return signature;
+    }
+
     private ChainBuilder sendWebhook(PrintWriter responses) {
         return exec(http("#{requestName}").post("/webhooks")
-                .header("X-Benchmark-Signature", "#{signature}")
+                .header("X-Benchmark-Signature", WebhookSimulation::signatureHeader)
                 .body(StringBody(session -> session.getString(RAW_BODY))).asJson()
                 .requestTimeout(Duration.ofSeconds(3))
                 .check(status().saveAs(ACTUAL_STATUS), bodyBytes().saveAs(ACTUAL_BODY),

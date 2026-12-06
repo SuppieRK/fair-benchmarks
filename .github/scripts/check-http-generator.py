@@ -50,12 +50,19 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
             or any(report["errors"].values())
             or report["corpus_exhausted"]
             or not report["window_complete"]
+            or report["client_load"]["active"] != arm.connections
+            or report["client_load"]["qualified"]
+            != (
+                report["client_load"]["max_idle_share"] <= 0.2
+                and report["client_load"]["max_idle_gap_ns"] <= 250_000_000
+            )
         ):
             raise ValueError(f"{scenario} loopback receipts or admissions did not reconcile")
         evidence.append(
             {
                 "seconds": seconds,
                 "connections": arm.connections,
+                "client_load": report["client_load"],
                 "issued": report["issued"],
                 "busiest_connection_requests": max(report["issued_by_connection"]),
                 "verified_per_second": report["goodput"],

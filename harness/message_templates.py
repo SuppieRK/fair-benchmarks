@@ -1,5 +1,7 @@
 """Finite seeded message shapes and an independently replayable per-client sequence."""
 
+import hmac
+
 from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
 
 LEGACY_RECIPE = "seeded-messages-v1"
@@ -40,6 +42,7 @@ def observed_rows(directory, workload):
         raise ValueError("Unexpected message recipe")
     next_sequence = {}
     webhook = workload == "webhook"
+    key = bytes.fromhex((directory / "signing-key.txt").read_text()) if webhook else None
     column = 0 if webhook else 1
     for id_, _ in iter_rows(directory / "admitted.tsv"):
         lane, sequence = int(id_[-16:-12], 16), int(id_[-12:], 16)
@@ -53,5 +56,9 @@ def observed_rows(directory, workload):
         row[column] = id_
         row[-1] = row[-1].replace(original, id_)
         if webhook:
+            digest = bytearray(hmac.digest(key, row[-1].encode("utf-8"), "sha256"))
+            if row[1] == "403":
+                digest[0] ^= 1
+            row[2] = "sha256=" + digest.hex()
             row[3] = row[3].replace(original, id_)
         yield row

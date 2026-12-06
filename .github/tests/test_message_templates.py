@@ -1,5 +1,7 @@
 """The fixed message pool serves longer prefixes without staging additional requests."""
 
+import hashlib
+import hmac
 import json
 
 import pytest
@@ -26,6 +28,13 @@ def test_message_pool_wraps_with_distinct_replayable_ids(tmp_path, workload):
     assert rows[-1][column] == ids[-1] != ids[0]
     assert len(rows[0][-1]) == len(rows[-1][-1])
     assert json.loads(rows[-1][-1])["eventId" if workload == "webhook" else "id"] == ids[-1]
+    if workload == "webhook":
+        for _, status, signature, _, body in rows:
+            expected = hmac.new(b"test-key", body.encode(), hashlib.sha256).digest()
+            emitted = bytes.fromhex(signature.removeprefix("sha256="))
+            assert emitted[1:] == expected[1:]
+            assert (emitted[0] ^ expected[0]) == int(status == "403")
+        assert rows[0][2] != rows[-1][2]
     ids[0] = ids[-1]
     (directory / "admitted.tsv").write_text("".join(f"{key}\t{i}\n" for i, key in enumerate(ids)))
     with pytest.raises(ValueError, match="sequence"):

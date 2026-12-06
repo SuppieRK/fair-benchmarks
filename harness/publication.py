@@ -14,6 +14,7 @@ from tempfile import TemporaryFile
 from harness import http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.calibration_evidence import calibration_fits
+from harness.client_load import IdleLimits
 from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_fixture_rate, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
@@ -21,6 +22,7 @@ from harness.http_window import (
     TrafficEvidenceError,
     Verification,
     generator_utilization,
+    http_client_load,
     read_transport,
     verified_phase_counts,
     verify_response_bytes,
@@ -896,6 +898,8 @@ def expected_load_fields(cohort, profile):
     )
     if cohort["methodology_version"] == 7:
         rate = cycle_fixture_rate(scenario, load_profile)
+    if cohort.get("target_contract_version", 0) >= 6:
+        expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
         expected["fixture_rate"] = rate
@@ -1366,7 +1370,7 @@ def cycle_generator(workload, scenario, zrk_pins):
                 for key, pin in zrk_pins.items()
             )
             or type(record.get("window_schema")) is not int
-            or record["window_schema"] != 3
+            or record["window_schema"] not in (3, 4)
             or not re.fullmatch(r"[a-f0-9]{40}", record.get("revision", ""))
         ):
             return None
@@ -1497,7 +1501,8 @@ def native_http_window(workload, prefix, arm, profile):
     report = document(workload, prefix + "zrk.json")
     transport = read_transport(report, arm["measured_seconds"], arm["concurrency"])
     if (
-        not transport["drain_complete"]
+        transport["schema"] != document(workload, "generator-build.json").get("window_schema")
+        or not transport["drain_complete"]
         or transport["issued"] != arm.get("issued")
         or transport["measured"]["responses"] != arm["goodput_count"]
         or arm["goodput_count"] != arm.get("correct")
@@ -1527,6 +1532,15 @@ def native_http_window(workload, prefix, arm, profile):
     if workers != profile.get("workers") or not native_generator_matches(
         workload, report, transport, arm, workers
     ):
+        load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
+        if not load["qualified"]:
+            raise TrafficEvidenceError(
+                "insufficient_client_load", "HTTP connections did not sustain the declared load"
+            )
+        if arm.get("client_load") != load:
+            raise TrafficEvidenceError(
+                "http_occupancy_mismatch", "HTTP occupancy differs from native evidence"
+            )
         return None
     if not native_http_responses(workload, prefix, workers, profile, transport, arm):
         return None

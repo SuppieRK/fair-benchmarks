@@ -17,6 +17,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from harness import http_templates
+from harness.client_load import IdleLimits
 from harness.corpus import CORPUS_FILE, fixed_seed
 from harness.host_inventory import (
     check_cpu_cores,
@@ -371,9 +372,22 @@ class MessageWindows:
                 f"Gatling did not write its simulation log and response evidence. See {log}"
             )
         report = (
-            webhook_report(path, seconds, closed=True, require_headers=True)
+            webhook_report(
+                path,
+                seconds,
+                closed=True,
+                require_headers=True,
+                verify_signatures=True,
+                idle_limits=IdleLimits.from_profile(vars(config)),
+            )
             if config.scenario == "webhook"
-            else room_report(path, seconds, closed=True, concurrency=config.concurrency)
+            else room_report(
+                path,
+                seconds,
+                closed=True,
+                concurrency=config.concurrency,
+                idle_limits=IdleLimits.from_profile(vars(config)),
+            )
         )
         record_native_phase_markers(path, report.get("window"))
         if report["peak_pending"] > config.concurrency:
@@ -507,6 +521,7 @@ class ZrkWindows:
                 self.threads,
                 verify if config.scenario in {"upload", "catalog"} else None,
                 cpu_capacity=self.cpu_capacity,
+                idle_limits=IdleLimits.from_profile(vars(config)),
             )
             if config.scenario in {"json", "upload"}:
                 details["fixture_capacity"] = http_templates.capacity(
@@ -852,6 +867,7 @@ def run_peak(adapter, config, workspace, session_factory):
         "adapter": f"{adapter.language}/{adapter.name}",
         "mode": "closed-loop",
         "concurrency": config.concurrency,
+        **vars(IdleLimits.from_profile(vars(config))),
         "fixture_rate": fixture_rate(config),
         "seconds": config.seconds,
         "repetitions": config.repeat,

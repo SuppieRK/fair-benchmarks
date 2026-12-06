@@ -167,7 +167,10 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
         "response_bytes": "response_framing_missing",
     }
     assert health["launches"][1]["status"] == expected[change]
-    assert health["launches"][1]["window_failure"] == {"window": "probe-1", "reason": expected[change]}
+    assert health["launches"][1]["window_failure"] == {
+        "window": "probe-1",
+        "reason": expected[change],
+    }
     assert health["windows"][1]["verdict"] == "pass"
     assert health["windows"][1]["concurrency_probe"]["verdict"] == expected[change]
     assert health["qualification"]["probe_ratio"] is None
@@ -328,3 +331,127 @@ def test_json_receipts_must_fit_the_required_fields(tmp_path, monkeypatch):
     result = snapshot["scenarios"]["json"]["adapters"][SERVER]
     assert result["launches"][0]["status"] == "response_body_mismatch"
     assert not result["eligible_windows"]
+
+
+def test_http_occupancy_requires_each_lane_through_cutoff_with_exact_limits():
+    from harness.client_load import IdleLimits
+    from harness.http_window import http_client_load
+
+    duration = 2_500_000_000
+    limits = IdleLimits()
+    busy = {"idle_ns": 0, "longest_gap_ns": 0, "through_cutoff": True}
+    lane = {**busy, "idle_ns": duration // 5, "longest_gap_ns": 250_000_000}
+    report = {
+        "schema": 4,
+        "issued_by_connection": [3, 1000],
+        "start_ns": 9,
+        "cutoff_ns": 9 + duration,
+        "occupancy_by_connection": [lane, busy],
+    }
+    assert http_client_load(report, limits)["qualified"]
+    for field in ("idle_ns", "longest_gap_ns"):
+        lane[field] += 1
+        assert not http_client_load(report, limits)["qualified"]
+        lane[field] -= 1
+    lane["through_cutoff"] = False
+    assert not http_client_load(report, limits)["qualified"]
+    report["issued_by_connection"][0] = 0
+    with pytest.raises(ValueError, match="Inactive"):
+        http_client_load(report, limits)
+
+
+def test_websocket_replay_measures_continuous_and_accumulated_sender_idle(tmp_path):
+    from harness.client_load import IdleLimits
+    from harness.peak_messages import websocket_sender_load
+
+    # Ten independent writes with ACKs arriving during writes. A 20ms refill gap
+    # per iteration is exactly 20% of the window, even with depth greater than one.
+    interval = 100_000_000
+    cutoff = 10 * interval
+    timeline = (0, cutoff, cutoff + interval)
+    issued = {n: n * interval + interval // 10 for n in range(10)}
+    writes = {n: at + interval // 10 for n, at in issued.items()}
+    outcomes = {n: ((n + 1) * interval, "sent") for n in issued}
+    acks = {n: begin + 1 for n, begin in writes.items()}
+    (tmp_path / "sender-loop.tsv").write_text(f"cutoff\t{cutoff}\t{cutoff}\n")
+
+    def replay(limits=IdleLimits()):
+        return websocket_sender_load(tmp_path, issued, outcomes, writes, acks, timeline, 2, limits)
+
+    eligible = replay()
+    assert eligible["qualified"] and eligible["max_idle_share"] == 0.2
+    assert eligible["max_idle_gap_ns"] == 20_000_000
+    writes[0] += 1
+    acks[0] += 1
+    assert not replay()["qualified"]
+    assert not replay(IdleLimits(21, 20_000_000))["qualified"]
+    writes[0] -= 1
+    # The last write crosses cutoff and blocks the sole writer until drain.
+    outcomes[9] = (cutoff + 1, "sent")
+    (tmp_path / "sender-loop.tsv").write_text(f"cutoff\t{cutoff + 1}\t{cutoff + 1}\n")
+    assert replay()["qualified"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "file", "expected"),
+    [
+        ("catalog", "zrk.json", "insufficient_client_load"),
+        ("json", "zrk.json", "missing_http_occupancy"),
+        ("webhook", "measurement/signatures.tsv", "webhook_signature_mismatch"),
+    ],
+)
+def test_current_publisher_replays_occupancy_and_webhook_signatures(
+    tmp_path, monkeypatch, scenario, file, expected
+):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != scenario:
+            return
+        path = prefix + "windows/probe-1/" + file
+        if key == "catalog":
+            # Other lanes and the optimistic summary still claim full participation.
+            lane = entries[path]["closed_window"]["occupancy_by_connection"][0]
+            lane.update(idle_ns=250_000_001, longest_gap_ns=250_000_001)
+        elif key == "json":
+            del entries[path]["closed_window"]["occupancy_by_connection"]
+        else:
+            body = entries[path].decode().splitlines()
+            first_lane = body[0].split("\t")[0]
+            body[0] = first_lane + "\t" + "0" * 64
+            entries[path] = ("\n".join(body) + "\n").encode()
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
+    adapter = snapshot["scenarios"][scenario]["adapters"][SERVER]
+    assert adapter["launches"][1]["status"] == expected
+    assert not adapter["eligible_windows"]
+    assert snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+
+
+@pytest.mark.parametrize("peer", ["publisher", "subscriber"])
+@pytest.mark.parametrize("when", [99, 101])
+def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_path, peer, when):
+    import base64
+    import json
+
+    from harness.peak_messages import receive_room_frames
+
+    fixture = {"room": "r", "id": "p", "payload": "event"}
+    rooms = {"r": ["subscriber"]}
+    frame = (
+        {"type": "published", "id": "p", "recipients": 1}
+        if peer == "publisher"
+        else {**fixture, "type": "message"}
+    )
+    raw = base64.b64encode(json.dumps(frame).encode()).decode()
+    (tmp_path / "received.tsv").write_text(f"{peer}\t{when}\t{raw}\n")
+    acks, deliveries, discrepancies, _ = receive_room_frames(
+        tmp_path,
+        (0, 100, 200),
+        {"p": 70},
+        rooms,
+        {"p": fixture},
+        {("p", "subscriber"): 70},
+        writes={"p": when + 1},
+    )
+    assert not acks and not deliveries
+    assert discrepancies == {"frame_before_write": 1}

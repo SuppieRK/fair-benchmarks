@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from math import ceil
 from mmap import ACCESS_READ, mmap
 
+from harness.client_load import IdleLimits
 from harness.corpus import FILES, read_rows
 
 PHASES = ("measured", "drain")
@@ -49,7 +50,7 @@ def cyclic_slot(connection, sequence, count):
 
 def read_transport(report, seconds, connections):
     transport = report.get("closed_window") if isinstance(report, dict) else None
-    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 3:
+    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) not in (3, 4):
         raise ValueError("Missing supported zrk closed-window evidence")
     start, cutoff, drain_end = (
         nonnegative(transport.get(key)) for key in ("start_ns", "cutoff_ns", "drain_end_ns")
@@ -71,6 +72,37 @@ def read_transport(report, seconds, connections):
     if request_bytes < issued or bool(request_bytes) != bool(issued):
         raise ValueError("Invalid zrk admitted HTTP message bytes")
     return transport
+
+
+def http_client_load(transport, limits):
+    issued = transport["issued_by_connection"]
+    lanes = transport.get("occupancy_by_connection")
+    duration = transport["cutoff_ns"] - transport["start_ns"]
+    if transport["schema"] != 4 or not isinstance(lanes, list) or len(lanes) != len(issued):
+        raise TrafficEvidenceError(
+            "missing_http_occupancy", "Missing per-connection scheduling evidence"
+        )
+    longest = worst_idle = 0
+    sustained = True
+    for requests, lane in zip(issued, lanes, strict=True):
+        if not isinstance(lane, dict) or type(lane.get("through_cutoff")) is not bool:
+            raise ValueError("Invalid HTTP connection lifecycle")
+        idle = nonnegative(lane.get("idle_ns"))
+        gap = nonnegative(lane.get("longest_gap_ns"))
+        if not requests and (gap != duration or idle != duration):
+            raise ValueError("Inactive HTTP connection does not account for the whole window")
+        if not gap <= idle <= duration or idle > gap * (requests + 1):
+            raise ValueError("Impossible HTTP idle intervals")
+        sustained &= lane["through_cutoff"]
+        longest = max(longest, gap)
+        worst_idle = max(worst_idle, idle)
+    return {
+        "configured": len(issued),
+        "active": sum(n > 0 for n in issued),
+        "max_idle_share": worst_idle / duration,
+        "max_idle_gap_ns": longest,
+        "qualified": all(issued) and sustained and limits.accepts(worst_idle, longest, duration),
+    }
 
 
 def validate_transport_terminals(transport, assigned, issued, connections):
@@ -419,7 +451,16 @@ def verify_deferred_receipts(receipts, verify, by_phase):
 
 
 def reconcile_http_window(
-    path, report, seconds, scenario, connections, workers, verify=None, *, cpu_capacity=None
+    path,
+    report,
+    seconds,
+    scenario,
+    connections,
+    workers,
+    verify=None,
+    *,
+    cpu_capacity=None,
+    idle_limits=IdleLimits(),
 ):
     transport = read_transport(report, seconds, connections)
     issued = transport["issued_by_connection"]
@@ -460,6 +501,11 @@ def reconcile_http_window(
         verified_body_bytes["upload"] = measured["verified_request_bytes"]
     return {
         **generator_utilization(transport, cpu_capacity or workers),
+        **(
+            {"client_load": http_client_load(transport, idle_limits)}
+            if transport["schema"] == 4
+            else {}
+        ),
         "measured_seconds": seconds,
         "verified_body_bytes": verified_body_bytes,
         "http_message_bytes": {
