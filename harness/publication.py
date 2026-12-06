@@ -1665,10 +1665,22 @@ def matching_cycle_generator(workload, scenario, generators, jdk_build=None):
 
 
 PUBLIC_FAILURE_TYPES = {
-    "TimeoutError", "TimeoutExpired", "CalledProcessError", "SubprocessError",
-    "OSError", "FileNotFoundError", "PermissionError", "BrokenPipeError",
-    "ConnectionError", "ConnectionResetError", "ConnectionRefusedError",
-    "RuntimeError", "AssertionError", "ValueError", "BenchmarkInterrupted", "KeyboardInterrupt",
+    "TimeoutError",
+    "TimeoutExpired",
+    "CalledProcessError",
+    "SubprocessError",
+    "OSError",
+    "FileNotFoundError",
+    "PermissionError",
+    "BrokenPipeError",
+    "ConnectionError",
+    "ConnectionResetError",
+    "ConnectionRefusedError",
+    "RuntimeError",
+    "AssertionError",
+    "ValueError",
+    "BenchmarkInterrupted",
+    "KeyboardInterrupt",
 }
 
 
@@ -1677,9 +1689,23 @@ def public_failure(failure):
         return {}
     kind, stage = failure["type"], failure.get("stage")
     return {
-        "type": kind if isinstance(kind, str) and kind in PUBLIC_FAILURE_TYPES else "ExecutionError",
-        "stage": stage if stage in (*SCENARIOS, "launch", "session", "checkpoint", "budget",
-                                    "measurement-1", "probe-1", "warmup-1", "warmup-probe-1") else "launch",
+        "type": kind
+        if isinstance(kind, str) and kind in PUBLIC_FAILURE_TYPES
+        else "ExecutionError",
+        "stage": stage
+        if stage
+        in (
+            *SCENARIOS,
+            "launch",
+            "session",
+            "checkpoint",
+            "budget",
+            "measurement-1",
+            "probe-1",
+            "warmup-1",
+            "warmup-probe-1",
+        )
+        else "launch",
     }
 
 
