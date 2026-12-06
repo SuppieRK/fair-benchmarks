@@ -175,7 +175,16 @@ def test_replacement_vm_preserves_capability_across_boots():
         identity(replacement, "new-boot", {**deployment, "traffic_path": "route-v2"})[1]
         != capability
     )
-    assert identity(replacement, "new-boot", {**deployment, "traffic_path": None})[1] is None
+    capped = {**replacement, "memory_limit_bytes": 2 * 2**30}
+    assert identity(capped, "new-boot", deployment)[1] != capability
+    manual = {"declared_machine": {"allocation": "dedicated lab host"}}
+    _, manual_capability = identity(first, "old-boot", manual)
+    assert manual_capability
+    assert (
+        identity({**replacement, "cpu_capacity": 2.0}, "new-boot", manual)[1] == manual_capability
+    )
+    assert identity(replacement, "new-boot", manual)[1] != capability
+    assert identity({**replacement, "architecture": None}, "new-boot", deployment)[1] is None
 
 
 def test_exports_observed_latency_at_matching_scope_and_units():
@@ -358,6 +367,7 @@ def test_publishes_versioned_checkpoint_and_keeps_raw_histogram_in_evidence(tmp_
     assert json.loads(snapshot["target_capability"]) == [
         "x86_64",
         2,
+        4,
         {"provider": "fixture", "plan": "fixture", "zone": "zone"},
         "fixture route",
     ]

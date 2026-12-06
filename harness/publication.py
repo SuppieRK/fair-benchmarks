@@ -11,7 +11,7 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
-from harness.scoring import comparison_identity, median_interval, snapshot_scores
+from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -628,14 +628,21 @@ def check_target_consistency(scenarios):
 def target_capability(result):
     target = result.get("target") or {}
     deployment = result["deployment"]
-    machine = deployment.get("declared_machine") or {}
-    labels = {key: machine.get(key) for key in ("provider", "plan", "zone")}
-    route = deployment.get("traffic_path")
     architecture = target.get("architecture")
     capacity = target.get("cpu_capacity")
-    if not architecture or not capacity or not all(labels.values()) or not route:
+    memory = target.get("memory_limit_bytes")
+    if not architecture or not nonnegative(capacity) or capacity == 0 or not nonnegative(memory):
         return None
-    return json.dumps((architecture, capacity, labels, route), sort_keys=True)
+    return json.dumps(
+        (
+            architecture,
+            float(capacity),
+            round(memory / 2**30),
+            deployment.get("declared_machine"),
+            deployment.get("traffic_path"),
+        ),
+        sort_keys=True,
+    )
 
 
 def target_fingerprint(result):
