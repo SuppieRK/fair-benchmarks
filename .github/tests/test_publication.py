@@ -325,10 +325,10 @@ def test_publishes_versioned_checkpoint_and_keeps_raw_histogram_in_evidence(tmp_
         )
 
     monkeypatch.setattr(publish_results, "measurement_revision", lambda _revision: "c" * 64)
+    shutil.rmtree(checkpoint)
+    mismatch = tmp_path / "mismatch"
     with pytest.raises(ValueError, match="harness revision"):
-        # The previous restore moved the upload into the finalized evidence tree.
-        (checkpoint / "launch-1").mkdir()
-        publish_results.prepare_release(tmp_path, tmp_path / "mismatch", RUN, None, REVISION, "2")
+        publish_results.prepare_release(tmp_path, mismatch, RUN, None, REVISION, "2")
 
 
 def test_recovered_checkpoint_requires_identical_fallback_evidence(tmp_path):

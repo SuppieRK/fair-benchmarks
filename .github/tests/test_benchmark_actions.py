@@ -286,7 +286,8 @@ def test_checkpoint_only_releases_disk_after_audited_evidence_is_uploaded(tmp_pa
     uploads = []
 
     def upload(command, *, check, timeout, env):
-        assert check and timeout > 0
+        assert check
+        assert timeout > 0
         assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
         assert log.is_file()
         uploads.append(command[2:])
