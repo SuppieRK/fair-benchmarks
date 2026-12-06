@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -111,25 +112,22 @@ def checkpoint_launch(results, output, cohort, markers, credentials):
 
 def run_reference_check(target_file, *, environment):
     # Bound the whole process group, including ssh, HTTP workers and their shutdown.
-    result = subprocess.run(
-        [
-            "timeout",
-            "--kill-after=2s",
-            f"{REFERENCE_BUDGET - 2}s",
-            sys.executable,
-            "-B",
-            "-m",
-            "harness.remote_target",
-            target_file,
-        ],
+    with subprocess.Popen(
+        [sys.executable, "-B", "-m", "harness.remote_target", target_file],
+        start_new_session=True,
         env=environment,
         stdout=subprocess.PIPE,
-        check=False,
-    )
-    if result.returncode in (124, 137, -9):
-        raise TimeoutError(f"Benchmark reference check exceeded its {REFERENCE_BUDGET}s budget")
-    result.check_returncode()
-    return json.loads(result.stdout)
+    ) as process:
+        try:
+            stdout, _ = process.communicate(timeout=REFERENCE_BUDGET)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            raise TimeoutError(
+                f"Benchmark reference check exceeded its {REFERENCE_BUDGET}s budget"
+            ) from None
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, process.args)
+        return json.loads(stdout)
 
 
 class LaunchBudget:

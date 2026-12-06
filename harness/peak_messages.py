@@ -279,13 +279,16 @@ def websocket_frame_bytes(size, *, masked):
 def decode_room_frame(raw):
     try:
         payload = base64.b64decode(raw, validate=True)
+    except ValueError:
+        return None, None
+    try:
         body = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
     except AssertionError, ValueError, RecursionError:
-        return None, 0
+        return None, len(payload)
     if not isinstance(body, dict) or any(
         isinstance(value, (dict, list)) for value in body.values()
     ):
-        return None, 0
+        return None, len(payload)
     return body, len(payload)
 
 
@@ -323,11 +326,11 @@ def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveri
             discrepancies["after_capture"] += 1
             continue
         body, size = decode_room_frame(raw)
+        if start <= time < cutoff and size is not None:
+            download_bytes += websocket_frame_bytes(size, masked=False)
         if body is None:
             discrepancies["malformed_frame"] += 1
             continue
-        if start <= time < cutoff:
-            download_bytes += websocket_frame_bytes(size, masked=False)
         id_ = body.get("id")
         if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
             discrepancies["frame_without_admission"] += 1

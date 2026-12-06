@@ -8,7 +8,7 @@ from statistics import median
 
 from harness.runtime import CONTROL_ID
 from harness.verify import SCENARIOS
-from harness.window_quality import transfer_rate
+from harness.window_quality import NETWORK_GATES, transfer_rate
 
 LEGACY_STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_memory_bytes"}
 STARTUP_FIELDS = {"readiness_elapsed_ns", "cpu_seconds", "peak_rss_kib"}
@@ -174,7 +174,7 @@ def bounded_reference_phase(phase, bounds, cpus, methodology_version):
             for name in ("small", "bulk", "generator_cpu")
         )
         and all(
-            transfer_rate(phase, direction, methodology_version)
+            transfer_rate(phase, direction, NETWORK_GATES[methodology_version].minimum_seconds)
             for direction in ("upload", "download")
         )
     )

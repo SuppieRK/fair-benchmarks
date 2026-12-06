@@ -651,6 +651,14 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     }
     assert report["wrong"] == 8
 
+    failed_bytes = report["estimated_transfer_bytes"]["download"]
+    with (tmp_path / "received.tsv").open("a") as log:
+        payload = base64.b64encode(b"!" * 1024).decode()
+        log.write(f"publisher\t{cutoff - 1}\t{payload}\n")
+    malformed = room_report(tmp_path, 2, closed=True)
+    assert malformed["estimated_transfer_bytes"]["download"] == failed_bytes + 1024 + 4
+    assert malformed["wrong"] == report["wrong"] + 1
+
     write_rows(tmp_path / "admitted.tsv", [("boundary", cutoff)])
     with pytest.raises(ValueError, match="Unreconciled WebSocket admission"):
         room_report(tmp_path, 2, closed=True)

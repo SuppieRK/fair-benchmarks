@@ -350,27 +350,25 @@ def test_reference_deadline_includes_stalled_ssh_setup(tmp_path, runner, monkeyp
     profile = tmp_path / "target.json"
     profile.write_text(runner["BENCHMARK_TARGET_PROFILE"])
     connected = tmp_path / "connected"
-    stopped = tmp_path / "stopped"
     ssh = tmp_path / "ssh"
-    ssh.write_text(
-        """#!/bin/sh
-trap 'touch "$STOPPED"; exit 0' TERM
-touch "$CONNECTED"
-while :; do sleep 1; done
-"""
-    )
+    ssh.write_text("""#!/bin/sh
+trap '' TERM
+echo $$ > "$CONNECTED"
+exec sleep 20
+""")
     ssh.chmod(0o700)
-    env = {
-        **os.environ,
-        "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "CONNECTED": str(connected),
-        "STOPPED": str(stopped),
-    }
-    monkeypatch.setattr(benchmark_hosting, "REFERENCE_BUDGET", 4)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "CONNECTED": str(connected)}
+    monkeypatch.setattr(benchmark_hosting, "REFERENCE_BUDGET", 3)
     with pytest.raises(TimeoutError, match="reference"):
         benchmark_hosting.run_reference_check(profile, environment=env)
-    assert connected.exists()
-    deadline = monotonic() + 2
-    while not stopped.exists() and monotonic() < deadline:
+    stat = Path("/proc") / connected.read_text().strip() / "stat"
+    deadline = monotonic() + 1
+    while stat.exists() and monotonic() < deadline:
+        try:
+            if stat.read_text().split()[2] == "Z":
+                break
+        except FileNotFoundError:
+            break
         sleep(0.01)
-    assert stopped.exists()
+    else:
+        assert not stat.exists(), "Reference check left the SSH child running"

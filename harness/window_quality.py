@@ -1,5 +1,6 @@
 """Publication checks for external contention and directional path headroom."""
 
+from dataclasses import dataclass
 from math import isfinite
 
 NETWORK_SHARE_LIMIT = 0.80
@@ -14,6 +15,24 @@ V3_DIRECTIONS = {
 }
 
 
+@dataclass(frozen=True)
+class NetworkGate:
+    minimum_seconds: int
+    byte_field: str
+    scenario_directions: dict | None = None
+
+    def directions(self, scenario):
+        if self.scenario_directions is None:
+            return ("upload", "download")
+        return self.scenario_directions.get(scenario, ())
+
+
+NETWORK_GATES = {
+    3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
+    4: NetworkGate(TRANSFER_SECONDS, "estimated_transfer_bytes"),
+}
+
+
 # Common HTTP/1.1 start-line, headers and delimiters allowance in each direction.
 HTTP_ENVELOPE_BYTES = 256
 
@@ -25,8 +44,7 @@ def http_transfer_bytes(requests, request_bytes, responses, response_bytes):
     }
 
 
-def transfer_rate(phase, direction, methodology_version):
-    minimum_seconds = 30 if methodology_version == 3 else TRANSFER_SECONDS
+def transfer_rate(phase, direction, minimum_seconds):
     transfer = phase.get("transfer") if isinstance(phase, dict) else None
     reading = transfer.get(direction) if isinstance(transfer, dict) else None
     if not isinstance(reading, dict) or reading.get("streams") != TRANSFER_STREAMS:
@@ -43,9 +61,8 @@ def transfer_rate(phase, direction, methodology_version):
     return None
 
 
-def network_share(window, directions, references, methodology_version):
-    field = "verified_body_bytes" if methodology_version == 3 else "estimated_transfer_bytes"
-    traffic = window.get(field)
+def network_share(window, directions, references, gate):
+    traffic = window.get(gate.byte_field)
     if not isinstance(traffic, dict):
         return None
     seconds = window.get("measured_seconds")
@@ -55,7 +72,7 @@ def network_share(window, directions, references, methodology_version):
     for direction in directions:
         count = traffic.get(direction)
         rates = [
-            transfer_rate((references or {}).get(phase), direction, methodology_version)
+            transfer_rate((references or {}).get(phase), direction, gate.minimum_seconds)
             for phase in ("before", "after")
         ]
         if type(count) is not int or count <= 0 or None in rates:
@@ -95,9 +112,10 @@ def steal_verdict(share):
 def qualify_window(window, scenario, references, methodology_version):
     if window["verdict"] != "pass":
         return
-    directions = V3_DIRECTIONS.get(scenario) if methodology_version == 3 else ("upload", "download")
+    gate = NETWORK_GATES[methodology_version]
+    directions = gate.directions(scenario)
     if directions:
-        shares = network_share(window, directions, references, methodology_version)
+        shares = network_share(window, directions, references, gate)
         window["network_share"] = shares
         if shares is None:
             window["verdict"] = "network_evidence_missing"
