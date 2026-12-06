@@ -433,13 +433,17 @@ def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_a
     persistent_target, tmp_path
 ):
     env, server, _, powers, rules = persistent_target
-    target.run("provision", env)
+    with pytest.raises(ValueError, match="own the running target"):
+        target.run("prepare", env)
+    target.run("power-on", env)
+    assert not (tmp_path / target.CONNECTION_FILE).exists()
+    target.run("prepare", env)
     assert powers == ["poweron"]
     assert LABEL in server["tags"]
     assert [r["ip_range"] for r in rules[-1]] == ["1.1.1.1/32"] * 2
     connection = json.loads((tmp_path / target.CONNECTION_FILE).read_text())
     assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == env["GITHUB_SHA"]
-    target.run("teardown", env)
+    target.run("power-off", env)
     target.run("teardown", env)
     assert powers == ["poweron", "poweroff"]
     assert rules[-1] == []

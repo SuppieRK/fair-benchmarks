@@ -98,9 +98,12 @@ jobs:
             python -B -m harness.benchmark_actions stage &
           stage=$!
           trap 'kill "$stage" 2>/dev/null || true' EXIT
-          if [[ "$BENCHMARK_TARGET_MODE" != external ]]; then
-            python -B -m harness.scaleway_target provision
-          fi
+          case "$BENCHMARK_TARGET_MODE" in
+            persistent)
+              python -B -m harness.scaleway_target power-on
+              python -B -m harness.scaleway_target prepare ;;
+            disposable) python -B -m harness.scaleway_target provision ;;
+          esac
           wait "$stage"
           trap - EXIT
       - name: Measure and checkpoint all seven workloads

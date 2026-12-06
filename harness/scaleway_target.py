@@ -518,30 +518,48 @@ class PersistentTarget:
     def tags(self, tags):
         retry(self.client.request, "PATCH", self.instance.path, {"tags": tags})
 
-    def provision(self, environment, runner):
-        revision, _ = reviewed_revision(environment)
+    @staticmethod
+    def credentials(environment):
         private_key = environment["BENCHMARK_SSH_PRIVATE_KEY"].strip()
         known_hosts = environment["BENCHMARK_SSH_HOST_KEYS"].strip()
         if not private_key or not known_hosts:
             raise ValueError(
                 "Configure the persistent benchmark SSH key and pinned known_hosts entry"
             )
+        return private_key, known_hosts
+
+    @staticmethod
+    def address(server):
+        addresses = [ip for ip in server["public_ips"] if ip["family"] == "inet"]
+        if len(addresses) != 1 or addresses[0]["dynamic"]:
+            raise ValueError("Configure one reserved public IPv4 on the persistent target")
+        return str(IPv4Address(addresses[0]["address"]))
+
+    def owners(self, server):
+        return [tag for tag in server["tags"] if re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag)]
+
+    def power_on(self, environment):
+        reviewed_revision(environment)
+        self.credentials(environment)
         server = self.server()
-        if server["state"] != "stopped" or any(
-            re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag) for tag in server["tags"]
-        ):
+        if server["state"] != "stopped" or self.owners(server):
             raise ValueError(
                 "The persistent target must be powered off and free of any attempt lease"
             )
         group = self.group(server)
-        addresses = [ip for ip in server["public_ips"] if ip["family"] == "inet"]
-        if len(addresses) != 1 or addresses[0]["dynamic"]:
-            raise ValueError("Configure one reserved public IPv4 on the persistent target")
-        address = str(IPv4Address(addresses[0]["address"]))
-        print(f"::add-mask::{address}", flush=True)
+        self.address(server)
         self.tags([*server["tags"], self.lease.label])
         self.lease.allow_runner(group)
         set_power(self.instance, running=True)
+
+    def prepare(self, environment, runner):
+        revision, _ = reviewed_revision(environment)
+        private_key, known_hosts = self.credentials(environment)
+        server = self.server()
+        if server["state"] != "running" or self.owners(server) != [self.lease.label]:
+            raise ValueError("The attempt must own the running target before preparation")
+        address = self.address(server)
+        print(f"::add-mask::{address}", flush=True)
         with TemporaryDirectory(dir=runner, prefix="benchmark-prepare-") as directory:
             verify_connection(
                 runner,
@@ -558,9 +576,7 @@ class PersistentTarget:
 
     def teardown(self):
         server = self.server()
-        owners = [
-            tag for tag in server["tags"] if re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag)
-        ]
+        owners = self.owners(server)
         if self.lease.label not in owners:
             print("No persistent target lease belongs to this attempt.")
             return
@@ -627,18 +643,23 @@ def run(action, environment):
         raise ValueError("Unrecognized target mode in the cleanup receipt")
     if mode == "persistent":
         target = PersistentTarget(lease, scope["instance"], environment["GITHUB_REPOSITORY_ID"])
-        if action == "provision":
-            target.provision({**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
-        elif action in {"teardown", "recover"}:
+        settings = {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}
+        if action in {"power-on", "provision"}:
+            target.power_on(settings)
+        if action in {"prepare", "provision"}:
+            target.prepare(settings, runner)
+        elif action in {"power-off", "teardown", "recover"}:
             target.teardown()
-        else:
+        elif action != "power-on":
             raise ValueError("Invalid persistent target operation")
     elif action == "provision":
         provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
     elif action == "authorize-runner":
         lease.authorize_runner()
-    else:
+    elif action in {"teardown", "recover"}:
         lease.teardown()
+    else:
+        raise ValueError("Invalid disposable target operation")
 
 
 if __name__ == "__main__":
@@ -649,6 +670,9 @@ if __name__ == "__main__":
         choices=(
             "record",
             "provision",
+            "power-on",
+            "prepare",
+            "power-off",
             "authorize-runner",
             "teardown",
             "verify-recovery",
