@@ -12,13 +12,14 @@ from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
 from harness.http import Response
+from harness import http_templates
 from harness.http_window import (
     PHASES,
     Verification,
     generator_utilization,
     read_transport,
-    worker_phase_rows,
     verified_phase_counts,
+    worker_phase_rows,
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
@@ -685,13 +686,23 @@ def expected_load_fields(cohort, profile):
     scenario = cohort["scenario"]
     load_profile = cohort["load_profile"]
     expected = {
-        **take(load_profile, (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection")),
+        **take(
+            load_profile,
+            (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection", "fixture_recipe"),
+        ),
         "repetitions": load_profile["repeat"],
     }
     if cohort.get("target_contract_version", 0) >= 4 and scenario in {"json", "upload"}:
-        floor = load_profile.get("fixture_rows_per_connection")
-        if type(floor) is not int or floor < 1:
-            raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
+        if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
+            if (
+                load_profile.get("fixture_recipe") != http_templates.RECIPE
+                or "fixture_rows_per_connection" in load_profile
+            ):
+                raise ValueError(f"Unknown or ambiguous fixture recipe for {scenario}")
+        else:
+            floor = load_profile.get("fixture_rows_per_connection")
+            if type(floor) is not int or floor < 1:
+                raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
     if cohort["methodology_version"] == 7:
         rate = cycle_fixture_rate(scenario, load_profile)
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
@@ -737,15 +748,15 @@ def workload_document(name):
     )
 
 
-def verified_documents(path, selected, *, cycle=False, startup_seed=None):
+def verified_documents(path, selected, *, cycle_contract=None, startup_seed=None):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
     with tarfile.open(path, "r|gz") as archive, TemporaryFile() as spool:
         documents = evidence_documents(archive, selected, spool)
-        details = target_details(spool, cycle=cycle, startup_seed=startup_seed)
-    if cycle:
-        documents.update(native_replays(path, documents))
+        details = target_details(spool, cycle=cycle_contract is not None, startup_seed=startup_seed)
+    if cycle_contract is not None:
+        documents.update(native_replays(path, documents, require_webhook_headers=cycle_contract >= 4))
     return documents, details, checksum[0]
 
 
@@ -1254,7 +1265,13 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-    if "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
+    if profile.get("fixture_recipe") == http_templates.RECIPE:
+        expected_capacity = http_templates.capacity(
+            transport["issued_by_connection"], transport["input_exhausted_connections"]
+        )
+        if arm.get("fixture_capacity") != expected_capacity:
+            return None
+    elif "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
         expected_capacity = fixture_capacity(
             profile["scenario"],
             int(arm["measured_seconds"]) * profile["fixture_rate"],
@@ -1663,7 +1680,8 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
 
 def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
     documents, target, digest = verified_documents(
-        path, cycle_document, cycle=True, startup_seed=cohort["seeds"]["json"]
+        path, cycle_document, cycle_contract=cohort.get("target_contract_version", 2),
+        startup_seed=cohort["seeds"]["json"]
     )
     metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
     number = launch["launch"]

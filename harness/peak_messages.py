@@ -9,6 +9,7 @@ from collections import Counter
 from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
 from harness.http import assert_json, unique_object
 from harness.measure import latency
+from harness.message_templates import RECIPE_FILE, observed_rows
 from harness.window_quality import http_transfer_bytes
 
 
@@ -70,7 +71,6 @@ WEBHOOK_COUNTS = (
 WEBHOOK_CLASSES = {"200": "valid", "403": "invalid"}
 
 
-def webhook_result(status, body, ok, expected):
 def peak_pending(admissions, completions):
     """Replay occupied slots; a terminal at a timestamp frees its slot for reuse."""
     pending = []
@@ -84,6 +84,7 @@ def peak_pending(admissions, completions):
     return peak
 
 
+def webhook_result(status, body, ok, expected):
     if status == "-":
         return "terminal_failures", 0
     try:
@@ -99,11 +100,14 @@ def peak_pending(admissions, completions):
     return "correct", len(raw)
 
 
-def webhook_terminals(directory, expected, admitted, drained):
+def webhook_terminals(directory, expected, admitted, drained, require_headers):
     terminals = {}
     seen_terminals = set()
     unexpected = duplicate = 0
-    for id_, status, body, when, completed, _, ok in iter_rows(directory / RECEIVED):
+    for id_, status, body, when, completed, _, ok, *headers in iter_rows(directory / RECEIVED):
+        # Counts of all/valid Content-Type, all/valid Cache-Control, and all Content-Encoding.
+        if (require_headers or headers) and headers != ["1,1,1,1,0"]:
+            ok = "false"
         completed = int(completed)
         if id_ not in admitted:
             unexpected += 1
@@ -149,7 +153,7 @@ def webhook_counts(expected, admitted, terminals, cutoff):
     return totals, groups, latency(pooled)["p95"] if pooled else None
 
 
-def closed_webhook_report(directory, seconds, expected, request_sizes):
+def closed_webhook_report(directory, seconds, expected, request_sizes, require_headers):
     [boundary] = read_rows(directory / "window.tsv")
     start, cutoff, drained = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drained < cutoff:
@@ -160,7 +164,9 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
         if id_ not in expected or id_ in admitted or not start <= time < cutoff:
             raise ValueError(f"Unreconciled webhook admission {id_}")
         admitted[id_] = time
-    terminals, unexpected, duplicate = webhook_terminals(directory, expected, admitted, drained)
+    terminals, unexpected, duplicate = webhook_terminals(
+        directory, expected, admitted, drained, require_headers
+    )
 
     totals, groups, pooled_p95 = webhook_counts(expected, admitted, terminals, cutoff)
     response_bytes = sum(size for completed, _, size in terminals.values() if completed < cutoff)
@@ -172,13 +178,13 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
     )
     return {
         **totals,
+        "peak_pending": peak_pending(admitted, {id_: t for id_, (t, _, _) in terminals.items()}),
         "estimated_transfer_bytes": traffic,
         "groups": groups,
         "measured_seconds": (cutoff - start) / 1e9,
         "goodput_unit": "verified_webhooks/s",
         "latency_scope": "pooled_credited_webhooks",
         "p95_ms": pooled_p95,
-        "peak_pending": peak_pending(admitted, {id_: t for id_, (t, _, _) in terminals.items()}),
         "wrong": totals["incorrect"] + totals["late_incorrect"] + unexpected + duplicate,
         "incomplete_workload_mix": any(group["issued"] == 0 for group in groups.values()),
         "reported_completions": totals["correct"] + totals["incorrect"],
@@ -200,9 +206,14 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
     }
 
 
-def webhook_report(path, seconds, *, closed=False):
+def webhook_report(path, seconds, *, closed=False, require_headers=False):
     directory = path / "measurement"
-    fixtures = read_rows(directory / CORPUS_FILE)
+    templated = closed and (directory / RECIPE_FILE).is_file()
+    fixtures = (
+        list(observed_rows(directory, "webhook"))
+        if templated
+        else read_rows(directory / CORPUS_FILE)
+    )
     expected = {id_: (status, json.loads(body)) for id_, status, _, body, _ in fixtures}
     if len(expected) != len(fixtures) or any(
         status not in WEBHOOK_CLASSES for status, _ in expected.values()
@@ -210,7 +221,10 @@ def webhook_report(path, seconds, *, closed=False):
         raise ValueError("Invalid webhook fixture IDs or signature classes")
     if closed:
         request_sizes = {id_: len(raw.encode("utf-8")) for id_, _, _, _, raw in fixtures}
-        return closed_webhook_report(directory, seconds, expected, request_sizes)
+        result = closed_webhook_report(directory, seconds, expected, request_sizes, require_headers)
+        if templated:
+            result["corpus_exhausted"] = False
+        return result
     planned = Counter(status for status, _ in expected.values())
     verified = {"200": [], "403": []}
     seen = set()
@@ -430,6 +444,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
     duration = (cutoff - start) / 1e9
     return {
         "issued": len(issued),
+        "peak_pending": peak_pending(issued, acknowledgments),
         "correct": publishes["correct"],
         "reported_completions": publishes["correct"],
         "correct_completion_share": publishes["correct_completion_share"],
@@ -444,7 +459,6 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
             ),
             "download": download_bytes,
         },
-        "peak_pending": peak_pending(issued, acknowledgments),
         "issued_by_room": dict(Counter(expected[id_]["room"] for id_ in issued)),
         "issued_payload_bytes": sum(len(expected[id_]["payload"]) for id_ in issued),
         "wrong": sum(discrepancies.values()),
@@ -501,7 +515,10 @@ def room_report(path, seconds, *, closed=False):
     assert subscriptions == [
         (peer, {"type": "subscribed", "room": room}) for peer, room in memberships
     ], "Room subscription acknowledgments differ from the profile"
-    fixtures = read_rows(path / CORPUS_FILE)
+    templated = closed and (path / RECIPE_FILE).is_file()
+    fixtures = (
+        list(observed_rows(path, "websocket")) if templated else read_rows(path / CORPUS_FILE)
+    )
     expected = {
         id_: json.loads(body, object_pairs_hook=unique_object) for _, id_, _, body in fixtures
     }
@@ -519,7 +536,10 @@ def room_report(path, seconds, *, closed=False):
         ):
             raise ValueError("Invalid WebSocket fixture IDs or rooms")
         publish_sizes = {id_: len(raw.encode("utf-8")) for _, id_, _, raw in fixtures}
-        return closed_room_report(path, seconds, rooms, expected, publish_sizes)
+        result = closed_room_report(path, seconds, rooms, expected, publish_sizes)
+        if templated:
+            result["corpus_exhausted"] = False
+        return result
     return paced_room_report(path, seconds, rooms, expected)
 
 

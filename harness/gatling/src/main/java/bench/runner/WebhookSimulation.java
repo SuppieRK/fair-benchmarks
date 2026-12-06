@@ -22,6 +22,11 @@ import static io.gatling.javaapi.http.HttpDsl.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class WebhookSimulation extends Simulation {
+    private static final String CACHE_CONTROL = "Cache-Control";
+    private static final String CONTENT_TYPE = "Content-Type";
+    private static final String CONTENT_ENCODING = "Content-Encoding";
+    private static final String JSON_MEDIA = "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$";
+    private static final String[] HEADER_COUNTS = {"typeCount", "jsonCount", "cacheCount", "noStoreCount", "encodingCount"};
     private static final String REQUEST_ID = "requestId";
     private static final String ACTUAL_STATUS = "actualStatus";
     private static final String ACTUAL_BODY = "actualBody";
@@ -89,7 +94,9 @@ public final class WebhookSimulation extends Simulation {
 
     private ScenarioBuilder requests(Path directory, String phase, int count, PrintWriter responses)
             throws IOException {
-        var fixtures = readFixtures(directory, phase, count);
+        var templated = Files.exists(directory.resolve("message-recipe.txt"));
+        var fixtures = readFixtures(directory, phase, templated ? 120 : count);
+        var signer = templated ? MessageTemplate.signer(Files.readString(directory.resolve("signing-key.txt"), UTF_8).strip()) : null;
         var send = sendWebhook(responses);
         if (admissions == null) {
             return scenario(phase).feed(fixtures.iterator())
@@ -97,7 +104,7 @@ public final class WebhookSimulation extends Simulation {
         }
         var nextFixture = new AtomicInteger();
         return scenario(phase).asLongAs(session -> withinWindow(), false).on(
-                exec(session -> admit(session, fixtures, nextFixture))
+                exec(session -> admit(session, fixtures, nextFixture, signer))
                         .doIfOrElse(session -> session.contains(ADMITTED_AT))
                         .then(send)
                         .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))));
@@ -114,17 +121,28 @@ public final class WebhookSimulation extends Simulation {
         return durationNanos - (System.nanoTime() - startNanos.get());
     }
 
-    private Session admit(Session session, List<Map<String, Object>> fixtures, AtomicInteger nextFixture) {
-        var clean = session.removeAll(ADMITTED_AT, ACTUAL_BODY, ACTUAL_STATUS, LATENCY_MILLIS).markAsSucceeded();
-        var index = nextFixture.getAndIncrement();
-        if (index >= fixtures.size()) {
-            return clean;
+    private Session admit(Session session, List<Map<String, Object>> fixtures, AtomicInteger nextFixture, ThreadLocal<javax.crypto.Mac> signer) {
+        var clean = session.removeAll(HEADER_COUNTS).removeAll(ADMITTED_AT, ACTUAL_BODY, ACTUAL_STATUS, LATENCY_MILLIS).markAsSucceeded();
+        Map<String, Object> fixture;
+        if (signer != null) {
+            int lane = clean.contains("lane") ? clean.getInt("lane") : nextFixture.getAndIncrement();
+            long sequence = clean.contains("sequence") ? clean.getLong("sequence") : 0;
+            var template = fixtures.get((int) ((lane * 8L + sequence) % fixtures.size()));
+            var original = (String) template.get(REQUEST_ID);
+            var id = MessageTemplate.id(original, lane, sequence);
+            var body = ((String) template.get("rawBody")).replace(original, id);
+            var status = (int) template.get("expectedStatus");
+            fixture = Map.of(REQUEST_ID, id, "rawBody", body, "signature",
+                    MessageTemplate.signature(signer.get(), body, status == 200),
+                    "expectedStatus", status, "requestName", template.get("requestName"));
+            clean = clean.set("lane", lane).set("sequence", sequence + 1);
+        } else {
+            var index = nextFixture.getAndIncrement();
+            if (index >= fixtures.size()) return clean;
+            fixture = fixtures.get(index);
         }
         var now = System.nanoTime();
-        if (now - startNanos.get() >= durationNanos) {
-            return clean;
-        }
-        var fixture = fixtures.get(index);
+        if (now - startNanos.get() >= durationNanos) return clean;
         admissions.println(fixture.get(REQUEST_ID) + "\t" + now);
         return clean.setAll(fixture).set(ADMITTED_AT, now);
     }
@@ -136,9 +154,15 @@ public final class WebhookSimulation extends Simulation {
                 .requestTimeout(Duration.ofSeconds(3))
                 .check(status().saveAs(ACTUAL_STATUS), bodyBytes().saveAs(ACTUAL_BODY),
                         responseTimeInMillis().saveAs(LATENCY_MILLIS),
+                        header(CONTENT_TYPE).count().withDefault(0).saveAs(HEADER_COUNTS[0]),
+                        headerRegex(CONTENT_TYPE, JSON_MEDIA).count().withDefault(0).saveAs(HEADER_COUNTS[1]),
+                        header(CACHE_CONTROL).count().withDefault(0).saveAs(HEADER_COUNTS[2]),
+                        headerRegex(CACHE_CONTROL, "^no-store$").count().withDefault(0).saveAs(HEADER_COUNTS[3]),
+                        header(CONTENT_ENCODING).count().withDefault(0).saveAs(HEADER_COUNTS[4]),
                         status().is(session -> session.getInt("expectedStatus")),
-                        header("Cache-Control").is("no-store"), header("Content-Encoding").notExists(),
-                        headerRegex("Content-Type", "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$").exists()))
+                        header(CONTENT_TYPE).count().is(1), headerRegex(CONTENT_TYPE, JSON_MEDIA).exists(),
+                        header(CACHE_CONTROL).count().is(1), header(CACHE_CONTROL).is("no-store"),
+                        header(CONTENT_ENCODING).notExists()))
                 .exec(session -> recordResponse(session, responses));
     }
 
@@ -164,15 +188,23 @@ public final class WebhookSimulation extends Simulation {
         if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
             if (admissions != null) {
                 responses.println(session.getString(REQUEST_ID) + "\t-\t\t"
-                        + issuedAt + "\t" + recordedAt + "\t0\tfalse");
+                        + issuedAt + "\t" + recordedAt + "\t0\tfalse\t" + headerProof(session));
             }
             return session.markAsFailed();
         }
         var body = Base64.getEncoder().encodeToString(session.get(ACTUAL_BODY));
         responses.println(session.getString(REQUEST_ID) + "\t" + session.getInt(ACTUAL_STATUS) + "\t" + body
                 + "\t" + issuedAt + "\t" + recordedAt + "\t" + session.getInt(LATENCY_MILLIS)
-                + (admissions == null ? "" : "\t" + !session.isFailed()));
+                + (admissions == null ? "" : "\t" + !session.isFailed() + "\t" + headerProof(session)));
         return session;
+    }
+
+    private static String headerProof(Session session) {
+        var proof = new java.util.StringJoiner(",");
+        for (String key : HEADER_COUNTS) {
+            proof.add(session.contains(key) ? Integer.toString(session.getInt(key)) : "-");
+        }
+        return proof.toString();
     }
 
     private static long monotonicMillis() {

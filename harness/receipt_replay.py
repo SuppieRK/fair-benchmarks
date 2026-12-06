@@ -22,21 +22,21 @@ from harness.corpus import (
     websocket_corpus,
 )
 from harness.http import assert_json
+from harness.http_templates import RECIPE, expected_upload
 from harness.http_window import (
     PHASES,
     Verification,
     cyclic_slot,
-    keyed_receipts,
     file_band,
+    keyed_receipts,
     read_transport,
     shard_slot,
 )
+from harness.message_templates import RECIPE as MESSAGE_RECIPE, prepare_templates
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
 
-RECORD = re.compile(
-    r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
 
 @lru_cache(maxsize=32)
 def download_sizes(seed):
@@ -105,6 +105,8 @@ def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
     return True
 
 
+RECORD = re.compile(
+    r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
     r"((?:measurement/)?(?:admitted|received|window)\.tsv|"
     r"(?:subscriptions|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
@@ -169,8 +171,11 @@ def replay_http(path, name, profile, arm, documents, prefix):
     received_bytes = 0
     for worker, receipt in http_receipts(path, prefix, documents, workers, transport):
         if upload:
-            slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
-            record = expected_file(seed, worker, slot)
+            if profile.get("fixture_recipe") == RECIPE:
+                record = expected_upload(seed, receipt.connection, receipt.sequence)[:3]
+            else:
+                slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
+                record = expected_file(seed, worker, slot)
             verify_saved_receipt(files, receipt, record)
         else:
             slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
@@ -217,7 +222,21 @@ def matches_disk(files, path, request_bytes):
     return not files
 
 
-def message_report(path, name, profile, arm):
+def message_report(path, name, profile, arm, require_webhook_headers):
+    if profile.get("fixture_recipe") == MESSAGE_RECIPE:
+        scenario = profile["scenario"]
+        prepare_templates(
+            scenario,
+            path,
+            window_seed(profile["seed"], Path(name)),
+            signing_key(profile["seed"]),
+            arm["concurrency"],
+        )
+        if scenario == "webhook":
+            return webhook_report(
+                path, arm["measured_seconds"], closed=True, require_headers=require_webhook_headers
+            )
+        return room_report(path, arm["measured_seconds"], closed=True)
     webhook = profile["scenario"] == "webhook"
     group = 5 if webhook else 8
     rate = profile["fixture_rate"]
@@ -247,11 +266,12 @@ def message_report(path, name, profile, arm):
     generated = [row[column] for row in iter_rows(directory / CORPUS_FILE)]
     if not valid_admissions(admitted, generated, arm["concurrency"], webhook):
         raise ValueError("Native admissions differ from the seeded request sequence")
-    report = webhook_report if webhook else room_report
-    result = report(path, seconds, closed=True)
     if webhook:
+        result = webhook_report(path, seconds, closed=True, require_headers=require_webhook_headers)
         result["groups"]["invalid"]["planned"] = planned // 5
         result["groups"]["valid"]["planned"] = planned - planned // 5
+    else:
+        result = room_report(path, seconds, closed=True)
     result["corpus_exhausted"] = len(admitted) == planned
     return result
 
@@ -267,14 +287,15 @@ def valid_admissions(observed, fixtures, clients, webhook):
     return len(ids) == len(observed) and ids <= set(reachable)
 
 
-def replay_messages(path, name, profile, arm):
-    result = message_report(path, name, profile, arm)
+def replay_messages(path, name, profile, arm, require_webhook_headers):
+    result = message_report(path, name, profile, arm, require_webhook_headers)
     count = result.get("goodput_count", result["correct"])
     # These are the native counters, distributions and traffic estimates consumed
     # by the window verdict, scoring gates and report. Also reject a claimed pass
     # when the native records contain a bad response or recipient.
     return (
         count == arm.get("goodput_count")
+        and result["peak_pending"] <= arm["concurrency"]
         and not result["wrong"]
         and not result["corpus_exhausted"]
         and not result.get("incomplete_workload_mix")
@@ -292,12 +313,11 @@ def extract_native_records(archive_path, root):
                 if destination.exists() or not member.isfile():
                     raise ValueError("Duplicate or invalid native receipt file")
                 destination.parent.mkdir(exist_ok=True, parents=True)
-        and result["peak_pending"] <= arm["concurrency"]
                 with archive.extractfile(member) as source, destination.open("xb") as file:
                     shutil.copyfileobj(source, file)
 
 
-def native_replays(archive_path, documents):
+def native_replays(archive_path, documents, *, require_webhook_headers):
     checked = {}
     with TemporaryDirectory() as temp:
         root = Path(temp)
@@ -311,7 +331,7 @@ def native_replays(archive_path, documents):
                     if directory.name in ("upload", "catalog"):
                         valid = replay_http(path, path.name, profile, arm, documents, prefix)
                     else:
-                        valid = replay_messages(path, path.name, profile, arm)
+                        valid = replay_messages(path, path.name, profile, arm, require_webhook_headers)
                 except (
                     AssertionError,
                     KeyError,

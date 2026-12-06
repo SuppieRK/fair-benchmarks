@@ -214,6 +214,7 @@ final class RoomPeak {
         }
         memberships.forEach(member -> roomSizes.merge(member.room(), 1, Integer::sum));
         var fixtures = fixtures(directory, roomSizes);
+        boolean templated = Files.exists(directory.resolve("message-recipe.txt"));
         var peers = new ArrayList<Peer>();
         try (var client = HttpClient.newHttpClient()) {
             try {
@@ -241,9 +242,9 @@ final class RoomPeak {
                     peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
                     Files.writeString(directory.resolve("window.tsv"),
                             window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
-                    var remaining = fixtures.iterator();
+                    long sequence = 0;
                     boolean canPublish = true;
-                    while (canPublish && remaining.hasNext()) {
+                    while (canPublish && (templated || sequence < fixtures.size())) {
                         long waiting = System.nanoTime();
                         boolean available = slots.acquireBefore(cutoff);
                         long admittedAt = System.nanoTime();
@@ -251,7 +252,12 @@ final class RoomPeak {
                         if (!available || admittedAt >= cutoff) {
                             break;
                         }
-                        var fixture = remaining.next();
+                        var fixture = fixtures.get((int) (sequence % fixtures.size()));
+                        if (templated) {
+                            var id = MessageTemplate.id(fixture.id(), 0, sequence);
+                            fixture = new Publish(id, fixture.recipients(), fixture.body().replace(fixture.id(), id));
+                        }
+                        sequence++;
                         slots.admit(fixture.id(), fixture.recipients(), admittedAt);
                         admissions.write(fixture.id() + "\t" + admittedAt + "\n");
                         long writing = System.nanoTime();
