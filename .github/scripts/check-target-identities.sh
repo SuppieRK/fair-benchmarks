@@ -8,6 +8,8 @@ gid=$(awk -F: -v user="$(id -gn)" '$1==user && $3>=2 {print $2; exit}' /etc/subg
 # Choose unused IDs on an ephemeral CI runner without subordinate ranges.
 uid=${uid:-200000}
 gid=${gid:-200000}
+sudo usermod --add-subuids "$uid-$((uid+1))" --add-subgids "$gid-$((gid+1))" root
+trap 'sudo usermod --del-subuids "$uid-$((uid+1))" --del-subgids "$gid-$((gid+1))" root; sudo rm -rf -- "$root"' EXIT
 mkdir "$root/state" "$root/state/spool"
 printf 'reviewed\n' > "$root/checkout-proof"
 cp harness/target_isolation.py "$root"

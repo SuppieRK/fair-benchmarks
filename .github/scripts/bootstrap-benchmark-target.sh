@@ -52,6 +52,10 @@ useradd --create-home --shell /usr/sbin/nologin fairbench-isolate
 subuid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subuid)
 subgid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subgid)
 [[ "$subuid" =~ ^[0-9]+$ && "$subgid" =~ ^[0-9]+$ ]]
+# newuidmap/newgidmap check the caller's delegation even for root.
+uid_range="$subuid-$((subuid + 1))"
+gid_range="$subgid-$((subgid + 1))"
+usermod --add-subuids "$uid_range" --add-subgids "$gid_range" root
 install -d -m 755 /etc/fair-benchmarks "$checkout"
 printf '%s %s\n' "$subuid" "$subgid" > /etc/fair-benchmarks/subids
 install -d -o root -g root -m 711 /home/benchmark /home/benchmark/.local /home/benchmark/.local/state
@@ -76,6 +80,7 @@ set -euo pipefail
 export PILOT_DOWNLOAD_TRACE=/opt/fair-benchmarks-tools/strace/usr/bin/strace
 export BENCHMARK_TARGET_OS_PROFILE=managed-ubuntu
 export PYTHONNOUSERSITE=1
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/opt/fair-benchmarks GIT_NO_REPLACE_OBJECTS=1
 export PATH=/usr/bin:/bin
 exec /opt/fair-benchmarks-tools/python "$@"
 WRAPPER
