@@ -437,6 +437,30 @@ def qualify_measurement_windows(windows, cohort, target, *, control):
         )
 
 
+def validate_evidence_profile(cohort, profile, deployment, result):
+    scenario, revision = cohort["scenario"], cohort["revision"]
+    if (
+        profile.get("scenario") != scenario
+        or profile.get("target_mode") != "external"
+        or deployment.get("revision") != revision
+        or not result
+    ):
+        raise ValueError(f"Evidence does not match the cohort for {scenario}")
+    load_profile = cohort["load_profile"]
+    expected = {
+        **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
+        "repetitions": load_profile["repeat"],
+    }
+    if any(profile.get(key) != value for key, value in expected.items()) or (
+        (
+            result["status"] == "measured"
+            or (cohort["methodology_version"] == 6 and result["windows"])
+        )
+        and profile.get("seed") != cohort["seed"]
+    ):
+        raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
+
+
 def read_evidence(path, cohort, *, control=False):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
@@ -457,27 +481,8 @@ def read_evidence(path, cohort, *, control=False):
         profile = document(documents, PROFILE_DOCUMENT)
         deployment = document(documents, "remote-target.json")
         result = document(documents, "result.json")
-        scenario, revision = cohort["scenario"], cohort["revision"]
-        if (
-            profile.get("scenario") != scenario
-            or profile.get("target_mode") != "external"
-            or deployment.get("revision") != revision
-            or not result
-        ):
-            raise ValueError(f"Evidence does not match the cohort for {scenario}")
+        validate_evidence_profile(cohort, profile, deployment, result)
         load_profile = cohort["load_profile"]
-        expected = {
-            **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
-            "repetitions": load_profile["repeat"],
-        }
-        if any(profile.get(key) != value for key, value in expected.items()) or (
-            (
-                result["status"] == "measured"
-                or (cohort["methodology_version"] == 6 and result["windows"])
-            )
-            and profile.get("seed") != cohort["seed"]
-        ):
-            raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
         details = target_details(spool)
         windows = measured_windows(
             documents,

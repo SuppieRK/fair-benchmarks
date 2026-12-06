@@ -699,6 +699,60 @@ def record_pair(session, driver, measurement, warmup, scenario):
     return warmed, run(measurement) if warmed["verdict"] == "pass" else None
 
 
+def prepare_pairs(config, driver, endpoint, windows, warmup_seconds):
+    arms = [(driver, "measurement", "warmup")]
+    order = getattr(config, "probe_order", None)
+    if order:
+        arms.append((driver.doubled_load(), "probe", "warmup-probe"))
+    if order == "probe-first":
+        arms.reverse()
+    for attempt in range(1, config.repeat + 1):
+        for arm, name, warmup_name in arms:
+            measurement = prepare_window(
+                arm, endpoint, windows / f"{name}-{attempt}", config.seconds
+            )
+            warmup = prepare_window(
+                arm, endpoint, windows / f"{warmup_name}-{attempt}", warmup_seconds
+            )
+            yield arm, name, measurement, warmup
+        arms.reverse()
+
+
+def collect_windows(pairs, session, scenario, workspace, measurements, warmups):
+    probes = []
+    for arm, name, measurement, prepared_warmup in pairs:
+        warmed, window = record_pair(session, arm, measurement, prepared_warmup, scenario)
+        if window is None:
+            release_prepared_inputs(workspace)
+        if name == "probe":
+            probe = {"verdict": "warmup_failed", "warmup_verdict": warmed["verdict"]}
+            if window is not None:
+                probe.update(
+                    verdict=window["verdict"],
+                    evidence=f"windows/{measurement.path.name}/window.json",
+                )
+            probes.append(probe)
+            continue
+        warmups.append(
+            {
+                "evidence": f"windows/{prepared_warmup.path.name}/window.json",
+                "verdict": warmed["verdict"],
+            }
+        )
+        if window is None:
+            break
+        measurements.append(
+            {
+                "evidence": f"windows/{measurement.path.name}/window.json",
+                "verdict": window["verdict"],
+                "goodput": window["goodput"],
+            }
+        )
+        if window["verdict"] == "execution_failed":
+            break
+    return probes
+
+
 def run_windows(
     config,
     workspace,
@@ -710,24 +764,10 @@ def run_windows(
     *,
     target=None,
 ):
-    windows = workspace / "evidence/windows"
-    probes = []
-    probe_order = getattr(config, "probe_order", None)
-    arms = [(driver, "measurement", "warmup")]
-    if probe_order:
-        arms.append((driver.doubled_load(), "probe", "warmup-probe"))
-
     def pairs(endpoint):
-        for attempt in range(1, config.repeat + 1):
-            probe_first = probe_order and ((probe_order == "probe-first") == (attempt % 2 == 1))
-            for arm, name, warmup_name in reversed(arms) if probe_first else arms:
-                measurement = prepare_window(
-                    arm, endpoint, windows / f"{name}-{attempt}", config.seconds
-                )
-                warmup = prepare_window(
-                    arm, endpoint, windows / f"{warmup_name}-{attempt}", warmup_seconds
-                )
-                yield arm, name, measurement, warmup
+        return prepare_pairs(
+            config, driver, endpoint, workspace / "evidence/windows", warmup_seconds
+        )
 
     staged = None
     if target:
@@ -735,7 +775,7 @@ def run_windows(
         remaining = pairs(target.benchmark_endpoint)
         first = next(remaining)
         prep_seconds = monotonic() - started
-        pair_count = config.repeat * len(arms)
+        pair_count = config.repeat * (2 if getattr(config, "probe_order", None) else 1)
         required = pair_count * (config.seconds + warmup_seconds) + (pair_count - 1) * prep_seconds
         staged = chain((first,), remaining)
     opening = monotonic()
@@ -744,43 +784,8 @@ def run_windows(
             raise ValueError(
                 "Measured setup and fixture preparation leave insufficient target lease"
             )
-        for arm, name, measurement, prepared_warmup in (
-            staged if staged is not None else pairs(endpoint)
-        ):
-            warmed, window = record_pair(
-                session, arm, measurement, prepared_warmup, config.scenario
-            )
-            if window is None:
-                release_prepared_inputs(workspace)
-            if name == "probe":
-                probes.append(
-                    {
-                        "evidence": f"windows/{measurement.path.name}/window.json"
-                        if window
-                        else None,
-                        "warmup_verdict": warmed["verdict"],
-                        "verdict": window["verdict"] if window else "warmup_failed",
-                    }
-                )
-                continue
-            warmups.append(
-                {
-                    "evidence": f"windows/{prepared_warmup.path.name}/window.json",
-                    "verdict": warmed["verdict"],
-                }
-            )
-            if window is None:
-                break
-            measurements.append(
-                {
-                    "evidence": f"windows/{measurement.path.name}/window.json",
-                    "verdict": window["verdict"],
-                    "goodput": window["goodput"],
-                }
-            )
-            if window["verdict"] == "execution_failed":
-                break
-    return probes
+        prepared = staged if staged is not None else pairs(endpoint)
+        return collect_windows(prepared, session, config.scenario, workspace, measurements, warmups)
 
 
 def run_status(measurements, warmups, probes, valid, failure, interruption_status):
