@@ -5,25 +5,61 @@ import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
 const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
 
+function validWithdrawal(value) {
+  if (!value || Object.keys(value).length !== 2) return false;
+  const { date, reason } = value;
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith("0000")) return false;
+  const instant = Date.parse(date);
+  return Number.isFinite(instant) && new Date(instant).toISOString().slice(0, 10) === date &&
+    typeof reason === "string" && reason.length > 0 && [...reason].length <= 500 &&
+    reason === reason.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(reason);
+}
+
+function releaseIndex(index) {
+  if (!Array.isArray(index)) throw new Error("Expected a published release index array");
+  const expected = new Map();
+  for (const record of index) {
+    if (!releaseTag.test(record?.tag) || !/^[0-9a-f]{40}$/.test(record?.revision) ||
+      !/^sha256:[0-9a-f]{64}$/.test(record?.digest)) throw new Error("The published release index contains invalid tags");
+    if (expected.has(record.tag)) throw new Error(`Duplicate release index entry for ${record.tag}`);
+    if (Object.hasOwn(record, "withdrawal") && !validWithdrawal(record.withdrawal)) {
+      throw new Error(`Invalid withdrawal for ${record.tag}`);
+    }
+    expected.set(record.tag, record);
+  }
+  return expected;
+}
+
+function readSnapshot(contents, tag) {
+  try {
+    const run = validateSnapshot(JSON.parse(new TextDecoder().decode(Buffer.from(contents))));
+    // A withdrawal is a later index decision. Only the protected index can declare one.
+    delete run.withdrawal;
+    return run;
+  } catch (error) {
+    throw new Error(`Cannot read ${tag}: ${error.message}`, { cause: error });
+  }
+}
+
 export async function collectReleases(releases, download, requiredTag, index = null) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
     throw new Error(`The published release ${requiredTag} is missing from the catalog`);
   }
-  const expected = new Map(index?.map((record) => [record.tag, record]));
+  const expected = releaseIndex(index ?? []);
   for (const tag of expected.keys()) {
     if (!published.some((release) => release.tag_name === tag)) throw new Error(`The archived release ${tag} is missing`);
   }
-  if (index && requiredTag && !expected.has(requiredTag)) throw new Error(`The release ${requiredTag} is absent from the committed index`);
-  const selected = index ? published.filter((release) => expected.has(release.tag_name)) : published;
-  return Promise.all(selected.map(async (release) => {
+  const unindexed = index && published.find((release) => !expected.has(release.tag_name));
+  if (unindexed) throw new Error(`The release ${unindexed.tag_name} is absent from the committed index`);
+  return Promise.all(published.map(async (release) => {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
     const contents = await download(manifest.id);
     const hash = createHash("sha256").update(contents).digest("hex");
     if (manifest.digest !== `sha256:${hash}`) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
-    const run = validateSnapshot(JSON.parse(new TextDecoder().decode(Buffer.from(contents))));
+    const run = readSnapshot(contents, release.tag_name);
     if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
     const record = expected.get(release.tag_name);
     if (record && (record.revision !== run.revision || record.digest !== manifest.digest)) {
@@ -38,7 +74,7 @@ export async function collectReleases(releases, download, requiredTag, index = n
         }
       }
     }
-    return run;
+    return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
   }));
 }
 
@@ -58,12 +94,7 @@ export async function fetchCatalog(repository, token, requiredTag, request = fet
     "application/vnd.github.raw+json", true,
   );
   const expectedTags = index ? await index.json() : [];
-  if (!Array.isArray(expectedTags) || expectedTags.some((record) => (
-    !releaseTag.test(record?.tag) || !/^[0-9a-f]{40}$/.test(record?.revision) ||
-    !/^sha256:[0-9a-f]{64}$/.test(record?.digest)
-  ))) {
-    throw new Error("The published release index contains invalid tags");
-  }
+  if (!Array.isArray(expectedTags)) throw new Error("Expected a published release index array");
   const releases = [];
   for (let page = 1; ; page++) {
     const response = await get(`${endpoint}?per_page=100&page=${page}`, "application/vnd.github+json");

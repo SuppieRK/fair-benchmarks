@@ -4,6 +4,8 @@ on:
   push:
     branches: [develop]
     paths: ['site/**', '.github/workflows/pages.yml']
+  schedule:
+    - cron: "23 3 * * *"
   workflow_dispatch:
   workflow_call:
     inputs:
