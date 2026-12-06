@@ -84,13 +84,17 @@ def test_manifest_excludes_submission_and_provider_but_hashes_control_changes(tm
     (tmp_path / "harness/benchmark_actions.py").write_text("different launch order")
     changed_order = commit()
     assert changed_order != original
+    for name in ("target_worker", "remote_target"):
+        before = benchmark_identity.measurement_revision("HEAD", root=tmp_path)
+        (tmp_path / f"harness/{name}.py").write_text("changed measurement")
+        assert commit() != before
     control.write_text("changed measurement")
     assert commit() != changed_order
 
 
 def test_rejects_an_incompatible_target_before_workload():
-    check_contract({"contract_version": 3})
-    for version in (None, True, 1, 2):
+    check_contract({"contract_version": 4})
+    for version in (None, True, 1, 2, 3):
         with pytest.raises(ValueError, match="Incompatible benchmark target session contract"):
             check_contract({"contract_version": version})
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,6 +22,7 @@ from harness.process_policy import (
     check_stopped_files,
     snapshot_fixtures,
 )
+from harness.target_isolation import workload_command
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -202,10 +204,14 @@ class Target:
         if self.process is not None:
             raise RuntimeError("Adapter is already running")
         self.uploads.mkdir(parents=True, exist_ok=True)
-        self.spool.mkdir(exist_ok=True)
+        # The previous serving process is stopped. Its staging files have no durable identity.
+        if self.spool.exists():
+            shutil.rmtree(self.spool)
+        self.spool.mkdir(mode=0o700)
         self.home.mkdir(exist_ok=True)
         self.fixture_snapshot = snapshot_fixtures(self.fixtures)
         environment, command = self.launch_settings()
+        command = workload_command(command, (self.home, self.uploads, self.spool))
         if self.resource_timeline:
             self.resource_timeline.mark("startup", sample=False)
         self.startup_attempt += 1

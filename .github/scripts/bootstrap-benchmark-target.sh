@@ -12,6 +12,10 @@ lease_seconds=$8
 workspace=$9
 [[ "$checkout" == /opt/fair-benchmarks && "$workspace" == /home/benchmark/.local/state/fair-benchmarks ]]
 tools=/opt/fair-benchmarks-tools
+# A previous adapter could have modified a legacy checkout, tools, or login files.
+# Provision an unused image for this trust-boundary migration.
+[[ ! -e "$checkout" && ! -L "$checkout" && ! -e "$tools" && ! -L "$tools" ]]
+[[ "$revision" =~ ^[a-f0-9]{40}$ && "$repository" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 
@@ -30,7 +34,7 @@ case "$(uname -m)" in
 esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get -q update
-apt-get -qy install --no-install-recommends git curl ca-certificates nftables iproute2 sudo
+apt-get -qy install --no-install-recommends uidmap git curl ca-certificates nftables iproute2 sudo
 
 python_dir="$tools/Python/3.15.2/$architecture"
 install -d "$python_dir"
@@ -42,19 +46,27 @@ ldconfig
 "$python_dir/bin/python3.15" -c 'import sys; assert sys.version_info[:3] == (3, 15, 2)'
 ln -sfn "$python_dir/bin/python3.15" "$tools/python"
 
-install -d -o benchmark -g benchmark -m 755 "$checkout"
-install -d -o benchmark -g benchmark -m 700 "$workspace" /home/benchmark/.ssh
-runuser -u benchmark -- git -C "$checkout" init
-runuser -u benchmark -- git -C "$checkout" fetch --no-tags --depth=1 "https://github.com/$repository.git" "$revision"
-runuser -u benchmark -- git -C "$checkout" checkout --detach FETCH_HEAD
-[[ "$(runuser -u benchmark -- git -C "$checkout" rev-parse HEAD)" == "$revision" ]]
-[[ -z "$(runuser -u benchmark -- git -C "$checkout" status --porcelain)" ]]
+# Reserve two host identities outside the login account. Inside the worker
+# namespace they are UID/GID 0 (supervisor) and 1 (serving process).
+useradd --create-home --shell /usr/sbin/nologin fairbench-isolate
+subuid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subuid)
+subgid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subgid)
+[[ "$subuid" =~ ^[0-9]+$ && "$subgid" =~ ^[0-9]+$ ]]
+install -d -m 755 /etc/fair-benchmarks "$checkout"
+printf '%s %s\n' "$subuid" "$subgid" > /etc/fair-benchmarks/subids
+install -d -o root -g root -m 711 /home/benchmark /home/benchmark/.local /home/benchmark/.local/state
+install -d -o "$subuid" -g "$subgid" -m 711 "$workspace"
+install -d -o root -g root -m 755 /home/benchmark/.ssh
+git -C "$checkout" init
+git -C "$checkout" fetch --no-tags --depth=1 "https://github.com/$repository.git" "$revision"
+git -C "$checkout" checkout --detach FETCH_HEAD
+[[ "$(git -C "$checkout" rev-parse HEAD)" == "$revision" ]]
 
 cd "$checkout"
 "$tools/python" -B -m harness.target_updates mask
 "$tools/python" -B - <<'PYTHON'
 from pathlib import Path
-from harness.automation import install_strace
+from harness.tracer_install import install_strace
 install_strace(Path("/opt/fair-benchmarks-tools"))
 PYTHON
 
@@ -106,8 +118,27 @@ lease = int(Path("/etc/fair-benchmarks/lease-seconds").read_text())
 run(nft + [f"delete element ip fairbench clients {{ {address} }}"], stderr=DEVNULL, check=False)
 run(nft + [f"add element ip fairbench clients {{ {address} timeout {lease}s }}"], check=True)
 PY
-chmod 755 /usr/local/sbin/fairbench-allow-client
-printf '%s\n' 'benchmark ALL=(root) NOPASSWD: /usr/local/sbin/fairbench-allow-client' > /etc/sudoers.d/fair-benchmarks
+cat > "$tools/serve-target" <<'SERVE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 0 ]]
+tools=/opt/fair-benchmarks-tools
+"$tools/prepare-target" --verify
+read -r uid gid < /etc/fair-benchmarks/subids
+workspace=/home/benchmark/.local/state/fair-benchmarks
+# systemd owns teardown of all descendants, including disconnected sessions.
+exec systemd-run --quiet --pipe --wait --collect --service-type=exec \
+  --property=ProtectSystem=strict --property=ReadWritePaths="$workspace" \
+  --property=PrivateTmp=yes --property=PrivateDevices=yes --property=TemporaryFileSystem=/dev/shm \
+  --property=NoNewPrivileges=yes --property=RestrictSUIDSGID=yes \
+  --property=WorkingDirectory=/opt/fair-benchmarks \
+  --setenv=BENCHMARK_ISOLATED_WORKSPACE="$workspace" \
+  /usr/bin/setpriv --clear-groups /usr/bin/unshare --map-users="0:$uid:2" \
+  --map-groups="0:$gid:2" --setuid=0 --setgid=0 --pid --fork --kill-child --mount-proc \
+  "$tools/benchmark-python" -B -m harness.target_worker
+SERVE
+chmod 755 /usr/local/sbin/fairbench-allow-client "$tools/serve-target"
+printf '%s\n' "benchmark ALL=(root) NOPASSWD: /usr/local/sbin/fairbench-allow-client, $tools/serve-target, $tools/prepare-target ^[0-9a-f]{40}$" > /etc/sudoers.d/fair-benchmarks
 chmod 440 /etc/sudoers.d/fair-benchmarks
 visudo -c -q
 
@@ -119,12 +150,12 @@ allowed=$(cat /etc/fair-benchmarks/worker-command)
 case "$SSH_ORIGINAL_COMMAND" in
   "$allowed")
     sudo -n /usr/local/sbin/fairbench-allow-client "$peer"
-    exec /bin/bash -c "$allowed"
+    exec flock --shared /etc/fair-benchmarks/worker.lock sudo -n /opt/fair-benchmarks-tools/serve-target
     ;;
   "fair-benchmarks-prepare "*)
     revision=${SSH_ORIGINAL_COMMAND#fair-benchmarks-prepare }
     [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
-    exec /opt/fair-benchmarks-tools/prepare-target "$revision"
+    exec flock --exclusive /etc/fair-benchmarks/worker.lock sudo -n /opt/fair-benchmarks-tools/prepare-target "$revision"
     ;;
   fair-benchmarks-preflight)
     cat /etc/fair-benchmarks/ready
@@ -135,7 +166,8 @@ case "$SSH_ORIGINAL_COMMAND" in
 esac
 CONTROL
 chmod 755 "$tools/benchmark-control"
+touch /etc/fair-benchmarks/worker.lock
 printf 'restrict,command="%s/benchmark-control" %s\n' "$tools" "$client_key" > /home/benchmark/.ssh/authorized_keys
-chown benchmark:benchmark /home/benchmark/.ssh/authorized_keys
-chmod 600 /home/benchmark/.ssh/authorized_keys
+chown root:root /home/benchmark/.ssh/authorized_keys
+chmod 644 /home/benchmark/.ssh/authorized_keys
 printf '%s\n' "$revision" > /etc/fair-benchmarks/ready

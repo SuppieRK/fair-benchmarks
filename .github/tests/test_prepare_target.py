@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/prepare-benchmark-target
 
 
 @pytest.fixture
-def prepare(tmp_path):
+def prepare(tmp_path, monkeypatch):
     import runpy
 
     command = runpy.run_path(str(SCRIPT))["prepare"]
@@ -42,14 +42,8 @@ def prepare(tmp_path):
     )
     revision = git("-C", origin, "rev-parse", "HEAD")
     git("clone", "-q", origin, checkout)
-    # Use the same HTTPS URL as production but resolve it to the local public test fixture.
-    git(
-        "-C",
-        checkout,
-        "config",
-        f"url.{origin}.insteadOf",
-        "https://github.com/example/project.git",
-    )
+    # Stage from a fresh repository exactly as the managed launcher does.
+    monkeypatch.setitem(command.__globals__, "source_url", lambda _: str(origin))
     return command, checkout, workspace, revision
 
 
@@ -129,14 +123,15 @@ def test_updater_quiescence_checks_every_unit(
             target_updates.check_updates(tmp_path)
 
 
-@pytest.mark.parametrize("changed", ["harness/automation.py", "tools/strace/usr/bin/strace"])
+@pytest.mark.parametrize("changed", ["harness/tracer_install.py", "tools/strace/usr/bin/strace"])
 def test_preparation_detects_a_changed_tracer_pin_or_executable(tmp_path, changed):
     import runpy
     import shutil
 
     for source in (
         ".python-version",
-        "harness/automation.py",
+        "harness/tracer_install.py",
+        "harness/download_asset.py",
         "harness/target_updates.py",
         ".github/scripts/bootstrap-benchmark-target.sh",
         ".github/scripts/prepare-benchmark-target.py",
@@ -152,3 +147,16 @@ def test_preparation_detects_a_changed_tracer_pin_or_executable(tmp_path, change
     installed = manifest(tmp_path, tmp_path / "tools")
     (tmp_path / changed).write_bytes(b"changed")
     assert manifest(tmp_path, tmp_path / "tools") != installed
+
+
+def test_installation_mismatch_preserves_old_checkout_and_evidence(prepare):
+    command, checkout, workspace, revision = prepare
+    (workspace / "evidence").write_text("pending")
+
+    def reject(_):
+        raise ValueError("tool mismatch")
+
+    with pytest.raises(ValueError, match="tool mismatch"):
+        command(revision, "example/project", checkout, workspace, verify_installation=reject)
+    assert (workspace / "evidence").read_text() == "pending"
+    assert (checkout / "application").read_text() == "reviewed"

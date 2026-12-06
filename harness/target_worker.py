@@ -36,6 +36,7 @@ from harness.target_contract import (
     execute_target_operation,
     target_ready,
 )
+from harness.target_isolation import isolated_workspace
 from harness.target_session import external_session
 from harness.target_updates import check_updates
 from harness.verify import SCENARIOS
@@ -73,8 +74,10 @@ def serve_target(session, reader, output, identity=None):
 
 @contextmanager
 def target_lock():
+    workspace = isolated_workspace()
+    path = workspace / ".worker.lock" if workspace else TARGET_LOCK
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(TARGET_LOCK, flags, 0o600), "a") as lock:
+    with os.fdopen(os.open(path, flags, 0o600), "a") as lock:
         info = os.fstat(lock.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
@@ -93,6 +96,10 @@ def target_lock():
 
 
 def check_revision(request):
+    if isolated_workspace():
+        if Path("/etc/fair-benchmarks/ready").read_text().strip() != request["revision"]:
+            raise ValueError("Isolated checkout has another revision")
+        return
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if revision != request["revision"] or subprocess.check_output(["git", "status", "--porcelain"]):
         raise ValueError(f"Use a clean checkout of {request['revision']} on the target machine")
@@ -107,6 +114,9 @@ def check_port(request):
 
 def workspace_base(request):
     base = Path(request["workspace_dir"])
+    trusted = isolated_workspace()
+    if trusted and base != trusted:
+        raise ValueError("Unexpected isolated target workspace")
     if not base.is_absolute():
         raise ValueError("The target workspace must be an absolute path")
     base.mkdir(parents=True, exist_ok=True)
@@ -161,6 +171,8 @@ def serve_prepared_builds(request, reader, output):
     try:
         with tempfile.TemporaryDirectory(dir=base, prefix="prepared-") as temporary:
             directory = Path(temporary)
+            if isolated_workspace():
+                directory.chmod(0o711)
             with target_lock():
                 metadata = request.get("bundles")
                 if managed_ubuntu():
@@ -204,6 +216,8 @@ def target_archive(request, reader, output):
         record.mkdir()
         with tempfile.TemporaryDirectory(dir=base, prefix="benchmark-target.") as temporary:
             workspace = Path(temporary)
+            if isolated_workspace():
+                workspace.chmod(0o711)
             evidence = workspace / "evidence"
             evidence.mkdir()
             signal.alarm(lease)

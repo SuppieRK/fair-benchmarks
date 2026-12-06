@@ -157,7 +157,7 @@ if outcome == 'startup_failure':
 if outcome == 'expired':
     os.close(sys.stdin.fileno())
 identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed','prepared_build')}
-print(json.dumps({'ready': True, 'contract_version': 3, **identity}), flush=True)
+print(json.dumps({'ready': True, 'contract_version': 4, **identity}), flush=True)
 if outcome == 'expired':
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
@@ -306,7 +306,7 @@ def test_worker_samples_known_resource_phases():
     session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
     target_worker.serve_target(session, requests, output)
     ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
-    assert ready == {"ready": True, "contract_version": 3}
+    assert ready == {"ready": True, "contract_version": 4}
     assert snapshot["result"]["monotonic_after_ns"] == 11
     assert failure == {"error": "Invalid resource sampling phase"}
     assert seen == ["measurement-end"]
@@ -321,7 +321,7 @@ def test_lease_interrupt_is_not_a_recoverable_target_command_error():
     output = io.BytesIO()
     with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
         target_worker.serve_target(session, request, output)
-    assert output.getvalue() == b'{"ready": true, "contract_version": 3}\n'
+    assert output.getvalue() == b'{"ready": true, "contract_version": 4}\n'
 
 
 @pytest.mark.parametrize("transition", ["launch", "restart"])
@@ -416,7 +416,10 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
         return sample(endpoint, transfer_seconds=0.1)
 
     monkeypatch.setattr(remote_target, "sample_reference", sample_short_reference)
-    data = remote_target.check_reference_path(profile, environment={})
+    selected = sorted(os.sched_getaffinity(0))[:2]
+    data = remote_target.check_reference_path(
+        profile, environment={"BENCHMARK_REFERENCE_CPUS": json.dumps(selected)}
+    )
     assert durations == [5]
     snapshot = data.pop("target_environment")
     if managed:
@@ -427,5 +430,8 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())
     assert set(data.pop("transfer")) == {"upload", "download"}
-    assert set(data) == {"small", "bulk", "generator_cpu"}
+    generator = data.pop("generator_cpu")
+    assert set(generator) == {str(cpu) for cpu in selected}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in generator.values())
+    assert set(data) == {"small", "bulk"}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in data.values())

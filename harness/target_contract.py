@@ -12,7 +12,9 @@ from harness.lifecycle import expect_health
 from harness.resource_timeline import WINDOW_BOUNDARIES
 from harness.verify import SCENARIOS
 
-TARGET_CONTRACT_VERSION = 3
+CONTROL_SECONDS = 180
+CLEANUP_SECONDS = 15
+TARGET_CONTRACT_VERSION = 4
 TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id")
 
 

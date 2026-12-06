@@ -16,7 +16,7 @@ from uuid import UUID
 
 from harness.benchmark_hosting import CONNECTION_FILE, ssh_config
 from harness.benchmark_run import completed_attempt
-from harness.remote_target import worker_command
+from harness.ssh_transport import worker_command
 from harness.runtime import ROOT, read_json, require_python, sha256_file, write_json
 from harness.scaleway_lifecycle import Scaleway, ScalewayError, set_power
 
@@ -671,6 +671,10 @@ def run(action, environment):
     else:
         run_id = environment["GITHUB_RUN_ID"]
         attempt = environment["GITHUB_RUN_ATTEMPT"]
+        if action == "teardown" and environment.get("BENCHMARK_SOURCE_ATTEMPT"):
+            if environment.get("BENCHMARK_SOURCE_RUN_ID") != run_id:
+                raise ValueError("Cleanup must verify a lease from this workflow run")
+            attempt = environment["BENCHMARK_SOURCE_ATTEMPT"]
     label = run_label(environment["GITHUB_REPOSITORY_ID"], run_id, attempt)
     runner = Path(environment["RUNNER_TEMP"])
     receipt = runner / RECEIPT

@@ -3,9 +3,7 @@
 import argparse
 import json
 import os
-import platform
 import re
-import secrets
 import shutil
 import subprocess
 import sys
@@ -14,9 +12,9 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlopen
 from xml.etree import ElementTree
 
+from harness.download_asset import release_asset
 from harness.runtime import (
     CONTROL_ADAPTER,
     JAVA_VERSION,
@@ -25,18 +23,13 @@ from harness.runtime import (
     SHARED_JAVA_MODULE,
     logged_run,
     require_python,
-    sha256_file,
 )
+from harness.tracer_install import install_strace
 
 CI_WORKFLOW = ".github/workflows/ci.yml"
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 JACOCO_REPORT = "jacoco.xml"
-STRACE = "https://snapshot.debian.org/archive/debian/20240211T000000Z/pool/main/s/strace/"
-STRACE_PACKAGES = {
-    "x86_64": ("amd64", "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"),
-    "aarch64": ("arm64", "751817724af91cb95df566a21a154f9a7dcdd938e700e5cb9a5a47eb19752ea2"),
-}
 JAVA_EXECUTABLE = "bin/java"
 REQUIRED_JAVA_METHODS = {
     "bench/workload/Workloads": {
@@ -52,23 +45,6 @@ REQUIRED_JAVA_METHODS = {
     "bench/workload/Rooms": {"open", "text", "binary", "closed"},
     "bench/workload/JsonCodecs": {"httpMapper"},
 }
-
-
-def release_asset(url, sha256, destination):
-    for attempt in range(3):
-        try:
-            address = url if attempt == 0 else f"{url}?retry={secrets.token_hex(4)}"
-            with urlopen(address, timeout=15) as response:
-                if not response.url.startswith("https://"):
-                    raise ValueError(f"Insecure release redirect from {url}")
-                with destination.open("wb") as file:
-                    shutil.copyfileobj(response, file, length=1024 * 1024)
-            if sha256_file(destination) != sha256:
-                raise ValueError(f"Incorrect SHA-256 for {url}")
-            return
-        except OSError:
-            if attempt == 2:
-                raise
 
 
 def install_java(home):
@@ -118,18 +94,6 @@ def pip_install(*requirements):
         ],
         check=True,
     )
-
-
-def install_strace(runner):
-    arch, digest = STRACE_PACKAGES[platform.machine()]
-    deb = runner / "strace.deb"
-    home = runner / "strace"
-    release_asset(f"{STRACE}strace_6.1-0.1_{arch}.deb", digest, deb)
-    subprocess.run(["dpkg-deb", "--extract", deb, home], check=True)
-    binary = home / "usr/bin/strace"
-    subprocess.run([binary, "--version"], check=True)
-    deb.unlink()
-    return binary
 
 
 def action_strace(runner):

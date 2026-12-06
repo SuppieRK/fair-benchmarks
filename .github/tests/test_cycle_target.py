@@ -321,6 +321,7 @@ time.sleep(5)
         type(profile), "command", lambda self: [sys.executable, "-B", "-c", worker, str(pid_file)]
     )
     monkeypatch.setattr(remote_target, "CLEANUP_SECONDS", 0.1)
+    monkeypatch.setattr("harness.ssh_transport.CLEANUP_SECONDS", 0.1)
     (tmp_path / "evidence").mkdir()
     session = remote_target.RemoteTargetSession(
         runtime.Adapter("python", "aiohttp"),

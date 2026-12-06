@@ -46,7 +46,7 @@ def measured_target_contract(revision, *, root=ROOT):
             for name in node.targets
         )
     ]
-    if len(versions) != 1 or type(versions[0]) is not int or versions[0] not in {1, 2, 3}:
+    if len(versions) != 1 or type(versions[0]) is not int or versions[0] not in {1, 2, 3, 4}:
         raise ValueError("Unrecognized target contract in the measured Git tree")
     return versions[0]
 
@@ -60,6 +60,6 @@ def measurement_revision(revision, *, root=ROOT):
     for entry in entries.split(b"\0"):
         if entry:
             name = entry.split(b"\t", 1)[1].decode()
-            if not name.startswith("harness/hosting/") and name not in excluded:
+            if name not in excluded:
                 digest.update(entry + b"\0")
     return digest.hexdigest()

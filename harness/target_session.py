@@ -30,6 +30,7 @@ from harness.runtime import (
     source_hashes,
     write_json,
 )
+from harness.target_isolation import PROFILE, isolated_workspace
 from harness.verify import (
     SCENARIOS,
     conformance,
@@ -122,6 +123,7 @@ class LocalTargetSession:
         seeds = request["seeds"]
         descriptor = request["prepared_build"]
         cycle = {
+            "isolation": PROFILE if isolated_workspace() else None,
             **{
                 key: request[key]
                 for key in (

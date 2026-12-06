@@ -1,16 +1,18 @@
-#!/usr/bin/python3
-"""Refresh the two dedicated benchmark directories as the restricted SSH user."""
+#!/usr/bin/python3 -I
+"""Materialize a reviewed revision without trusting the previous working tree."""
 
+import hashlib
+import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 CHECKOUT = Path("/opt/fair-benchmarks")
 WORKSPACE = Path("/home/benchmark/.local/state/fair-benchmarks")
 CONFIG = Path("/etc/fair-benchmarks")
-
-
 TOOLS = Path("/opt/fair-benchmarks-tools")
 
 
@@ -20,7 +22,8 @@ def installation_manifest(checkout, tools):
             "sha256sum",
             tools / "strace/usr/bin/strace",
             ".python-version",
-            "harness/automation.py",
+            "harness/tracer_install.py",
+            "harness/download_asset.py",
             "harness/target_updates.py",
             ".github/scripts/bootstrap-benchmark-target.sh",
             ".github/scripts/prepare-benchmark-target.py",
@@ -30,57 +33,107 @@ def installation_manifest(checkout, tools):
     )
 
 
-def prepare(revision, repository, checkout, workspace):
+def source_url(repository):
+    return f"https://github.com/{repository}.git"
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=root,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        },
+    )
+
+
+def verify_tree(checkout, revision):
+    if git(checkout, "rev-parse", "HEAD").decode().strip() != revision:
+        raise ValueError("Unexpected target revision")
+    expected = set()
+    for entry in git(checkout, "ls-tree", "-rz", revision).split(b"\0"):
+        if not entry:
+            continue
+        attributes, name = entry.split(b"\t", 1)
+        mode, _, digest = attributes.split()
+        path = checkout / os.fsdecode(name)
+        permissions = path.lstat().st_mode
+        if stat.S_ISLNK(permissions):
+            actual_mode, contents = b"120000", os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(permissions):
+            actual_mode = b"100755" if permissions & stat.S_IXUSR else b"100644"
+            contents = path.read_bytes()
+        else:
+            raise ValueError("Invalid reviewed tree member")
+        actual = hashlib.sha1(b"blob %d\0" % len(contents) + contents, usedforsecurity=False)
+        if actual_mode != mode or actual.hexdigest().encode() != digest:
+            raise ValueError("Working tree differs from reviewed commit")
+        expected.add(path)
+    actual_files = {
+        file
+        for file in checkout.rglob("*")
+        if ".git" not in file.relative_to(checkout).parts
+        and (file.is_symlink() or not file.is_dir())
+    }
+    if expected != actual_files:
+        raise ValueError("Unexpected files in reviewed tree")
+
+
+def prepare(revision, repository, checkout, workspace, *, verify_installation=None):
     if not re.fullmatch(r"[a-f0-9]{40}", revision) or not re.fullmatch(
         r"[\w.-]+/[\w.-]+", repository, re.ASCII
     ):
         raise ValueError("Expected a repository and exact reviewed revision")
-    if any(path.resolve(strict=True) != path for path in (workspace, checkout, checkout / ".git")):
-        raise ValueError("Expected dedicated checkout and workspace directories")
-    # Reject nested mount points, including bind mounts on the same filesystem.
-    for mount in Path("/proc/self/mountinfo").read_text().splitlines():
-        target = Path(mount.split()[4].replace(r"\040", " "))
-        if target.is_relative_to(workspace) or target.is_relative_to(checkout):
-            raise ValueError("The dedicated benchmark directories must not contain mounts")
-    git = ["git", "-C", checkout, "-c", "core.hooksPath=/dev/null"]
-    top = subprocess.check_output([*git, "rev-parse", "--show-toplevel"], text=True).strip()
-    if (
-        Path(top) != checkout
-        or checkout.is_relative_to(workspace)
-        or workspace.is_relative_to(checkout)
+    roots = (workspace, checkout)
+    if any(p.resolve(strict=True) != p for p in roots) or any(
+        p.is_relative_to(q) for p, q in (roots, roots[::-1])
     ):
         raise ValueError("Expected separate dedicated checkout and workspace directories")
-    subprocess.run(
-        [
-            *git,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--depth=1",
-            f"https://github.com/{repository}.git",
-            revision,
-        ],
-        check=True,
-    )
-    subprocess.run([*git, "checkout", "--quiet", "--detach", "--force", revision], check=True)
-    subprocess.run([*git, "clean", "-ffdxq"], check=True)
-    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    if head != revision or subprocess.check_output([*git, "status", "--porcelain"]):
-        raise ValueError("Could not establish a clean checkout of the reviewed revision")
+    for mount in Path("/proc/self/mountinfo").read_text().splitlines():
+        target = Path(mount.split()[4].replace(r"\040", " "))
+        if any(target.is_relative_to(p) for p in roots):
+            raise ValueError("The dedicated benchmark directories must not contain mounts")
+    with tempfile.TemporaryDirectory(dir=checkout.parent) as temp:
+        fresh = Path(temp) / "checkout"
+        fresh.mkdir()
+        git(fresh, "init", "--quiet")
+        git(fresh, "fetch", "--quiet", "--no-tags", "--depth=1", source_url(repository), revision)
+        git(fresh, "checkout", "--quiet", "--detach", revision)
+        verify_tree(fresh, revision)
+        if verify_installation:
+            verify_installation(fresh)
+        checkout.rename(Path(temp) / "previous")
+        try:
+            fresh.rename(checkout)
+        except OSError:
+            (Path(temp) / "previous").rename(checkout)
+            raise
     subprocess.run(["find", "-P", workspace, "-xdev", "-mindepth", "1", "-delete"], check=True)
-    return head
+    return revision
+
+
+def verify_installation(tree):
+    if installation_manifest(tree, TOOLS) != (CONFIG / "installation.sha256").read_bytes():
+        raise ValueError("Installed tools differ from reviewed checkout; re-bootstrap target")
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--installation-manifest"]:
         sys.stdout.buffer.write(installation_manifest(CHECKOUT, TOOLS))
-        sys.exit(0)
-    if len(sys.argv) != 2:
-        sys.exit("Provide one reviewed commit")
-    head = prepare(sys.argv[1], (CONFIG / "repository").read_text().strip(), CHECKOUT, WORKSPACE)
-    # Bootstrap-managed tools and the installed routing rule must match this checkout.
-    if installation_manifest(CHECKOUT, TOOLS) != (CONFIG / "installation.sha256").read_bytes():
-        sys.exit(
-            "Installed target tools differ from the reviewed checkout; re-bootstrap the target"
+    elif sys.argv[1:] == ["--verify"]:
+        verify_tree(CHECKOUT, (CONFIG / "ready").read_text().strip())
+    elif len(sys.argv) == 2:
+        head = prepare(
+            sys.argv[1],
+            (CONFIG / "repository").read_text().strip(),
+            CHECKOUT,
+            WORKSPACE,
+            verify_installation=verify_installation,
         )
-    print(head)
+        (CONFIG / "ready").write_text(head + "\n")
+        print(head)
+    else:
+        sys.exit("Provide one reviewed commit")

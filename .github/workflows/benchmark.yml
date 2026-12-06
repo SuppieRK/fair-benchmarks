@@ -73,6 +73,9 @@ jobs:
 
   benchmark:
     needs: build-bundles
+    outputs:
+      lease_attempt: ${{ steps.record.outputs.attempt }}
+      lease_id: ${{ steps.lease.outputs.artifact-id }}
     name: Benchmark one server
     if: inputs.java_reviewed && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -135,8 +138,11 @@ jobs:
           BENCHMARK_SCALEWAY_PROJECT_ID: ${{ vars.BENCHMARK_SCALEWAY_PROJECT_ID }}
           BENCHMARK_SCALEWAY_ZONE: ${{ vars.BENCHMARK_SCALEWAY_ZONE }}
           BENCHMARK_SCALEWAY_INSTANCE_ID: ${{ vars.BENCHMARK_SCALEWAY_INSTANCE_ID }}
-        run: python -B -m harness.scaleway_target record
+        run: |
+          python -B -m harness.scaleway_target record
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Upload the cleanup receipt
+        id: lease
         if: inputs.target_mode != 'external'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -222,5 +228,6 @@ jobs:
       - uses: ./.github/actions/delete-benchmark-target
         with:
           run-id: ${{ github.run_id }}
-          attempt: ${{ github.run_attempt }}
+          attempt: ${{ needs.benchmark.outputs.lease_attempt || github.run_attempt }}
+          receipt-id: ${{ needs.benchmark.outputs.lease_id }}
           scaleway-key: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
