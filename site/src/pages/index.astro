@@ -1,4 +1,5 @@
 ---
+import LaunchFailures from "../components/LaunchFailures.astro";
 import Site from "../layouts/Site.astro";
 import WithdrawalNotice from "../components/WithdrawalNotice.astro";
 import RunOverview from "../components/RunOverview.astro";
@@ -70,7 +71,7 @@ const previews = latestServerRuns(runs);
             <strong><a href={route(runPath(run))}>{run.server && `${run.server.id} ${run.server.version ?? "version unavailable"} · `}{formatDate(run.started_at)}</a></strong>
             <span>Run {keyFor(run)} · {complete(run) ? "Complete" : run.conclusion.replaceAll("_", " ")} · UTC</span>
             {run.withdrawal && <WithdrawalNotice withdrawal={run.withdrawal} />}
-            {!complete(run) && <p class="status">{[...new Set(Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario?.adapters ?? {}).flatMap((result) => result.launches?.map((launch) => launch.failure?.type).filter(Boolean) ?? [])))].join(", ")}</p>}
+            {!complete(run) && <LaunchFailures run={run} />}
           </li>
         ))}
       </ul>

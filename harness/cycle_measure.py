@@ -116,6 +116,8 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
             try:
                 window = measure_cycle_window(session, driver, prepared, directory, profile, spec)
                 verdict = window["verdict"]
+                if window.get("failure") and not outcome.get("failure"):
+                    outcome["failure"] = {"type": window["failure"]["type"], "stage": scenario}
                 verdicts[name] = verdict
                 sample = {"evidence": f"windows/{name}/window.json", "verdict": verdict}
                 if name == "warmup-1":
@@ -168,6 +170,7 @@ def measure_launch(
         "phases": phases,
     }
     exit_code = 1
+    stage = "session"
     try:
         if generator_host is None:
             generator_host = allocated_inventories(
@@ -214,17 +217,23 @@ def measure_launch(
                     passes.append(("probes", slice(2, 4)))
                 for group, arms in passes:
                     for scenario, directory, workload, specs in workloads:
+                        stage = scenario
                         with phase(phases[group], scenario):
                             passed = measure_workload(
                                 session, endpoint, inputs, directory, workload, specs[arms]
                             )
+                            if not passed and "failure" not in launch:
+                                failure = read_json(directory / RESULT_DOCUMENT).get("failure")
+                                if failure:
+                                    launch["failure"] = failure
                             ok = ok and passed
+                        stage = "session"
             exit_code = int(not ok)
     except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         exit_code, _ = interruption_outcome(error)
-        launch["failure"] = {"type": type(error).__name__, "stage": "session"}
+        launch["failure"] = {"type": type(error).__name__, "stage": stage}
     except RUN_FAILURES as error:
-        launch["failure"] = {"type": type(error).__name__, "stage": "session"}
+        launch["failure"] = {"type": type(error).__name__, "stage": stage}
     finally:
         with process_transition(CHILD_SIGNALS):
             launch["exit_code"] = exit_code

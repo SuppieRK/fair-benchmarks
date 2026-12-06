@@ -12,6 +12,30 @@ export const warmupText = (profile) => profile.later_warmup_seconds == null ? `$
 export const intervalText = (bounds) => bounds ? `${format(bounds[0])}–${format(bounds[1])}` : "—";
 export const excludedFromScoring = (run, workload, id) => run.scoring?.exclusions?.[workload]?.includes(id) ?? false;
 
+function describeLaunchFailure(number, failure) {
+  const name = number === 0 ? "Control" : `Launch ${number}`;
+  if (["TimeoutError", "TimeoutExpired"].includes(failure.type)) {
+    return `${name} timed out${failure.stage ? ` during ${failure.stage}` : ""}.`;
+  }
+  return `${name} failed${failure.stage ? ` during ${failure.stage}` : ""} (${failure.type}).`;
+}
+
+export function launchFailureMessages(run, adapter) {
+  const messages = new Set();
+  for (const row of run.cycle?.schedule ?? []) {
+    if (row.failure?.type) messages.add(describeLaunchFailure(row.launch, row.failure));
+  }
+  for (const scenario of Object.values(run.scenarios)) {
+    for (const [id, result] of Object.entries(scenario?.adapters ?? {})) {
+      if (adapter && id !== adapter) continue;
+      for (const row of result.launches ?? []) {
+        if (row.failure?.type) messages.add(describeLaunchFailure(row.launch, row.failure));
+      }
+    }
+  }
+  return [...messages];
+}
+
 export function webhookLatencyScope(workload, windows) {
   if (workload !== "webhook") return null;
   const measured = windows.filter((window) => Number.isFinite(window?.p95_ms));

@@ -93,7 +93,7 @@ def staged_runner(env, runner):
     return runner / "benchmark-evidence/cycle"
 
 
-@pytest.mark.parametrize("failed_launch", [None, 2])
+@pytest.mark.parametrize("failed_launch", [None, 2, 4])
 def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     runner, tmp_path, monkeypatch, failed_launch
 ):
@@ -129,6 +129,14 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         assert generator_host["cpu_ids"] == [0, 2]
         assert generator_host["allocations"]["health"] == "health"
         observed.append((adapter.name, n))
+        if n == failed_launch == 4:
+            raise TimeoutError("private diagnostic")
+        if n == failed_launch:
+            (work / "evidence").mkdir()
+            write_json(
+                work / "evidence/launch.json",
+                {"failure": {"type": "TimeoutError", "stage": "session"}},
+            )
         (work / "evidence.tar.gz").write_bytes(b"synthetic archive")
         (work / "evidence.tar.gz.sha256").write_text("checksum")
         return int(n == failed_launch)
@@ -154,6 +162,14 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         ]
         uploads.append(folder.name if folder else "manifest")
 
+    if failed_launch == 4:
+        with pytest.raises(TimeoutError):
+            benchmark_actions.run_cycle(runner, results=results, checkpoint=checkpoint)
+        last = read_json(results / "cohort.json")["launches"][-1]
+        assert last["launch"] == 4
+        assert last["failure"] == {"type": "TimeoutError", "stage": "launch"}
+        assert "launch-4" not in uploads
+        return
     assert benchmark_actions.run_cycle(runner, results=results, checkpoint=checkpoint) == int(
         failed_launch is not None
     )
@@ -162,6 +178,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
     cohort = read_json(results / "cohort.json")
     assert cohort["target_contract_version"] == 5
+    if failed_launch:
+        assert cohort["launches"][-1]["failure"] == {"type": "TimeoutError", "stage": "session"}
     assert cohort["conformance_bundle"]["bytes"] == 50
     assert cohort["prepared_builds"]["java/javalin"]["bundle_sha256"] == "c" * 64
     assert set(cohort["reference_path"]) == {"before", "after"}

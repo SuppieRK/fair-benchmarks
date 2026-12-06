@@ -4,7 +4,7 @@ import json
 import os
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from harness.automation import adapter_matrix, select_server
@@ -76,6 +76,15 @@ def check_dispatch(environment):
     runner_details = runner_identity(environment)
     if not runner_details or runner_details["environment"] != "github-hosted":
         raise ValueError("Run the benchmark cohort on a GitHub-hosted Actions runner")
+
+
+@contextmanager
+def record_launch_failure(row, stage):
+    try:
+        yield
+    except (Exception, KeyboardInterrupt) as error:
+        row["failure"] = {"type": type(error).__name__, "stage": stage}
+        raise
 
 
 def cycle_profiles(raw):
@@ -263,15 +272,21 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                     )
                 write_manifest(manifest, cohort)
                 for number, order in enumerate(orders):
-                    job.check(number)
                     name = f"launch-{number}" if number else "control"
                     adapter = candidate if number else control
                     with tempfile.TemporaryDirectory(dir=directory, prefix=f"{name}.") as workspace:
                         work = Path(workspace)
                         row = {"launch": number, "order": order, "exit_code": 1}
                         cohort["launches"].append(row)
+                        write_manifest(manifest, cohort)
                         try:
-                            with job.measure(number), phase(phases, name):
+                            with record_launch_failure(row, "budget"):
+                                job.check(number)
+                            with (
+                                record_launch_failure(row, "launch"),
+                                job.measure(number),
+                                phase(phases, name),
+                            ):
                                 row["exit_code"] = measure_launch(
                                     adapter,
                                     work,
@@ -283,6 +298,10 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                     ssh_config=ssh_path,
                                     generator_host=inventory,
                                 )
+                            if row["exit_code"] and (work / "evidence/launch.json").is_file():
+                                failure = read_json(work / "evidence/launch.json").get("failure")
+                                if failure:
+                                    row["failure"] = failure
                         finally:
                             write_manifest(manifest, cohort)
                             if (work / "evidence.tar.gz.sha256").is_file():
@@ -290,7 +309,10 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                 out.mkdir()
                                 for filename in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
                                     (work / filename).rename(out / filename)
-                                with phase(phases, f"checkpoint-{name}"):
+                                with (
+                                    record_launch_failure(row, "checkpoint"),
+                                    phase(phases, f"checkpoint-{name}"),
+                                ):
                                     checkpoint(results, out, cohort, markers)
                     if row["exit_code"]:
                         break

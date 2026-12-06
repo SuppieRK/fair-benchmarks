@@ -1,4 +1,5 @@
 ---
+import LaunchFailures from "../../../components/LaunchFailures.astro";
 import Site from "../../../layouts/Site.astro";
 import WithdrawnRun from "../../../components/WithdrawnRun.astro";
 import RunOverview from "../../../components/RunOverview.astro";
@@ -13,5 +14,6 @@ const { run } = Astro.props;
   <p class="crumbs"><a href={route()}>Results</a></p>
   <header class="page-intro"><h1>Run {keyFor(run)}</h1></header>
   {run.withdrawal ? <WithdrawnRun run={run} /> : <RunOverview run={run} showRunId={false} />}
+  <LaunchFailures run={run} />
   <RunSetup run={run} />
 </Site>

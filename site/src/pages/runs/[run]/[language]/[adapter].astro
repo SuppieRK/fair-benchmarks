@@ -1,4 +1,5 @@
 ---
+import LaunchFailures from "../../../../components/LaunchFailures.astro";
 import Site from "../../../../layouts/Site.astro";
 import WithdrawalNotice from "../../../../components/WithdrawalNotice.astro";
 import ScoreBreakdown from "../../../../components/ScoreBreakdown.astro";
@@ -41,6 +42,7 @@ const workloads = Object.entries(scenarios);
     </div>
   </div>
   {run.withdrawal && <WithdrawalNotice withdrawal={run.withdrawal} />}
+  <LaunchFailures run={run} adapter={id} />
   <nav class="page-links" aria-label="Framework results">
     <a href="#evidence-heading">Measurements <span aria-hidden="true">↓</span></a>
     {!run.withdrawal && <a href={route(boardId ? `leaderboards/${boardId}/compare/` : `${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>}
