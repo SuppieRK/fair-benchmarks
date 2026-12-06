@@ -1,6 +1,5 @@
 """Measure one fresh external process across the seven staged workloads."""
 
-
 from harness.cycle_inputs import cycle_fixture_rate, window_plan
 from harness.host_inventory import host_inventory, workload_protocol
 from harness.measure import bundle
