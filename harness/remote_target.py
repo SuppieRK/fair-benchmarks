@@ -27,6 +27,7 @@ from harness.target_contract import (
     check_prepared_build,
     check_target_ready,
 )
+from harness.window_quality import TRANSFER_SECONDS
 
 CONTROL_SECONDS = 180
 CLEANUP_SECONDS = 15
@@ -228,7 +229,9 @@ def check_reference_path(profile, *, environment):
             if reply.get("ready") is not True:
                 raise ValueError("External benchmark reference endpoint did not become ready")
             check_contract(reply)
-            samples = sample_reference(profile.benchmark_endpoint)
+            samples = sample_reference(
+                profile.benchmark_endpoint, transfer_seconds=TRANSFER_SECONDS
+            )
             samples.update(target_cpu=reply["target_cpu"], generator_cpu=cpu_reference())
             channel.send("stop")
             if process.wait(timeout=15):

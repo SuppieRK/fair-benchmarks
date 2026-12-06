@@ -376,10 +376,15 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
         **{**PROFILE, "backend_port": port, "benchmark_endpoint": f"http://127.0.0.1:{port}"},
     )
     sample = remote_target.sample_reference
-    monkeypatch.setattr(
-        remote_target, "sample_reference", lambda endpoint: sample(endpoint, transfer_seconds=0.1)
-    )
+    durations = []
+
+    def sample_short_reference(endpoint, *, transfer_seconds=None):
+        durations.append(transfer_seconds)
+        return sample(endpoint, transfer_seconds=0.1)
+
+    monkeypatch.setattr(remote_target, "sample_reference", sample_short_reference)
     data = remote_target.check_reference_path(profile, environment={})
+    assert durations == [5]
     target = data.pop("target_cpu")
     assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())
