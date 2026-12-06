@@ -1,10 +1,18 @@
 ---
+import Site from "../../../layouts/Site.astro";
+import WithdrawnRun from "../../../components/WithdrawnRun.astro";
 import ResultComparison from "../../../components/ResultComparison.astro";
-import { keyFor, readSnapshots } from "../../../lib/results.mjs";
+import { keyFor, readSnapshots, route, runPath } from "../../../lib/results.mjs";
 
 export function getStaticPaths() {
   return readSnapshots().map((run) => ({ params: { run: keyFor(run) }, props: { run } }));
 }
 const { run } = Astro.props;
 ---
-<ResultComparison run={run} />
+{run.withdrawal ? (
+  <Site title={`Withdrawn comparison · Run ${keyFor(run)}`}>
+    <p class="crumbs"><a href={route()}>Results</a> / <a href={route(runPath(run))}>Run {keyFor(run)}</a></p>
+    <h1>Run {keyFor(run)} comparison</h1>
+    <WithdrawnRun run={run} />
+  </Site>
+) : <ResultComparison run={run} />}

@@ -1,12 +1,15 @@
 ---
 import Site from "../layouts/Site.astro";
+import WithdrawalNotice from "../components/WithdrawalNotice.astro";
 import RunOverview from "../components/RunOverview.astro";
 import { complete, format, formatDate, keyFor, latestServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
 const runs = readSnapshots();
 const boards = qualifiedBoards(runs);
 const board = boards[0];
-const versioned = runs.some((run) => run.schema === 2);
-const latest = runs.filter((run) => run.schema === 1).find(complete) ?? runs.find((run) => run.schema === 1);
+const currentRuns = runs.filter((run) => !run.withdrawal);
+const versioned = currentRuns.some((run) => run.schema === 2);
+const legacy = currentRuns.filter((run) => run.schema === 1);
+const latest = legacy.find(complete) ?? legacy[0];
 const otherRuns = versioned ? runs : runs.filter((run) => run !== latest);
 const previews = latestServerRuns(runs);
 ---
@@ -44,8 +47,8 @@ const previews = latestServerRuns(runs);
     </>
   ) : (
     <section class="panel notice" aria-labelledby="results">
-      <h2 id="results">Results are pending</h2>
-      <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>
+      <h2 id="results">{runs.length ? "No current results" : "Results are pending"}</h2>
+      {!runs.length && <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>}
     </section>
   )}
   {boards.length > 1 && (
@@ -66,6 +69,7 @@ const previews = latestServerRuns(runs);
           <li class="panel card">
             <strong><a href={route(runPath(run))}>{run.server && `${run.server.id} ${run.server.version ?? "version unavailable"} · `}{formatDate(run.started_at)}</a></strong>
             <span>Run {keyFor(run)} · {complete(run) ? "Complete" : run.conclusion.replaceAll("_", " ")} · UTC</span>
+            {run.withdrawal && <WithdrawalNotice withdrawal={run.withdrawal} />}
             {!complete(run) && <p class="status">{[...new Set(Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario?.adapters ?? {}).flatMap((result) => result.launches?.map((launch) => launch.failure?.type).filter(Boolean) ?? [])))].join(", ")}</p>}
           </li>
         ))}
