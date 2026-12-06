@@ -103,11 +103,13 @@ def test_audit_distinguishes_ssh_alias_from_public_jar_vocabulary(tmp_path, dest
 
 
 def test_http_host_alias_in_connection_context(tmp_path):
-    markers = secret_markers({
-        "BENCHMARK_ENDPOINT": "http://target:8080",
-        "BENCHMARK_SSH_DESTINATION": "user@private.example",
-        "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-material",
-    })
+    markers = secret_markers(
+        {
+            "BENCHMARK_ENDPOINT": "http://target:8080",
+            "BENCHMARK_SSH_DESTINATION": "user@private.example",
+            "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-material",
+        }
+    )
     path = tmp_path / "outer.tar.gz"
     path.write_bytes(packed({"remote-target.json": b'{"role":"target"}'}))
     audit_evidence(path, markers)

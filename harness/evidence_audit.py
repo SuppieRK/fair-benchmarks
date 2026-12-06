@@ -26,7 +26,7 @@ def secret_markers(environment):
     if "." not in host and ":" not in host:
         values = {f"://{host}", f"@{host}", f"hostname {host}"}
         for field in ("host", "hostname", "endpoint", "benchmark_endpoint"):
-            values.update((f'{field}:{host}', f'"{field}":"{host}"', f"{field}={host}"))
+            values.update((f"{field}:{host}", f'"{field}":"{host}"', f"{field}={host}"))
     # A single-label SSH alias can also be an ordinary word in public libraries.
     # The full SSH destination and the actual benchmark endpoint remain private.
     if "@" in destination:

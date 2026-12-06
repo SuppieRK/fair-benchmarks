@@ -390,7 +390,10 @@ def cycle_qualification(windows):
     summarize_baseline_capacity(windows, summary)
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(
-        probe and probe.get("verdict") == "pass" and probe.get("warmup_verdict", "pass") == "pass" and probe.get("capacity_flags") == []
+        probe
+        and probe.get("verdict") == "pass"
+        and probe.get("warmup_verdict", "pass") == "pass"
+        and probe.get("capacity_flags") == []
         for probe in probes
     ):
         flags.append("concurrency_probe_inconclusive")
