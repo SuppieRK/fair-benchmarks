@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { collectReleases, fetchCatalog } from "../scripts/fetch-results.mjs";
+import { collectReleases, fetchCatalog, snapshotWriter } from "../scripts/fetch-results.mjs";
 import { frameworkProfile, leaderboard, scoreBreakdown, workloadRanking } from "../src/lib/presentation.mjs";
 import {
   adaptersFor, complete, format, keyFor, latestServerRuns, mib, percentage, qualifiedBoards, rankings, readSnapshots, scenarios,
@@ -247,6 +247,9 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(html("methodology"), /id="workloads"/);
     assert.match(html("methodology"), /verified subscriber deliveries per second/);
     const run = snapshot();
+    run.scenarios.health.adapters["java/javalin"].launches = [
+      { launch: 2, window_failure: { window: "probe-1", reason: "request_framing_missing" } },
+    ];
     run.scenarios.health.anchor = { after: {status: "failed", asset: "anchor-after--health.tar.gz", sha256: digest} };
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
     if (external) {
@@ -279,6 +282,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(detail, /9\.09<small> of 18<\/small>/);
     assert.match(detail, /8\.8–9\.4/);
     assert.match(detail, /<details id="health" open/);
+    assert.match(detail, /Launch 2 double-load probe failed — HTTP request bytes below minimum/);
     assert.match(html("runs", "129-2", "java", "javalin"), /no published evidence/);
     const runDetail = html("runs", "128-2");
     assert.match(runDetail, /id="run-details"/);
@@ -293,7 +297,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       assert.match(cyclePage, /Not run/);
       assert.match(cyclePage, /Double-concurrency probe ratio/);
       assert.equal(cycle.cycle.target_contract_version, 6);
-      assert.match(cyclePage, /Active webhook clients/);
+      assert.match(cyclePage, /Load driver activity/);
       assert.equal(cycle.scores["java/javalin"].displayed, 50.5);
       assert.match(cyclePage, /Six-launch median/);
       assert.match(cyclePage, /Launch 3 ·/);
@@ -480,7 +484,7 @@ test("a measured bundled release requires both named archives with immutable dig
 
 test("downloads the publisher's compact snapshot for a 1,536-CPU target", {
   skip: !process.env.BENCHMARK_SCHEMA_FIXTURE,
-}, async () => {
+}, async (t) => {
   const runs = JSON.parse(readFileSync(process.env.BENCHMARK_SCHEMA_FIXTURE, "utf8"));
   const run = runs.find((entry) => entry.cycle?.host_inventories);
   const server = run.server.id;
@@ -507,7 +511,17 @@ test("downloads the publisher's compact snapshot for a 1,536-CPU target", {
     ],
   };
   const index = [{ tag, digest, revision: run.revision }];
-  const [downloaded] = await collectReleases([release], () => content, tag, index);
+  const folder = mkdtempSync(join(process.cwd(), ".catalog-test-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const path = join(folder, "catalog.json");
+  index[0].withdrawal = { date: "2026-12-06", reason: "Recheck the target" };
+  const records = await collectReleases([release], () => content, tag, index, snapshotWriter(path));
+  assert.deepEqual(records, index);
+  assert.ok(JSON.stringify({ records: Array(150).fill(records[0]) }).length < 100_000);
+  writeFileSync(path, JSON.stringify({records}));
+  assert.deepEqual(readFileSync(path + ".records/" + digest.slice(7)), content);
+  const [downloaded] = readSnapshots(path);
+  assert.deepEqual(downloaded.withdrawal, index[0].withdrawal);
   for (const scenario of Object.values(downloaded.scenarios)) {
     const adapter = scenario.adapters[server];
     assert.deepEqual(adapter.target.cpu_ids, cpus);

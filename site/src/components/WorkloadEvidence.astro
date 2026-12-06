@@ -10,6 +10,9 @@ const result = cohort?.adapters[id];
 const status = workloadStatus(run, workload, id, result);
 const stats = passingStats(result);
 const qualification = result?.qualification;
+const rejected = (result?.launches ?? []).filter((launch) => launch.window_failure);
+const phaseNames = { "measurement-1": "baseline", "warmup-1": "baseline warm-up", "probe-1": "double-load probe", "warmup-probe-1": "double-load warm-up" };
+const reasonText = (code) => code === "request_framing_missing" ? "HTTP request bytes below minimum" : code.replaceAll("_", " ");
 const windows = result?.windows ?? [];
 const starts = result?.startup ?? [];
 const latencyScope = webhookLatencyScope(workload, windows.filter((window) => window.verdict === "pass"));
@@ -27,6 +30,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         {status === "Excluded" ? " This workload is excluded from scoring." : status !== "Measured" && ` ${status}.`}
         {result.launch_interval && ` Launch median 95% interval ${intervalText([result.launch_interval.low, result.launch_interval.high])}.`}
       </p>
+      {rejected.map(({ launch, window_failure }) => <p class="status">Launch {launch} {phaseNames[window_failure.window] ?? window_failure.window} failed — {reasonText(window_failure.reason)}.</p>)}
       <dl class="fact-grid brief-facts">
         <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}{latencyScope && <small class="metric-note">{latencyScope}</small>}</dd></div>
         <div><dt>Completed correctly</dt><dd>{percentage(stats.correct_completion_share)}</dd></div>
@@ -59,7 +63,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
       {workload === "websocket" && id === "java/jooby" && (result.runtime?.framework_version ?? run.server?.version) === "4.6.0" &&
         <p class="status">Jooby uses its bundled Jetty connector to distinguish text and binary WebSocket frames.</p>}
       <details open data-collapsed class="disclosure">
-        <summary>Measurement windows <small>{passing} of {windows.length} passing</small></summary>
+        <summary>Measurement windows <small>{passing} of {windows.length} baseline windows passing</small></summary>
         <div class="disclosure-body">
           {windows.length ? (
             <div class="scroll-table" tabindex="0" role="region" aria-label={`${info.name} measurement results`}>
@@ -132,7 +136,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   {window.measured_target_cpu && <div><dt>Target CPU during measurement</dt><dd>{percentage(window.measured_target_cpu.lower)}–{percentage(window.measured_target_cpu.upper)}</dd></div>}
                   <div><dt>{run.methodology_version >= 5 ? "Target CPU across generator invocation" : "Target CPU share"}</dt><dd>{percentage(window.target_busy)}</dd></div>
                   <div><dt>Target peak RSS</dt><dd>{withUnit(window.target_after?.peak_rss_kib, "MiB", 1024)}</dd></div>
-                  {window.client_load && <div><dt>Active webhook clients</dt><dd>{window.client_load.active} / {window.client_load.configured} · longest idle gap {withUnit(window.client_load.max_idle_gap_ns, "ms", 1_000_000)} · highest idle share {percentage(window.client_load.max_idle_share)}</dd></div>}
+                  {window.client_load && <div><dt>Load driver activity</dt><dd>{window.client_load.active != null && `${window.client_load.active} / ${window.client_load.configured} active · `}longest idle gap {withUnit(window.client_load.max_idle_gap_ns, "ms", 1_000_000)} · highest idle share {percentage(window.client_load.max_idle_share)}</dd></div>}
                   <div><dt>Generator CPU share</dt><dd>{percentage(window.generator_busy)}</dd></div>
                   <div><dt>Generator CPU time</dt><dd>{withUnit(window.generator_cpu_seconds, "s")}</dd></div>
                   <div><dt>Generator peak RSS</dt><dd>{withUnit(window.generator_peak_rss_kib, "MiB", 1024)}</dd></div>

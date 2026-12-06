@@ -83,7 +83,7 @@ async function downloadSnapshots(releases, load) {
   return results;
 }
 
-export async function collectReleases(releases, download, requiredTag, index) {
+export async function collectReleases(releases, download, requiredTag, index, retain) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
     throw new MembershipError(`The published release ${requiredTag} is missing from the catalog`);
@@ -108,6 +108,7 @@ export async function collectReleases(releases, download, requiredTag, index) {
       throw new Error(`The release ${release.tag_name} differs from the committed index`);
     }
     verifyAssets(release, run);
+    if (retain) return retain(contents, record);
     return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
   });
 }
@@ -181,21 +182,21 @@ function snapshotReader(repository, request, cacheDirectory) {
   };
 }
 
-export async function fetchCatalog(repository, token, requiredTag, request = fetch, cacheDirectory = null) {
+export async function fetchCatalog(repository, token, requiredTag, request = fetch, cacheDirectory = null, retain = null) {
   const root = `https://api.github.com/repos/${repository}`;
   const endpoint = `${root}/releases`;
   const get = githubReader(token, request);
   const download = snapshotReader(repository, request, cacheDirectory);
   try {
-    return await readCatalog(root, endpoint, get, requiredTag, download);
+    return await readCatalog(root, endpoint, get, requiredTag, download, retain);
   } catch (error) {
     if (!(error instanceof MembershipError)) throw error;
     // Publication may have advanced the index while the release list was being fetched.
-    return readCatalog(root, endpoint, get, requiredTag, download);
+    return readCatalog(root, endpoint, get, requiredTag, download, retain);
   }
 }
 
-async function readCatalog(root, endpoint, get, requiredTag, download) {
+async function readCatalog(root, endpoint, get, requiredTag, download, retain) {
   const index = await get(
     `${root}/contents/benchmark-releases.json?ref=benchmark-release-index`,
     "application/vnd.github.raw+json", true,
@@ -211,11 +212,23 @@ async function readCatalog(root, endpoint, get, requiredTag, download) {
   if (!index && (requiredTag || releases.some((release) => !release.draft && releaseTag.test(release.tag_name)))) {
     throw new MembershipError("The published benchmark release index is missing");
   }
-  return collectReleases(releases, download, requiredTag, expectedTags);
+  return collectReleases(releases, download, requiredTag, expectedTags, retain);
+}
+
+export function snapshotWriter(catalogPath) {
+  const directory = catalogPath + ".records";
+  return async (bytes, record) => {
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, record.digest.slice(7));
+    const temporary = path + "." + randomUUID();
+    await writeFile(temporary, bytes, { flag: "wx" });
+    await rename(temporary, path);
+    return record;
+  };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const { GITHUB_REPOSITORY, BENCHMARK_SNAPSHOTS, BENCHMARK_RELEASE_TAG, GH_TOKEN } = process.env;
-  const results = await fetchCatalog(GITHUB_REPOSITORY, GH_TOKEN, BENCHMARK_RELEASE_TAG, fetch, process.env.BENCHMARK_SNAPSHOT_CACHE);
-  writeFileSync(BENCHMARK_SNAPSHOTS, JSON.stringify(results));
+  const results = await fetchCatalog(GITHUB_REPOSITORY, GH_TOKEN, BENCHMARK_RELEASE_TAG, fetch, process.env.BENCHMARK_SNAPSHOT_CACHE, snapshotWriter(BENCHMARK_SNAPSHOTS));
+  writeFileSync(BENCHMARK_SNAPSHOTS, JSON.stringify({ records: results }));
 }

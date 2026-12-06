@@ -48,7 +48,7 @@ npm test
 npm run dev
 ```
 
-By default the site shows the empty results state. Set `BENCHMARK_SNAPSHOTS` to an absolute path to a JSON array of snapshots to preview results. The site tests build the empty state and populated pages using synthetic evidence. They never start a benchmark.
+The Pages build writes a compact catalog and one file of original release bytes per verified digest. The renderer reads those files individually and takes withdrawals from the current protected index. By default the site shows the empty results state. Set `BENCHMARK_SNAPSHOTS` to an absolute path to a JSON array of snapshots to preview results. The site tests build the empty state and populated pages using synthetic evidence. They never start a benchmark.
 
 ## Measurement revision and external hosting
 

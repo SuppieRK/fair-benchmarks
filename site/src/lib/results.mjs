@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 export const scenarios = {
@@ -41,8 +42,19 @@ export const duration = (run) => {
 };
 
 export function readSnapshots(path = process.env.BENCHMARK_SNAPSHOTS) {
-  const runs = path ? JSON.parse(readFileSync(path, "utf8")) : [];
-  return runs.map(validateSnapshot).toSorted((a, b) => b.run_id - a.run_id || b.attempt - a.attempt);
+  const catalog = path ? JSON.parse(readFileSync(path, "utf8")) : [];
+  const runs = Array.isArray(catalog) ? catalog.map(validateSnapshot) : catalog.records.map((record) => {
+    if (!/^sha256:[a-f0-9]{64}$/.test(record.digest)) throw new Error("Invalid snapshot digest");
+    const bytes = readFileSync(path + ".records/" + record.digest.slice(7));
+    if ("sha256:" + createHash("sha256").update(bytes).digest("hex") !== record.digest) {
+      throw new Error("Snapshot checksum mismatch in local catalog");
+    }
+    const run = validateSnapshot(JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, "")));
+    delete run.withdrawal;
+    if (record.withdrawal) run.withdrawal = record.withdrawal;
+    return run;
+  });
+  return runs.toSorted((a, b) => b.run_id - a.run_id || b.attempt - a.attempt);
 }
 
 function validateEvidence(record, filename) {
