@@ -279,7 +279,9 @@ jobs:
           PYTHONPATH: .
         run: |
           python -B .github/tests/publication_fixture.py "$BENCHMARK_SCHEMA_FIXTURE"
-          node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
+          node --test --test-concurrency=1 --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
       - name: Verify the published release catalog
         if: github.event_name == 'pull_request'
         shell: bash
