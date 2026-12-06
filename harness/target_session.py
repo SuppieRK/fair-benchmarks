@@ -195,6 +195,16 @@ class LocalTargetSession:
             size += len(data)
         return {"files": len(rows), "bytes": size}
 
+    def reset_uploads(self):
+        files = list(self.target.uploads.iterdir())
+        if any(path.is_symlink() or not path.is_file() for path in files):
+            raise ValueError("Unexpected entry in upload storage before window")
+        if files and open_upload_writers(self.target, files):
+            raise ValueError("An upload writer is still open before window")
+        for path in files:
+            path.unlink()
+        return {"files_removed": len(files)}
+
     def verify_uploads(self, receipts):
         saved = {}
         failures = {}
