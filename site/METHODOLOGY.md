@@ -19,7 +19,7 @@ The default schedule contains 15 minutes 40 seconds of control, warm-up and meas
 
 Goodput is correct completions before cutoff divided by the full measurement duration. The drain records late or missing work. The workloads cover routing, JSON ingestion, paginated reads, file upload and download, signature verification, and WebSocket room fan-out. WebSockets score correct subscriber deliveries. Webhook p95 pools all credited responses, including correct signature rejections. Earlier releases show the worst of the two signature-class p95 values. Publisher acknowledgements free concurrency slots and supply the rate for the round-trip check. Closed-loop latency describes completions at the tested load. [Scenario matrix](../README.md#workloads)
 
-The workload comparison shows the median of the six baseline measurements. The individual windows, their ranges, the doubled-load probes and the startup samples remain available. Only a workload with complete, correct evidence can qualify. For each workload, apply these checks across launches:
+The workload comparison shows the median of the six baseline measurements. The individual windows, their ranges, the doubled-load probes and the startup samples remain available. The publisher replays upload and catalog receipts and signed webhook and WebSocket records against the seeded inputs. It checks uploaded file identities and digests, expected recipients, and whether responses arrived before cutoff. The serving process must span all warm-ups and measurements on the target clock. Only a workload with complete, correct evidence can qualify. For each workload, apply these checks across launches:
 
 | Check | Required for ranking |
 | --- | --- |
@@ -32,6 +32,8 @@ The workload comparison shows the median of the six baseline measurements. The i
 Publication reports measurement and cleanup outcomes separately. A failure confined to releasing the VM leaves a complete, verified measurement eligible for ranking. Missing or cancelled measurement and missing audit evidence leave it unranked.
 
 An individual noisy capacity reading stays visible. Its workload's aggregate determines eligibility. Errors in response verification, missing native evidence and an exhausted fixture corpus still invalidate measurement. The five-second transfer is a screen for a constrained route. Validate it against longer transfers and check warm-up and probe tolerances across independent dispatches before freezing qualification. [Qualification procedure](../docs/research/cloud-benchmark-qualification.md)
+
+Catalog warm-up and measurement use separate query sets. JSON request sizes are unique within each 256-row generator block. Sizes can repeat in later blocks while requests retain distinct receipt IDs.
 
 For the five zrk workloads, network accounting includes the serialized HTTP requests and parsed response bytes. Webhooks include a header allowance. WebSocket traffic includes publish, acknowledgement and delivery frame sizes. The inventory, resource logs and route measurements give context for the estimates.
 
