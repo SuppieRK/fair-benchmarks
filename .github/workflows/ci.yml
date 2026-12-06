@@ -242,12 +242,14 @@ jobs:
           head -c 128 /dev/urandom > probe.bin
           sha256sum probe.bin > "$RUNNER_TEMP/probe.sha256"
       - name: Upload through the benchmark checkpoint client
+        id: checkpoint
         uses: ./.github/benchmark-artifacts
         env:
           BENCHMARK_ARTIFACT_SELFTEST: '1'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: checkpoint-selftest-${{ github.run_attempt }}
+          artifact-ids: ${{ steps.checkpoint.outputs.artifact-id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/checkpoint-received
       - name: Verify downloaded bytes
         shell: bash

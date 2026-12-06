@@ -89,7 +89,7 @@ systemctl daemon-reload
 systemctl enable --now fair-benchmarks-route.service
 printf '%s\n' "$repository" > /etc/fair-benchmarks/repository
 printf 'cd %s && exec %s/benchmark-python -B -m harness.target_worker\n' "$checkout" "$tools" > /etc/fair-benchmarks/worker-command
-sha256sum "$tools/strace/usr/bin/strace" .python-version harness/automation.py harness/target_updates.py .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
+"$tools/prepare-target" --installation-manifest > /etc/fair-benchmarks/installation.sha256
 printf '%s\n' "$lease_seconds" > /etc/fair-benchmarks/lease-seconds
 cat > /usr/local/sbin/fairbench-allow-client <<'PY'
 #!/usr/bin/python3

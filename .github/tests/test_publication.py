@@ -1042,3 +1042,23 @@ def test_immutable_release_retry_rechecks_candidate_and_control_assets(monkeypat
     assets[0]["digest"] = "sha256:" + hashlib.sha256(manifest).hexdigest()
     with pytest.raises(ValueError, match="bundle"):
         publish_results.verify_published(REPO, release, run)
+
+
+def test_cleanup_only_rerun_cannot_publish_an_earlier_attempts_evidence(monkeypatch):
+    from harness import publish_results
+
+    assets = [
+        {"name": "benchmark-cycle-1-manifest", "expired": False},
+        {"name": "benchmark-inputs-1", "expired": False},
+    ]
+    monkeypatch.setattr(
+        publish_results, "github", lambda *_: b"\n".join(json.dumps(a).encode() for a in assets)
+    )
+    with pytest.raises(ValueError, match="No usable evidence"):
+        publish_results.evidence_artifacts(REPO, "70", 2)
+    checkpoint = {"name": "benchmark-cycle-2-launch-1", "expired": False}
+    assets.append(checkpoint)
+    assert publish_results.evidence_artifacts(REPO, "70", 2) == [checkpoint]
+    checkpoint["expired"] = True
+    with pytest.raises(ValueError, match="expire"):
+        publish_results.evidence_artifacts(REPO, "70", 2)

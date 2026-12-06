@@ -1,7 +1,10 @@
 """Exercise selection without creating a full contributor repository."""
 
+import json
+
 import pytest
 
+from harness import automation
 from harness.automation import adapter_matrix
 
 
@@ -47,3 +50,28 @@ def test_control_id_is_reserved_for_the_frozen_reference(tmp_path):
     (directory / "requirements.txt").touch()
     with pytest.raises(ValueError, match="reserved"):
         adapter_matrix(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("changed", "build_native"),
+    [
+        ("harness/third_party/zrk/closed-window.patch", True),
+        ("harness/measure.py", True),
+        ("harness/zrk_build.py", True),
+        ("site/src/pages/index.astro", False),
+    ],
+)
+def test_pr_selection_outputs_native_checks_and_adapter_matrix(
+    tmp_path, monkeypatch, changed, build_native
+):
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(automation, "changed_paths", lambda _: [changed])
+    automation.action_selection()
+    values = {}
+    for line in output.read_text().splitlines():
+        key, value = line.split("=", 1)
+        values[key] = value
+    assert json.loads(values["native"]) is build_native
+    assert bool(json.loads(values["matrix"])["include"]) is build_native

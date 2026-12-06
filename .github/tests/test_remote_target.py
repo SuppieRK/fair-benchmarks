@@ -369,7 +369,14 @@ def test_worker_lease_preserves_process_ownership(tmp_path, monkeypatch, transit
         signal.signal(signal.SIGALRM, prior)
 
 
-def test_external_adapter_runs_reference_through_versioned_target_worker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_external_adapter_runs_reference_through_versioned_target_worker(
+    tmp_path, monkeypatch, managed
+):
+    if managed:
+        monkeypatch.setenv("BENCHMARK_TARGET_OS_PROFILE", "managed-ubuntu")
+    else:
+        monkeypatch.delenv("BENCHMARK_TARGET_OS_PROFILE", raising=False)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -382,7 +389,15 @@ from harness import target_worker
 os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
 target_worker.TARGET_LOCK = Path(sys.argv[1])
 target_worker.check_revision = lambda request: None
-target_worker.check_updates = lambda: None
+observed = []
+def check_updates():
+    assert target_worker.managed_ubuntu(), "generic host attempted to call systemctl"
+    observed.append("updaters checked")
+def inventory():
+    assert observed == ["updaters checked"], "generic host attempted dpkg-query or check was skipped"
+    return {"kernel": "fixture-kernel", "packages_sha256": "a" * 64}
+target_worker.check_updates = check_updates
+target_worker.target_environment = inventory
 target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
 """
     monkeypatch.setattr(
@@ -404,7 +419,10 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     data = remote_target.check_reference_path(profile, environment={})
     assert durations == [5]
     snapshot = data.pop("target_environment")
-    assert snapshot == {"profile": "generic-linux"}
+    if managed:
+        assert snapshot == {"kernel": "fixture-kernel", "packages_sha256": "a" * 64}
+    else:
+        assert snapshot == {"profile": "generic-linux"}
     target = data.pop("target_cpu")
     assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())

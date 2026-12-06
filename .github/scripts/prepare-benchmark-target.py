@@ -11,6 +11,25 @@ WORKSPACE = Path("/home/benchmark/.local/state/fair-benchmarks")
 CONFIG = Path("/etc/fair-benchmarks")
 
 
+TOOLS = Path("/opt/fair-benchmarks-tools")
+
+
+def installation_manifest(checkout, tools):
+    return subprocess.check_output(
+        [
+            "sha256sum",
+            tools / "strace/usr/bin/strace",
+            ".python-version",
+            "harness/automation.py",
+            "harness/target_updates.py",
+            ".github/scripts/bootstrap-benchmark-target.sh",
+            ".github/scripts/prepare-benchmark-target.py",
+            ".github/scripts/install-benchmark-route.sh",
+        ],
+        cwd=checkout,
+    )
+
+
 def prepare(revision, repository, checkout, workspace):
     if not re.fullmatch(r"[a-f0-9]{40}", revision) or not re.fullmatch(
         r"[\w.-]+/[\w.-]+", repository, re.ASCII
@@ -53,13 +72,15 @@ def prepare(revision, repository, checkout, workspace):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--installation-manifest"]:
+        sys.stdout.buffer.write(installation_manifest(CHECKOUT, TOOLS))
+        sys.exit(0)
     if len(sys.argv) != 2:
         sys.exit("Provide one reviewed commit")
     head = prepare(sys.argv[1], (CONFIG / "repository").read_text().strip(), CHECKOUT, WORKSPACE)
     # Bootstrap-managed tools and the installed routing rule must match this checkout.
-    subprocess.run(
-        ["sha256sum", "--check", "--status", CONFIG / "installation.sha256"],
-        cwd=CHECKOUT,
-        check=True,
-    )
+    if installation_manifest(CHECKOUT, TOOLS) != (CONFIG / "installation.sha256").read_bytes():
+        sys.exit(
+            "Installed target tools differ from the reviewed checkout; re-bootstrap the target"
+        )
     print(head)

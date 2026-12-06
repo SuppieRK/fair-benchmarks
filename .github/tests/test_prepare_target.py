@@ -127,3 +127,28 @@ def test_updater_quiescence_checks_every_unit(
     else:
         with pytest.raises(ValueError, match="update unit"):
             target_updates.check_updates(tmp_path)
+
+
+@pytest.mark.parametrize("changed", ["harness/automation.py", "tools/strace/usr/bin/strace"])
+def test_preparation_detects_a_changed_tracer_pin_or_executable(tmp_path, changed):
+    import runpy
+    import shutil
+
+    for source in (
+        ".python-version",
+        "harness/automation.py",
+        "harness/target_updates.py",
+        ".github/scripts/bootstrap-benchmark-target.sh",
+        ".github/scripts/prepare-benchmark-target.py",
+        ".github/scripts/install-benchmark-route.sh",
+    ):
+        destination = tmp_path / source
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(SCRIPT.parents[2] / source, destination)
+    tracer = tmp_path / "tools/strace/usr/bin/strace"
+    tracer.parent.mkdir(parents=True)
+    tracer.write_bytes(b"installed tracer")
+    manifest = runpy.run_path(str(SCRIPT))["installation_manifest"]
+    installed = manifest(tmp_path, tmp_path / "tools")
+    (tmp_path / changed).write_bytes(b"changed")
+    assert manifest(tmp_path, tmp_path / "tools") != installed
