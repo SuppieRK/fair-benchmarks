@@ -283,7 +283,14 @@ def prepared_target_builds(profile, candidate, directory, metadata, *, ssh_confi
             workspace_dir=profile.workspace_dir,
             server=server,
             bundles=metadata,
+            preflight=True,
         )
+        preflight = channel.reply()
+        if preflight.get("ready") is not True:
+            raise ValueError(
+                f"External target preflight failed: {preflight.get('error', 'not ready')}"
+            )
+        check_contract(preflight)
         try:
             for role in ROLES:
                 with archive_path(directory, role).open("rb") as file:

@@ -165,6 +165,12 @@ def serve_prepared_builds(request, reader, output):
                 metadata = request.get("bundles")
                 if managed_ubuntu():
                     check_updates()
+                if request.get("preflight"):
+                    if not shutil.which("openssl"):
+                        raise ValueError("Install OpenSSL on the external target")
+                    if managed_ubuntu():
+                        target_environment()
+                    send(output, {"contract_version": TARGET_CONTRACT_VERSION, "ready": True})
                 receive_bundles(reader, directory, metadata)
                 builds = install_received_bundles(directory, metadata, request["server"])
             send(output, {"contract_version": TARGET_CONTRACT_VERSION, "builds": builds})
