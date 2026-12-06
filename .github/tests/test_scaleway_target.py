@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from harness import scaleway_target as target
-from harness.scaleway_lifecycle import ScalewayError
+from harness.scaleway_lifecycle import Instance, ScalewayError
 
 PROJECT = str(UUID(int=1))
 LABEL = "fair-benchmarks-11-220-2"
@@ -348,18 +348,15 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
 
 
-def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_attempt(
-    monkeypatch, tmp_path
-):
-    from harness.scaleway_lifecycle import Instance
-
+@pytest.fixture
+def persistent_target(monkeypatch, tmp_path):
     provider = Provider()
     server = provider.add(
         "servers",
         state="stopped",
         tags=["retained", "fair-benchmarks-11"],
         commercial_type="STANDARD2-A2C-8G",
-        public_ips=[{"address": "192.0.2.10", "family": "inet"}],
+        public_ips=[{"address": "192.0.2.10", "family": "inet", "dynamic": False}],
     )
     group = provider.add(
         "security_groups",
@@ -416,12 +413,32 @@ def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_a
         "BENCHMARK_SSH_HOST_KEYS": "192.0.2.10 ssh-ed25519 fixture",
     }
     target.run("record", env)
+    return env, server, group, powers, rules
+
+
+def test_persistent_target_rejects_shared_ingress_or_dynamic_ip_before_starting(persistent_target):
+    env, server, group, powers, rules = persistent_target
+    group["servers"].append({"id": str(UUID(int=999))})
+    with pytest.raises(ValueError, match="dedicated"):
+        target.run("provision", env)
+    assert powers == [] and rules == [] and LABEL not in server["tags"]
+    group["servers"].pop()
+    server["public_ips"][0]["dynamic"] = True
+    with pytest.raises(ValueError, match="reserved public IPv4"):
+        target.run("provision", env)
+    assert powers == [] and rules == [] and LABEL not in server["tags"]
+
+
+def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_attempt(
+    persistent_target, tmp_path
+):
+    env, server, _, powers, rules = persistent_target
     target.run("provision", env)
     assert powers == ["poweron"]
     assert LABEL in server["tags"]
     assert [r["ip_range"] for r in rules[-1]] == ["1.1.1.1/32"] * 2
     connection = json.loads((tmp_path / target.CONNECTION_FILE).read_text())
-    assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == revision
+    assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == env["GITHUB_SHA"]
     target.run("teardown", env)
     target.run("teardown", env)
     assert powers == ["poweron", "poweroff"]
@@ -431,3 +448,25 @@ def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_a
     server["state"] = "running"
     target.run("teardown", env)
     assert server["state"] == "running" and powers == ["poweron", "poweroff"]
+
+
+def test_persistent_cleanup_refuses_ambiguous_ownership(persistent_target):
+    env, server, _, powers, rules = persistent_target
+    server["tags"].extend([LABEL, "fair-benchmarks-11-221-1"])
+    with pytest.raises(ValueError, match="conflicting"):
+        target.run("teardown", env)
+    assert powers == [] and rules == []
+
+
+@pytest.mark.parametrize("change", ["wrong project", "wrong tag", "already running"])
+def test_stale_instance_settings_cannot_claim_a_machine(persistent_target, change):
+    env, server, _, powers, rules = persistent_target
+    if change == "wrong project":
+        server["project"] = str(UUID(int=999))
+    elif change == "wrong tag":
+        server["tags"].remove("fair-benchmarks-11")
+    else:
+        server["state"] = "running"
+    with pytest.raises(ValueError, match="persistent"):
+        target.run("provision", env)
+    assert powers == [] and rules == [] and LABEL not in server["tags"]

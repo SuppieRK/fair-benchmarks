@@ -534,10 +534,10 @@ class PersistentTarget:
                 "The persistent target must be powered off and free of any attempt lease"
             )
         group = self.group(server)
-        addresses = [ip["address"] for ip in server["public_ips"] if ip["family"] == "inet"]
-        if len(addresses) != 1:
+        addresses = [ip for ip in server["public_ips"] if ip["family"] == "inet"]
+        if len(addresses) != 1 or addresses[0]["dynamic"]:
             raise ValueError("Configure one reserved public IPv4 on the persistent target")
-        address = str(IPv4Address(addresses[0]))
+        address = str(IPv4Address(addresses[0]["address"]))
         print(f"::add-mask::{address}", flush=True)
         self.tags([*server["tags"], self.lease.label])
         self.lease.allow_runner(group)
@@ -558,9 +558,14 @@ class PersistentTarget:
 
     def teardown(self):
         server = self.server()
-        if self.lease.label not in server["tags"]:
+        owners = [
+            tag for tag in server["tags"] if re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag)
+        ]
+        if self.lease.label not in owners:
             print("No persistent target lease belongs to this attempt.")
             return
+        if owners != [self.lease.label]:
+            raise ValueError("The persistent target has conflicting attempt leases")
         set_power(self.instance, running=False)
         group = self.group(server)
         retry(
@@ -617,7 +622,10 @@ def run(action, environment):
         raise ValueError("The allocation receipt belongs to a different benchmark run attempt")
     client = Scaleway(scope["zone"], environment["BENCHMARK_SCALEWAY_SECRET_KEY"])
     lease = TargetLease(client, scope["project"], label)
-    if scope.get("mode", "disposable") == "persistent":
+    mode = scope.get("mode", "disposable")  # Receipts from disposable-only workflow versions.
+    if mode not in {"persistent", "disposable"}:
+        raise ValueError("Unrecognized target mode in the cleanup receipt")
+    if mode == "persistent":
         target = PersistentTarget(lease, scope["instance"], environment["GITHUB_REPOSITORY_ID"])
         if action == "provision":
             target.provision({**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)

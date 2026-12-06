@@ -1,5 +1,5 @@
-name: Delete the disposable benchmark target
-description: Recover the allocation scope and verify its resources have been deleted.
+name: Release the benchmark target
+description: Recover the receipt and release resources owned by the source attempt.
 inputs:
   run-id:
     description: Run that allocated the target
@@ -51,8 +51,13 @@ runs:
         done <<< "$receipts"
         unverified=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_ATTEMPT/jobs" --jq '
           .jobs[]
-          | select(.name == "Allocate a disposable Scaleway target" and .conclusion != "skipped")
-          | select(all(.steps[]; .name != "Provision and verify the target" or .conclusion != "skipped"))
+          | select(.name == "Benchmark one server" or .name == "Allocate a disposable Scaleway target")
+          | select(.conclusion != "skipped")
+          | select(any(.steps[]; (.name == "Record the target and attempt before any provider mutation"
+                     or .name == "Record the allocation scope before creating resources")
+                     and .conclusion == "success"))
+          | select(any(.steps[]; (.name == "Prepare runner inputs and start the target"
+                     or .name == "Provision and verify the target") and .conclusion != "skipped"))
           | .id')
         if [[ -n "$unverified" ]]; then
           echo "::error::The allocation receipt is missing and provisioning may have started. Check Scaleway for this attempt's resources."
@@ -66,7 +71,7 @@ runs:
         path: ${{ runner.temp }}/benchmark-lease
         run-id: ${{ inputs.run-id }}
         github-token: ${{ github.token }}
-    - name: Delete and verify absence of attempt resources
+    - name: Release and verify attempt resources
       if: steps.receipt.outputs.found == 'true'
       shell: bash
       env:
