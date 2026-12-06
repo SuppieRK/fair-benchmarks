@@ -2,7 +2,7 @@
 import { warmupText } from "../lib/presentation.mjs";
 import Hardware from "./Hardware.astro";
 import {
-  assetURL, duration, methodologyURL, releaseURL, repository, runURL, scenarios,
+  assetURL, duration, jobTimingsURL, methodologyURL, releaseURL, repository, runURL, scenarios,
 } from "../lib/results.mjs";
 const { run } = Astro.props;
 const cohorts = Object.entries(run.scenarios).filter(([, cohort]) => cohort);
@@ -22,6 +22,7 @@ const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?
     <h3 id="run-evidence">Evidence</h3>
     <ul class="actions evidence-links" role="list">
       <li><a href={runURL(run)}>GitHub Actions run</a></li>
+      {run.methodology_version === 7 && <li><a href={jobTimingsURL(run)}>Target boot and power-off step timestamps (JSON)</a></li>}
       <li><a href={releaseURL(run)}>Evidence release</a></li>
       <li><a href={assetURL(run, "snapshot.json")}>Download snapshot JSON</a></li>
       <li><a href={methodologyURL(run)}>Methodology v{run.methodology_version ?? 1} at this revision</a></li>

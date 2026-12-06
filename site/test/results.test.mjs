@@ -322,6 +322,8 @@ test("renders the first server publication and picks up a second release on rebu
     };
     let page = build([first]);
     const evidence = readFileSync(join(out, "runs","131-2","java","javalin","index.html"), "utf8");
+    const setup = readFileSync(join(out, "runs","131-2","index.html"), "utf8");
+    assert.match(setup, /href="https:\/\/api.github.com\/repos\/SuppieRK\/fair-benchmarks\/actions\/runs\/131\/attempts\/2\/jobs"/);
     assert.match(evidence, /Not run/);
     assert.match(evidence, /Double-concurrency probe ratio/);
     assert.match(evidence, /target not saturated/i);

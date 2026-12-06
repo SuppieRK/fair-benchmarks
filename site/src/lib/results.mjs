@@ -10,12 +10,14 @@ export const scenarios = {
   websocket: { name: "WebSocket rooms", unit: "deliveries/s" },
 };
 
-export const repository = "https://github.com/SuppieRK/fair-benchmarks";
+const repositoryName = "SuppieRK/fair-benchmarks";
+export const repository = `https://github.com/${repositoryName}`;
 export const base = (import.meta.env?.BASE_URL ?? "/fair-benchmarks/").replace(/\/$/, "");
 export const route = (path = "") => `${base}/${path}`;
 export const keyFor = (run) => `${run.run_id}-${run.attempt}`;
 export const runPath = (run) => `runs/${keyFor(run)}/`;
 export const runURL = (run) => `${repository}/actions/runs/${run.run_id}/attempts/${run.attempt}`;
+export const jobTimingsURL = (run) => `https://api.github.com/repos/${repositoryName}/actions/runs/${run.run_id}/attempts/${run.attempt}/jobs`;
 export const releaseURL = (run) => `${repository}/releases/tag/benchmark-${keyFor(run)}`;
 export const assetURL = (run, asset) => `${repository}/releases/download/benchmark-${keyFor(run)}/${asset}`;
 export const methodologyURL = (run) => `${repository}/blob/${run.revision}/site/METHODOLOGY.md`;
