@@ -254,8 +254,11 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int,
         if not isinstance(part, BodyPartReader):
             raise ValueError("Expected a form part")
         # aiohttp strips leading path separators from quoted disposition parameters.
+        dispositions = part.headers.getall("Content-Disposition", ())
+        if len(dispositions) != 1:
+            raise ValueError("Expected one multipart disposition")
         disposition = Message()
-        disposition["Content-Disposition"] = part.headers.get("Content-Disposition", "")
+        disposition["Content-Disposition"] = dispositions[0]
         field = disposition.get_param("name", header="Content-Disposition")
         filename = disposition.get_param("filename", header="Content-Disposition")
         if (

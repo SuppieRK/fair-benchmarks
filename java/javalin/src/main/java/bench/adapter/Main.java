@@ -98,7 +98,7 @@ public final class Main {
                 throw new Rejection(400, "invalid_upload");
             }
             for (var part : ctx.req().getParts()) {
-                Workloads.requireFormDisposition(part.getHeader("Content-Disposition"));
+                Workloads.requireFormDisposition(part.getHeaders("Content-Disposition"));
             }
             // Javalin's UploadedFile.filename() strips path components. Validate the submitted name.
             var filename = ctx.req().getPart("file").getSubmittedFileName();

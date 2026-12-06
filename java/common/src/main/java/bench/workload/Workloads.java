@@ -15,6 +15,7 @@ import java.security.DigestOutputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -320,9 +321,10 @@ public final class Workloads {
         return ids.getFirst();
     }
 
-    /** Require the RFC 7578 disposition type on a part from the native multipart parser. */
-    public static void requireFormDisposition(String header) {
-        if (header != null) {
+    /** Require exactly one RFC 7578 form-data disposition on a part from the native parser. */
+    public static void requireFormDisposition(Collection<String> headers) {
+        if (headers != null && headers.size() == 1) {
+            var header = headers.iterator().next();
             var end = header.indexOf(';');
             var type = end < 0 ? header : header.substring(0, end);
             if ("form-data".equalsIgnoreCase(type.trim())) {

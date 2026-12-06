@@ -11,6 +11,8 @@ import org.springframework.core.codec.DecodingException;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferLimitException;
+import org.springframework.core.io.buffer.DataBufferMatcher;
+import org.springframework.core.io.buffer.DefaultDataBufferFactory;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.DataBuffers;
 import org.springframework.http.CacheControl;
@@ -46,8 +48,10 @@ import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -119,6 +123,55 @@ public class Main {
         });
     }
 
+    // Spring 7.1 treats RFC 2046 transport padding as the first part header. Remove only
+    // SP/HTAB immediately after a delimiter; raw request bytes have already been counted.
+    private static final class BoundaryPadding {
+        private final DataBufferMatcher delimiter;
+        private boolean afterDelimiter;
+
+        BoundaryPadding(String boundary) {
+            var marker = "\r\n--" + boundary;
+            delimiter = DataBuffers.matcher(marker.getBytes(StandardCharsets.US_ASCII));
+            // The first delimiter starts at byte zero, without the CRLF of later delimiters.
+            delimiter.match(DefaultDataBufferFactory.sharedInstance.wrap(new byte[]{'\r', '\n'}));
+        }
+
+        List<DataBuffer> normalize(DataBuffer buffer) {
+            var parts = new ArrayList<DataBuffer>();
+            while (buffer.readableByteCount() > 0) {
+                if (afterDelimiter) {
+                    var next = buffer.indexOf(value -> value != ' ' && value != '\t', buffer.readPosition());
+                    if (next < 0) {
+                        break;
+                    }
+                    buffer.readPosition(next);
+                    afterDelimiter = false;
+                }
+                var end = delimiter.match(buffer);
+                if (end < 0) {
+                    parts.add(buffer);
+                    return parts;
+                }
+                parts.add(buffer.split(end + 1));
+                afterDelimiter = true;
+            }
+            DataBuffers.release(buffer);
+            return parts;
+        }
+    }
+
+    private static Flux<DataBuffer> normalizeBoundaryPadding(Flux<DataBuffer> body, MediaType media) {
+        var boundary = media == null ? null : media.getParameter("boundary");
+        if (boundary == null || boundary.isEmpty()) {
+            return body;
+        }
+        if (boundary.length() >= 2 && boundary.startsWith("\"") && boundary.endsWith("\"")) {
+            boundary = boundary.substring(1, boundary.length() - 1);
+        }
+        var padding = new BoundaryPadding(boundary);
+        return body.concatMapIterable(padding::normalize, 1);
+    }
+
     private static Mono<Void> deleteParts(MultiValueMap<String, Part> parts) {
         return Flux.fromIterable(parts.values()).flatMap(Flux::fromIterable).flatMap(Part::delete).then();
     }
@@ -171,7 +224,7 @@ public class Main {
         Workloads.requireMediaType(request.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
                 MediaType.MULTIPART_FORM_DATA_VALUE);
         Workloads.requireUploadSize(request.getHeaders().getContentLength());
-        return limitMultipartBody(request.getBody())
+        return normalizeBoundaryPadding(limitMultipartBody(request.getBody()), request.getHeaders().getContentType())
                 .publish(body -> parseAndStoreUpload(request, body), 1)
                 .doOnDiscard(DataBuffer.class, DataBuffers::release)
                 .single()
@@ -203,8 +256,8 @@ public class Main {
                 file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
             return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
         }
-        Workloads.requireFormDisposition(field.headers().getFirst(HttpHeaders.CONTENT_DISPOSITION));
-        Workloads.requireFormDisposition(file.headers().getFirst(HttpHeaders.CONTENT_DISPOSITION));
+        Workloads.requireFormDisposition(field.headers().get(HttpHeaders.CONTENT_DISPOSITION));
+        Workloads.requireFormDisposition(file.headers().get(HttpHeaders.CONTENT_DISPOSITION));
         var id = Workloads.documentId(Map.of(DOCUMENT_ID, List.of(field.value())), file.filename());
         return Mono.fromCallable(() -> Workloads.store(uploads, id,
                         DataBufferUtils.subscriberInputStream(file.content(), 1)))

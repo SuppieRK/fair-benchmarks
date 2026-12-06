@@ -16,6 +16,10 @@ import io.github.suppierk.shoostr.Routes;
 import io.github.suppierk.shoostr.Shoostr;
 import io.github.suppierk.shoostr.http.exceptions.BadRequestException;
 import io.github.suppierk.shoostr.http.exceptions.ContentTooLargeException;
+import org.eclipse.jetty.http.HttpHeader;
+import org.eclipse.jetty.http.MultiPartFormData;
+import org.eclipse.jetty.server.Handler;
+import org.eclipse.jetty.util.Callback;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -29,6 +33,8 @@ import java.util.Objects;
 public final class Main {
     private static final String ERROR_FIELD = "error";
     private static final String BODY_TOO_LARGE = "body_too_large";
+
+    private static final ScopedValue<org.eclipse.jetty.server.Request> UPLOAD_REQUEST = ScopedValue.newInstance();
 
     private Main() {
         throw new UnsupportedOperationException("Cannot create instance directly");
@@ -44,9 +50,24 @@ public final class Main {
         final var rooms = new Rooms();
 
         new Shoostr(serverOptions(cacheDirectory))
+                .modifyServer(server -> server.insertHandler(new UploadRequestBinding()))
                 .codec(new JsonCodec())
                 .routes(routes -> registerRoutes(routes, fixtures, uploads, catalog, key, rooms))
                 .start();
+    }
+
+    // Shoostr exposes text field values without their part headers. Keep the framework parser
+    // and inspect Jetty's cached result after Shoostr has parsed this same request.
+    private static final class UploadRequestBinding extends Handler.Wrapper {
+        @Override
+        public boolean handle(org.eclipse.jetty.server.Request request,
+                              org.eclipse.jetty.server.Response response, Callback callback) throws Exception {
+            if ("POST".equals(request.getMethod()) && "/uploads".equals(request.getHttpURI().getPath())) {
+                return ScopedValue.where(UPLOAD_REQUEST, request)
+                        .call(() -> super.handle(request, response, callback));
+            }
+            return super.handle(request, response, callback);
+        }
     }
 
     private static Options serverOptions(Path cacheDirectory) {
@@ -154,6 +175,12 @@ public final class Main {
 
     private static Workloads.UploadAnswer storeUpload(Request request, Path uploads) throws Exception {
         var fields = request.formParamMap();
+        if (!UPLOAD_REQUEST.isBound()) {
+            throw new IllegalStateException("Shoostr upload route requires its Jetty request binding");
+        }
+        for (var part : MultiPartFormData.getParts(UPLOAD_REQUEST.get())) {
+            Workloads.requireFormDisposition(part.getHeaders().getValuesList(HttpHeader.CONTENT_DISPOSITION));
+        }
         var files = request.files();
         var matching = files.getOrDefault("file", List.of());
         if (files.size() != 1 || matching.size() != 1) {

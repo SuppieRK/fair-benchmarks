@@ -142,7 +142,7 @@ public final class Main {
                     if (part.getName() == null) {
                         throw new Rejection(400, "invalid_upload");
                     }
-                    Workloads.requireFormDisposition(part.getHeaders().get(HttpHeader.CONTENT_DISPOSITION));
+                    Workloads.requireFormDisposition(part.getHeaders().getValuesList(HttpHeader.CONTENT_DISPOSITION));
                 }
                 var field = parts.getFirst("documentId");
                 var file = parts.getFirst("file");
@@ -171,6 +171,9 @@ public final class Main {
         parser.setMaxMemoryFileSize(options.getOutput().getSize());
         parser.setMaxLength(options.getMaxRequestSize());
         var parsed = new CompletableFuture<MultiPartFormData.Parts>();
+        if (!UPLOAD_REQUEST.isBound()) {
+            throw new IllegalStateException("Jooby upload route requires its Jetty request binding");
+        }
         parser.parse(UPLOAD_REQUEST.get(), Promise.Invocable.from(InvocationType.NON_BLOCKING,
                 parsed::complete, parsed::completeExceptionally));
         try {
