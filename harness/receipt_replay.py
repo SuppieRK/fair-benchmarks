@@ -191,6 +191,13 @@ def http_receipts(path, prefix, documents, workers, transport):
             yield worker, receipt
 
 
+def upload_receipt_record(recipe, seed, worker, workers, connections, receipt):
+    if recipe == RECIPE:
+        return expected_upload(seed, receipt.connection, receipt.sequence)[:3]
+    slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
+    return expected_file(seed, worker, slot)
+
+
 def replay_http(path, name, profile, arm, documents, prefix):
     transport = read_transport(
         json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
@@ -209,11 +216,9 @@ def replay_http(path, name, profile, arm, documents, prefix):
     received_bytes = 0
     for worker, receipt in http_receipts(path, prefix, documents, workers, transport):
         if upload:
-            if profile.get("fixture_recipe") == RECIPE:
-                record = expected_upload(seed, receipt.connection, receipt.sequence)[:3]
-            else:
-                slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
-                record = expected_file(seed, worker, slot)
+            record = upload_receipt_record(
+                profile.get("fixture_recipe"), seed, worker, workers, connections, receipt
+            )
             verify_saved_receipt(files, receipt, record)
         else:
             slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))

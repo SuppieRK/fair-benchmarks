@@ -114,7 +114,8 @@ def test_external_launcher_verifies_files_before_loading_worker(prepare):
     assert first.stdout.strip() == b"verified worker"
     worker.write_text("print('modified worker')\n")
     second = subprocess.run(command, cwd=checkout, capture_output=True)
-    assert second.returncode != 0 and not second.stdout
+    assert second.returncode != 0
+    assert not second.stdout
     assert b"differs from reviewed commit" in second.stderr
 
 

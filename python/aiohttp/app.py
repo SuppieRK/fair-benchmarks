@@ -245,28 +245,33 @@ def check_upload_length(length: int) -> None:
         raise web.HTTPRequestEntityTooLarge(max_size=MAX_MULTIPART_BYTES, actual_size=length)
 
 
+def upload_field(part) -> str:
+    if not isinstance(part, BodyPartReader):
+        raise ValueError("Expected a form part")
+    # aiohttp strips leading path separators from quoted disposition parameters.
+    dispositions = part.headers.getall("Content-Disposition", ())
+    if len(dispositions) != 1:
+        raise ValueError("Expected one multipart disposition")
+    disposition = Message()
+    disposition["Content-Disposition"] = dispositions[0]
+    field = disposition.get_param("name", header="Content-Disposition")
+    filename = disposition.get_param("filename", header="Content-Disposition")
+    if (
+        disposition.get_content_disposition() != "form-data"
+        or field != part.name
+        or filename != part.filename
+    ):
+        raise ValueError("Unexpected multipart disposition")
+    return field
+
+
 async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int, str]:
     reader = await request.multipart()
     document_id = None
     file = None
     async for part in reader:
         check_upload_length(request.content.total_raw_bytes)
-        if not isinstance(part, BodyPartReader):
-            raise ValueError("Expected a form part")
-        # aiohttp strips leading path separators from quoted disposition parameters.
-        dispositions = part.headers.getall("Content-Disposition", ())
-        if len(dispositions) != 1:
-            raise ValueError("Expected one multipart disposition")
-        disposition = Message()
-        disposition["Content-Disposition"] = dispositions[0]
-        field = disposition.get_param("name", header="Content-Disposition")
-        filename = disposition.get_param("filename", header="Content-Disposition")
-        if (
-            disposition.get_content_disposition() != "form-data"
-            or field != part.name
-            or filename != part.filename
-        ):
-            raise ValueError("Unexpected multipart disposition")
+        field = upload_field(part)
         if field == "documentId" and document_id is None and part.filename is None:
             document_id = await read_document_id(request, part)
         elif (

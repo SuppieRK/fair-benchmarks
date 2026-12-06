@@ -31,7 +31,7 @@ WINDOW_INPUT = "input.json"
 PROBE_LAUNCHES = (2, 5)
 CANDIDATE_LAUNCHES = 6
 # 640 uploads/s at the shared 87,552-byte mean already exceeds 400 Mbit/s.
-# These are preparation capacities. The closed-loop drivers reject exhausted inputs.
+# Retain the nominal request rates in profiles for historical evidence replay.
 FIXTURE_RATES = {"upload": 640, "json": 9600, "webhook": 8000, "websocket": 8000}
 
 
@@ -56,7 +56,7 @@ def window_plan(profile, launch, position):
     return windows
 
 
-def staged_bytes(scenario, profile, seconds, doubled):
+def staged_bytes(scenario, profile, seconds):
     nominal = cycle_fixture_rate(scenario, profile) * seconds
     if scenario in ("json", "upload"):
         return staged_http_bytes(scenario)
@@ -97,8 +97,7 @@ def staged_schedule(profiles, order_seed):
 def check_fixture_disk(runner, profiles):
     schedule = staged_schedule(profiles, cycle_seeds(runner)["order"])
     required = sum(
-        staged_bytes(scenario, profiles[scenario], seconds, doubled)
-        for scenario, _, seconds, doubled in schedule
+        staged_bytes(scenario, profiles[scenario], seconds) for scenario, _, seconds, _ in schedule
     )
     available = shutil.disk_usage(runner).free
     if available < required:

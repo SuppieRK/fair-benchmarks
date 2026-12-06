@@ -27,6 +27,10 @@ public final class WebhookSimulation extends Simulation {
     private static final String CONTENT_ENCODING = "Content-Encoding";
     private static final String JSON_MEDIA = "(?i)^application/json(?:\\s*;\\s*charset=utf-8)?$";
     private static final String[] HEADER_COUNTS = {"typeCount", "jsonCount", "cacheCount", "noStoreCount", "encodingCount"};
+    private static final String RAW_BODY = "rawBody";
+    private static final String SEQUENCE = "sequence";
+    private static final String EXPECTED_STATUS = "expectedStatus";
+    private static final String REQUEST_NAME = "requestName";
     private static final String REQUEST_ID = "requestId";
     private static final String ACTUAL_STATUS = "actualStatus";
     private static final String ACTUAL_BODY = "actualBody";
@@ -126,16 +130,16 @@ public final class WebhookSimulation extends Simulation {
         Map<String, Object> fixture;
         if (signer != null) {
             int lane = clean.contains("lane") ? clean.getInt("lane") : nextFixture.getAndIncrement();
-            long sequence = clean.contains("sequence") ? clean.getLong("sequence") : 0;
+            long sequence = clean.contains(SEQUENCE) ? clean.getLong(SEQUENCE) : 0;
             var template = fixtures.get((int) ((lane * 8L + sequence) % fixtures.size()));
             var original = (String) template.get(REQUEST_ID);
             var id = MessageTemplate.id(original, lane, sequence);
-            var body = ((String) template.get("rawBody")).replace(original, id);
-            var status = (int) template.get("expectedStatus");
-            fixture = Map.of(REQUEST_ID, id, "rawBody", body, "signature",
+            var body = ((String) template.get(RAW_BODY)).replace(original, id);
+            var status = (int) template.get(EXPECTED_STATUS);
+            fixture = Map.of(REQUEST_ID, id, RAW_BODY, body, "signature",
                     MessageTemplate.signature(signer.get(), body, status == 200),
-                    "expectedStatus", status, "requestName", template.get("requestName"));
-            clean = clean.set("lane", lane).set("sequence", sequence + 1);
+                    EXPECTED_STATUS, status, REQUEST_NAME, template.get(REQUEST_NAME));
+            clean = clean.set("lane", lane).set(SEQUENCE, sequence + 1);
         } else {
             var index = nextFixture.getAndIncrement();
             if (index >= fixtures.size()) return clean;
@@ -150,7 +154,7 @@ public final class WebhookSimulation extends Simulation {
     private ChainBuilder sendWebhook(PrintWriter responses) {
         return exec(http("#{requestName}").post("/webhooks")
                 .header("X-Benchmark-Signature", "#{signature}")
-                .body(StringBody(session -> session.getString("rawBody"))).asJson()
+                .body(StringBody(session -> session.getString(RAW_BODY))).asJson()
                 .requestTimeout(Duration.ofSeconds(3))
                 .check(status().saveAs(ACTUAL_STATUS), bodyBytes().saveAs(ACTUAL_BODY),
                         responseTimeInMillis().saveAs(LATENCY_MILLIS),
@@ -159,7 +163,7 @@ public final class WebhookSimulation extends Simulation {
                         header(CACHE_CONTROL).count().withDefault(0).saveAs(HEADER_COUNTS[2]),
                         headerRegex(CACHE_CONTROL, "^no-store$").count().withDefault(0).saveAs(HEADER_COUNTS[3]),
                         header(CONTENT_ENCODING).count().withDefault(0).saveAs(HEADER_COUNTS[4]),
-                        status().is(session -> session.getInt("expectedStatus")),
+                        status().is(session -> session.getInt(EXPECTED_STATUS)),
                         header(CONTENT_TYPE).count().is(1), headerRegex(CONTENT_TYPE, JSON_MEDIA).exists(),
                         header(CACHE_CONTROL).count().is(1), header(CACHE_CONTROL).is("no-store"),
                         header(CONTENT_ENCODING).notExists()))
@@ -171,10 +175,10 @@ public final class WebhookSimulation extends Simulation {
         for (var line : Files.readAllLines(window.resolve("corpus.tsv"), UTF_8)) {
             var fields = line.split("\t", 5);
             var status = Integer.parseInt(fields[1]);
-            fixtures.add(Map.of(REQUEST_ID, fields[0], "expectedStatus", status, "signature", fields[2],
-                    "rawBody", fields.length == 5 ? fields[4]
+            fixtures.add(Map.of(REQUEST_ID, fields[0], EXPECTED_STATUS, status, "signature", fields[2],
+                    RAW_BODY, fields.length == 5 ? fields[4]
                         : Files.readString(window.resolve("requests").resolve(fields[0] + ".json"), UTF_8),
-                    "requestName", phase + (status == 200 ? "_valid" : "_invalid")));
+                    REQUEST_NAME, phase + (status == 200 ? "_valid" : "_invalid")));
         }
         if (fixtures.size() != count) {
             throw new IllegalArgumentException("Fixture count differs from the injection schedule: " + window);

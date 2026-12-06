@@ -1,5 +1,6 @@
 """Build exact multipart wire fixtures for tests and measured requests."""
 
+FORM_DATA_PREFIX = b"form-data;"
 BOUNDARY = "check-boundary"
 
 
@@ -35,7 +36,7 @@ def ordered_parts(variant, file, id_part, name, payload, media):
 
 def duplicate_disposition(value, order):
     header, rest = value.split(b"\r\n", 1)
-    other = header.replace(b"form-data;", b"attachment;", 1)
+    other = header.replace(FORM_DATA_PREFIX, b"attachment;", 1)
     headers = {
         "valid-first": (header, other),
         "valid-last": (other, header),
@@ -66,9 +67,9 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
     id_field = "/documentId" if variant == "slash-id-field" else "documentId"
     id_part = part(id_field, name.encode("ascii"))
     if variant == "inline-id":
-        id_part = id_part.replace(b"form-data;", b"inline;", 1)
+        id_part = id_part.replace(FORM_DATA_PREFIX, b"inline;", 1)
     if variant == "attachment-file":
-        file = file.replace(b"form-data;", b"attachment;", 1)
+        file = file.replace(FORM_DATA_PREFIX, b"attachment;", 1)
     if variant in ("id-valid-first", "id-valid-last"):
         id_part = duplicate_disposition(id_part, variant.removeprefix("id-"))
     if variant in ("file-valid-first", "file-valid-last", "file-repeated-valid"):

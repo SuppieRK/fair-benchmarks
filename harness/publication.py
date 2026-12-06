@@ -321,6 +321,23 @@ def verified_startup(record, cycle, seed, contract):
         return None
 
 
+def cycle_startup_details(documents, attempts, seed, contract):
+    details = {}
+    records = [json.loads(line) for line in documents.get(TARGET_STARTUP, b"").splitlines()]
+    startup = records[0] if len(records) == 1 else {}
+    resource = startup.get("resources") or {}
+    details["_cycle"] = document(documents, "target/cycle.json")
+    readiness = verified_startup(startup, details["_cycle"], seed, contract)
+    if readiness is not None:
+        attempts[0]["readiness_elapsed_ns"] = readiness
+        details["_process"] = take(resource, ("pid", "start_time_ticks"))
+    else:
+        for attempt in attempts:
+            if attempt.get("status") == "ready":
+                attempt.update(status="unverified", readiness_elapsed_ns=None)
+    return details
+
+
 def target_details(spool, *, cycle_contract=None, startup_seed=None):
     if spool.tell() == 0:
         return {}
@@ -338,18 +355,7 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
     details = {}
     attempts = startup_attempts(documents)
     if cycle_contract is not None:
-        records = [json.loads(line) for line in documents.get(TARGET_STARTUP, b"").splitlines()]
-        startup = records[0] if len(records) == 1 else {}
-        resource = startup.get("resources") or {}
-        details["_cycle"] = document(documents, "target/cycle.json")
-        readiness = verified_startup(startup, details["_cycle"], startup_seed, cycle_contract)
-        if readiness is not None:
-            attempts[0]["readiness_elapsed_ns"] = readiness
-            details["_process"] = take(resource, ("pid", "start_time_ticks"))
-        else:
-            for attempt in attempts:
-                if attempt.get("status") == "ready":
-                    attempt.update(status="unverified", readiness_elapsed_ns=None)
+        details = cycle_startup_details(documents, attempts, startup_seed, cycle_contract)
         package = document(documents, "bundle.json")
         if package:
             details["bundle_sha256"] = package.get("package_sha256")
@@ -694,23 +700,14 @@ def qualify_measurement_windows(windows, cohort, target, *, control):
         )
 
 
-def expected_load_fields(cohort, profile):
-    scenario = cohort["scenario"]
-    load_profile = cohort["load_profile"]
-    expected = {
-        **take(
-            load_profile,
-            (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection", "fixture_recipe"),
-        ),
-        "repetitions": load_profile["repeat"],
-    }
+def validate_fixture_recipe(scenario, load_profile, profile, contract):
     if (
         scenario in ("webhook", "websocket")
         and ("fixture_recipe" in load_profile or "fixture_recipe" in profile)
         and load_profile.get("fixture_recipe") != MESSAGE_RECIPE
     ):
         raise ValueError(f"Unknown or unmatched message fixture recipe for {scenario}")
-    if cohort.get("target_contract_version", 0) >= 4 and scenario in {"json", "upload"}:
+    if contract >= 4 and scenario in {"json", "upload"}:
         if "fixture_recipe" in load_profile or "fixture_recipe" in profile:
             if (
                 load_profile.get("fixture_recipe") != http_templates.RECIPE
@@ -721,6 +718,21 @@ def expected_load_fields(cohort, profile):
             floor = load_profile.get("fixture_rows_per_connection")
             if type(floor) is not int or floor < 1:
                 raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
+
+
+def expected_load_fields(cohort, profile):
+    scenario = cohort["scenario"]
+    load_profile = cohort["load_profile"]
+    expected = {
+        **take(
+            load_profile,
+            (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection", "fixture_recipe"),
+        ),
+        "repetitions": load_profile["repeat"],
+    }
+    validate_fixture_recipe(
+        scenario, load_profile, profile, cohort.get("target_contract_version", 0)
+    )
     if cohort["methodology_version"] == 7:
         rate = cycle_fixture_rate(scenario, load_profile)
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
