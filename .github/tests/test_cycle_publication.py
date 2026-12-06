@@ -134,7 +134,10 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
             entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"][
                 "admitted_request_bytes"
             ] = 900_000
-            window["measurement_cpu_share_upper_bound"] = 0.95
+            window["measurement_cpu_share_upper_bound"] = window["generator_busy"] = 0.95
+            entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"]["cpu_cutoff"][
+                "process_ns"
+            ] = 19_000_000_000
             window["target_after"] = {
                 **window["target_after"],
                 "host_cpu_ticks": {
@@ -328,6 +331,15 @@ def test_controller_cannot_record_reference_after_during_last_launch(tmp_path):
     qualify_snapshot(snapshot)
     assert snapshot_scores(snapshot) == {}
     assert snapshot["cycle"]["phases"]["reference_after"] is None
+
+
+def test_cycle_requires_the_default_fixture_rate_when_the_cohort_omits_it(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i == 2 and key == "health":
+            entries[prefix + "profile.json"]["fixture_rate"] = 2
+
+    with pytest.raises(ValueError, match="load or seed"):
+        publish_cycle(tmp_path, monkeypatch, edit=edit)
 
 
 def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypatch):
@@ -589,8 +601,11 @@ def test_native_receipt_contents_must_agree_with_score(tmp_path, monkeypatch, sc
 def test_qualification_rejects_limited_doubled_probe(tmp_path, monkeypatch):
     def edit(i, key, entries, prefix):
         if i == 2 and key == "health":
-            entries[prefix + "windows/probe-1/window.json"]["measurement_cpu_share_upper_bound"] = (
-                0.99
+            probe = prefix + "windows/probe-1/"
+            window = entries[probe + "window.json"]
+            window["measurement_cpu_share_upper_bound"] = window["generator_busy"] = 0.99
+            entries[probe + "zrk.json"]["closed_window"]["cpu_cutoff"]["process_ns"] = (
+                19_800_000_000
             )
 
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
@@ -616,3 +631,26 @@ def test_rank_requires_the_qualified_seeds_and_exclusions(tmp_path, monkeypatch)
     assert comparison_identity(snapshot, policy) == changed
     snapshot["scenarios"]["catalog"]["seed"] = "e" * 32
     assert comparison_identity(snapshot, policy) is None
+
+
+@pytest.mark.parametrize("change", ["lua_cpu", "process_cpu", "watchdog", "input_exhausted"])
+def test_probe_must_match_native_zrk_capacity_evidence(tmp_path, monkeypatch, change):
+    def edit(i, key, entries, prefix):
+        if i not in (2, 5) or key != "health":
+            return
+        transport = entries[prefix + "windows/probe-1/zrk.json"]["closed_window"]
+        if change == "lua_cpu":
+            transport["measured_max_lua_worker_ns"] = 9_900_000_000
+        elif change == "process_cpu":
+            transport["cpu_cutoff"] = {
+                "monotonic_ns": transport["cutoff_ns"],
+                "process_ns": 19_800_000_000,
+            }
+        elif change == "watchdog":
+            transport["watchdog_unavailable"] = 1
+        else:
+            transport["input_exhausted_connections"] = 1
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert not snapshot_scores(snapshot)

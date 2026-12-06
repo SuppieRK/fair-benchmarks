@@ -335,9 +335,15 @@ def native_window(scenario, sample, at, name, seed):
     else:
         conns = sample["concurrency"]
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
+        sample["generator_resource_limits"] = {"cpu_capacity": 2}
         files["zrk.json"] = {
+            "config": {"launched": conns},
+            "errors": {"connect": 0},
             "closed_window": {
                 **sample["window"],
+                "cpu_start": {"monotonic_ns": start, "process_ns": 0},
+                "cpu_cutoff": {"monotonic_ns": cutoff, "process_ns": (cutoff - start) // 5},
+                "measured_max_lua_worker_ns": (cutoff - start) // 10,
                 "schema": 3,
                 "drain_complete": True,
                 "issued": count,
@@ -357,7 +363,7 @@ def native_window(scenario, sample, at, name, seed):
                 ),
                 "admitted_request_bytes": sample["http_message_bytes"]["upload"],
                 "measured_response_bytes": sample["http_message_bytes"]["download"],
-            }
+            },
         }
         deferred = scenario in ("upload", "catalog")
         if scenario == "upload":
@@ -462,7 +468,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         "harness_revision": "b" * 64,
         "adapters": [ADAPTER],
         "server_roster": [SERVER],
-        "load_profiles": {k: {**profile, "fixture_rate": 8} for k in SCENARIOS},
+        "load_profiles": {
+            k: dict(profile) if k == "health" else {**profile, "fixture_rate": 8} for k in SCENARIOS
+        },
         "seeds": {key: f"{i:032x}" for i, key in enumerate(SCENARIOS)},
         "order_seed": "c" * 32,
         "prepared_builds": {SERVER: builds, CONTROL_ID: builds},
@@ -609,7 +617,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
-                "fixture_rate": 8,
+                "fixture_rate": 1 if scenario == "health" else 8,
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(

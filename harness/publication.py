@@ -10,8 +10,8 @@ import tarfile
 from statistics import median
 from tempfile import TemporaryFile
 
-from harness.cycle_inputs import cycle_order
-from harness.http_window import read_transport
+from harness.cycle_inputs import cycle_fixture_rate, cycle_order
+from harness.http_window import generator_utilization, read_transport
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.receipt_replay import native_replays
 from harness.run_bundle import inspect_bundle
@@ -539,6 +539,11 @@ def validate_evidence_profile(cohort, profile, deployment, result):
         **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
         "repetitions": load_profile["repeat"],
     }
+    if cohort["methodology_version"] == 7:
+        rate = cycle_fixture_rate(scenario, load_profile)
+        if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
+            raise ValueError(f"Invalid evidence fixture rate for {scenario}")
+        expected["fixture_rate"] = rate
     if any(profile.get(key) != value for key, value in expected.items()) or (
         (
             result["status"] == "measured"
@@ -996,10 +1001,40 @@ def native_http_responses(workload, prefix, workers, deferred):
     return responses
 
 
-def native_http_window(workload, prefix, arm, profile):
-    transport = read_transport(
-        document(workload, prefix + "zrk.json"), arm["measured_seconds"], arm["concurrency"]
+def native_generator_matches(workload, report, transport, arm, workers):
+    capacity = document(workload, GENERATOR_HOST)["resource_limits"].get("cpu_capacity")
+    if (
+        not nonnegative(capacity)
+        or capacity == 0
+        or capacity != arm["generator_resource_limits"].get("cpu_capacity")
+        or report["config"].get("launched") != arm["concurrency"]
+        or report["errors"].get("connect") != 0
+        or transport["watchdog_unavailable"]
+        or transport["input_exhausted_connections"]
+        or transport["unresolved_after_drain"]
+    ):
+        return False
+    if any(
+        value
+        for phase in ("measured", "drain")
+        for key, value in transport[phase].items()
+        if key != "responses"
+    ):
+        return False
+    usage = generator_utilization(transport, min(workers, capacity))
+    return all(
+        arm.get(key) == usage[key]
+        for key in (
+            "generator_busy",
+            "measurement_cpu_share_upper_bound",
+            "verification_thread_share",
+        )
     )
+
+
+def native_http_window(workload, prefix, arm, profile):
+    report = document(workload, prefix + "zrk.json")
+    transport = read_transport(report, arm["measured_seconds"], arm["concurrency"])
     if (
         not transport["drain_complete"]
         or transport["issued"] != arm.get("issued")
@@ -1013,7 +1048,9 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
-    if workers != profile.get("workers"):
+    if workers != profile.get("workers") or not native_generator_matches(
+        workload, report, transport, arm, workers
+    ):
         return None
     deferred = profile["scenario"] in {"catalog", "upload"}
     responses = native_http_responses(workload, prefix, workers, deferred)
