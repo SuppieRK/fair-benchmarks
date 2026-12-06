@@ -3,17 +3,21 @@
 import hashlib
 import os
 import re
+import signal
 import socket
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from secrets import token_hex
+from tempfile import TemporaryDirectory
 
 import pytest
 from pytest_bdd import parsers, scenarios, then, when
 
 from harness.http import assert_json
 from harness.multipart import BOUNDARY, multipart
+from harness.target_isolation import workload_command
 
 scenarios("features/upload.feature")
 MAX_FILE = 16 * 1024 * 1024
@@ -157,6 +161,21 @@ def equal_wire_lengths(target, records):
     receipt(target, send(target, second_body), second, b"abc", records)
 
 
+@then("routing an alternate spelling of the upload path preserves the receipt and stored bytes")
+def upload_route_spellings(target, records):
+    for path in ("/uploads/", "/%75ploads"):
+        name = document()
+        before = names(target.uploads)
+        probe = target.request("POST", path, b"", (("Content-Type", "text/plain"),))
+        result = target.request("POST", path, multipart(name, BINARY), (("Content-Type", MEDIA),))
+        if probe.status == 415:
+            receipt(target, result, name, BINARY, records)
+        else:
+            assert probe.status in {301, 302, 307, 308, 404}
+            assert result.status == probe.status
+            assert names(target.uploads) == before
+
+
 @then("two equal-size files with the same first 64 KiB store their distinct tails")
 def distinct_tails(target, records):
     prefix = os.urandom(65536)
@@ -177,6 +196,15 @@ def fragmented_document(target, records):
         yield body[split:]
 
     receipt(target, send(target, chunks(), chunked=True), name, BINARY, records)
+
+
+@then("a padded multipart boundary split across HTTP chunks preserves the file")
+def padded_boundary(target, records):
+    name = document()
+    delimiter = b"\r\n--" + BOUNDARY.encode()
+    body = multipart(name, BINARY).replace(delimiter + b"\r\n", delimiter + b" \t\r\n")
+    split = body.index(delimiter + b" \t") + len(delimiter) + 1
+    receipt(target, send(target, (body[:split], body[split:]), chunked=True), name, BINARY, records)
 
 
 @when(parsers.parse('I send the "{variant}" multipart request'), target_fixture="rejected")
@@ -205,6 +233,17 @@ def late_duplicate(target):
     before = names(target.uploads)
     data = marker + pattern(65537)
     send(target, multipart(document(), data, "file-first-duplicate-id")).expect_json(400, INVALID)
+    assert names(target.uploads) == before
+    spool_clean(target, marker)
+
+
+@then("an unnamed part after a spooled file rejects the upload and removes its staging data")
+def late_unnamed_part(target):
+    marker = token_hex(32).encode("ascii")
+    before = names(target.uploads)
+    data = marker + pattern(512 * 1024)
+    body = multipart(document(), data, "binary-first").replace(b'; name="documentId"', b"", 1)
+    send(target, body).expect_json(400, INVALID)
     assert names(target.uploads) == before
     spool_clean(target, marker)
 
@@ -336,6 +375,83 @@ def files_survive_restart(target, records):
 def reject_after_restart(target, restart_id):
     send(target, multipart(restart_id, b"abc")).expect_json(409, EXISTS)
     uploaded(target, restart_id, BINARY)
+
+
+@then(
+    "after killing a process mid-upload, its replacement discards staged bytes and accepts a retry"
+)
+def recover_after_kill(target, records, measurement):
+    if measurement:
+        pytest.skip("Only the untimed verifier restarts the serving process")
+    # Flush coverage and release existing writers before exercising an abrupt process death.
+    target.restart()
+    name = document()
+    marker = token_hex(32).encode("ascii")
+    payload = marker * 65536
+    body = multipart(name, payload, "binary-first")
+    with socket.create_connection(("127.0.0.1", target.port), timeout=10) as client:
+        client.sendall(
+            f"POST /uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: {MEDIA}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        )
+        client.sendall(body[: len(payload) // 2])
+        deadline = time.monotonic() + 8
+        while not contains_marker(target.spool, marker):
+            assert time.monotonic() < deadline, "No incomplete part reached the launch spool"
+            time.sleep(0.02)
+        os.killpg(target.pid, signal.SIGKILL)
+        target.process.wait(timeout=10)
+        target.stop()
+    target.launch()
+    assert not contains_marker(target.spool, marker), "Dead writer left staged bytes"
+    assert not (target.uploads / f"{name}.bin").exists()
+    receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
+    files_survive_restart(target, records)
+
+
+def java_storage_check(target, name, mode):
+    command = target.adapter.command
+    with TemporaryDirectory(prefix="storage-check-", dir=target.context) as directory:
+        spool = Path(directory)
+        probe = [
+            command[0],
+            f"-Duser.home={spool}",
+            f"-Djava.io.tmpdir={spool}",
+            "-cp",
+            command[command.index("-cp") + 1],
+            Path(__file__).parent / "fixtures/VerifyUploadStorage.java",
+            target.uploads,
+            name,
+            mode,
+        ]
+        return subprocess.run(
+            workload_command(probe, (spool,)),
+            env={
+                "PATH": os.defpath,
+                "HOME": directory,
+                "TMPDIR": directory,
+                "BENCH_SPOOL_DIR": directory,
+            },
+            timeout=20,
+            check=False,
+        ).returncode
+
+
+def test_interrupted_java_copy_can_retry_on_fresh_process(target, records, measurement):
+    if target.adapter.adapter.language != "java" or measurement:
+        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
+    name = document()
+    assert java_storage_check(target, name, "halt") == 42
+    assert not (target.uploads / f"{name}.bin").exists()
+    receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
+
+
+def test_failed_java_input_close_and_spool_cleanup_leave_the_original_error(target, measurement):
+    if target.adapter.adapter.language != "java" or measurement:
+        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
+    name = document()
+    assert java_storage_check(target, name, "failed-close") == 0
+    assert not (target.uploads / f"{name}.bin").exists()
 
 
 def test_receipt_must_be_one_document():

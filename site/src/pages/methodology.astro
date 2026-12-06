@@ -7,7 +7,7 @@ const workloadDescriptions = {
   health: "A small GET returns fixed text. It gives a baseline for routing requests and writing responses, with almost no application work.",
   json: "The service decodes and validates a typed batch of events, then returns totals computed from those events. This tests how much structured input the framework can process and acknowledge.",
   catalog: "The service selects a category from a shared in-memory catalog and serializes the requested page in a stable order. This measures a paginated API read with query validation, record lookup, and JSON output.",
-  upload: "The service parses a multipart form, hashes every file byte, and saves the complete file before acknowledging it. This measures the cost of accepting and writing files of different sizes.",
+  upload: "The service parses a multipart form, hashes every file byte, and saves the complete file before acknowledging it. This measures the cost of accepting and writing files of different sizes. Spring WebFlux also scans each upload for padding on multipart delimiters before native parsing.",
   download: "The framework serves full files of different sizes through its native file-serving API from a warmed filesystem cache. This measures throughput on the file-serving path.",
   webhook: "The service checks the signature over each raw request body, decodes valid events, and rejects invalid signatures. Correct rejections count toward throughput, so the result covers both paths in the same traffic mix.",
   websocket: "Connected subscribers join named rooms. Each published update must reach every subscriber in its room exactly once. This measures verified subscriber deliveries per second under fan-out load.",
@@ -21,7 +21,7 @@ const workloadDescriptions = {
   <article class="prose">
     <h2>Every framework does the same work</h2>
     <p>The workload contract defines the inputs, expected replies, and application work for seven scenarios. Untimed checks cover cases such as duplicate uploads, incorrect webhook signatures, and messages that must stay inside one WebSocket room. Maintainers also read the adapter source to check work that is invisible on the wire.</p>
-    <p>Each language uses a pinned runtime and dependency policy. Frameworks in a scenario receive the same input mix and load profile. The run records the seed and build identifiers so readers can trace the results back to the code that produced them.</p>
+    <p>Java servers run on Temurin 27. Patch releases can vary between runs, and each Java result shows its exact build. Servers on the same leaderboard receive the same workload inputs, launch order and load profiles. The first release publishes their seeds. The run records the seed and dependency identifiers alongside the measurements.</p>
     <h2 id="workloads" tabindex="-1">What the workloads measure</h2>
     <dl class="method-workloads">
       {Object.entries(scenarios).map(([id, scenario]) => (
@@ -31,18 +31,28 @@ const workloadDescriptions = {
         </div>
       ))}
     </dl>
-    <p><a href={`${repository}/blob/develop/docs/benchmark-conformance.md`}>Read the full workload contract</a></p>
-    <h2>One framework gets the whole machine</h2>
-    <p>A maintainer reviews the Java revision and starts the benchmark from <code>main</code>. GitHub Actions generates the traffic. Frameworks take turns on the dedicated target, each with its entire CPU and memory allocation. The evidence records the two machines separately so load generation and network limits can be investigated.</p>
-    <h2>What happens before the clock starts</h2>
-    <p>The harness starts a fresh process, checks that it serves the expected health and representative JSON responses, then sends warm-up traffic for the scenario. It records startup time, CPU time, and peak resident memory. Once warm-up passes, it opens a short measurement window under the same closed-loop load profile for each framework.</p>
-    <p>In closed-loop load, each client issues its next operation when the previous operation makes room for it. The report shows how much work the generator issued and how much the service completed correctly before cutoff. A short drain accounts for late and missing work. Goodput is the number of verified completions divided by the full measurement window.</p>
-    <p>For WebSockets, the unit of comparison differs from the issued work. {websocketMetrics}</p>
-    <p>Each scenario uses one concurrency level for the whole cohort. The result applies to that profile. Qualification checks whether it reaches the target’s limit. A round gives each framework a fresh process, and the order rotates from a recorded shuffle.</p>
-    <p>Closed-loop latency describes verified completions at the configured load. Clients send less often when responses slow down, so these percentiles do not estimate latency at a fixed arrival rate. The comparison shows the passing-window range and a confidence interval across launch medians when enough samples are available.</p>
+    <p><a href={`${repository}/blob/develop/CONTRIBUTING.md#benchmark-api`}>Read the full workload contract</a></p>
+    <h2>One server version gets the whole machine</h2>
+    <p>With methodology 7, a GitHub-hosted runner sends all the traffic. The selected server gets the external target’s full CPU and memory. A maintainer starts the run from a reviewed commit on <code>main</code>. GitHub builds the control and candidate before the target starts. The target checks the SHA-256 of both bundles and runs the verified files. You can download those exact bundles from the result.</p>
+    <h2>What happens during a run</h2>
+    <ol>
+      <li><strong>Check the machines and the route.</strong> Sample warmed round trips, measure five seconds of transfer in each direction and time a compute task on the generator and every eligible target vCPU. Repeat these checks at the end and compare the kernel and installed-package inventory hash.</li>
+      <li><strong>Measure the control.</strong> A frozen aiohttp build serves every workload once, with five seconds of warm-up and a five-second measurement. Each result must fall inside the band established for that workload during qualification.</li>
+      <li><strong>Start six fresh candidate processes.</strong> Each serves all seven workloads in a shuffled, recorded order. The first launch undergoes full conformance checks. Later launches verify every route. Startup time, CPU time and peak resident memory belong to the process that served those workloads.</li>
+      <li><strong>Warm up, then count verified completions.</strong> By default the first workload in each launch warms for ten seconds and later workloads for five. Each measurement lasts ten seconds. Launches 2 and 5 finish all seven baseline workloads first. A second pass measures each workload at double concurrency after a five-second warm-up.</li>
+    </ol>
+    <p>Goodput counts correct completions before cutoff per second of measurement. A short drain accounts for late or missing work. Closed-loop clients issue more slowly when responses slow down, so latency describes service at the tested load. {websocketMetrics}</p>
+    <p>Every server sees the same seeded request sequence on each connection. The runner holds a small pool of payload shapes, fills in request-specific values and signs each webhook over the bytes it sends. A faster server can work further through the sequence. Publication checks receipts against those inputs, verifies the bytes served by downloads and reconstructs how many messages were in flight.</p>
+    <h2>When a workload can count toward a rank</h2>
+    <p>Jooby 4.6.0 uses its bundled Jetty WebSocket connector to distinguish text and binary frames. Any framework with this limitation can use its bundled connector under the same checks. Jooby is eligible under the current policy. Earlier results keep the exclusions recorded at publication.</p>
+    <p>The six baseline windows must have valid evidence. We compare their median network and round-trip shares to an 80% limit, median generator CPU share to 90%, and median target steal to 5%. An isolated capacity warning stays visible in the window details. The workload median determines whether it affects ranking.</p>
+    <p>Under target contract 5, each upload varies from its first bytes, and each signed webhook varies in its first hash block. Publication reconstructs the JSON body bytes admitted by each connection. Webhook evidence shows how many clients participated and how long each was idle. A client must stay active through cutoff with at most 20% idle time and no idle gap longer than 250 ms. Requests awaiting replies at cutoff count as active.</p>
+    <p>With target contract 4, each workload must pass compute checks on every generator CPU it used. For WebSockets we also check whether the single thread publishing messages reached 90% of one core. A window can be generator-limited even when spare cores keep average process usage low.</p>
+    <p>Target CPU samples bracket the measured traffic. When the evidence leaves a range of possible steal time, the median upper bound must be below 5%. Each doubled-load probe must also clear that threshold. The results show the lower and upper bounds for each measured window and for the workload median.</p>
+    <p>Both doubled-load windows must have generator CPU and network headroom, acceptable round-trip share and low target steal. We divide the mean goodput of the two doubled-load windows by the median baseline goodput. A ratio of 1.15 or higher means the shared concurrency left throughput on the table. Below 0.85, throughput fell under additional load. Either result leaves the run unranked. A run can still be published and inspected when it misses a gate or its environment has yet to qualify.</p>
     <h2>How scores work</h2>
-    <p>The leaderboard requires valid results for all seven scenarios and qualified startup evidence. When a profile is repeated, the score uses the median goodput of valid windows. The fixed references come from qualification and are published with the scoring version.</p>
-    <p>Throughput makes up 90% of the score. The table shows each scenario’s share of that portion. Startup makes up the other 10%, split between readiness time (half), CPU time (a quarter), and peak accounted RAM (a quarter).</p>
+    <p>Each launch earns one score for its seven workload rates and its startup measurements against frozen references. The middle two of the six launch scores are averaged. The lowest and highest give the 95% interval for the median. Frameworks connected by overlapping intervals share a rank, including when a third interval overlaps two otherwise separate groups.</p>
+    <p>Throughput makes up 90% of the score. The table shows each workload’s share of those points. Startup makes up the other 10%, split between readiness time (half), CPU time (a quarter), and peak resident memory (a quarter). The run preserves its references and weights. Historical runs link to the methodology used at the time.</p>
     <div class="scroll-table" tabindex="0" role="region" aria-label="Workload scoring weights">
       <table>
         <thead><tr><th scope="col">Scenario</th><th scope="col">Workload share</th><th scope="col">Goodput unit</th></tr></thead>

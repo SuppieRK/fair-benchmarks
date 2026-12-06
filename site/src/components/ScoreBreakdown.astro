@@ -2,8 +2,8 @@
 import ResultBar from "./ResultBar.astro";
 import { format } from "../lib/results.mjs";
 import { intervalText, scoreBreakdown } from "../lib/presentation.mjs";
-const { run, id, intervals = false } = Astro.props;
-const { score, maximum, workload, startup } = scoreBreakdown(run, id);
+const { run, id, comparison = run, intervals = false } = Astro.props;
+const { score, maximum, workload, startup } = scoreBreakdown(run, id, comparison);
 const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", rows: startup }];
 ---
 <div class:list={["score-breakdown", intervals && "score-breakdown-intervals"]}>
@@ -11,7 +11,7 @@ const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", ro
     <section class="breakdown-group" aria-label={title}>
       <h3>{title}{title === "Startup" && <small>Lower is better</small>}</h3>
       <div class="breakdown-head breakdown-grid" aria-hidden="true">
-        <span>Measure</span><span>Result</span><span>Compared with best</span><span>Points</span>
+        <span>Measure</span><span>{score?.middle_launches ? "Six-launch median" : "Result"}</span><span>Compared with best</span><span>Points</span>
       </div>
       <dl class="breakdown-list">
         {rows.map((row) => (
@@ -26,6 +26,7 @@ const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", ro
             <dd class="breakdown-points number">
               <span class="sr-only">Points earned </span>
               <span>{row.points == null ? "—" : <>{format(row.points)}{row.maximum != null && <small> of {format(row.maximum)}</small>}</>}</span>
+              {row.inputs?.map((input) => <small class="metric-note">Launch {input.launch} · {input.measurement} {row.unit} · {input.points} points</small>)}
               {intervals && row.bounds && <small class="metric-note">95% CI {intervalText(row.bounds)}</small>}
             </dd>
           </div>
@@ -33,6 +34,11 @@ const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", ro
       </dl>
     </section>
   ))}
+  {intervals && score?.launch_scores && <details class="disclosure">
+    <summary>Six launch scores <small>95% median interval {intervalText(score.bounds)}</small></summary>
+    <p>Each launch combines its seven workloads and startup. The two middle launch scores{score.middle_launches && ` (launches ${score.middle_launches.join(" and ")})`} determine the overall score and the points shown above.</p>
+    <ol>{score.launch_scores.map((entry) => <li>Launch {entry.launch} · {format(entry.total)} points</li>)}</ol>
+  </details>}
   <p class="breakdown-total">
     <strong>Overall score</strong>
     {score ? <span class="number">{score.displayed.toFixed(score.precision)}{maximum != null && <small> of {format(maximum)}</small>}</span> : <span class="status">Unranked</span>}

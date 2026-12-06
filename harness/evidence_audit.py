@@ -1,20 +1,41 @@
 """Check benchmark artifacts for private connection details before upload."""
 
+import gzip
 import os
+import re
 import shutil
 import tarfile
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryFile
 from urllib.parse import urlsplit
 
 
 def secret_markers(environment):
-    endpoint = urlsplit(environment["BENCHMARK_ENDPOINT"])
+    try:
+        endpoint = urlsplit(environment["BENCHMARK_ENDPOINT"])
+    except ValueError:
+        raise ValueError("Invalid benchmark endpoint for the evidence audit") from None
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
-    values = {endpoint.hostname, destination, destination.rsplit("@", 1)[-1]}
-    values.update(line.strip() for line in key_lines if len(line.strip()) >= 16)
-    if not endpoint.hostname or not destination or not key_lines:
+    ssh_host = destination.rsplit("@", 1)[-1]
+    values = {endpoint.hostname}
+    # A single-label SSH alias can also be an ordinary word in public libraries.
+    # The full SSH destination and the actual benchmark endpoint remain private.
+    if "@" in destination:
+        values.add(destination)
+    if "." not in ssh_host and ":" not in ssh_host:
+        values.update((f"@{ssh_host}", f"ssh {ssh_host}", f"hostname {ssh_host}", f"://{ssh_host}"))
+    else:
+        values.add(ssh_host)
+    material = [
+        line.strip()
+        for line in key_lines
+        if line.strip()
+        and not re.fullmatch(r"-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----", line.strip())
+    ]
+    values.update(line for line in material if len(line) >= 16)
+    if not endpoint.hostname or not destination or not material:
         raise ValueError("Configure all benchmark connection secrets before auditing evidence")
     return tuple(value.lower().encode() for value in values)
 
@@ -24,20 +45,65 @@ def check_bytes(contents, markers):
         raise ValueError("Benchmark evidence contains private connection information")
 
 
-def audit_stream(stream, markers):
+def audit_bytes(stream, markers, *, prefix=b"", copy=None):
     overlap = max(map(len, markers)) - 1
-    tail = b""
+    tail = prefix
+    check_bytes(prefix, markers)
+    if copy is not None:
+        copy.write(prefix)
     while chunk := stream.read(1024 * 1024):
+        if copy is not None:
+            copy.write(chunk)
         contents = tail + chunk
         check_bytes(contents, markers)
         tail = contents[-overlap:] if overlap else b""
 
 
+def audit_zip(stream, markers, depth):
+    with zipfile.ZipFile(stream) as archive:
+        check_bytes(archive.comment, markers)
+        for member in archive.infolist():
+            check_bytes(member.filename.encode() + member.comment + member.extra, markers)
+            with archive.open(member) as data:
+                audit_member(member.filename, data, markers, depth + 1)
+
+
+def audit_stream(stream, markers, *, depth=0):
+    if depth > 12:
+        raise ValueError("Too many nested compressed evidence files")
+    prefix = stream.read(6)
+    if not prefix.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b")):
+        audit_bytes(stream, markers, prefix=prefix)
+        return
+    with TemporaryFile() as child:
+        audit_bytes(stream, markers, prefix=prefix, copy=child)
+        child.seek(0)
+        if prefix.startswith(b"PK"):
+            audit_zip(child, markers, depth)
+        else:
+            with gzip.GzipFile(fileobj=child, mode="rb") as data:
+                audit_stream(data, markers, depth=depth + 1)
+
+
 def archive_name(name):
-    return name.endswith((".tar", ".tar.gz", ".tgz"))
+    return name.removesuffix(".partial").endswith((".tar", ".tar.gz", ".tgz"))
 
 
-def audit_archive(stream, markers):
+def audit_member(name, data, markers, depth):
+    if archive_name(name):
+        with TemporaryFile() as child:
+            shutil.copyfileobj(data, child)
+            child.seek(0)
+            audit_archive(child, markers, depth)
+    else:
+        audit_stream(data, markers, depth=depth)
+
+
+def audit_archive(stream, markers, depth=0):
+    if depth > 12:
+        raise ValueError("Too many nested compressed evidence files")
+    audit_bytes(stream, markers)
+    stream.seek(0)
     with tarfile.open(fileobj=stream, mode="r|*") as archive:
         for member in archive:
             check_bytes(member.name.encode(), markers)
@@ -47,18 +113,13 @@ def audit_archive(stream, markers):
             if not member.isfile():
                 continue
             with archive.extractfile(member) as data:
-                if archive_name(member.name):
-                    with TemporaryFile() as child:
-                        shutil.copyfileobj(data, child)
-                        child.seek(0)
-                        audit_archive(child, markers)
-                else:
-                    audit_stream(data, markers)
+                audit_member(member.name, data, markers, depth + 1)
 
 
 def audit_evidence(root, markers):
-    for path in root.rglob("*"):
-        check_bytes(path.relative_to(root).as_posix().encode(), markers)
+    paths = (root,) if root.is_file() else root.rglob("*")
+    for path in paths:
+        check_bytes(path.relative_to(root.parent).as_posix().encode(), markers)
         if path.is_symlink():
             raise ValueError("Benchmark artifacts must not contain filesystem symlinks")
         if path.is_file():

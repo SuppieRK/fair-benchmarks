@@ -42,7 +42,7 @@ updates:
         group-by: dependency-name
 
   - package-ecosystem: npm
-    directory: /site
+    directories: ["/site", "/.github/benchmark-artifacts"]
     schedule:
       interval: weekly
     groups:

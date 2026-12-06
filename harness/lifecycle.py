@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -15,7 +16,13 @@ from random import Random
 from harness.events import event_receipt, generated_events, wire
 from harness.http import request
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
-from harness.process_policy import check_process, check_stopped_files, snapshot_fixtures
+from harness.process_policy import (
+    check_process,
+    check_session,
+    check_stopped_files,
+    snapshot_fixtures,
+)
+from harness.target_isolation import workload_command
 
 CATALOG = [
     {"id": 105, "category": "books", "name": "Guide", "priceCents": 1200},
@@ -73,6 +80,11 @@ def process_resources(pid):
         }
     except (IndexError, KeyError) as error:
         raise ProcessLookupError(f"Workload process {pid} has no live resource readings") from error
+
+
+def startup_events(seed, attempt):
+    batch = generated_events(Random(f"benchmark-startup:{seed}:{attempt}"))
+    return wire({"events": batch}), event_receipt(batch)
 
 
 @dataclass
@@ -197,17 +209,19 @@ class Target:
         if self.process is not None:
             raise RuntimeError("Adapter is already running")
         self.uploads.mkdir(parents=True, exist_ok=True)
-        self.spool.mkdir(exist_ok=True)
+        # The previous serving process is stopped. Its staging files have no durable identity.
+        if self.spool.exists():
+            shutil.rmtree(self.spool)
+        self.spool.mkdir(mode=0o700)
         self.home.mkdir(exist_ok=True)
         self.fixture_snapshot = snapshot_fixtures(self.fixtures)
         environment, command = self.launch_settings()
+        command = workload_command(command, (self.home, self.uploads, self.spool))
         if self.resource_timeline:
             self.resource_timeline.mark("startup", sample=False)
         self.startup_attempt += 1
         if self.startup_seed is not None:
-            seed = f"benchmark-startup:{self.startup_seed}:{self.startup_attempt}"
-            batch = generated_events(Random(seed))
-            events = (wire({"events": batch}), event_receipt(batch))
+            events = startup_events(self.startup_seed, self.startup_attempt)
         scope = "tracer PID" if self.trace else "adapter PID and its threads"
         startup = Startup("events" if events is not None else "health", scope, self.startup_attempt)
         stage = "launch"
@@ -228,6 +242,11 @@ class Target:
                     )
                     startup.representative_response = {
                         "status": response.status,
+                        "headers": [
+                            (k, v)
+                            for k, v in response.headers
+                            if k.lower() in {"content-type", "cache-control", "content-encoding"}
+                        ],
                         "body_bytes": len(response.body),
                         "body_prefix_hex": response.body[:1024].hex(),
                     }
@@ -243,6 +262,8 @@ class Target:
                     "sample_started_ns": sample_started_ns,
                     "sample_finished_ns": time.monotonic_ns(),
                 }
+                if not self.trace:
+                    check_session(self.pid)
                 if self.resource_timeline:
                     self.resource_timeline.mark("readiness", pid=self.pid)
             except BaseException as error:

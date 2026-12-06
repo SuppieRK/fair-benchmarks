@@ -2,16 +2,20 @@
 
 import io
 import json
+import os
 import shlex
 import signal
+import socket
 import sys
 import tarfile
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
-from harness import lifecycle, remote_target, target_worker
+from harness import lifecycle, remote_target, target_contract, target_worker
 from harness.__main__ import arguments
+from harness.bundle_transfer import ROLES, archive_path
 from harness.http import Response
 from harness.remote_target import RemoteTargetSession, TargetProfile
 from harness.runtime import Adapter, write_json
@@ -55,17 +59,23 @@ def test_target_profile_separates_ssh_from_benchmark_traffic(tmp_path):
     assert command[-2] == "benchmark-target"
     assert "StrictHostKeyChecking=yes" in command
     assert "ClearAllForwardings=yes" in command
-    assert shlex.split(command[-1]) == [
-        "cd",
-        PROFILE["checkout"],
-        "&&",
-        "exec",
-        PROFILE["python"],
-        "-B",
-        "-m",
-        "harness.target_worker",
-    ]
+    args = shlex.split(command[-1])
+    assert args[:4] == ["cd", PROFILE["checkout"], "&&", "exec"]
+    assert args[4:7] == [PROFILE["python"], "-IB", "-c"]
+    assert args[-1] == PROFILE["revision"]
     assert "load.example" not in command[-1]
+
+
+def test_control_frame_limit_independent_of_pipe_chunk_boundaries(monkeypatch):
+    from harness import ssh_transport
+
+    channel = ssh_transport.ControlChannel(None)
+    chunks = iter([b'{"inventory":"' + b"a" * 65536, b'"}\n'])
+    monkeypatch.setattr(channel, "read_chunk", lambda _: channel.pending.extend(next(chunks)))
+    assert len(channel.reply()["inventory"]) == 65536
+    channel.pending.extend(b" " * (ssh_transport.MAX_CONTROL_BYTES + 1) + b"{}\n")
+    with pytest.raises(ValueError, match="oversized"):
+        channel.reply()
 
 
 def test_profile_machine_metadata_allows_only_public_fields(tmp_path):
@@ -86,11 +96,27 @@ def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
 
 
 @pytest.mark.parametrize(
-    "outcome", ("success", "corrupt", "disconnect", "startup_failure", "expired", "late_sample")
+    "outcome",
+    (
+        "success",
+        "corrupt",
+        "disconnect",
+        "startup_failure",
+        "expired",
+        "setup_expired",
+        "late_sample",
+    ),
 )
 def test_remote_session_sends_checks_and_retains_target_archive(tmp_path, monkeypatch, outcome):
     path = tmp_path / "target.json"
-    write_json(path, {**PROFILE, "machine": {"provider": "fixture", "zone": "zone-a"}})
+    write_json(
+        path,
+        {
+            **PROFILE,
+            "lease_seconds": 1 if outcome == "setup_expired" else 900,
+            "machine": {"provider": "fixture", "zone": "zone-a"},
+        },
+    )
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     worker = """
@@ -106,7 +132,7 @@ def receive(command, **fields):
 outcome = sys.argv[1]
 scenario = 'websocket' if outcome == 'startup_failure' else 'upload'
 start = receive('start', language='python', adapter='aiohttp', scenario=scenario,
-                seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=900)
+                seed='b' * 32, backend_port=8080, revision='a' * 40, lease_seconds=1 if outcome == 'setup_expired' else 900)
 assert re.fullmatch('[a-f0-9]{32}', start['run_id'])
 assert 'target_cpus' not in start and 'load_cpus' not in start
 assert start['machine'] == {'provider': 'fixture', 'zone': 'zone-a'}
@@ -122,6 +148,13 @@ with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
         member.size = len(payload)
         archive.addfile(member, io.BytesIO(payload))
 data = buffer.getvalue()
+if outcome == 'setup_expired':
+    import time
+    time.sleep(1.2)
+    result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
+    sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
+    sys.stdout.buffer.flush()
+    sys.exit(0)
 if outcome == 'disconnect':
     sys.exit(1)
 if outcome == 'startup_failure':
@@ -129,7 +162,8 @@ if outcome == 'startup_failure':
     sys.exit(0)
 if outcome == 'expired':
     os.close(sys.stdin.fileno())
-print(json.dumps({'ready': True}), flush=True)
+identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed','prepared_build')}
+print(json.dumps({'ready': True, 'contract_version': 5, **identity}), flush=True)
 if outcome == 'expired':
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
@@ -162,21 +196,36 @@ sys.stdout.buffer.flush()
             b"ok\n",
         )
 
-    monkeypatch.setattr(remote_target, "exchange", exchange)
+    monkeypatch.setattr(target_contract, "exchange", exchange)
     if outcome == "late_sample":
         original_reply = remote_target.ControlChannel.reply
         reads = 0
 
-        def delayed_sample(channel):
+        def delayed_sample(channel, timeout=remote_target.CONTROL_SECONDS):
             nonlocal reads
             reads += 1
             if reads == 2:
                 raise TimeoutError("fixture sample lost its initial wait")
-            return original_reply(channel)
+            return original_reply(channel, timeout)
 
         monkeypatch.setattr(remote_target.ControlChannel, "reply", delayed_sample)
     adapter = SimpleNamespace(language="python", name="aiohttp")
-    session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2))
+    descriptor = dict(
+        build_id="prepared-fixture",
+        build_sha256="b" * 64,
+        dependencies_sha256="d" * 64,
+        launch_sha256="a" * 64,
+        bundle_sha256="e" * 64,
+        bundle_bytes=5,
+    )
+    for role in ROLES:
+        archive_path(tmp_path, role).write_bytes(b"input")
+    monkeypatch.setattr(
+        remote_target,
+        "prepared_target_builds",
+        lambda *args, **kwargs: nullcontext({"python/aiohttp": descriptor}),
+    )
+    session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2), bundle_dir=tmp_path)
 
     scenario = "websocket" if outcome == "startup_failure" else "upload"
 
@@ -216,10 +265,11 @@ sys.stdout.buffer.flush()
             "disconnect": "connection ended",
             "startup_failure": "port already in use",
             "expired": "target lease expired",
+            "setup_expired": "target lease expired",
         }
         with pytest.raises(ValueError, match=expected[outcome]):
             run()
-        if outcome == "expired":
+        if outcome in {"expired", "setup_expired"}:
             with tarfile.open(archive) as packed:
                 assert (
                     json.loads(packed.extractfile("evidence/target/host.json").read())["role"]
@@ -262,7 +312,7 @@ def test_worker_samples_known_resource_phases():
     session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
     target_worker.serve_target(session, requests, output)
     ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
-    assert ready == {"ready": True}
+    assert ready == {"ready": True, "contract_version": 5}
     assert snapshot["result"]["monotonic_after_ns"] == 11
     assert failure == {"error": "Invalid resource sampling phase"}
     assert seen == ["measurement-end"]
@@ -277,7 +327,7 @@ def test_lease_interrupt_is_not_a_recoverable_target_command_error():
     output = io.BytesIO()
     with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
         target_worker.serve_target(session, request, output)
-    assert output.getvalue() == b'{"ready": true}\n'
+    assert output.getvalue() == b'{"ready": true, "contract_version": 5}\n'
 
 
 @pytest.mark.parametrize("transition", ["launch", "restart"])
@@ -323,3 +373,72 @@ def test_worker_lease_preserves_process_ownership(tmp_path, monkeypatch, transit
         assert signal.getsignal(signal.SIGALRM) is interrupted
     finally:
         signal.signal(signal.SIGALRM, prior)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_external_adapter_runs_reference_through_versioned_target_worker(
+    tmp_path, monkeypatch, managed
+):
+    if managed:
+        monkeypatch.setenv("BENCHMARK_TARGET_OS_PROFILE", "managed-ubuntu")
+    else:
+        monkeypatch.delenv("BENCHMARK_TARGET_OS_PROFILE", raising=False)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    worker = """
+import os
+import sys
+from pathlib import Path
+from harness import target_worker
+
+os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
+target_worker.TARGET_LOCK = Path(sys.argv[1])
+target_worker.check_revision = lambda request: None
+observed = []
+def check_updates():
+    assert target_worker.managed_ubuntu(), "generic host attempted to call systemctl"
+    observed.append("updaters checked")
+def inventory():
+    assert observed == ["updaters checked"], "generic host attempted dpkg-query or check was skipped"
+    return {"kernel": "fixture-kernel", "packages_sha256": "a" * 64}
+target_worker.check_updates = check_updates
+target_worker.target_environment = inventory
+target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
+"""
+    monkeypatch.setattr(
+        TargetProfile,
+        "command",
+        lambda _profile, _ssh: [sys.executable, "-B", "-c", worker, str(tmp_path / "lock")],
+    )
+    profile = TargetProfile(
+        **{**PROFILE, "backend_port": port, "benchmark_endpoint": f"http://127.0.0.1:{port}"},
+    )
+    sample = remote_target.sample_reference
+    durations = []
+
+    def sample_short_reference(endpoint, *, transfer_seconds=None):
+        assert os.sched_getaffinity(0) == set(selected)
+        durations.append(transfer_seconds)
+        return sample(endpoint, transfer_seconds=0.1)
+
+    monkeypatch.setattr(remote_target, "sample_reference", sample_short_reference)
+    selected = sorted(os.sched_getaffinity(0))[:2]
+    data = remote_target.check_reference_path(
+        profile, environment={"BENCHMARK_REFERENCE_CPUS": json.dumps(selected)}
+    )
+    assert durations == [5]
+    snapshot = data.pop("target_environment")
+    if managed:
+        assert snapshot == {"kernel": "fixture-kernel", "packages_sha256": "a" * 64}
+    else:
+        assert snapshot == {"profile": "generic-linux"}
+    target = data.pop("target_cpu")
+    assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())
+    assert set(data.pop("transfer")) == {"upload", "download"}
+    generator = data.pop("generator_cpu")
+    assert set(generator) == {str(cpu) for cpu in selected}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in generator.values())
+    assert set(data) == {"small", "bulk"}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in data.values())

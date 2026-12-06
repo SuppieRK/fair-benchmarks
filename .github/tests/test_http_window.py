@@ -10,8 +10,10 @@ import pytest
 from harness import peak
 from harness.corpus import CORPUS_FILE, write_rows
 from harness.evidence_audit import audit_evidence, secret_markers
+from harness.http_templates import RECIPE, expected_upload
 from harness.http_window import GOODPUT_UNITS, TERMINALS, file_band, reconcile_http_window
 from harness.peak_http import HttpFixtures, offered_json
+from harness.receipt_replay import replay_http
 from harness.runtime import write_json
 from harness.target_session import LocalTargetSession
 
@@ -29,7 +31,10 @@ def transport(seconds, issued, measured, *, drain=0, read_errors=0, complete=Tru
         "errors": {"connect": 0},
         "workload": {"thread_share": 0.1},
         "closed_window": {
-            "schema": 2,
+            "schema": 3,
+            "admitted_request_bytes": 71 * sum(issued),
+            "measured_response_bytes": 149 * measured + measured_bytes,
+            "drain_response_bytes": 149 * drain + drain_bytes,
             "start_ns": start,
             "cutoff_ns": cutoff,
             "drain_end_ns": cutoff + 1_000_000_000,
@@ -56,8 +61,19 @@ def generator_observation():
     return {
         "exit_code": 0,
         "generator_busy": 0.1,
-        "target_before": {"cpu_seconds": 1, "monotonic_ns": 1_000_000_000},
-        "target_after": {"cpu_seconds": 2, "cpu_capacity": 1, "monotonic_ns": 4_000_000_000},
+        "target_before": {
+            "allocated_cpus": [0],
+            "host_cpu_ticks": {"cpu0": [0] * 8},
+            "cpu_seconds": 1,
+            "monotonic_ns": 1_000_000_000,
+        },
+        "target_after": {
+            "allocated_cpus": [0],
+            "host_cpu_ticks": {"cpu0": [100] + [0] * 7},
+            "cpu_seconds": 2,
+            "cpu_capacity": 1,
+            "monotonic_ns": 4_000_000_000,
+        },
     }
 
 
@@ -85,6 +101,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             )
         return generator_observation()
 
+    monkeypatch.setattr(peak, "resource_limits", lambda cpus: {"cpu_capacity": len(cpus)})
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "checked_zrk", lambda _: ("zrk", {"zrk": "zrk 3.0.5"}))
     monkeypatch.setattr(peak, "run_generator", run)
@@ -100,6 +117,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             assert result["goodput"] is None
         else:
             assert result["verdict"] == "pass"
+            assert result["http_message_bytes"] == {"upload": 6 * 71, "download": 6 * 152}
             assert result["goodput"] == 6 / seconds
             assert result["p95_ms"] == 1
     assert calls == ["-d3s", "-d4s"]
@@ -121,11 +139,13 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
     }
 
 
-def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize("short_counter", (False, True))
+def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypatch, short_counter):
     def run(_session, _command, log, _timeout, _cpus):
         path = log.parent
-        rows = (path / "1.tsv").read_text().splitlines()
-        _, _, name, size, digest, body_size = rows[1].split("\t")
+        seed = json.loads((path / "corpus-replay.json").read_text())["seed"]
+        _, first_size, _, first_body_size = expected_upload(seed, 0, 0)
+        name, size, digest, body_size = expected_upload(seed, 0, 1)
         payload = json.dumps({"id": name, "bytes": int(size), "sha256": digest}).encode()
         write_rows(
             path / "worker-1.window.tsv",
@@ -133,7 +153,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
                 ("measured", 0, 0, 0, 1, 0, 0, "", ""),
                 (
                     "measured",
-                    file_band(int(rows[0].split("\t")[3])),
+                    file_band(first_size),
                     0,
                     0,
                     0,
@@ -146,11 +166,13 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
             ],
         )
         (path / "worker-1.receipts").write_bytes(b"0\t1\tmeasured\t12000\t" + payload + b"\0")
-        write_json(
-            path / peak.ZRK_REPORT,
-            transport(4, [2], 1, read_errors=1, body_bytes=(len(payload), 0)),
-        )
+        report = transport(4, [2], 1, read_errors=1, body_bytes=(len(payload), 0))
+        report["closed_window"]["admitted_request_bytes"] += first_body_size + body_size
+        if short_counter:
+            report["closed_window"]["admitted_request_bytes"] = 142
+        write_json(path / peak.ZRK_REPORT, report)
         expected.append((name, int(size), digest))
+        verified_body_bytes.update(upload=int(body_size), download=len(payload))
         return generator_observation()
 
     def verify_uploads(promised):
@@ -158,6 +180,8 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         return {}
 
     expected = []
+    verified_body_bytes = {}
+    monkeypatch.setattr(peak, "resource_limits", lambda cpus: {"cpu_capacity": len(cpus)})
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "checked_zrk", lambda _: ("zrk", {"zrk": "zrk 3.0.5"}))
     monkeypatch.setattr(peak, "run_generator", run)
@@ -170,6 +194,10 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
 
     result = peak.record_window(driver, SimpleNamespace(verify_uploads=verify_uploads), prepared)
 
+    if short_counter:
+        assert result["verdict"] == "execution_failed"
+        assert "admitted HTTP request bytes" in result["failure"]["message"]
+        return
     assert (result["issued"], result["correct"], result["correct_completion_share"]) == (2, 1, 0.5)
     assert (result["goodput_count"], result["goodput"], result["goodput_unit"]) == (
         1,
@@ -189,9 +217,29 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         for group in result["file_admissions_by_size_band"].values()
     )
     assert result["verified_bytes"] == expected[0][1]
+    assert result["http_message_bytes"] == {
+        "upload": result["input"]["request_body_bytes"] + 2 * 71,
+        "download": verified_body_bytes["download"] + 149,
+    }
+    assert result["verified_body_bytes"] == verified_body_bytes
     assert sum(group["issued"] for group in result["input"]["by_file_size_band"].values()) == 2
     assert not scratch.exists()
     assert (path / "files-on-disk.tsv").is_file()
+    replay_profile = {
+        "scenario": "upload",
+        "fixture_recipe": RECIPE,
+        "seed": driver.seed,
+        "concurrency": 1,
+        "load_cpus": [1],
+    }
+    documents = {
+        name: (path / name).read_bytes() for name in (peak.ZRK_REPORT, "worker-1.window.tsv")
+    }
+    arm = json.loads((path / "window.json").read_bytes())
+    assert replay_http(path, path.name, replay_profile, arm, documents, "")
+    replay_profile["seed"] = "ee" * 16
+    with pytest.raises(AssertionError):
+        replay_http(path, path.name, replay_profile, arm, documents, "")
 
 
 @pytest.mark.parametrize("scenario", ("health", "json", "download"))
@@ -274,13 +322,11 @@ def test_catalog_requires_a_keyed_receipt_for_every_credited_response(tmp_path):
 
 
 def test_input_accounting_keeps_uneven_connection_lanes(tmp_path):
-    write_rows(tmp_path / "1.tsv", [("a", "{}"), ("bb", "{}"), ("ccc", "{}")])
-    write_rows(tmp_path / "2.tsv", [("dddd", "{}"), ("eeeee", "{}")])
-    counts = offered_json(tmp_path, [2, 1, 0], 2)
-    assert counts["request_body_bytes"] == 8
-    assert counts["issued_by_size_band"] == {1: 3}
-    with pytest.raises(ValueError, match="fixtures"):
-        offered_json(tmp_path, [3, 1, 0], 2)
+    manifest = tmp_path / CORPUS_FILE
+    write_rows(manifest, [("a", "{}"), ("bb", "{}"), ("ccc", "{}")])
+    counts = offered_json(manifest, [4, 1, 0])
+    assert counts["request_body_bytes"] == 10
+    assert counts["issued_by_size_band"] == {1: 5}
 
 
 def test_upload_checks_each_persisted_file_and_only_removes_verified_ones(tmp_path):

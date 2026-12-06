@@ -1,5 +1,6 @@
 """Build exact multipart wire fixtures for tests and measured requests."""
 
+FORM_DATA_PREFIX = b"form-data;"
 BOUNDARY = "check-boundary"
 
 
@@ -33,8 +34,20 @@ def ordered_parts(variant, file, id_part, name, payload, media):
     return parts
 
 
+def duplicate_disposition(value, order):
+    header, rest = value.split(b"\r\n", 1)
+    other = header.replace(FORM_DATA_PREFIX, b"attachment;", 1)
+    headers = {
+        "valid-first": (header, other),
+        "valid-last": (other, header),
+        "repeated-valid": (header, header),
+    }
+    return b"\r\n".join((*headers[order], rest))
+
+
 def multipart(name, payload, variant="regular", *, filename="sample.bin", boundary=BOUNDARY):
     filenames = {
+        "slash-filename": "/sample.bin",
         "invalid-filename": "bad name.bin",
         "punctuation-filename": "part+two.bin",
         "longest-filename": "A-_." + "0" * 124,
@@ -42,12 +55,29 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
         "empty-filename": "",
         "binary-first": "binary.bin",
     }
-    file_type = {"wrong-type": "text/plain", "missing-type": None}.get(
-        variant, "application/octet-stream"
+    file_type = {
+        "wrong-type": "text/plain",
+        "missing-type": None,
+        "duplicate-wrong-type": "text/plain\r\nContent-Type: application/json",
+    }.get(variant, "application/octet-stream")
+    file_field = {"wrong-file-field": "attachment", "slash-file-field": "/file"}.get(
+        variant, "file"
     )
-    file_field = "attachment" if variant == "wrong-file-field" else "file"
     file = part(file_field, payload, filenames.get(variant, filename), file_type)
-    id_part = part("documentId", name.encode("ascii"))
+    id_field = "/documentId" if variant == "slash-id-field" else "documentId"
+    id_part = part(id_field, name.encode("ascii"))
+    if variant == "unnamed-id":
+        id_part = id_part.replace(b'; name="documentId"', b"", 1)
+    if variant == "unnamed-file":
+        file = file.replace(b'; name="file"', b"", 1)
+    if variant == "inline-id":
+        id_part = id_part.replace(FORM_DATA_PREFIX, b"inline;", 1)
+    if variant == "attachment-file":
+        file = file.replace(FORM_DATA_PREFIX, b"attachment;", 1)
+    if variant in ("id-valid-first", "id-valid-last"):
+        id_part = duplicate_disposition(id_part, variant.removeprefix("id-"))
+    if variant in ("file-valid-first", "file-valid-last", "file-repeated-valid"):
+        file = duplicate_disposition(file, variant.removeprefix("file-"))
     parts = ordered_parts(variant, file, id_part, name, payload, file_type)
     kickoff = b"--" + boundary.encode("ascii")
     return b"".join(kickoff + b"\r\n" + value + b"\r\n" for value in parts) + kickoff + b"--\r\n"

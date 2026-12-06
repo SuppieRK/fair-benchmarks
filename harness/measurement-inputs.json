@@ -1,0 +1,16 @@
+{
+  "inputs": ["harness", "controls", ".python-version", "requirements-test.txt", "java/common", "java/pom.xml"],
+  "excluded": [
+    "harness/benchmark_hosting.py",
+    "harness/benchmark_identity.py",
+    "harness/benchmark_run.py",
+    "harness/evidence_audit.py",
+    "harness/publication.py",
+    "harness/receipt_replay.py",
+    "harness/publish_results.py",
+    "harness/ssh_transport.py",
+    "harness/scaleway_lifecycle.py",
+    "harness/scaleway_target.py",
+    "harness/scoring.py"
+  ]
+}

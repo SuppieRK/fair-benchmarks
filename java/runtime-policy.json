@@ -1,4 +1,11 @@
 {
+  "frameworks": {
+    "javalin": "io.javalin:javalin",
+    "jooby": "io.jooby:jooby",
+    "shoostr": "io.github.suppierk:shoostr-core",
+    "spring-web": "org.springframework:spring-web",
+    "spring-webflux": "org.springframework:spring-webflux"
+  },
   "adapters": {
     "javalin": {
       "ch.qos.logback:logback-classic": "1.6.8",

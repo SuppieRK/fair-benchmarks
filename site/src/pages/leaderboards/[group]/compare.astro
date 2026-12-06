@@ -1,0 +1,19 @@
+---
+import Site from "../../../layouts/Site.astro";
+import ResultComparison from "../../../components/ResultComparison.astro";
+import WithdrawnGroupRuns from "../../../components/WithdrawnGroupRuns.astro";
+import { comparisonGroups, readSnapshots } from "../../../lib/results.mjs";
+
+export function getStaticPaths() {
+  return comparisonGroups(readSnapshots()).map((group) => ({ params: { group: group.id }, props: group }));
+}
+const { board, withdrawn } = Astro.props;
+---
+{board ? (
+  <ResultComparison run={board.run} board={board}><WithdrawnGroupRuns runs={withdrawn} /></ResultComparison>
+) : (
+  <Site title="Withdrawn framework comparison">
+    <h1>Withdrawn framework comparison</h1>
+    <WithdrawnGroupRuns runs={withdrawn} />
+  </Site>
+)}

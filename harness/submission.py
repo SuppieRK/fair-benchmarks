@@ -59,14 +59,14 @@ def adapter_files(directory):
     }
 
 
-def check_layout(directory, language):
+def check_layout(directory, language, *, manifest="requirements.txt"):
     if directory.is_symlink():
         raise ValueError(f"Adapter directory must not be a symlink: {directory}")
     files = adapter_files(directory)
     required = (
         {Path("pom.xml"), JAVA_SOURCE / "Main.java"}
         if language == "java"
-        else {Path("requirements.txt"), Path("app.py")}
+        else {Path(manifest), Path("app.py")}
     ) | {Path("metadata.yaml")}
     if missing := required - files:
         raise ValueError(f"Missing submission files: {', '.join(sorted(map(str, missing)))}")
@@ -238,8 +238,8 @@ def python_env_key(access, parent, caller):
     return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else None
 
 
-def check_submission(directory, language):
-    files = check_layout(directory, language)
+def check_submission(directory, language, *, manifest="requirements.txt"):
+    files = check_layout(directory, language, manifest=manifest)
     check_metadata(directory / "metadata.yaml")
     if language == "java":
         check_pom(directory / "pom.xml", directory.name)

@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from uuid import UUID
 import pytest
 
 from harness import scaleway_target as target
-from harness.scaleway_lifecycle import ScalewayError
+from harness.scaleway_lifecycle import Instance, ScalewayError
 
 PROJECT = str(UUID(int=1))
 LABEL = "fair-benchmarks-11-220-2"
@@ -40,6 +41,12 @@ class Provider:
         parts = path.split("/")[5:]
         kind = parts[0]
         items = self.items[kind]
+        if method == "POST" and path.endswith("/detach-volume"):
+            server = items[parts[1]]
+            server["volumes"] = {
+                k: v for k, v in server["volumes"].items() if v["id"] != payload["volume_id"]
+            }
+            return {}
         if method == "POST":
             if kind == "servers":
                 assert "name" not in payload["volumes"]["0"]
@@ -60,25 +67,45 @@ class Provider:
             singular = {"security_groups": "security_group", "ips": "ip"}[kind]
             return {singular: self.add(kind, **payload, address="192.0.2.10")}
         if method == "GET" and len(parts) == 1:
-            return {kind: list(items.values())}
+            return {kind: copy.deepcopy(list(items.values()))}
         if method == "PUT":
             return {}
         identity = parts[1]
         if identity not in items:
             raise ScalewayError(method, 404)
         if method == "DELETE":
+            if kind == "servers":
+                assert set(items[identity]["volumes"]) == {"0"}, (
+                    "Unsafe removal of an attached disk"
+                )
             self.deleted.append(kind)
             del items[identity]
         if method == "PATCH":
             items[identity].update(payload)
         if method == "GET":
-            return items[identity]
+            return {"server": items[identity]} if kind == "servers" else items[identity]
         return {}
+
+
+def test_only_current_runner_can_reach_ssh_and_benchmark(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    group = provider.add("security_groups", name=LABEL)
+    provider.add("security_groups", name="another-attempt")
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    lease.authorize_runner()
+    method, path, body = provider.requests[-1]
+    assert method == "PUT"
+    assert path.endswith(f"/security_groups/{group['id']}/rules")
+    assert [
+        (rule["ip_range"], rule["dest_port_from"], rule["dest_port_to"]) for rule in body["rules"]
+    ] == [("1.1.1.1/32", 22, 22), ("1.1.1.1/32", target.PUBLIC_PORT, target.PUBLIC_PORT)]
 
 
 def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(monkeypatch):
     provider = Provider()
     provider.lost_server_response = True
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     own = target.TargetLease(provider, PROJECT, LABEL)
     with pytest.raises(OSError, match="response was lost"):
         own.create("STANDARD2-A2C-8G")
@@ -86,16 +113,87 @@ def test_teardown_recovers_ambiguous_allocation_without_touching_other_attempts(
     stopped = []
     monkeypatch.setattr(target, "set_power", lambda instance, *, running: stopped.append(running))
 
-    own.teardown()
-    own.teardown()
-
-    assert stopped == [False]
-    assert provider.deleted == ["servers", "ips", "volumes", "security_groups"]
-    assert provider.items["volumes"] == {other["id"]: other}
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="ownership unverified"):
+            own.teardown()
+    assert stopped == [False, False]
+    assert provider.deleted == ["ips", "security_groups"]
+    assert other["id"] in provider.items["volumes"]
+    assert len(provider.items["volumes"]) == 2
     assert (
         sum(method == "POST" and url.endswith("/servers") for method, url, _ in provider.requests)
         == 1
     )
+
+
+def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+    lease.create("STANDARD2-A2C-8G")
+    extra = provider.add("volumes", project_id=PROJECT, name="recovery", status="available")
+    server = next(iter(provider.items["servers"].values()))
+
+    def attach_during_shutdown(*_args, **_kwargs):
+        server["volumes"]["1"] = {**extra, "volume_type": "sbs_volume"}
+
+    monkeypatch.setattr(target, "set_power", attach_during_shutdown)
+    with pytest.raises(RuntimeError, match="unrecognized"):
+        lease.teardown()
+    assert provider.items["volumes"][extra["id"]]["name"] == "recovery"
+
+
+def test_server_delete_retry_rechecks_attached_volumes(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    lease.create("STANDARD2-A2C-8G")
+    server = next(iter(provider.items["servers"].values()))
+    request = provider.request
+
+    def reconnect(method, path, payload=None):
+        if method == "DELETE" and path.endswith(server["id"]):
+            assert "1" not in server["volumes"]
+            disk = provider.add("volumes", project_id=PROJECT, name="recovery", status="in_use")
+            server["volumes"]["1"] = {**disk, "volume_type": "sbs_volume"}
+            raise OSError("Temporary provider failure")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", reconnect)
+    with pytest.raises(RuntimeError, match="attached volumes"):
+        lease.teardown()
+    assert not provider.deleted
+
+
+def test_recovery_reports_legacy_orphan_without_deleting_it():
+    provider = Provider()
+    disk = provider.add("volumes", project_id=PROJECT, name=LABEL, status="available")
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    with pytest.raises(RuntimeError, match="unrecognized block volume"):
+        lease.teardown()
+    assert provider.items["volumes"] == {disk["id"]: disk}
+
+
+def test_create_waits_for_its_returned_volume(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    request = provider.request
+    replies = iter((False, True))
+
+    def delayed(method, path, payload=None):
+        if method == "GET" and "/volumes/" in path and not next(replies):
+            raise ScalewayError(method, 404)
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", delayed)
+    lease.create("STANDARD2-A2C-8G")
+    (disk,) = provider.items["volumes"].values()
+    assert f"boot-volume={disk['id']}" in disk["tags"]
 
 
 def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkeypatch):
@@ -122,6 +220,7 @@ def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkey
 def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatch):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
     lease.create("STANDARD2-A2C-8G")
     disk = next(iter(provider.items["volumes"].values()))
     assert disk["name"] == LABEL
@@ -133,7 +232,7 @@ def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatc
     lease.teardown()
 
     requests = [method for method, path, _ in provider.requests if path.endswith(disk["id"])]
-    assert requests == ["GET", "PATCH", "GET", "DELETE", "GET"]
+    assert requests == ["GET", "DELETE", "GET"]
     assert not provider.items["volumes"]
 
 
@@ -142,6 +241,7 @@ def test_teardown_waits_for_detachment_even_if_ipv4_deletion_fails(monkeypatch):
     lease = target.TargetLease(provider, PROJECT, LABEL)
     provider.add("ips", tags=[LABEL])
     volume = provider.add("volumes", project_id=PROJECT, name=LABEL, status="in_use")
+    volume["tags"] = [LABEL, f"boot-volume={volume['id']}"]
     request = provider.request
     reads = []
 
@@ -329,3 +429,194 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="cleanup from main"):
         target.run("recover", {**environment, "GITHUB_REF": "refs/heads/develop"})
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
+
+
+def test_cleanup_only_retry_verifies_the_original_lease(tmp_path, monkeypatch):
+    context = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY_ID": "11",
+        "GITHUB_RUN_ID": "220",
+        "GITHUB_RUN_ATTEMPT": "3",
+        "BENCHMARK_SOURCE_RUN_ID": "220",
+        "BENCHMARK_SOURCE_ATTEMPT": "2",
+        "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    receipt = tmp_path / target.RECEIPT
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
+    cleaned = []
+    monkeypatch.setattr(target.TargetLease, "teardown", lambda lease: cleaned.append(lease.label))
+    target.run("teardown", context)
+    for mismatch in ({"BENCHMARK_SOURCE_RUN_ID": "222"}, {"BENCHMARK_SOURCE_ATTEMPT": "1"}):
+        with pytest.raises(ValueError, match="workflow run|different benchmark run attempt"):
+            target.run("teardown", {**context, **mismatch})
+    assert cleaned == [LABEL]
+
+
+@pytest.fixture
+def persistent_target(monkeypatch, tmp_path):
+    provider = Provider()
+    server = provider.add(
+        "servers",
+        state="stopped",
+        tags=["retained", "fair-benchmarks-11"],
+        commercial_type="STANDARD2-A2C-8G",
+        public_ips=[{"address": "192.0.2.10", "family": "inet", "dynamic": False}],
+    )
+    group = provider.add(
+        "security_groups",
+        project_default=False,
+        inbound_default_policy="drop",
+        stateful=True,
+        servers=[{"id": server["id"]}],
+    )
+    server["security_group"] = {"id": group["id"]}
+    powers = []
+    rules = []
+
+    # Recorded by the Scaleway provider after replacing editable rules with [].
+    default_rules = [
+        {
+            "editable": False,
+            "direction": "outbound",
+            "action": "drop",
+            "protocol": "TCP",
+            "ip_range": cidr,
+            "dest_port_from": port,
+            "dest_port_to": None,
+        }
+        for cidr in ("0.0.0.0/0", "::/0")
+        for port in (25, 465, 587)
+    ]
+
+    def request(method, path, payload=None):
+        if path.endswith("/action"):
+            powers.append(payload["action"])
+            server["state"] = {"poweron": "running", "poweroff": "stopped"}[payload["action"]]
+        elif path.endswith("/rules"):
+            if method == "GET":
+                return {"rules": default_rules + (rules[-1] if rules else [])}
+            rules.append(payload["rules"])
+        elif method == "GET":
+            return {"security_group": group} if path.endswith(group["id"]) else {"server": server}
+        else:
+            assert method == "PATCH"
+            assert path.endswith(server["id"])
+            server.update(payload)
+        return {}
+
+    monkeypatch.setattr(provider, "request", request)
+    monkeypatch.setattr(provider, "instance", lambda identity: Instance(provider, identity))
+    monkeypatch.setattr(target, "Scaleway", lambda *_: provider)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr("harness.scaleway_lifecycle.sleep", lambda _: None)
+    revision = "c" * 40
+
+    def ssh(argv, **kwargs):
+        assert "StrictHostKeyChecking=yes" in argv
+        assert argv[-1] == f"fair-benchmarks-prepare {revision}"
+        return CompletedProcess(argv, 0, revision + "\n")
+
+    monkeypatch.setattr(target.subprocess, "run", ssh)
+    env = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_RUN_ID": "220",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_REPOSITORY_ID": "11",
+        "GITHUB_REPOSITORY": "example/fair-benchmarks",
+        "GITHUB_SHA": revision,
+        "RUNNER_TEMP": str(tmp_path),
+        "BENCHMARK_TARGET_MODE": "persistent",
+        "BENCHMARK_SCALEWAY_PROJECT_ID": PROJECT,
+        "BENCHMARK_SCALEWAY_INSTANCE_ID": server["id"],
+        "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
+        "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "BENCHMARK_SSH_PRIVATE_KEY": "fixture private key",
+        "BENCHMARK_SSH_HOST_KEYS": "192.0.2.10 ssh-ed25519 fixture",
+    }
+    target.run("record", env)
+    return env, server, group, powers, rules
+
+
+def test_persistent_target_rejects_shared_ingress_or_dynamic_ip_before_starting(persistent_target):
+    env, server, group, powers, rules = persistent_target
+    group["servers"].append({"id": str(UUID(int=999))})
+    with pytest.raises(ValueError, match="dedicated"):
+        target.run("provision", env)
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
+    group["servers"].pop()
+    server["public_ips"][0]["dynamic"] = True
+    with pytest.raises(ValueError, match="reserved public IPv4"):
+        target.run("provision", env)
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
+
+
+def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_attempt(
+    persistent_target, tmp_path
+):
+    env, server, _, powers, rules = persistent_target
+    with pytest.raises(ValueError, match="own the running target"):
+        target.run("prepare", env)
+    target.run("power-on", env)
+    assert not (tmp_path / target.CONNECTION_FILE).exists()
+    target.run("prepare", env)
+    assert powers == ["poweron"]
+    assert LABEL in server["tags"]
+    assert [r["ip_range"] for r in rules[-1]] == ["1.1.1.1/32"] * 2
+    connection = json.loads((tmp_path / target.CONNECTION_FILE).read_text())
+    assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == env["GITHUB_SHA"]
+    target.run("power-off", env)
+    target.run("teardown", env)
+    assert powers == ["poweron", "poweroff"]
+    assert rules[-1] == []
+    assert server["tags"] == ["retained", "fair-benchmarks-11"]
+    server["tags"].append("fair-benchmarks-11-221-1")
+    server["state"] = "running"
+    target.run("teardown", env)
+    assert server["state"] == "running"
+    assert powers == ["poweron", "poweroff"]
+
+
+def test_persistent_cleanup_refuses_ambiguous_ownership(persistent_target):
+    env, server, _, powers, rules = persistent_target
+    server["tags"].extend([LABEL, "fair-benchmarks-11-221-1"])
+    with pytest.raises(ValueError, match="conflicting"):
+        target.run("teardown", env)
+    assert powers == []
+    assert rules == []
+
+
+@pytest.mark.parametrize("change", ["wrong project", "wrong tag", "already running"])
+def test_stale_instance_settings_cannot_claim_a_machine(persistent_target, change):
+    env, server, _, powers, rules = persistent_target
+    if change == "wrong project":
+        server["project"] = str(UUID(int=999))
+    elif change == "wrong tag":
+        server["tags"].remove("fair-benchmarks-11")
+    else:
+        server["state"] = "running"
+    with pytest.raises(ValueError, match="persistent"):
+        target.run("provision", env)
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_unowned_persistent_target_is_verified_without_mutation(persistent_target, running):
+    env, server, _, powers, rules = persistent_target
+    if running:
+        server["state"] = "running"
+    else:
+        rules.append([{"direction": "inbound", "action": "accept"}])
+    with pytest.raises(ValueError, match="stopped|ingress"):
+        target.run("teardown", env)
+    assert powers == []
+    assert len(rules) == (0 if running else 1)

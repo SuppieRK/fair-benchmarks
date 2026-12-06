@@ -20,6 +20,10 @@ GOODPUT_UNITS = {
 }
 
 
+def minimum_http_request_bytes(body_bytes, issued):
+    return body_bytes + issued * len(b"GET / HTTP/1.1\r\n\r\n")
+
+
 def nonnegative(value):
     if type(value) is not int or value < 0:
         raise ValueError(f"Invalid HTTP window count: {value!r}")
@@ -41,7 +45,7 @@ def cyclic_slot(connection, sequence, count):
 
 def read_transport(report, seconds, connections):
     transport = report.get("closed_window") if isinstance(report, dict) else None
-    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 2:
+    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) != 3:
         raise ValueError("Missing supported zrk closed-window evidence")
     start, cutoff, drain_end = (
         nonnegative(transport.get(key)) for key in ("start_ns", "cutoff_ns", "drain_end_ns")
@@ -59,6 +63,9 @@ def read_transport(report, seconds, connections):
     ):
         raise ValueError("zrk admissions do not reconcile across connections")
     validate_transport_terminals(transport, assigned, issued, connections)
+    request_bytes = nonnegative(transport.get("admitted_request_bytes"))
+    if request_bytes < issued or bool(request_bytes) != bool(issued):
+        raise ValueError("Invalid zrk admitted HTTP message bytes")
     return transport
 
 
@@ -95,8 +102,10 @@ class Verification:
     deferred: int = 0
     response_bytes: int = 0
     payload_bytes: int = 0
+    request_bytes: int = 0
     latency: Counter = field(default_factory=Counter)
     failures: Counter = field(default_factory=Counter)
+    verified_receipt_bytes: int = 0
 
     @classmethod
     def from_row(cls, fields):
@@ -120,7 +129,17 @@ class Verification:
             if outcome not in FAILURES or not count or outcome in failures:
                 raise ValueError("Invalid HTTP size-band failure evidence")
             failures[outcome] = count
-        return cls(correct, incorrect, deferred, response_bytes, payload_bytes, latency, failures)
+        request_bytes = nonnegative(int(fields[7])) if len(fields) == 8 else 0
+        return cls(
+            correct,
+            incorrect,
+            deferred,
+            response_bytes,
+            payload_bytes,
+            request_bytes,
+            latency,
+            failures,
+        )
 
     def merge(self, other):
         self.correct += other.correct
@@ -128,6 +147,7 @@ class Verification:
         self.deferred += other.deferred
         self.response_bytes += other.response_bytes
         self.payload_bytes += other.payload_bytes
+        self.request_bytes += other.request_bytes
         self.latency.update(other.latency)
         self.failures.update(other.failures)
 
@@ -138,6 +158,8 @@ class Verification:
         else:
             self.correct += 1
             self.payload_bytes += credited_bytes
+            self.request_bytes += receipt.request_body_bytes
+            self.verified_receipt_bytes += len(receipt.body)
             self.latency[(receipt.latency_ns + 9999) // 10000] += 1
 
     def summary(self):
@@ -154,6 +176,8 @@ class Verification:
             "incorrect": self.incorrect,
             "response_body_bytes": self.response_bytes,
             "verified_payload_bytes": self.payload_bytes,
+            "verified_request_bytes": self.request_bytes,
+            "verified_receipt_bytes": self.verified_receipt_bytes,
             "latency_samples": self.correct,
             "latency_histogram_us": histogram,
             "p95_ms": p95,
@@ -167,14 +191,26 @@ class Receipt:
     phase: str
     latency_ns: int
     body: bytes
+    request_body_bytes: int = 0
 
 
 def worker_verification(path, worker, latency_limits):
+    return worker_phase_rows(
+        read_rows(path / f"worker-{worker}.window.tsv"), worker, latency_limits
+    )
+
+
+def worker_phase_rows(rows, worker, latency_limits):
     reports = {}
-    for phase, band, *fields in read_rows(path / f"worker-{worker}.window.tsv"):
+    for phase, band, *fields in rows:
         band = nonnegative(int(band))
         key = (phase, band)
-        if phase not in PHASES or band > len(FILE_BOUNDS) + 1 or key in reports or len(fields) != 7:
+        if (
+            phase not in PHASES
+            or band > len(FILE_BOUNDS) + 1
+            or key in reports
+            or len(fields) not in (7, 8)
+        ):
             raise ValueError(f"Invalid HTTP verification row for worker {worker}")
         value = Verification.from_row(fields)
         if any(bucket * 10000 > latency_limits[phase] for bucket in value.latency):
@@ -300,6 +336,11 @@ def verified_phase_counts(by_phase, transport, scenario):
         terminal = transport[phase]
         if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
             raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+        wire_bytes = nonnegative(transport.get(f"{phase}_response_bytes"))
+        if wire_bytes < counts.response_bytes + terminal["responses"] or bool(wire_bytes) != bool(
+            terminal["responses"]
+        ):
+            raise ValueError(f"Invalid zrk {phase} HTTP message bytes")
         if counts.correct + counts.incorrect != terminal["responses"]:
             raise ValueError(f"HTTP {phase} response verification does not reconcile")
         bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)
@@ -351,9 +392,22 @@ def reconcile_http_window(
     worker_failures = transport["watchdog_unavailable"]
     if nonnegative(launched) > connections or any(issued[launched:]):
         raise ValueError("Invalid zrk connection launch count")
+    verified_body_bytes = {"download": measured["verified_payload_bytes"]}
+    if scenario == "upload":
+        verified_body_bytes = {
+            "upload": measured["verified_request_bytes"],
+            "download": measured["verified_receipt_bytes"],
+        }
+    elif scenario == "json":
+        verified_body_bytes["upload"] = measured["verified_request_bytes"]
     return {
         **generator_utilization(transport, cpu_capacity or workers),
         "measured_seconds": seconds,
+        "verified_body_bytes": verified_body_bytes,
+        "http_message_bytes": {
+            "upload": transport["admitted_request_bytes"],
+            "download": transport["measured_response_bytes"],
+        },
         "issued": transport["issued"],
         "issued_by_connection": issued,
         "reported_completions": measured["responses"],

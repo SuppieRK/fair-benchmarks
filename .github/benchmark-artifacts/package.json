@@ -1,0 +1,13 @@
+{
+  "name": "benchmark-artifacts",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@actions/artifact": "6.3.1"
+  },
+  "overrides": {
+    "archiver-utils": {
+      "glob": "14.0.6"
+    }
+  }
+}

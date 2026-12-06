@@ -1,0 +1,177 @@
+{
+  "schema": 1,
+  "run_id": 200,
+  "attempt": 2,
+  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "publication_revision": null,
+  "started_at": "2026-12-05T10:00:00Z",
+  "finished_at": null,
+  "conclusion": "failure",
+  "scoring": null,
+  "target_fingerprint": "[[\"{\\\"model name\\\": \\\"Fixture CPU\\\"}\"], 2, 4294967296, \"Linux\", \"x86_64\", \"ext4\", {\"plan\": \"fixture\"}]",
+  "methodology_version": 1,
+  "methodology_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "scenarios": {
+    "health": {
+      "load_profile": {
+        "seconds": 10,
+        "warmup_seconds": 15,
+        "concurrency": 4,
+        "repeat": 1,
+        "launches": 2
+      },
+      "seed": "seed",
+      "generator_host": {
+        "architecture": "x86_64",
+        "kernel": "Linux",
+        "cpu_models": {
+          "0": {
+            "model name": "Fixture CPU"
+          }
+        },
+        "cpu_capacity": 2,
+        "memory_limit_bytes": 4294967296,
+        "filesystem": "ext4",
+        "runner": {}
+      },
+      "order_seed": "test-order",
+      "rounds": [
+        [
+          "java/javalin",
+          "python/aiohttp"
+        ],
+        [
+          "python/aiohttp",
+          "java/javalin"
+        ]
+      ],
+      "methodology_version": 1,
+      "methodology_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "adapters": {
+        "java/javalin": {
+          "status": "incomplete_launches",
+          "failure": {},
+          "median_goodput": 12,
+          "goodput_range": [
+            12,
+            12
+          ],
+          "windows": [
+            {
+              "verdict": "pass",
+              "goodput": 12,
+              "issued": 25,
+              "correct": 24,
+              "latency_ms": {},
+              "delivery": {},
+              "target_before": {
+                "rss_kib": 11
+              },
+              "target_after": {
+                "peak_rss_kib": 15
+              },
+              "launch": 1,
+              "repetition": 1
+            }
+          ],
+          "warmups": [
+            "pass"
+          ],
+          "generator": "zrk",
+          "deployment": {
+            "declared_machine": {
+              "plan": "fixture"
+            }
+          },
+          "generator_host": {
+            "architecture": "x86_64",
+            "kernel": "Linux",
+            "cpu_models": {
+              "0": {
+                "model name": "Fixture CPU"
+              }
+            },
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 4294967296,
+            "filesystem": "ext4",
+            "runner": {}
+          },
+          "source_sha256": "b0fc7f1d1fc088fb9cb658e41602644430c059ef1e2527b36e4dba709e64b2fe",
+          "target": {
+            "architecture": "x86_64",
+            "kernel": "Linux",
+            "cpu_models": {
+              "0": {
+                "model name": "Fixture CPU"
+              }
+            },
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 4294967296,
+            "filesystem": "ext4",
+            "runner": {}
+          },
+          "runtime": {
+            "version": "27.0.1.1"
+          },
+          "startup": [
+            {
+              "status": "ready",
+              "readiness_elapsed_ns": 10,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 9,
+              "launch": 1
+            }
+          ],
+          "launch": 1,
+          "exit_code": null,
+          "launch_interval": null,
+          "eligible_windows": false,
+          "launches": [
+            {
+              "launch": 1,
+              "status": "measured",
+              "failure": {},
+              "median_goodput": 12,
+              "goodput_range": [
+                12,
+                12
+              ],
+              "source_sha256": "b0fc7f1d1fc088fb9cb658e41602644430c059ef1e2527b36e4dba709e64b2fe",
+              "target": {
+                "architecture": "x86_64",
+                "kernel": "Linux",
+                "cpu_models": {
+                  "0": {
+                    "model name": "Fixture CPU"
+                  }
+                },
+                "cpu_capacity": 2,
+                "memory_limit_bytes": 4294967296,
+                "filesystem": "ext4",
+                "runner": {}
+              },
+              "deployment": {
+                "declared_machine": {
+                  "plan": "fixture"
+                }
+              }
+            }
+          ],
+          "asset": "health--java--javalin.tar.gz",
+          "sha256": "b298cd5560a55c582cb30efff4333e160ae6e14e6a2a2d4da6ce9c29656450d1"
+        },
+        "python/aiohttp": {
+          "status": "missing",
+          "exit_code": null
+        }
+      }
+    },
+    "json": null,
+    "download": null,
+    "catalog": null,
+    "webhook": null,
+    "websocket": null,
+    "upload": null
+  },
+  "scores": {}
+}

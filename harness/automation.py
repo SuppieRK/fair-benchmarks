@@ -3,44 +3,33 @@
 import argparse
 import json
 import os
-import platform
 import re
-import secrets
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlopen
 from xml.etree import ElementTree
 
+from harness.download_asset import release_asset
 from harness.runtime import (
+    CONTROL_ADAPTER,
     JAVA_VERSION,
     MANIFESTS,
     ROOT,
     SHARED_JAVA_MODULE,
     logged_run,
     require_python,
-    sha256_file,
 )
+from harness.tracer_install import install_strace
 
-TEMURIN = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/"
-JDK = {
-    "x86_64": ("x64", "005e57ee860978acfeeff1be2b30f770664fe2b941e9b803c61c76992086d107"),
-    "aarch64": ("aarch64", "fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d"),
-}
+CI_WORKFLOW = ".github/workflows/ci.yml"
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 JACOCO_REPORT = "jacoco.xml"
-STRACE = "https://snapshot.debian.org/archive/debian/20240211T000000Z/pool/main/s/strace/"
-STRACE_PACKAGES = {
-    "x86_64": ("amd64", "1942d086a6244a1a9643489d3b0aa604ac44b88991d6c69217a63a193671bd4f"),
-    "aarch64": ("arm64", "751817724af91cb95df566a21a154f9a7dcdd938e700e5cb9a5a47eb19752ea2"),
-}
 JAVA_EXECUTABLE = "bin/java"
 REQUIRED_JAVA_METHODS = {
     "bench/workload/Workloads": {
@@ -58,41 +47,15 @@ REQUIRED_JAVA_METHODS = {
 }
 
 
-def release_asset(url, sha256, destination):
-    for attempt in range(3):
-        try:
-            address = url if attempt == 0 else f"{url}?retry={secrets.token_hex(4)}"
-            with urlopen(address, timeout=15) as response:
-                if not response.url.startswith("https://"):
-                    raise ValueError(f"Insecure release redirect from {url}")
-                with destination.open("wb") as file:
-                    shutil.copyfileobj(response, file, length=1024 * 1024)
-            if sha256_file(destination) != sha256:
-                raise ValueError(f"Incorrect SHA-256 for {url}")
-            return
-        except OSError:
-            if attempt == 2:
-                raise
-
-
 def install_java(home):
-    home = home.resolve()
-    arch, digest = JDK[platform.machine()]
+    from harness.jdk import current_release, fetch_archive, install_archive
+
+    release = current_release()
+    home.parent.mkdir(parents=True, exist_ok=True)
     archive = home.with_suffix(".tar.gz")
-    filename = f"OpenJDK27U-jdk_{arch}_linux_hotspot_27.0.1.1_4.tar.gz"
-    if not (home / JAVA_EXECUTABLE).exists():
-        home.parent.mkdir(parents=True, exist_ok=True)
-        release_asset(TEMURIN + filename, digest, archive)
-        with tarfile.open(archive, "r:gz") as artifact:
-            artifact.extractall(home.parent, filter="data")
-        (home.parent / "jdk-27.0.1.1+4").rename(home)
-        archive.unlink()
-    found = subprocess.check_output(
-        [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
-    )
-    if JAVA_VERSION not in found:
-        raise ValueError(f"Expected JDK {JAVA_VERSION}. Got {found.strip()}")
-    return home
+    if not archive.exists():
+        fetch_archive(release, archive)
+    return install_archive(archive, home, release)
 
 
 def action_file(name, lines):
@@ -133,24 +96,12 @@ def pip_install(*requirements):
     )
 
 
-def install_strace(runner):
-    arch, digest = STRACE_PACKAGES[platform.machine()]
-    deb = runner / "strace.deb"
-    home = runner / "strace"
-    release_asset(f"{STRACE}strace_6.1-0.1_{arch}.deb", digest, deb)
-    subprocess.run(["dpkg-deb", "--extract", deb, home], check=True)
-    binary = home / "usr/bin/strace"
-    subprocess.run([binary, "--version"], check=True)
-    deb.unlink()
-    return binary
-
-
 def action_strace(runner):
     action_file("GITHUB_ENV", [f"PILOT_DOWNLOAD_TRACE={install_strace(runner)}"])
 
 
 def test_tools():
-    pip_install("-r", ROOT / "requirements-test.txt")
+    pip_install("--require-hashes", "-r", ROOT / "requirements-test.txt")
 
 
 def install_coverage(tools):
@@ -339,6 +290,8 @@ def adapter_matrix(root, changed=None):
         for path in (root / language).glob(f"*/{manifest}")
         if path.is_file() and (language, path.parent.name) != SHARED_JAVA_MODULE
     }
+    if ("python", CONTROL_ADAPTER) in adapters:
+        raise ValueError(f"python/{CONTROL_ADAPTER} is reserved for the frozen workload control")
     selected = set()
     for path in changed or ():
         parts = path.split("/")
@@ -347,8 +300,8 @@ def adapter_matrix(root, changed=None):
             ".python-version",
             "requirements-test.txt",
             "compose.yaml",
-            ".github/workflows/ci.yml",
-        } or path.startswith(("harness/", ".github/scripts/")):
+            CI_WORKFLOW,
+        } or path.startswith(("harness/", "controls/", ".github/scripts/")):
             return matrix(adapters)
         if len(parts) < 2 or parts[0] not in MANIFESTS:
             continue
@@ -357,6 +310,14 @@ def adapter_matrix(root, changed=None):
             {key} if key in adapters else {item for item in adapters if item[0] == parts[0]}
         )
     return matrix(adapters if changed is None else selected)
+
+
+def select_server(selected):
+    adapters = adapter_matrix(ROOT)["include"]
+    for adapter in adapters:
+        if f"{adapter['language']}/{adapter['adapter']}" == selected:
+            return adapter
+    raise ValueError(f"Unknown benchmark server {selected!r}")
 
 
 def matrix(adapters):
@@ -376,13 +337,37 @@ def changed_paths(root):
 def action_selection():
     paths = changed_paths(ROOT) if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
     selected = json.dumps(adapter_matrix(ROOT, paths), separators=(",", ":"))
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / CI_WORKFLOW).read_text(encoding="utf-8")
     sonar = re.search(r"uses: SonarSource/sonarqube-scan-action@([a-f0-9]{40})\b", workflow)
     if sonar is None:
         raise ValueError("Expected a pinned SonarQube scan action in ci.yml")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
+    native = paths is None or any(
+        path
+        in {
+            "harness/zrk_build.py",
+            "harness/measure.py",
+            "harness/corpus.py",
+            "harness/cycle_inputs.py",
+            "harness/peak.py",
+            "harness/peak_http.py",
+            "harness/http_templates.py",
+            "harness/http_window.py",
+            ".github/scripts/check-http-generator.py",
+            CI_WORKFLOW,
+        }
+        or path.startswith("harness/workloads/")
+        or path.startswith("harness/third_party/zrk/")
+        for path in paths
+    )
     action_file(
-        "GITHUB_OUTPUT", [f"matrix={selected}", f"maven_month={month}", f"sonar={sonar[1]}"]
+        "GITHUB_OUTPUT",
+        [
+            f"matrix={selected}",
+            f"maven_month={month}",
+            f"sonar={sonar[1]}",
+            f"native={json.dumps(native)}",
+        ],
     )
     print(selected)
 
@@ -406,7 +391,10 @@ def docker_java():
     found = subprocess.check_output(
         [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
     )
-    if JAVA_VERSION in found:
+    if (
+        f"Runtime Environment Temurin-{JAVA_VERSION}." in found
+        or f"Runtime Environment Temurin-{JAVA_VERSION}+" in found
+    ):
         Path("/opt/bench-jdk").symlink_to(home)
     else:
         install_java(Path("/opt/bench-jdk"))

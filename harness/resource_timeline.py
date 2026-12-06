@@ -36,6 +36,16 @@ def clock_anchor():
     return {"monotonic_ns": before, "utc_ns": wall, "monotonic_after_ns": monotonic_ns()}
 
 
+@contextmanager
+def phase(spans, name):
+    record = {"start": clock_anchor()}
+    spans[name] = record
+    try:
+        yield
+    finally:
+        record["end"] = clock_anchor()
+
+
 def host_cpu_ticks():
     return {
         name: list(map(int, ticks))
@@ -274,6 +284,7 @@ class ResourceTimeline:
             + "\n"
         )
         self.file.flush()
+        return resources.get("values", {})
 
     def mark(self, phase, *, pid=None, details=None, sample=True):
         with self.lock:
@@ -288,7 +299,7 @@ class ResourceTimeline:
                         self.start_time_ticks = int(process_fields(pid)[19])
                     except OSError, IndexError, ValueError:
                         pass
-            self._append("phase", details or {}, sample=sample)
+            return self._append("phase", details or {}, sample=sample)
 
     def capture_boundary(self):
         with self.lock:

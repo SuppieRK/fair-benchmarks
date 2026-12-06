@@ -10,12 +10,14 @@ export const scenarios = {
   websocket: { name: "WebSocket rooms", unit: "deliveries/s" },
 };
 
-export const repository = "https://github.com/SuppieRK/fair-benchmarks";
+const repositoryName = "SuppieRK/fair-benchmarks";
+export const repository = `https://github.com/${repositoryName}`;
 export const base = (import.meta.env?.BASE_URL ?? "/fair-benchmarks/").replace(/\/$/, "");
 export const route = (path = "") => `${base}/${path}`;
 export const keyFor = (run) => `${run.run_id}-${run.attempt}`;
 export const runPath = (run) => `runs/${keyFor(run)}/`;
 export const runURL = (run) => `${repository}/actions/runs/${run.run_id}/attempts/${run.attempt}`;
+export const jobTimingsURL = (run) => `https://api.github.com/repos/${repositoryName}/actions/runs/${run.run_id}/attempts/${run.attempt}/jobs`;
 export const releaseURL = (run) => `${repository}/releases/tag/benchmark-${keyFor(run)}`;
 export const assetURL = (run, asset) => `${repository}/releases/download/benchmark-${keyFor(run)}/${asset}`;
 export const methodologyURL = (run) => `${repository}/blob/${run.revision}/site/METHODOLOGY.md`;
@@ -43,6 +45,12 @@ export function readSnapshots(path = process.env.BENCHMARK_SNAPSHOTS) {
   return runs.map(validateSnapshot).toSorted((a, b) => b.run_id - a.run_id || b.attempt - a.attempt);
 }
 
+function validateEvidence(record, filename) {
+  if (record.asset !== undefined && (record.asset !== filename || !/^[0-9a-f]{64}$/.test(record.sha256))) {
+    throw new Error(`Invalid evidence reference for ${filename}`);
+  }
+}
+
 function validateAdapter(id, adapter, result) {
   const parts = adapter.split("/");
   if (parts.length !== 2 || parts.some((part) => !slug.test(part))) {
@@ -51,10 +59,7 @@ function validateAdapter(id, adapter, result) {
   if (!object(result) || typeof result.status !== "string") {
     throw new Error(`Invalid adapter result for ${id}/${adapter}`);
   }
-  if (result.asset !== undefined && (
-    result.asset !== `${id}--${parts.join("--")}.tar.gz` ||
-    !/^[0-9a-f]{64}$/.test(result.sha256)
-  )) throw new Error(`Invalid evidence reference for ${id}/${adapter}`);
+  validateEvidence(result, `${id}--${parts.join("--")}.tar.gz`);
   if (result.median_goodput != null && !nonnegative(result.median_goodput)) {
     throw new Error(`Invalid median goodput for ${id}/${adapter}`);
   }
@@ -79,10 +84,37 @@ function validateScores(run) {
   }
 }
 
+function validateScenario(id, scenario) {
+  if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
+  for (const [phase, control] of Object.entries(scenario.anchor ?? {})) {
+    if (!["before", "after"].includes(phase) || !object(control)) throw new Error("Invalid control evidence");
+    validateEvidence(control, `anchor-${phase}--${id}.tar.gz`);
+  }
+  for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
+}
+
+function validateBundles(run) {
+  const digest = /^[a-f0-9]{64}$/;
+  if (!object(run.bundles)) throw new Error("Missing bundle evidence");
+  const measured = Object.values(run.scenarios).some((scenario) => [
+    ...Object.values(scenario?.adapters ?? {}), ...Object.values(scenario?.anchor ?? {}),
+  ].some((result) => result.status === "measured" || result.launches?.some((launch) => launch.status === "measured")));
+  if (measured && (!run.bundles.candidate || !run.bundles.control)) throw new Error("Missing measured bundle");
+  for (const [role, bundle] of Object.entries(run.bundles)) {
+    const server = role === "candidate" ? run.server.id : "python/aiohttp-control";
+    if (!["candidate", "control"].includes(role) || !object(bundle) || bundle.asset !== `${role}.tar.gz` ||
+      bundle.server !== server || typeof bundle.version !== "string" || !bundle.version ||
+      !Number.isSafeInteger(bundle.bytes) || bundle.bytes <= 0 || !digest.test(bundle.sha256) ||
+      (server.startsWith("python/") && !digest.test(bundle.wheelhouse_sha256))) {
+      throw new Error("Invalid benchmark bundle");
+    }
+  }
+}
+
 export function validateSnapshot(run) {
   const ids = Object.keys(scenarios);
   if (
-    !object(run) || run.schema !== 1 || !Number.isSafeInteger(run.run_id) || run.run_id < 1 ||
+    !object(run) || ![1, 2].includes(run.schema) || !Number.isSafeInteger(run.run_id) || run.run_id < 1 ||
     !Number.isSafeInteger(run.attempt) || run.attempt < 1 ||
     !/^[0-9a-f]{40}$/.test(run.revision) || !Number.isFinite(Date.parse(run.started_at)) ||
     !object(run.scenarios) || Object.keys(run.scenarios).length !== ids.length ||
@@ -90,9 +122,28 @@ export function validateSnapshot(run) {
   ) throw new Error("Unrecognized benchmark snapshot");
   for (const [id, scenario] of Object.entries(run.scenarios)) {
     if (scenario === null) continue;
-    if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
-    for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
+    validateScenario(id, scenario);
   }
+  if (run.schema === 2) {
+    const digest = /^[a-f0-9]{64}$/;
+    const server = run.server;
+    const unknownBuild = server?.version === null && server.build_sha256 === null &&
+      server.dependencies_sha256 === null && !Object.keys(run.scores ?? {}).length &&
+      Object.values(run.scenarios).every((scenario) => Object.values(scenario?.adapters ?? {}).every(
+        (result) => result.status !== "measured" && !result.launches?.some((launch) => launch.status === "measured"),
+      ));
+    if (
+      !Number.isSafeInteger(run.main_sequence) || run.main_sequence < 1 ||
+      !digest.test(run.harness_revision) ||
+      (run.comparison_id !== null && !digest.test(run.comparison_id)) ||
+      !object(server) || (!unknownBuild && (typeof server.version !== "string" || !server.version.trim() ||
+      !digest.test(server.build_sha256) || !digest.test(server.dependencies_sha256))) ||
+      !Array.isArray(run.server_roster) || !run.server_roster.includes(server.id) ||
+      new Set(run.server_roster).size !== run.server_roster.length ||
+      adaptersFor(run).length !== 1 || adaptersFor(run)[0] !== server.id
+    ) throw new Error("Invalid benchmark server release identity");
+  }
+  if ([3, 4, 5].includes(run.cycle?.target_contract_version)) validateBundles(run);
   validateScores(run);
   return run;
 }
@@ -104,11 +155,59 @@ export function adaptersFor(run) {
 }
 
 export function complete(run) {
-  return run.conclusion === "success" && adaptersFor(run).every(
+  const succeeded = [3, 4, 5].includes(run.cycle?.target_contract_version)
+    ? run.outcomes?.measurement === "success"
+    : run.conclusion === "success";
+  return succeeded && adaptersFor(run).every(
     (adapter) => Object.keys(scenarios).every(
       (scenario) => run.scenarios[scenario]?.adapters[adapter]?.status === "measured",
     ),
   ) && adaptersFor(run).length > 0;
+}
+
+export function latestServerRuns(runs) {
+  const versions = runs.filter((run) => run.schema === 2 && !run.withdrawal && complete(run)).toSorted(
+    (a, b) => b.main_sequence - a.main_sequence || b.run_id - a.run_id || b.attempt - a.attempt,
+  );
+  const latest = new Map();
+  for (const run of versions) {
+    if (!latest.has(run.server.id)) latest.set(run.server.id, run);
+  }
+  return [...latest.values()];
+}
+
+function qualifiedBoard(id, group) {
+  const candidates = latestServerRuns(group);
+  const first = candidates[0];
+  if (!first) return null;
+  const versions = candidates.filter((run) =>
+    run.harness_revision === first.harness_revision && first.server_roster.includes(run.server.id),
+  );
+  const origins = new Map(versions.map((run) => [run.server.id, run]));
+  const allScenarios = Object.fromEntries(Object.keys(scenarios).map((scenario) => [
+    scenario,
+    { adapters: Object.fromEntries(versions.map((run) => [
+      run.server.id, run.scenarios[scenario].adapters[run.server.id],
+    ])) },
+  ]));
+  const scores = Object.assign({}, ...versions.map((run) => run.scores));
+  return { id, origins, run: { ...first, scenarios: allScenarios, scores } };
+}
+
+export function comparisonGroups(runs) {
+  const groups = Map.groupBy(
+    runs.filter((run) => run.schema === 2 && run.comparison_id &&
+      complete(run) && scoreFor(run, run.server.id)),
+    (run) => run.comparison_id,
+  );
+  return Array.from(groups, ([id, group]) => ({
+    id, board: qualifiedBoard(id, group), withdrawn: group.filter((run) => run.withdrawal),
+  }));
+}
+
+export function qualifiedBoards(runs) {
+  return comparisonGroups(runs).map((group) => group.board).filter(Boolean)
+    .sort((a, b) => b.run.main_sequence - a.run.main_sequence || b.run.run_id - a.run.run_id);
 }
 
 export function startupFor(result) {
@@ -135,7 +234,9 @@ export function passingStats(result) {
     correct_completion_share: median(passing.map((window) => window.correct_completion_share).filter(nonnegative)),
     p95_ms: median(passing.map((window) => window.p95_ms).filter(nonnegative)),
     verdict: result?.status ?? "missing",
-    generator_limited: windows.filter((window) => window.verdict === "generator_limited").length,
+    generator_limited: windows.filter((window) => window.verdict === "generator_limited" || window.capacity_flags?.includes("generator_limited")).length,
+    rtt_limited: windows.filter((window) => window.capacity_flags?.includes("rtt_limited")).length,
+    target_not_saturated: windows.filter((window) => window.capacity_flags?.includes("target_not_saturated")).length,
     low_target_cpu: windows.filter((window) => window.target_busy != null && window.target_busy < 0.5).length,
   };
 }
@@ -145,17 +246,25 @@ export const scoreFor = (run, adapter) => run.scores?.[adapter] ?? null;
 export function rankings(run) {
   const scored = adaptersFor(run).map((id) => ({ id, score: scoreFor(run, id) }));
   scored.sort((a, b) => (b.score?.displayed ?? -1) - (a.score?.displayed ?? -1));
+  // Scan by upper bound so a wide interval can connect otherwise separate scores.
+  const groups = Map.groupBy(scored.filter((entry) => entry.score), (entry) => entry.score.displayed);
+  const intervals = [...groups.values()].map((members) => ({
+    members,
+    low: Math.min(...members.map(({ score }) => score.bounds[0])),
+    high: Math.max(...members.map(({ score }) => score.bounds[1])),
+  })).sort((a, b) => b.high - a.high);
+  let count = 0;
   let rank = 0;
   let floor = Infinity;
-  return scored.map((entry, index) => {
-    if (!entry.score) return { ...entry, rank: null };
-    const [low, high] = entry.score.bounds;
-    if (high < floor && entry.score.displayed !== scored[index - 1]?.score?.displayed) {
-      rank = index + 1;
+  for (const { members, low, high } of intervals) {
+    if (high < floor) {
+      rank = count + 1;
       floor = low;
     } else {
       floor = Math.min(floor, low);
     }
-    return { ...entry, rank: entry.score ? rank : null };
-  });
+    for (const entry of members) entry.rank = rank;
+    count += members.length;
+  }
+  return scored.map(({ id, score, rank = null }) => ({ id, score, rank }));
 }

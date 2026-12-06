@@ -11,14 +11,17 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from harness.jdk import check_java_version
 from harness.submission import check_compiled_classes, check_submission
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_VERSION = (ROOT / ".python-version").read_text().strip()
-JAVA_VERSION = "27.0.1.1+4"
+JAVA_VERSION = "27"
 MANIFESTS = {"java": "pom.xml", "python": "requirements.txt"}
 SHARED_JAVA_MODULE = ("java", "common")
 PYTHON_ENTRY = "app.py"
+CONTROL_ADAPTER = "aiohttp-control"
+CONTROL_ID = f"python/{CONTROL_ADAPTER}"
 
 
 def require_python():
@@ -93,12 +96,20 @@ class Adapter:
 
     @property
     def directory(self):
+        if self.language == "python" and self.name == CONTROL_ADAPTER:
+            return ROOT / "controls/aiohttp"
         return ROOT / self.language / self.name
 
+    @property
+    def manifest(self):
+        if (self.language, self.name) == ("python", CONTROL_ADAPTER):
+            return self.directory / "requirements.lock"
+        return self.directory / MANIFESTS[self.language]
+
     def prepare(self, workspace, *, dependencies_only=False):
-        if not (self.directory / MANIFESTS[self.language]).is_file():
+        if not self.manifest.is_file():
             raise ValueError(f"Unknown adapter {self.language}/{self.name}")
-        check_submission(self.directory, self.language)
+        check_submission(self.directory, self.language, manifest=self.manifest.name)
         if self.language == "java":
             return prepare_java(self, workspace, dependencies_only)
         return prepare_python(self, workspace, dependencies_only)
@@ -130,11 +141,7 @@ class PreparedAdapter:
         return self.command
 
 
-def prepare_java(adapter, workspace, dependencies_only):
-    build = workspace / "build"
-    evidence = workspace / "evidence"
-    build.mkdir(parents=True, exist_ok=True)
-    evidence.mkdir(parents=True, exist_ok=True)
+def java_runtime():
     environment = os.environ.copy()
     for name in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
         environment.pop(name, None)
@@ -147,8 +154,16 @@ def prepare_java(adapter, workspace, dependencies_only):
     version = subprocess.check_output(
         [java, "-version"], env=environment, stderr=subprocess.STDOUT, text=True
     )
-    if JAVA_VERSION not in version:
-        raise ValueError(f"Expected Temurin {JAVA_VERSION}. Got {version.strip()}")
+    check_java_version(version)
+    return java, version, environment
+
+
+def prepare_java(adapter, workspace, dependencies_only):
+    build = workspace / "build"
+    evidence = workspace / "evidence"
+    build.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    java, version, environment = java_runtime()
     maven = [
         "mvn",
         "-B",
@@ -191,7 +206,11 @@ def prepare_java(adapter, workspace, dependencies_only):
             (file for file in classes.rglob("*") if file.is_file()),
         )
     flag = "-XX:+UseG1GC"
-    framework_version = read_json(graph_file)["version"]
+    # java_inventory has verified every resolved coordinate and version against this policy.
+    coordinate = runtime_policy["frameworks"].get(adapter.name)
+    if coordinate not in policy:
+        raise ValueError(f"Specify a verified framework artifact for {adapter.name}")
+    framework_version = policy[coordinate]
     classpath = os.pathsep.join((str(classes), classpath_file.read_text().strip()))
     write_json(
         evidence / "runtime-profile.json",
@@ -269,6 +288,21 @@ def forbidden_java_dependency(group, name):
     } or (group == "com.fasterxml.jackson.core" and name in {"jackson-core", "jackson-databind"})
 
 
+def python_pins(requirements):
+    rows = requirements.read_text(encoding="utf-8").splitlines()
+    pattern = r"([a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+)(?: --hash=sha256:[0-9a-f]{64})+"
+    pins = {}
+    for row in rows:
+        if (pin := re.fullmatch(pattern, row)) is None:
+            raise ValueError(f"Expected package==version and wheel SHA-256 pins in {requirements}")
+        if pin[1] in pins:
+            raise ValueError(f"Duplicate pinned wheel requirement {pin[1]}")
+        pins[pin[1]] = set(row.split(" --hash=sha256:")[1:])
+    if not pins:
+        raise ValueError(f"Expected wheel pins in {requirements}")
+    return pins
+
+
 def prepare_python(adapter, workspace, dependencies_only):
     require_python()
     build = workspace / "build"
@@ -277,16 +311,8 @@ def prepare_python(adapter, workspace, dependencies_only):
     evidence.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.pop("AIOHTTP_NOSENDFILE", None)
-    requirements = adapter.directory / "requirements.txt"
-    rows = requirements.read_text(encoding="utf-8").splitlines()
-    pattern = r"([a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+)(?: --hash=sha256:[0-9a-f]{64})+"
-    pins = []
-    for row in rows:
-        if (pin := re.fullmatch(pattern, row)) is None:
-            raise ValueError(f"Expected package==version and wheel SHA-256 pins in {requirements}")
-        pins.append(pin[1])
-    if not pins:
-        raise ValueError(f"Expected wheel pins in {requirements}")
+    requirements = adapter.manifest
+    pins = python_pins(requirements)
     venv = build / "venv"
     log = evidence / "dependency-resolution.log"
     logged_run([sys.executable, "-I", "-m", "venv", venv], log, env=environment)
@@ -316,8 +342,9 @@ def prepare_python(adapter, workspace, dependencies_only):
         )
     )
     versions = {re.sub(r"[-_.]+", "-", item["name"].lower()): item["version"] for item in installed}
-    if adapter.name not in versions:
-        raise ValueError(f"{requirements} must install the framework package {adapter.name!r}")
+    framework = adapter.directory.name
+    if framework not in versions:
+        raise ValueError(f"{requirements} must install the framework package {framework!r}")
     installed_pins = [f"{name}=={version}" for name, version in versions.items()]
     if sorted(pins) != sorted(installed_pins):
         raise ValueError(
@@ -343,8 +370,69 @@ def prepare_python(adapter, workspace, dependencies_only):
         {
             "language": "python",
             "version": f"Python {PYTHON_VERSION}",
-            "framework_version": versions[adapter.name],
+            "framework_version": versions[framework],
             "flags": ["-I"],
         },
     )
-    return PreparedAdapter(adapter, versions[adapter.name], [interpreter, "-I", entry], environment)
+    return PreparedAdapter(adapter, versions[framework], [interpreter, "-I", entry], environment)
+
+
+def prepared_files_digest(workspace, command, language):
+    """Cover additions and replacements in the build tree and external runtime artifacts."""
+    paths = [*workspace.joinpath("build").rglob("*"), *workspace.joinpath("evidence").rglob("*")]
+    paths.append(Path(command[0]).resolve(strict=True))
+    if language == "java":
+        classpath = command[command.index("-cp") + 1]
+        paths.extend(Path(path).resolve(strict=True) for path in classpath.split(os.pathsep)[1:])
+    digest = hashlib.sha256()
+    for path in sorted(set(paths)):
+        if path.is_symlink():
+            value = ["link", os.readlink(path)]
+        elif path.is_file():
+            value = ["file", sha256_file(path)]
+        elif path.is_dir():
+            value = ["directory"]
+        else:
+            raise ValueError(f"Unexpected file in prepared build: {path.name}")
+        digest.update(json.dumps([os.fspath(path), *value]).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def seal_prepared_build(prepared, workspace):
+    command = [os.fspath(arg) for arg in prepared.command]
+    launch = workspace / "launch.json"
+    write_json(
+        launch,
+        {
+            "language": prepared.adapter.language,
+            "adapter": prepared.adapter.name,
+            "version": prepared.version,
+            "command": command,
+            "files_sha256": prepared_files_digest(workspace, command, prepared.adapter.language),
+        },
+    )
+    return {
+        "build_sha256": sha256_file(workspace / "evidence/application-build.sha256"),
+        "dependencies_sha256": sha256_file(workspace / "evidence/runtime-artifacts.txt"),
+        "launch_sha256": sha256_file(launch),
+    }
+
+
+def reuse_prepared_build(adapter, workspace, descriptor):
+    launch_path = workspace / "launch.json"
+    if (
+        sha256_file(launch_path) != descriptor["launch_sha256"]
+        or sha256_file(workspace / "evidence/application-build.sha256")
+        != descriptor["build_sha256"]
+        or sha256_file(workspace / "evidence/runtime-artifacts.txt")
+        != descriptor["dependencies_sha256"]
+    ):
+        raise ValueError("The prepared build metadata has changed")
+    launch = read_json(launch_path)
+    if (launch["language"], launch["adapter"]) != (adapter.language, adapter.name):
+        raise ValueError("The prepared build belongs to another adapter")
+    if launch["files_sha256"] != prepared_files_digest(
+        workspace, launch["command"], adapter.language
+    ):
+        raise ValueError("The prepared build files have changed")
+    return PreparedAdapter(adapter, launch["version"], launch["command"], {})
