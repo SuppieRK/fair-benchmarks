@@ -5,7 +5,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from publication_fixture import REPO, REVISION, RUN, WINDOW, evidence_tree, packed
+from publication_fixture import REPO, REVISION, RUN, WINDOW, cycle_artifacts, evidence_tree, packed
 
 from harness import publish_results
 from harness.evidence_audit import audit_evidence, secret_markers
@@ -224,10 +224,21 @@ def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
         )
 
 
-@pytest.mark.parametrize("draft", [None, True, False])
-def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, evidence, draft):
+@pytest.mark.parametrize(
+    ("draft", "cycle"), [(None, False), (True, False), (False, False), (None, True)]
+)
+def test_release_retry_reuses_draft_or_completed_release(
+    monkeypatch, tmp_path, evidence, draft, cycle
+):
     seen = []
     _, archive, _ = evidence
+    cycle_paths = []
+    if cycle:
+        root = tmp_path / "source"
+        cycle_artifacts(root)
+        cycle_paths = sorted(root.glob("benchmark-cycle-*"))
+        monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
+        monkeypatch.setattr(publish_results, "measurement_revision", lambda revision: "b" * 64)
     tag = "benchmark-128-2"
     release = None
     snapshot = None
@@ -258,6 +269,10 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
             return json.dumps(RUN)
         if args[:2] == ("api", "--paginate"):
             if "/actions/runs/" in args[2]:
+                if cycle:
+                    return "\n".join(
+                        json.dumps({"name": path.name, "expired": False}) for path in cycle_paths
+                    )
                 return (
                     b'{"name":"benchmark-health-2","expired":false}\n'
                     b'{"name":"benchmark-connection-2","expired":true}\n'
@@ -299,8 +314,16 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
         if args[:2] == ("run", "download"):
             from shutil import copytree
 
-            assert args[args.index("--pattern") :] == ("--pattern", "benchmark-health-2")
-            copytree(archive.parents[2], Path(args[args.index("--dir") + 1]) / "benchmark-health-2")
+            output = Path(args[args.index("--dir") + 1])
+            if cycle:
+                assert args[args.index("--pattern") + 1 :: 2] == tuple(
+                    path.name for path in cycle_paths
+                )
+                for path in cycle_paths:
+                    copytree(path, output / path.name)
+            else:
+                assert args[args.index("--pattern") :] == ("--pattern", "benchmark-health-2")
+                copytree(archive.parents[2], output / "benchmark-health-2")
         if args[:2] == ("release", "create"):
             assert args[args.index("--target") + 1] == REVISION
             release = {"draft": True, "tag_name": tag, "assets": [], "immutable": False}
@@ -336,7 +359,9 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
     assert (("release", "create") in seen) == (draft is None)
     if draft is not False:
         assert ("release", "edit") in seen
-        assert seen.count(("release", "upload")) == 2
+        assert seen.count(("release", "upload")) == (15 if cycle else 2)
+        if cycle:
+            assert json.loads(snapshot)["methodology_version"] == 7
     else:
         assert ("run", "download") not in seen
 

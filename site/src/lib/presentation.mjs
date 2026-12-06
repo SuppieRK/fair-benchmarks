@@ -7,6 +7,8 @@ const startupMetrics = {
   peak_memory_bytes: { name: "Startup accounted memory", unit: "MiB", show: mib },
 };
 
+export const warmupText = (profile) => profile.later_warmup_seconds == null ? `${profile.warmup_seconds} s`
+  : `${profile.warmup_seconds} s first workload, ${profile.later_warmup_seconds} s thereafter`;
 export const intervalText = (bounds) => bounds ? `${format(bounds[0])}–${format(bounds[1])}` : "—";
 export const excludedFromScoring = (run, workload, id) => run.scoring?.exclusions?.[workload]?.includes(id) ?? false;
 
@@ -14,7 +16,7 @@ export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";
   if (!result || result.status === "missing") return "Missing";
   return {
-    measured: result.eligible_windows === true ? "Measured" : "Unqualified",
+    measured: result.eligible_windows === true && (run.methodology_version !== 7 || run.comparison_id) ? "Measured" : "Unqualified",
     incomplete_launches: Number.isFinite(result.median_goodput) ? "Incomplete" : "Failed",
   }[result.status] ?? result.status.replaceAll("_", " ");
 }

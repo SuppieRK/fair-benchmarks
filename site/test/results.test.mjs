@@ -254,6 +254,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       : { ...snapshot(), run_id: 129, conclusion: "failure" };
     later.scenarios.json = null;
     later.scores = {};
+    const cycle = external && readSnapshots(external).find(({methodology_version}) => methodology_version === 7);
     writeFileSync(input, JSON.stringify([run, later]));
     assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
     build(input);
@@ -280,6 +281,14 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     assert.match(runDetail, /id="run-machines"/);
     assert.match(runDetail, /benchmark-128-2\/snapshot\.json/);
     assert.match(runDetail, /blob\/a{40}\/site\/METHODOLOGY\.md/);
+    if (cycle) {
+      writeFileSync(input, JSON.stringify([{...cycle, run_id: 127}]));
+      build(input);
+      const cyclePage = html("runs","127-2","java","javalin");
+      assert.match(cyclePage, /Not run/);
+      assert.match(cyclePage, /Double-concurrency probe ratio/);
+      assert.match(cyclePage, /Unranked/);
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -304,7 +313,18 @@ test("renders the first server publication and picks up a second release on rebu
   try {
     const first = serverSnapshot("java/javalin", "7.0.0", 3);
     const second = serverSnapshot("python/aiohttp", "4.0", 4);
+    first.methodology_version = 7;
+    first.scenarios.health.anchor = { before: { status: "measured", goodput: 100 } };
+    first.scenarios.health.adapters["java/javalin"].qualification = {
+      probe_ratio: 1.15, flags: ["target_not_saturated"],
+      median_network_share: {upload: 0.1, download: 0.2},
+      median_rtt_share: 0.02, median_target_steal_share: 0, median_generator_share: 0.5,
+    };
     let page = build([first]);
+    const evidence = readFileSync(join(out, "runs","131-2","java","javalin","index.html"), "utf8");
+    assert.match(evidence, /Not run/);
+    assert.match(evidence, /Double-concurrency probe ratio/);
+    assert.match(evidence, /target not saturated/i);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /<span class="sr-only">Rank <\/span>1/);
     assert.doesNotMatch(page, /python · 4\.0/);

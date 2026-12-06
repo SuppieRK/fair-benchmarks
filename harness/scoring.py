@@ -330,7 +330,9 @@ def qualified_environment(snapshot, qualification):
         or type(minimum) is not int
         or (minimum != 6 if version == 7 else minimum < 9)
         or version == 7
-        and snapshot.get("conclusion") != "success"
+        and (
+            snapshot.get("conclusion") != "success" or not all(snapshot["cycle"]["phases"].values())
+        )
         or not isinstance(bounds, dict)
         or set(bounds) != {"small", "bulk", "target_cpu", "generator_cpu"}
         or not all(valid_band(limits) for limits in bounds.values())

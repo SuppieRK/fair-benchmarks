@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import sys
@@ -6,7 +7,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from harness.publication import build_snapshot
-from harness.runtime import read_json, sha256_file, write_json
+from harness.publish_results import restore_checkpoints
+from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
+from harness.verify import SCENARIOS
 
 REVISION = "a" * 40
 RUN = {
@@ -157,6 +160,210 @@ def evidence_tree(tmp_path, *, versioned=False):
     return directory, archive, checksum
 
 
+SERVER = "java/javalin"
+
+
+def unpack(data):
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        return {
+            member.name.removeprefix("evidence/"): archive.extractfile(member).read()
+            for member in archive
+        }
+
+
+def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
+    directory, original, _ = evidence_tree(root / "legacy", versioned=True)
+    source = unpack(original.read_bytes())
+    target = unpack(source["remote-target.tar.gz"])
+    host = json.loads(source["generator-host.json"])
+    host["github_actions"] = {"environment": "github-hosted", "label": "ubuntu-24.04"}
+    startup = json.loads(target["target/startup.ndjson"])
+    target["target/startup.ndjson"] = {
+        **startup,
+        "attempt": 1,
+        "resource_scope": "adapter PID and its threads",
+    }
+    builds = {
+        key: hashlib.sha256(target[name]).hexdigest()
+        for key, name in (
+            ("build_sha256", "application-build.sha256"),
+            ("dependencies_sha256", "runtime-artifacts.txt"),
+        )
+    }
+    reference = {
+        "small": [100_000] * 5,
+        "bulk": [1000] * 5,
+        "generator_cpu": [10] * 5,
+        "target_cpu": {"0": [10] * 5, "1": [10] * 5},
+        "transfer": {
+            key: {"verified_bytes": 500_000, "elapsed_ns": 5_000_000_000, "streams": 4}
+            for key in ("upload", "download")
+        },
+    }
+    profile = {
+        "concurrency": 4,
+        "seconds": 10,
+        "warmup_seconds": 10,
+        "later_warmup_seconds": 5,
+        "load_cpus": [0, 1],
+        "launches": 6,
+        "repeat": 1,
+    }
+    cohort = {
+        "revision": REVISION,
+        "github_run_id": "128",
+        "github_run_attempt": "2",
+        "methodology_version": 7,
+        "methodology_sha256": "a" * 64,
+        "harness_revision": "b" * 64,
+        "adapters": [ADAPTER],
+        "server_roster": [SERVER],
+        "load_profiles": dict.fromkeys(SCENARIOS, profile),
+        "seeds": {key: f"{i:032x}" for i, key in enumerate(SCENARIOS)},
+        "order_seed": "c" * 32,
+        "prepared_builds": {SERVER: builds, CONTROL_ID: builds},
+        "launches": [],
+        "reference_path": {"before": reference, "after": reference},
+    }
+    for i in range(through + 1):
+        order = list(SCENARIOS)[i:] + list(SCENARIOS)[:i]
+        launch = {"launch": i, "order": order, "exit_code": 0}
+        cohort["launches"].append(launch)
+        stage = "control" if i == 0 else f"launch-{i}"
+        directory = root / f"benchmark-cycle-2-{stage}"
+        path = directory / stage / "evidence.tar.gz"
+        path.parent.mkdir(parents=True)
+        phase = {
+            "start": {"utc_ns": 10, "monotonic_ns": 1},
+            "end": {"utc_ns": 11, "monotonic_ns": 2},
+        }
+        run_id = f"{i:032x}"
+        pid = 1500 + i
+        adapter = CONTROL_ID if i == 0 else SERVER
+        target["target/startup.ndjson"].update(pid=pid)
+        target["target/startup.ndjson"]["resources"].update(pid=pid, start_time_ticks=1000 + i)
+        target["target/cycle.json"] = {
+            "contract_version": 2,
+            "run_id": run_id,
+            "revision": REVISION,
+            "language": adapter.split("/")[0],
+            "adapter": adapter.split("/")[1],
+            "launch": i,
+            "order": order,
+            "seeds": cohort["seeds"],
+            **builds,
+            "pid": pid,
+            "phases": [
+                {"name": name, "started_utc_ns": 10, "finished_utc_ns": 11, "status": "passed"}
+                for name in (
+                    ["fixtures", "startup", "preflight", "postflight", "shutdown"]
+                    + (["full-conformance", "download-audit"] if i < 2 else [])
+                )
+            ],
+        }
+        cohort["phases"] = dict.fromkeys(
+            [
+                "stage",
+                "prepare",
+                "reference_before",
+                "reference_after",
+                "control",
+                "checkpoint-control",
+                *(f"launch-{n}" for n in range(1, i + 1)),
+                *(f"checkpoint-launch-{n}" for n in range(1, i + 1)),
+            ],
+            phase,
+        )
+        entries = {
+            "launch.json": {
+                **launch,
+                "order_seed": cohort["order_seed"],
+                "phases": {"session": phase, "workloads": dict.fromkeys(order, phase)},
+            },
+            "generator-host.json": host,
+            "remote-target.json": {**json.loads(source["remote-target.json"]), "run_id": run_id},
+            "remote-target.tar.gz": packed(target),
+        }
+        for scenario in order:
+            prefix = f"workloads/{scenario}/"
+            adapter = CONTROL_ID if i == 0 else SERVER
+            seconds = 5 if i == 0 else 10
+            warmup = 10 if i and order[0] == scenario else 5
+            entries[prefix + "profile.json"] = {
+                "scenario": scenario,
+                "adapter": adapter,
+                "target_mode": "external",
+                "generator": "zrk",
+                "seconds": seconds,
+                "warmup_seconds": warmup,
+                "repetitions": 1,
+                "load_cpus": [0, 1],
+                "concurrency": 4,
+                "seed": cohort["seeds"][scenario],
+            }
+            entries[prefix + "result.json"] = {
+                "status": "measured",
+                "median_goodput": 100,
+                "warmups": [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
+                "windows": [{"verdict": "pass", "goodput": 100, "evidence": WINDOW}],
+            }
+            entries[prefix + "generator-host.json"] = host
+            traffic = {"upload": 20, "download": 30}
+            sample = {
+                "verdict": "pass",
+                "generator_busy": 0.1,
+                "concurrency": 4,
+                "measured_seconds": seconds,
+                "goodput": 100,
+                "goodput_count": 100 * seconds,
+                "estimated_transfer_bytes": traffic,
+                "http_message_bytes": traffic,
+                "groups": {"acknowledgments": {"correct": 100 * seconds}},
+            }
+            for field, ticks in [("target_before", 0), ("target_after", 100)]:
+                sample[field] = {
+                    "allocated_cpus": [0, 1],
+                    "pid": pid,
+                    "start_time_ticks": 1000 + i,
+                    "host_cpu_ticks": {
+                        cpu: [ticks, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
+                    },
+                }
+            entries[prefix + WINDOW] = sample
+            entries[prefix + "windows/warmup-1/window.json"] = {
+                **sample,
+                "measured_seconds": warmup,
+                "goodput_count": 100 * warmup,
+            }
+            if i in (2, 5):
+                rate = probes[0 if i == 2 else 1]
+                entries[prefix + "windows/probe-1/window.json"] = {
+                    **sample,
+                    "concurrency": 8,
+                    "goodput": rate,
+                    "goodput_count": int(rate * seconds),
+                }
+                entries[prefix + "windows/warmup-probe-1/window.json"] = {
+                    **sample,
+                    "concurrency": 8,
+                    "measured_seconds": 5,
+                    "goodput_count": 500,
+                }
+            for name in list(entries):
+                if name.startswith(prefix + "windows/") and name.endswith("window.json"):
+                    entries[name.removesuffix("window.json") + "phase.json"] = phase
+            if edit:
+                edit(i, scenario, entries, prefix)
+        path.write_bytes(packed(entries))
+        path.with_suffix(".gz.sha256").write_text(f"{sha256_file(path)}  evidence.tar.gz\n")
+        write_json(directory / "cohort.json", cohort)
+        write_json(
+            directory / "generator-host.json",
+            {**host, "by_workload": dict.fromkeys(SCENARIOS, host)},
+        )
+    return cohort
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -165,10 +372,21 @@ if __name__ == "__main__":
         versioned = root / "versioned"
         evidence_tree(versioned, versioned=True)
         build_snapshot(versioned, root / "release-v2", {**RUN, "id": 128}, main_sequence=5)
+        cycle = root / "cycle-input"
+        cycle_artifacts(cycle)
+        restore_checkpoints(cycle, 2)
+        build_snapshot(
+            cycle,
+            root / "release-cycle",
+            RUN,
+            read_json(Path("site/scoring.json")),
+            main_sequence=5,
+        )
         write_json(
             Path(sys.argv[1]),
             [
                 read_json(root / "release/snapshot.json"),
                 read_json(root / "release-v2/snapshot.json"),
+                read_json(root / "release-cycle/snapshot.json"),
             ],
         )
