@@ -32,7 +32,7 @@ const workloadDescriptions = {
       ))}
     </dl>
     <p><a href={`${repository}/blob/develop/CONTRIBUTING.md#benchmark-api`}>Read the full workload contract</a></p>
-    <h2>One dispatch measures one server version</h2>
+    <h2>One server version gets the whole machine</h2>
     <p>With methodology 7, a GitHub-hosted runner sends all the traffic. The selected server gets the external target’s full CPU and memory. A maintainer starts the run from a reviewed commit on <code>main</code>. The target prepares one build for the control and one for the candidate. Their dependency and build hashes are checked again at launch.</p>
     <h2>What happens during a run</h2>
     <ol>

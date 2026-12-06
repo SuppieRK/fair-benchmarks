@@ -238,7 +238,12 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
   try {
     build("");
     assert.match(html(), /Results are pending/);
-    assert.match(html("methodology"), /whole machine/i);
+    const methodology = html("methodology");
+    assert.match(methodology, /whole machine/i);
+    assert.match(methodology, /Start six fresh candidate processes/);
+    assert.match(methodology, /launches 2 and 5/);
+    assert.match(methodology, /1\.15 or higher/);
+    assert.match(methodology, /lowest and highest give the 95% interval/);
     assert.match(html("methodology"), /id="workloads"/);
     assert.match(html("methodology"), /verified subscriber deliveries per second/);
     const run = snapshot();
