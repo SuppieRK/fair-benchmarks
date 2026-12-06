@@ -28,6 +28,7 @@ from harness.runtime import (
     sha256_file,
 )
 
+CI_WORKFLOW = ".github/workflows/ci.yml"
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 JACOCO_REPORT = "jacoco.xml"
@@ -335,7 +336,7 @@ def adapter_matrix(root, changed=None):
             ".python-version",
             "requirements-test.txt",
             "compose.yaml",
-            ".github/workflows/ci.yml",
+            CI_WORKFLOW,
         } or path.startswith(("harness/", "controls/", ".github/scripts/")):
             return matrix(adapters)
         if len(parts) < 2 or parts[0] not in MANIFESTS:
@@ -372,13 +373,13 @@ def changed_paths(root):
 def action_selection():
     paths = changed_paths(ROOT) if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
     selected = json.dumps(adapter_matrix(ROOT, paths), separators=(",", ":"))
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    workflow = (ROOT / CI_WORKFLOW).read_text(encoding="utf-8")
     sonar = re.search(r"uses: SonarSource/sonarqube-scan-action@([a-f0-9]{40})\b", workflow)
     if sonar is None:
         raise ValueError("Expected a pinned SonarQube scan action in ci.yml")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     native = paths is None or any(
-        path in {"harness/zrk_build.py", "harness/measure.py", ".github/workflows/ci.yml"}
+        path in {"harness/zrk_build.py", "harness/measure.py", CI_WORKFLOW}
         or path.startswith("harness/third_party/zrk/")
         for path in paths
     )

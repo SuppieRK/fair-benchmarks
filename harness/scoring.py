@@ -404,10 +404,11 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
-    if version == 7:
-        digest = comparison_inputs(snapshot)
-        if not digest or digest != qualification.get("comparison_inputs_sha256"):
-            return False
+    if version == 7 and (
+        not (digest := comparison_inputs(snapshot))
+        or digest != qualification.get("comparison_inputs_sha256")
+    ):
+        return False
     if not qualified_control_bundle(snapshot, qualification):
         return False
     if not matches_measurement_policy(snapshot, qualification):

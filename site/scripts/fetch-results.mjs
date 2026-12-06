@@ -67,15 +67,15 @@ async function downloadSnapshots(releases, load) {
   const results = [];
   let next = 0;
   async function worker() {
+    if (next >= releases.length) return;
+    const index = next++;
     try {
-      while (next < releases.length) {
-        const index = next++;
-        results[index] = await load(releases[index]);
-      }
+      results[index] = await load(releases[index]);
     } catch (error) {
       next = releases.length;
       throw error;
     }
+    return worker();
   }
   await Promise.all(Array.from({ length: Math.min(4, releases.length) }, worker));
   return results;
@@ -125,22 +125,27 @@ async function rateLimitDelay(response, attempt) {
 function githubReader(token, request) {
   // A rate limit affects all workers sharing this token.
   let resumeAt = 0;
-  return async function get(url, accept, allowMissing = false) {
+  async function waitForQuota() {
+    const delay = resumeAt - Date.now();
+    if (delay <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    // Another worker may have received a later reset while we waited.
+    return waitForQuota();
+  }
+
+  return async function get(url, accept, allowMissing = false, attempt = 0) {
+    await waitForQuota();
     const headers = { Accept: accept };
     if (token) headers.Authorization = `Bearer ${token}`;
-    for (let attempt = 0; ; attempt++) {
-      while (Date.now() < resumeAt) {
-        await new Promise((resolve) => setTimeout(resolve, resumeAt - Date.now()));
-      }
-      const response = await request(url, { headers });
-      if (allowMissing && response.status === 404) return null;
-      if (response.ok) return response;
-      const delay = await rateLimitDelay(response, attempt);
-      if (delay === null || attempt >= 3) {
-        throw new Error(`GitHub Releases returned HTTP ${response.status}`);
-      }
-      resumeAt = Math.max(resumeAt, Date.now() + delay);
+    const response = await request(url, { headers });
+    if (allowMissing && response.status === 404) return null;
+    if (response.ok) return response;
+    const delay = await rateLimitDelay(response, attempt);
+    if (delay === null || attempt >= 3) {
+      throw new Error(`GitHub Releases returned HTTP ${response.status}`);
     }
+    resumeAt = Math.max(resumeAt, Date.now() + delay);
+    return get(url, accept, allowMissing, attempt + 1);
   };
 }
 

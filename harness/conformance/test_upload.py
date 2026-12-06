@@ -348,13 +348,13 @@ def test_interrupted_java_copy_can_retry_on_fresh_process(target, tmp_path, reco
     crashed = subprocess.run(
         [
             command[0],
-            f"-Djava.io.tmpdir={tmp_path}",
             "-cp",
             command[command.index("-cp") + 1],
             fixture,
             target.uploads,
             name,
         ],
+        env={**os.environ, "BENCH_SPOOL_DIR": str(tmp_path)},
         timeout=20,
         check=False,
     )

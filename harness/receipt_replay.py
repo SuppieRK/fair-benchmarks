@@ -57,29 +57,12 @@ def expected_file(seed, worker, slot):
     return f"up-{identity[:20]}", row.size, digest
 
 
-def replay_http(path, name, profile, arm, documents, prefix):
-    transport = read_transport(
-        json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
-    )
+def http_receipts(path, prefix, documents, workers, transport):
     issued = transport["issued_by_connection"]
-    workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
     limits = {
         phase: transport[key] - transport["start_ns"]
         for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
     }
-    seed = window_seed(profile["seed"], Path(name))
-    files = set()
-    phases = {"measured": 0, "drain": 0}
-    upload = profile["scenario"] == "upload"
-    pages = (
-        None
-        if upload
-        else catalog_pages(
-            profile["seed"], "warmup" if name.startswith("warmup") else "measurement"
-        )
-    )
-    verified_pages = {}
-    received_bytes = 0
     for worker in range(1, workers + 1):
         rows = documents[prefix + f"worker-{worker}.window.tsv"].splitlines()
         expected = {
@@ -88,18 +71,38 @@ def replay_http(path, name, profile, arm, documents, prefix):
             if (parts := row.split(b"\t"))[1] == b"0"
         }
         for receipt in keyed_receipts(path, worker, workers, issued, expected, limits):
-            if upload:
-                slot = shard_slot(receipt.connection, receipt.sequence, len(issued), workers)
-                record = expected_file(seed, worker, slot)
-                verify_saved_receipt(files, receipt, record)
-            else:
-                slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
-                if verified_pages.get(slot) != receipt.body:
-                    assert_json(receipt.body, pages[slot])
-                    verified_pages[slot] = receipt.body
-            phases[receipt.phase] += 1
-            if receipt.phase == "measured":
-                received_bytes += len(receipt.body)
+            yield worker, receipt
+
+
+def replay_http(path, name, profile, arm, documents, prefix):
+    transport = read_transport(
+        json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
+    )
+    workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+    connections = len(transport["issued_by_connection"])
+    seed = window_seed(profile["seed"], Path(name))
+    files = set()
+    phases = {"measured": 0, "drain": 0}
+    upload = profile["scenario"] == "upload"
+    pages = None
+    if not upload:
+        phase = "warmup" if name.startswith("warmup") else "measurement"
+        pages = catalog_pages(profile["seed"], phase)
+    verified_pages = {}
+    received_bytes = 0
+    for worker, receipt in http_receipts(path, prefix, documents, workers, transport):
+        if upload:
+            slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
+            record = expected_file(seed, worker, slot)
+            verify_saved_receipt(files, receipt, record)
+        else:
+            slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
+            if verified_pages.get(slot) != receipt.body:
+                assert_json(receipt.body, pages[slot])
+                verified_pages[slot] = receipt.body
+        phases[receipt.phase] += 1
+        if receipt.phase == "measured":
+            received_bytes += len(receipt.body)
     if upload and not matches_disk(files, path, transport["admitted_request_bytes"]):
         return False
     return received_bytes <= transport["measured_response_bytes"] and phases == {
@@ -192,20 +195,24 @@ def replay_messages(path, name, profile, arm):
     )
 
 
+def extract_native_records(archive_path, root):
+    with tarfile.open(archive_path, "r|gz") as archive:
+        for member in archive:
+            if match := RECORD.fullmatch(member.name):
+                scenario, name, filename = match.groups()
+                destination = root / scenario / name / filename
+                if destination.exists() or not member.isfile():
+                    raise ValueError("Duplicate or invalid native receipt file")
+                destination.parent.mkdir(exist_ok=True, parents=True)
+                with archive.extractfile(member) as source, destination.open("xb") as file:
+                    shutil.copyfileobj(source, file)
+
+
 def native_replays(archive_path, documents):
     checked = {}
     with TemporaryDirectory() as temp:
         root = Path(temp)
-        with tarfile.open(archive_path, "r|gz") as archive:
-            for member in archive:
-                if match := RECORD.fullmatch(member.name):
-                    scenario, name, filename = match.groups()
-                    destination = root / scenario / name / filename
-                    if destination.exists() or not member.isfile():
-                        raise ValueError("Duplicate or invalid native receipt file")
-                    destination.parent.mkdir(exist_ok=True, parents=True)
-                    with archive.extractfile(member) as source, destination.open("xb") as file:
-                        shutil.copyfileobj(source, file)
+        extract_native_records(archive_path, root)
         for directory in root.iterdir():
             profile = json.loads(documents.get(f"workloads/{directory.name}/profile.json", b"{}"))
             for path in directory.iterdir():

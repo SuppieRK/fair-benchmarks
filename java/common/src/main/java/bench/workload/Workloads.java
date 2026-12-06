@@ -340,8 +340,8 @@ public final class Workloads {
         var digest = MessageDigest.getInstance("SHA-256");
         long count;
         try (input) {
-            // The harness puts java.io.tmpdir on the upload filesystem.
-            var staged = Files.createTempFile("bench-upload-", ".part");
+            var spool = Path.of(System.getenv("BENCH_SPOOL_DIR"));
+            var staged = Files.createTempFile(spool, "bench-upload-", ".part");
             try {
                 try (var output = new DigestOutputStream(Files.newOutputStream(staged), digest)) {
                     count = copyUpload(input, output);

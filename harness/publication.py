@@ -1060,7 +1060,7 @@ def native_http_window(workload, prefix, arm, profile):
     return tuple(transport[key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
 
 
-def native_message_window(workload, prefix, arm, scenario):
+def native_message_window(workload, prefix, scenario):
     native = prefix + ("measurement/" if scenario == "webhook" else "")
     observed = tuple(map(int, workload[native + "window.tsv"].split()))
     return observed
@@ -1078,7 +1078,7 @@ def native_window_verified(workload, name, arm, phase, profile):
         ):
             return False
         if scenario in ("webhook", "websocket"):
-            observed = native_message_window(workload, prefix, arm, scenario)
+            observed = native_message_window(workload, prefix, scenario)
         else:
             observed = native_http_window(workload, prefix, arm, profile)
         if not observed:
@@ -1184,16 +1184,17 @@ def ordered_target_samples(documents, order, target_phases, probe, split):
     passes = (baseline, doubled) if split else (baseline + doubled,)
     lower = target_phases["preflight"]["finished_monotonic_ns"]
     upper = target_phases["postflight"]["started_monotonic_ns"]
-    for names in passes:
-        for scenario in order:
-            for name in names:
-                window = document(documents, f"workloads/{scenario}/windows/{name}/window.json")
-                if not window:
-                    continue
-                end = target_window_end(window, lower, upper)
-                if end is None:
-                    return False
-                lower = end
+    windows = (
+        f"workloads/{scenario}/windows/{name}/window.json"
+        for names in passes
+        for scenario in order
+        for name in names
+    )
+    for path in windows:
+        if window := document(documents, path):
+            lower = target_window_end(window, lower, upper)
+            if lower is None:
+                return False
     return True
 
 
