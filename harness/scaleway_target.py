@@ -604,6 +604,41 @@ class PersistentTarget:
         self.tags([tag for tag in server["tags"] if tag != self.lease.label])
         print("Verified the persistent instance is stopped and revoked runner ingress.")
 
+    def run(self, action, settings, runner):
+        if action == "provision":
+            self.power_on(settings)
+            self.prepare(settings, runner)
+        elif action == "power-on":
+            self.power_on(settings)
+        elif action == "prepare":
+            self.prepare(settings, runner)
+        elif action in {"power-off", "teardown", "recover"}:
+            self.teardown()
+        else:
+            raise ValueError("Invalid persistent target operation")
+
+
+def record_receipt(environment, receipt, label):
+    mode = environment["BENCHMARK_TARGET_MODE"]
+    if mode not in {"persistent", "disposable"}:
+        raise ValueError("Choose a managed target mode")
+    identity = (
+        {"instance": str(UUID(environment["BENCHMARK_SCALEWAY_INSTANCE_ID"]))}
+        if mode == "persistent"
+        else {}
+    )
+    receipt.parent.mkdir(exist_ok=True)
+    write_json(
+        receipt,
+        {
+            **identity,
+            "mode": mode,
+            "lease": label,
+            "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
+            "project": str(UUID(environment["BENCHMARK_SCALEWAY_PROJECT_ID"])),
+        },
+    )
+
 
 def run(action, environment):
     if (environment["GITHUB_EVENT_NAME"], environment["GITHUB_REF"]) != (
@@ -624,25 +659,7 @@ def run(action, environment):
     runner = Path(environment["RUNNER_TEMP"])
     receipt = runner / RECEIPT
     if action == "record":
-        mode = environment["BENCHMARK_TARGET_MODE"]
-        if mode not in {"persistent", "disposable"}:
-            raise ValueError("Choose a managed target mode")
-        identity = (
-            {"instance": str(UUID(environment["BENCHMARK_SCALEWAY_INSTANCE_ID"]))}
-            if mode == "persistent"
-            else {}
-        )
-        receipt.parent.mkdir(exist_ok=True)
-        write_json(
-            receipt,
-            {
-                **identity,
-                "mode": mode,
-                "lease": label,
-                "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
-                "project": str(UUID(environment["BENCHMARK_SCALEWAY_PROJECT_ID"])),
-            },
-        )
+        record_receipt(environment, receipt, label)
         return
     scope = read_json(receipt)
     if scope["lease"] != label:
@@ -655,14 +672,7 @@ def run(action, environment):
     if mode == "persistent":
         target = PersistentTarget(lease, scope["instance"], environment["GITHUB_REPOSITORY_ID"])
         settings = {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}
-        if action in {"power-on", "provision"}:
-            target.power_on(settings)
-        if action in {"prepare", "provision"}:
-            target.prepare(settings, runner)
-        elif action in {"power-off", "teardown", "recover"}:
-            target.teardown()
-        elif action != "power-on":
-            raise ValueError("Invalid persistent target operation")
+        target.run(action, settings, runner)
     elif action == "provision":
         provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
     elif action == "authorize-runner":

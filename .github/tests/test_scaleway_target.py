@@ -380,7 +380,8 @@ def persistent_target(monkeypatch, tmp_path):
         elif method == "GET":
             return {"security_group": group} if path.endswith(group["id"]) else {"server": server}
         else:
-            assert method == "PATCH" and path.endswith(server["id"])
+            assert method == "PATCH"
+            assert path.endswith(server["id"])
             server.update(payload)
         return {}
 
@@ -423,12 +424,16 @@ def test_persistent_target_rejects_shared_ingress_or_dynamic_ip_before_starting(
     group["servers"].append({"id": str(UUID(int=999))})
     with pytest.raises(ValueError, match="dedicated"):
         target.run("provision", env)
-    assert powers == [] and rules == [] and LABEL not in server["tags"]
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
     group["servers"].pop()
     server["public_ips"][0]["dynamic"] = True
     with pytest.raises(ValueError, match="reserved public IPv4"):
         target.run("provision", env)
-    assert powers == [] and rules == [] and LABEL not in server["tags"]
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
 
 
 def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_attempt(
@@ -453,7 +458,8 @@ def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_a
     server["tags"].append("fair-benchmarks-11-221-1")
     server["state"] = "running"
     target.run("teardown", env)
-    assert server["state"] == "running" and powers == ["poweron", "poweroff"]
+    assert server["state"] == "running"
+    assert powers == ["poweron", "poweroff"]
 
 
 def test_persistent_cleanup_refuses_ambiguous_ownership(persistent_target):
@@ -461,7 +467,8 @@ def test_persistent_cleanup_refuses_ambiguous_ownership(persistent_target):
     server["tags"].extend([LABEL, "fair-benchmarks-11-221-1"])
     with pytest.raises(ValueError, match="conflicting"):
         target.run("teardown", env)
-    assert powers == [] and rules == []
+    assert powers == []
+    assert rules == []
 
 
 @pytest.mark.parametrize("change", ["wrong project", "wrong tag", "already running"])
@@ -475,7 +482,9 @@ def test_stale_instance_settings_cannot_claim_a_machine(persistent_target, chang
         server["state"] = "running"
     with pytest.raises(ValueError, match="persistent"):
         target.run("provision", env)
-    assert powers == [] and rules == [] and LABEL not in server["tags"]
+    assert powers == []
+    assert rules == []
+    assert LABEL not in server["tags"]
 
 
 @pytest.mark.parametrize("running", [True, False])
