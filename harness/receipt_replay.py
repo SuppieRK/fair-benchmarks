@@ -27,6 +27,7 @@ from harness.http import assert_json
 from harness.http_templates import RECIPES, expected_upload
 from harness.http_window import (
     PHASES,
+    TrafficEvidenceError,
     Verification,
     cyclic_slot,
     file_band,
@@ -231,7 +232,7 @@ def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
         verified[receipt.phase].verify_receipt(receipt, 0)
     if strict:
         for phase in PHASES:
-            verify_response_bytes(transport, phase, verified[phase].response_bytes)
+            verify_response_bytes(transport, phase, verified[phase].response_bytes, verified[phase].correct)
         if transport["admitted_request_bytes"] < minimum_http_request_bytes(
             admitted_body, transport["issued"]
         ):
@@ -346,6 +347,10 @@ def valid_admissions(observed, fixtures, clients, webhook):
 
 def replay_messages(path, name, profile, arm, require_webhook_headers, *, strict=False):
     result = message_report(path, name, profile, arm, require_webhook_headers, strict)
+    if strict and (result.get("client_load") or {}).get("qualified") is False:
+        raise TrafficEvidenceError(
+            "insufficient_client_load", "Sender did not sustain the declared load"
+        )
     count = result.get("goodput_count", result["correct"])
     pending = result["peak_pending"]
     if "peak_pending" not in arm:
@@ -396,6 +401,9 @@ def native_replays(archive_path, documents, *, require_webhook_headers, strict=F
                         valid = replay_messages(
                             path, path.name, profile, arm, require_webhook_headers, strict=strict
                         )
+                except TrafficEvidenceError as error:
+                    checked[prefix + "native-failure"] = error.code
+                    valid = False
                 except (
                     AssertionError,
                     KeyError,

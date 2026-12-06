@@ -1309,7 +1309,7 @@ def native_http_responses(workload, prefix, workers, profile, transport, arm):
         row = totals[phase, 0]
         responses = transport[phase]["responses"]
         if not deferred and document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
-            verify_response_bytes(transport, phase, row.response_bytes)
+            verify_response_bytes(transport, phase, row.response_bytes, row.correct)
         expected = (0, responses) if deferred else (responses, 0)
         if row.incorrect or (row.correct, row.deferred) != expected or arm.get(key) != responses:
             return False
@@ -1396,7 +1396,9 @@ def native_http_window(workload, prefix, arm, profile):
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
     if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
         if not all(transport["issued_by_connection"]):
-            raise TrafficEvidenceError("inactive_http_connection", "Missing HTTP connection admissions")
+            raise TrafficEvidenceError(
+                "inactive_http_connection", "Missing HTTP connection admissions"
+            )
         if transport["admitted_request_bytes"] < minimum_http_request_bytes(0, transport["issued"]):
             raise TrafficEvidenceError("request_framing_missing", "Invalid HTTP request byte count")
     if not capacity_matches(prefix, profile, arm, transport, workers):

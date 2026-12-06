@@ -20,8 +20,16 @@ GOODPUT_UNITS = {
 }
 
 
+class TrafficEvidenceError(ValueError):
+    """A fixed public failure code paired with a diagnostic for the live verifier."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def minimum_http_request_bytes(body_bytes, issued):
-    return body_bytes + issued * len(b"GET / HTTP/1.1\r\n\r\n")
+    return body_bytes + issued * len(b"GET / HTTP/1.1\r\nHost:x\r\nAccept-Encoding:identity\r\n\r\n")
 
 
 def nonnegative(value):
@@ -291,9 +299,18 @@ def verify_worker_admissions(evidence, scenario, worker, workers, issued):
     observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
     observed += sum(sum(row.failures.values()) for row in evidence.values())
     if observed > sum(issued[worker - 1 :: workers]):
-        raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
-    if scenario == "health" and any(row.payload_bytes != row.correct * 3 for row in summaries):
-        raise ValueError("Invalid verified health response size")
+        raise TrafficEvidenceError(
+            "worker_admissions_mismatch",
+            f"HTTP verification exceeds admissions for worker {worker}",
+        )
+    if scenario == "health" and any(
+        row.payload_bytes != row.correct * 3
+        or (not row.incorrect and row.response_bytes != row.payload_bytes)
+        for row in summaries
+    ):
+        raise TrafficEvidenceError(
+            "response_body_mismatch", "Invalid verified health response size"
+        )
 
 
 def verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase):
@@ -333,14 +350,20 @@ def verified_file_bands(by_phase, phase, scenario, counts, terminal):
     return bands
 
 
-def verify_response_bytes(transport, phase, body_bytes):
+def verify_response_bytes(transport, phase, body_bytes, correct):
     count = transport[phase]["responses"]
     if body_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
-        raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+        raise TrafficEvidenceError(
+            "response_body_mismatch", f"HTTP {phase} response bytes do not reconcile"
+        )
     wire = nonnegative(transport.get(f"{phase}_response_bytes"))
     # Even HTTP/1.1 with an empty reason phrase and no header fields needs both CRLFs.
-    if wire < body_bytes + count * len(b"HTTP/1.1 200 \r\n\r\n") or bool(wire) != bool(count):
-        raise ValueError(f"Invalid zrk {phase} HTTP message bytes")
+    framing = count * len(b"HTTP/1.1 200 \r\n\r\n")
+    framing += correct * len(b"Content-Type:a/b\r\nCache-Control:no-store\r\n")
+    if wire < body_bytes + framing or bool(wire) != bool(count):
+        raise TrafficEvidenceError(
+            "response_framing_missing", f"Invalid zrk {phase} HTTP message bytes"
+        )
 
 
 def verified_phase_counts(by_phase, transport, scenario):
@@ -348,7 +371,7 @@ def verified_phase_counts(by_phase, transport, scenario):
     for phase in PHASES:
         counts = by_phase[(phase, 0)]
         terminal = transport[phase]
-        verify_response_bytes(transport, phase, counts.response_bytes)
+        verify_response_bytes(transport, phase, counts.response_bytes, counts.correct)
         if counts.correct + counts.incorrect != terminal["responses"]:
             raise ValueError(f"HTTP {phase} response verification does not reconcile")
         bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)

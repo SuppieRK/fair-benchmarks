@@ -156,7 +156,15 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
-    assert not snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    assert not health["eligible_windows"]
+    expected = {
+        "silent_lane": "inactive_http_connection",
+        "worker_without_admissions": "worker_admissions_mismatch",
+        "request_bytes": "request_framing_missing",
+        "response_bytes": "response_framing_missing",
+    }
+    assert health["launches"][1]["status"] == expected[change]
     assert snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
 
 
@@ -203,5 +211,7 @@ def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_pat
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
-    assert not snapshot["scenarios"]["websocket"]["adapters"][SERVER]["eligible_windows"]
+    result = snapshot["scenarios"]["websocket"]["adapters"][SERVER]
+    assert not result["eligible_windows"]
+    assert result["launches"][1]["status"] == "insufficient_client_load"
     assert snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
