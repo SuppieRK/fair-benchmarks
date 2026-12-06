@@ -4,7 +4,7 @@ import WithdrawalNotice from "../../../../components/WithdrawalNotice.astro";
 import ScoreBreakdown from "../../../../components/ScoreBreakdown.astro";
 import WorkloadEvidence from "../../../../components/WorkloadEvidence.astro";
 import { adaptersFor, format, keyFor, methodologyURL, qualifiedBoards, rankings, readSnapshots, repository, route, runPath, scenarios } from "../../../../lib/results.mjs";
-import { frameworkProfile, intervalText, workloadStatus } from "../../../../lib/presentation.mjs";
+import { frameworkProfile, scoreMaximum, intervalText, workloadStatus } from "../../../../lib/presentation.mjs";
 
 export function getStaticPaths() {
   const runs = readSnapshots();
@@ -35,7 +35,7 @@ const workloads = Object.entries(scenarios);
     </div>
     <div class="framework-score">
       {score ? <>
-        <span class="sr-only">Overall score </span><strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
+        <span class="sr-only">Overall score </span><strong class="number">{score.displayed.toFixed(score.precision)}</strong> {scoreMaximum(run.scoring) != null && <small>/ {scoreMaximum(run.scoring)}</small>}
         <p>{[rank && `Rank ${rank}`, score.bounds && `95% CI ${intervalText(score.bounds)}`].filter(Boolean).join(" · ")}</p>
       </> : <strong>Unranked</strong>}
     </div>

@@ -15,6 +15,7 @@ const starts = result?.startup ?? [];
 const latencyScope = webhookLatencyScope(workload, windows.filter((window) => window.verdict === "pass"));
 const passing = windows.filter((window) => window.verdict === "pass").length;
 const generator = result?.generator_host?.architecture ? result.generator_host : cohort?.generator_host;
+const stealRange = (bounds) => bounds ? `${percentage(bounds.lower)}–${percentage(bounds.upper)}` : "Unavailable";
 const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scaled(value, divisor)} ${unit}` : "—";
 ---
 <div class="workload-evidence">
@@ -41,6 +42,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
           <div><dt>Median download share</dt><dd>{percentage(qualification.median_network_share?.download)}</dd></div>
           <div><dt>Median round-trip share</dt><dd>{percentage(qualification.median_rtt_share)}</dd></div>
           <div><dt>Median vCPU steal share</dt><dd>{percentage(qualification.median_target_steal_share)}</dd></div>
+          <div><dt>Median vCPU steal range</dt><dd>{stealRange(qualification.median_target_steal_bounds)}</dd></div>
           <div><dt>Median generator CPU share</dt><dd>{percentage(qualification.median_generator_share)}</dd></div>
           <div><dt>Double-concurrency probe ratio</dt><dd>{percentage(qualification.probe_ratio)}</dd></div>
         </dl>
@@ -113,11 +115,13 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                     <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput{(run.methodology_version === 4 || (run.methodology_version >= 5 && ["websocket", "webhook"].includes(workload))) ? " (estimated)" : ""}</dt><dd>{percentage(share)}</dd></div>
                   ))}
                   {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
+                  {run.methodology_version === 7 && <div><dt>vCPU steal range</dt><dd>{stealRange(window.target_steal_bounds)}</dd></div>}
                   {window.rtt_ceiling_per_second != null && <div><dt>Round-trip ceiling</dt><dd>{format(window.rtt_ceiling_per_second)} {workload === "websocket" ? "acks/s" : "requests/s"}</dd></div>}
                   {window.rtt_share != null && <div><dt>Share of round-trip ceiling</dt><dd>{percentage(window.rtt_share)}</dd></div>}
                   {window.concurrency_probe && <div>
                     <dt>Goodput at double concurrency</dt>
                     <dd>{window.concurrency_probe.goodput != null ? withUnit(window.concurrency_probe.goodput, info.unit) : "Unavailable"}
+                      {window.concurrency_probe.target_steal_bounds && ` · vCPU steal ${stealRange(window.concurrency_probe.target_steal_bounds)}`}
                       {window.concurrency_probe.goodput_ratio != null && ` · ${percentage(window.concurrency_probe.goodput_ratio)} of scored rate`}
                       {window.concurrency_probe.capacity_flags?.length > 0 && ` · ${window.concurrency_probe.capacity_flags.join(", ").replaceAll("_", " ")}`}
                       {window.concurrency_probe.warmup_verdict !== "pass" && ` · warm-up ${window.concurrency_probe.warmup_verdict}`}

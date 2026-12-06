@@ -2,7 +2,7 @@
 import ResultBar from "./ResultBar.astro";
 import ScoreBreakdown from "./ScoreBreakdown.astro";
 import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
-import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
+import { frameworkProfile, scoreMaximum, intervalText, leaderboard } from "../lib/presentation.mjs";
 
 const { run, showRunId = true, hasNewerRuns = false, board } = Astro.props;
 const { overall, workloads, defaultMetric } = leaderboard(run);
@@ -53,8 +53,8 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
             </div>
             <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
               <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? rank ?? "—" : "—"}</span>
-              <span class="rank-meter"><ResultBar value={score?.displayed} scale={100} /></span>
-              <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small><small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
+              <span class="rank-meter"><ResultBar value={score?.displayed} scale={scoreMaximum(source.scoring)} /></span>
+              <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> {scoreMaximum(source.scoring) != null && <small>/ {scoreMaximum(source.scoring)}</small>}<small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
             </div>
             {work.map(([key, info]) => {
               const order = workloads[key].findIndex((entry) => entry.id === id);

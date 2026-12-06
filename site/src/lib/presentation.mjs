@@ -62,7 +62,7 @@ export function frameworkProfile(run, id) {
   };
 }
 
-function scoreMaximum(policy) {
+export function scoreMaximum(policy) {
   const { floor, span } = policy?.formula ?? {};
   return Number.isFinite(floor) && Number.isFinite(span) ? floor + span : null;
 }

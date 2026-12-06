@@ -378,11 +378,13 @@ test("renders the first server publication and picks up a second release on rebu
         control: { asset: "control.tar.gz", sha256: digest, bytes: 55, server: "python/aiohttp-control", version: "3.14.0", wheelhouse_sha256: digest },
       },
     });
+    for (const run of [first, second]) run.scoring.formula.span = 199;
     first.scenarios.health.anchor = { before: { status: "measured", goodput: 100 } };
     first.scenarios.health.adapters["java/javalin"].qualification = {
       probe_ratio: 1.15, flags: ["target_not_saturated"],
       median_network_share: {upload: 0.1, download: 0.2},
-      median_rtt_share: 0.02, median_target_steal_share: 0, median_generator_share: 0.5,
+      median_rtt_share: 0.02, median_target_steal_share: 0,
+      median_target_steal_bounds: {lower: 0.02, upper: 0.06}, median_generator_share: 0.5,
     };
     first.scenarios.health.adapters[first.server.id].median_goodput = 50;
     let page = build([first]);
@@ -396,6 +398,9 @@ test("renders the first server publication and picks up a second release on rebu
     assert.doesNotMatch(evidence, /Share of best measured result/);
     assert.match(evidence, /Worst signature-class p95/);
     assert.match(evidence, /Not run/);
+    assert.match(evidence, /Median vCPU steal range<\/dt><dd>2%–6%/);
+    assert.match(page, /max="200"/);
+    assert.match(evidence, /\/ 200<\/small>/);
     assert.match(evidence, /Double-concurrency probe ratio/);
     assert.match(evidence, /target not saturated/i);
     assert.match(page, /java · 7\.0\.0/);
