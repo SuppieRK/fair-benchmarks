@@ -240,6 +240,7 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts --prefix .github/benchmark-artifacts
+          node --test .github/tests/artifact-manifest.test.mjs
           mkdir "$RUNNER_TEMP/checkpoint-source"
           cd "$RUNNER_TEMP/checkpoint-source"
           head -c 128 /dev/urandom > probe.bin

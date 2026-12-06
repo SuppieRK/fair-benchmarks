@@ -348,6 +348,30 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
 
 
+def test_cleanup_only_retry_verifies_the_original_lease(tmp_path, monkeypatch):
+    context = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY_ID": "11",
+        "GITHUB_RUN_ID": "220",
+        "GITHUB_RUN_ATTEMPT": "3",
+        "BENCHMARK_SOURCE_RUN_ID": "220",
+        "BENCHMARK_SOURCE_ATTEMPT": "2",
+        "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    receipt = tmp_path / target.RECEIPT
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({"lease": LABEL, "project": PROJECT, "zone": "nl-ams-2"}))
+    cleaned = []
+    monkeypatch.setattr(target.TargetLease, "teardown", lambda lease: cleaned.append(lease.label))
+    target.run("teardown", context)
+    for mismatch in ({"BENCHMARK_SOURCE_RUN_ID": "222"}, {"BENCHMARK_SOURCE_ATTEMPT": "1"}):
+        with pytest.raises(ValueError, match="workflow run|different benchmark run attempt"):
+            target.run("teardown", {**context, **mismatch})
+    assert cleaned == [LABEL]
+
+
 @pytest.fixture
 def persistent_target(monkeypatch, tmp_path):
     provider = Provider()

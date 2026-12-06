@@ -2,7 +2,6 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import artifact from "@actions/artifact";
 
 export async function retainManifest(client, name, root) {
   const members = ["cohort.json", "generator-host.json"];
@@ -25,6 +24,7 @@ export async function retainManifest(client, name, root) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const { default: artifact } = await import("@actions/artifact");
   await retainManifest(artifact, `benchmark-cycle-${process.env.GITHUB_RUN_ATTEMPT}-manifest`,
     join(process.env.RUNNER_TEMP, "benchmark-evidence", "cycle"));
 }
