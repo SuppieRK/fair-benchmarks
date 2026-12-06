@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from harness.cycle_inputs import cycle_order
+from harness.http_window import TERMINALS
 from harness.publication import build_snapshot
 from harness.publish_results import restore_checkpoints
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -179,6 +180,78 @@ def phase_span(start, end):
     }
 
 
+def native_window(scenario, sample, at):
+    seconds = sample["measured_seconds"]
+    end = at + seconds
+    start, cutoff, drain = (t * 10**9 for t in (at, end, end + 1))
+    count = sample["goodput_count"]
+    sample.update(
+        http_message_bytes=dict(sample["http_message_bytes"]),
+        window={"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain},
+        issued=count,
+        correct=count,
+        late_correct=0,
+    )
+    files = {"generator-invocation.json": phase_span(at, end + 1)}
+    if scenario in ("webhook", "websocket"):
+        folder = "measurement/" if scenario == "webhook" else ""
+        files[folder + "window.tsv"] = f"{start}\t{cutoff}\t{drain}\n".encode()
+        files[folder + "admitted.tsv"] = b"".join(f"{i}\t{start}\n".encode() for i in range(count))
+        if scenario == "webhook":
+            files[folder + "received.tsv"] = b"".join(
+                f"{i}\t200\te30=\t{start}\t{start + 1}\t0\ttrue\n".encode() for i in range(count)
+            )
+        else:
+            sample["groups"] = {
+                "acknowledgments": {"correct": count},
+                "deliveries": {"correct": count},
+            }
+            files["received.tsv"] = (
+                f"a\t{start + 1}\te30=\npublisher\t{start + 1}\te30=\n".encode() * count
+            )
+    else:
+        conns = sample["concurrency"]
+        issued = [count // conns + int(n < count % conns) for n in range(conns)]
+        files["zrk.json"] = {
+            "closed_window": {
+                **sample["window"],
+                "schema": 3,
+                "drain_complete": True,
+                "issued": count,
+                "issued_by_connection": issued,
+                "measured": {**dict.fromkeys(TERMINALS, 0), "responses": count},
+                "drain": dict.fromkeys(TERMINALS, 0),
+                **dict.fromkeys(
+                    (
+                        "outstanding_at_cutoff",
+                        "unresolved_after_drain",
+                        "cancellations",
+                        "after_drain",
+                        "watchdog_unavailable",
+                        "input_exhausted_connections",
+                    ),
+                    0,
+                ),
+                "admitted_request_bytes": sample["http_message_bytes"]["upload"],
+                "measured_response_bytes": sample["http_message_bytes"]["download"],
+            }
+        }
+        deferred = scenario in ("upload", "catalog")
+        if scenario == "upload":
+            files["files-on-disk.tsv"] = b"fixture\t3\t" + b"0" * 64 + b"\n"
+            files["files-on-disk.tsv"] *= count
+        for worker in (1, 2):
+            responses = sum(issued[worker - 1 :: 2])
+            row = (0, responses) if deferred else (responses, 0)
+            if deferred:
+                files[f"worker-{worker}.receipts"] = b"0\t0\tmeasured\t123\t{}\0" * responses
+            files[f"worker-{worker}.window.tsv"] = (
+                f"measured\t0\t{row[0]}\t0\t{row[1]}\t{responses * 3}\t{responses * 3}\t1={responses}\t\n"
+                "drain\t0\t0\t0\t0\t0\t0\t\t\n"
+            ).encode()
+    return files
+
+
 def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
@@ -303,11 +376,31 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             adapter = CONTROL_ID if i == 0 else SERVER
             seconds = 5 if i == 0 else 10
             warmup = 10 if i and order[0] == scenario else 5
+            if scenario in ("webhook", "websocket"):
+                entries[prefix + "generator.json"] = {
+                    "build": {
+                        "java": "fixture JDK",
+                        "sources": {"pom.xml": "a" * 64},
+                        "classes": {"bench/runner/RoomPeak.class": "b" * 64},
+                        "jars": [["fixture.jar", "c" * 64]],
+                    }
+                }
+            else:
+                entries[prefix + "generator-build.json"] = {
+                    "zrk": "zrk",
+                    "revision": "a" * 40,
+                    "binary_sha256": "b" * 64,
+                    "patch_sha256": "c" * 64,
+                    "window_schema": 3,
+                }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
                 "adapter": adapter,
                 "target_mode": "external",
-                "generator": "zrk",
+                "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(
+                    scenario, "zrk"
+                ),
+                "workers": None if scenario in ("webhook", "websocket") else 2,
                 "seconds": seconds,
                 "warmup_seconds": warmup,
                 "repetitions": 1,
@@ -322,7 +415,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 "windows": [{"verdict": "pass", "goodput": 100, "evidence": WINDOW}],
             }
             entries[prefix + "generator-host.json"] = host
-            traffic = {"upload": 20, "download": 30}
+            traffic = {"upload": 2_000, "download": 3_000}
             sample = {
                 "verdict": "pass",
                 "generator_busy": 0.1,
@@ -369,8 +462,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             for name in ("warmup-1", "measurement-1", "warmup-probe-1", "probe-1"):
                 directory_name = prefix + f"windows/{name}/"
                 if sample_window := entries.get(directory_name + "window.json"):
-                    end = at + sample_window["measured_seconds"]
+                    end = at + sample_window["measured_seconds"] + 1
                     entries[directory_name + "phase.json"] = phase_span(at, end)
+                    for file, value in native_window(scenario, sample_window, at).items():
+                        entries[directory_name + file] = value
                     at = end
             if edit:
                 edit(i, scenario, entries, prefix)
