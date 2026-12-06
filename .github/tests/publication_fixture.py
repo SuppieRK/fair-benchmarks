@@ -596,7 +596,9 @@ def bundle_fixture(directory, adapter, role):
     return {"bundle_bytes": path.stat().st_size, "bundle_sha256": sha256_file(path)}, manifest
 
 
-def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None):
+def cycle_artifacts(
+    root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None, manifest=False
+):
     bundles = bundles or contract in (3, 4, 5)
     contract = contract or (3 if bundles else 2)
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
@@ -929,6 +931,11 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
             directory / "generator-host.json",
             {**host, "by_workload": dict.fromkeys(SCENARIOS, host)},
         )
+    if manifest:
+        final = root / "benchmark-cycle-2-manifest"
+        final.mkdir()
+        for name in ("cohort.json", "generator-host.json"):
+            (final / name).write_bytes((directory / name).read_bytes())
     return cohort
 
 

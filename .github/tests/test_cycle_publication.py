@@ -186,15 +186,9 @@ def test_legacy_replay_derives_readiness_and_concurrency_from_original_records(
 
 
 def test_successful_measurement_requires_every_checkpoint_before_restore(tmp_path, monkeypatch):
-    import shutil
-
-    cohort = cycle_artifacts(tmp_path, contract=4)
+    cycle_artifacts(tmp_path, contract=4, manifest=True)
     checkpoint = tmp_path / "benchmark-cycle-2-launch-4"
     saved = checkpoint.rename(tmp_path / "saved")
-    manifest = tmp_path / "benchmark-cycle-2-manifest"
-    manifest.mkdir()
-    write_json(manifest / "cohort.json", cohort)
-    shutil.copyfile(saved / "generator-host.json", manifest / "generator-host.json")
     run = {
         **RUN,
         "target_contract_version": 4,
@@ -933,7 +927,7 @@ def test_clock_rate_drift_can_qualify_but_mismatched_reference_kernel_cannot(
 
     monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
     monkeypatch.setitem(RUN, "target_contract_version", 4)
-    snapshot = publish_cycle(tmp_path, monkeypatch, contract=4, edit=edit)
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=4, edit=edit, manifest=True)
     qualify_snapshot(snapshot)
     snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
         "control"

@@ -9,6 +9,7 @@ from harness.publish_results import restore_checkpoints
 from harness.runtime import read_json, write_json
 
 
+@pytest.mark.usefixtures("synthetic_zrk_pins")
 @pytest.mark.parametrize("retained", [True, False])
 def test_cycle_exposes_only_the_public_failure_from_launch_four(tmp_path, retained):
     failure = {"stage": "session", "type": "TimeoutError", "message": "private diagnostic"}
