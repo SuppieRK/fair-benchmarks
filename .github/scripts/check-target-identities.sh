@@ -11,7 +11,10 @@ uid=${uid:-200000}
 gid=${gid:-200000}
 printf 'root:%s:2\n' "$uid" | sudo tee -a /etc/subuid >/dev/null
 printf 'root:%s:2\n' "$gid" | sudo tee -a /etc/subgid >/dev/null
-mkdir "$root/state" "$root/state/spool"
+mkdir "$root/state"
+sudo setfacl -b -k -- "$root/state"
+chmod 0711 "$root/state"
+mkdir "$root/state/spool"
 printf 'reviewed\n' > "$root/checkout-proof"
 cp harness/target_isolation.py "$root"
 chmod 755 "$root"

@@ -34,7 +34,7 @@ case "$(uname -m)" in
 esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get -q update
-apt-get -qy install --no-install-recommends uidmap git curl ca-certificates nftables iproute2 sudo
+apt-get -qy install --no-install-recommends uidmap acl git curl ca-certificates nftables iproute2 sudo
 
 python_dir="$tools/Python/3.15.2/$architecture"
 install -d "$python_dir"
@@ -59,6 +59,8 @@ install -d -m 755 /etc/fair-benchmarks "$checkout"
 printf '%s %s\n' "$subuid" "$subgid" > /etc/fair-benchmarks/subids
 install -d -o root -g root -m 711 /home/benchmark /home/benchmark/.local /home/benchmark/.local/state
 install -d -o "$subuid" -g "$subgid" -m 711 "$workspace"
+setfacl -b -k -- "$workspace"
+chmod 0711 "$workspace"
 install -d -o root -g root -m 755 /home/benchmark/.ssh
 git -C "$checkout" init
 git -C "$checkout" fetch --no-tags --depth=1 "https://github.com/$repository.git" "$revision"
