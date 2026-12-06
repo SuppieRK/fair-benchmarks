@@ -185,6 +185,9 @@ def test_cycle_requires_shared_serving_process_conformance_and_timestamps(
         "outside_launch",
         "target_order",
         "target_zero",
+        "target_outside",
+        "target_reversed",
+        "target_overlap",
     ],
 )
 def test_inconsistent_phase_chronology_keeps_evidence_unranked(tmp_path, monkeypatch, change):
@@ -196,6 +199,14 @@ def test_inconsistent_phase_chronology_keeps_evidence_unranked(tmp_path, monkeyp
         if change in {"zero", "too_short"}:
             measurement["end"] = dict(measurement["start"])
             measurement["end"]["monotonic_ns"] += int(change == "too_short")
+        elif change.startswith("target_") and change not in {"target_zero", "target_order"}:
+            measured = entries[prefix + "windows/measurement-1/window.json"]
+            if change == "target_outside":
+                measured["target_after"]["monotonic_after_ns"] = 10**18
+            elif change == "target_reversed":
+                measured["target_before"]["resource_read_started_ns"] = 10**18
+            else:
+                measured["target_before"]["resource_read_started_ns"] = 1
         elif change == "overlap":
             measurement["start"] = entries[prefix + "windows/warmup-1/phase.json"]["start"].copy()
         elif change == "outside_workload":

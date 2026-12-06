@@ -1205,6 +1205,46 @@ def cycle_target_phases(record, expected):
     return phases
 
 
+def ordered_target_samples(documents, order, target_phases, probe, split):
+    """Check all observed window samples on the serving machine's own monotonic clock."""
+    if not target_phases:
+        return False
+    baseline = ("warmup-1", "measurement-1")
+    doubled = ("warmup-probe-1", "probe-1") if probe else ()
+    passes = (baseline, doubled) if split else (baseline + doubled,)
+    lower = target_phases["preflight"]["finished_monotonic_ns"]
+    upper = target_phases["postflight"]["started_monotonic_ns"]
+    for names in passes:
+        for scenario in order:
+            for name in names:
+                window = document(documents, f"workloads/{scenario}/windows/{name}/window.json")
+                if not window:
+                    continue
+                end = target_window_end(window, lower, upper)
+                if end is None:
+                    return False
+                lower = end
+    return True
+
+
+def target_window_end(window, lower, upper):
+    clocks = []
+    for edge in ("target_before", "target_after"):
+        sample = window.get(edge) or {}
+        clocks.extend(
+            sample.get(key)
+            for key in ("resource_read_started_ns", "monotonic_ns", "monotonic_after_ns")
+        )
+    if any(type(t) is not int for t in clocks) or clocks != sorted(clocks):
+        return None
+    seconds = window.get("measured_seconds")
+    if not nonnegative(seconds) or not lower <= clocks[0] <= clocks[-1] <= upper:
+        return None
+    if clocks[3] - clocks[2] < seconds * 10**9:
+        return None
+    return clocks[-1]
+
+
 def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=None):
     if any(
         type(process.get(key)) is not int or process[key] <= 0
@@ -1437,6 +1477,10 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     session_phase, workload_phases, probe_phases = cycle_generator_phases(
         metadata, cohort, launch, probe
     )
+    if not ordered_target_samples(
+        documents, launch["order"], target_phases, probe, probe_phases is not None
+    ):
+        target_phases = None
     records = {}
     for position, scenario in enumerate(launch["order"]):
         workload = cycle_workload_documents(documents, scenario)

@@ -198,6 +198,13 @@ def native_window(scenario, sample, at):
         correct=count,
         late_correct=0,
     )
+    for edge, stamp in (("target_before", start), ("target_after", drain - 10)):
+        sample[edge] = dict(
+            sample[edge],
+            resource_read_started_ns=stamp,
+            monotonic_ns=stamp + 1,
+            monotonic_after_ns=stamp + 2,
+        )
     files = {"generator-invocation.json": phase_span(at, end + 1)}
     if scenario in ("webhook", "websocket"):
         folder = "measurement/" if scenario == "webhook" else ""
@@ -416,6 +423,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 )
             ],
         }
+        for span in target["target/cycle.json"]["phases"]:
+            if span["name"] in ("postflight", "shutdown"):
+                for key in ("started_monotonic_ns", "finished_monotonic_ns"):
+                    span[key] += (start + 400) * 10**9
         deployment = {**json.loads(source["remote-target.json"]), "run_id": run_id}
         if bundles:
             prepared = cohort["prepared_builds"][adapter]
