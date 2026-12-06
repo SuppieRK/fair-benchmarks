@@ -193,8 +193,7 @@ class TargetLease:
             },
         )["server"]
         # Scaleway assigns the name when creating a boot disk from a Marketplace image.
-        if self.record_boot_volume(server["id"], server["volumes"]["0"]) is None:
-            raise RuntimeError("Scaleway has not exposed the new benchmark boot disk")
+        self.record_boot_volume(server["id"], server["volumes"]["0"])
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
     def delete(self, root, kind, identity):
@@ -220,17 +219,20 @@ class TargetLease:
         if volume["volume_type"] != "sbs_volume":
             raise ValueError("Unexpected storage attached to the disposable target")
         path = f"{self.client.block}/volumes/{UUID(volume['id'])}"
-        try:
-            info = retry(self.client.request, "GET", path)
-        except ScalewayError as error:
-            if error.status == 404:
-                return None
-            raise
+
+        def created_volume():
+            try:
+                return self.client.request("GET", path)
+            except ScalewayError as error:
+                if error.status == 404:
+                    raise OSError("Boot volume is not visible yet") from error
+                raise
+
+        info = retry(created_volume)
         if info["project_id"] != self.project:
             raise ValueError("The boot volume belongs to a different Scaleway project")
         tags = [self.label, f"boot-volume={volume['id']}", f"boot-server={UUID(server_id)}"]
         retry(self.client.request, "PATCH", path, {"name": self.label, "tags": tags})
-        return volume["id"]
 
     def delete_servers(self):
         owned = {v["id"]: v for v in self.inventory("volumes")}
@@ -295,7 +297,9 @@ class TargetLease:
         ):
             raise RuntimeError("Scaleway still reports resources for this benchmark attempt")
         for volume in self.inventory("volumes", owned_only=False):
-            if not re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", volume["name"], flags=re.ASCII):
+            if volume["name"] == self.label or not re.fullmatch(
+                r"fair-benchmarks-\d+-\d+-\d+", volume["name"], flags=re.ASCII
+            ):
                 raise RuntimeError(
                     "The dedicated benchmark project contains an unrecognized block volume"
                 )

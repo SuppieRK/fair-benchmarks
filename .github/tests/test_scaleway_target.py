@@ -135,6 +135,33 @@ def test_unexpected_attachment_survives_disposable_cleanup(monkeypatch):
     assert provider.items["volumes"][extra["id"]]["name"] == "recovery"
 
 
+def test_recovery_reports_legacy_orphan_without_deleting_it():
+    provider = Provider()
+    disk = provider.add("volumes", project_id=PROJECT, name=LABEL, status="available")
+    with pytest.raises(RuntimeError, match="unrecognized block volume"):
+        target.TargetLease(provider, PROJECT, LABEL).teardown()
+    assert provider.items["volumes"] == {disk["id"]: disk}
+
+
+def test_create_waits_for_its_returned_volume(monkeypatch):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    request = provider.request
+    replies = iter((False, True))
+
+    def delayed(method, path, payload=None):
+        if method == "GET" and "/volumes/" in path and not next(replies):
+            raise ScalewayError(method, 404)
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", delayed)
+    lease.create("STANDARD2-A2C-8G")
+    (disk,) = provider.items["volumes"].values()
+    assert f"boot-volume={disk['id']}" in disk["tags"]
+
+
 def test_teardown_removes_partial_resources_and_retries_a_transient_error(monkeypatch):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
