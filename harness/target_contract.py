@@ -11,7 +11,7 @@ from harness.http import exchange
 from harness.lifecycle import expect_health
 from harness.resource_timeline import WINDOW_BOUNDARIES
 
-TARGET_CONTRACT_VERSION = 1
+TARGET_CONTRACT_VERSION = 2
 TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id", "seed")
 
 
