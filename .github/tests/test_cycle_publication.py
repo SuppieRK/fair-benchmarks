@@ -701,3 +701,21 @@ def test_bundled_probe_requires_headroom_during_native_traffic(tmp_path):
         "control"
     ]["wheelhouse_sha256"]
     assert snapshot_scores(snapshot) == {}
+
+
+@pytest.mark.parametrize(
+    ("indices", "valid"),
+    [
+        ([1, 2, 3, 4], True),
+        ([0, 1, 3, 3], False),
+        ([0, 1, 3, 9], False),
+        ([0, 1, 3, 100], False),
+        ([1, 2, 4, 5], False),
+    ],
+)
+def test_webhook_replay_allows_only_possible_admissions_at_cutoff(indices, valid):
+    from harness.receipt_replay import valid_admissions
+
+    generated = [f"event-{i}" for i in range(10)]
+    observed = [f"event-{i}" for i in indices]
+    assert valid_admissions(observed, generated, clients=2, webhook=True) is valid

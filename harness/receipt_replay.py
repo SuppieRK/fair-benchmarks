@@ -172,11 +172,11 @@ def valid_admissions(observed, fixtures, clients, webhook):
     if not webhook:
         return observed == fixtures[: len(observed)]
     ids = set(observed)
-    return (
-        len(ids) == len(observed)
-        and ids <= set(fixtures[: len(observed) + clients])
-        and set(fixtures[: max(0, len(observed) - clients)]) <= ids
-    )
+    # Gatling reserves each index before checking the cutoff. When a client
+    # claims the largest admitted index, at most the other clients can hold
+    # earlier reservations that ultimately miss the cutoff.
+    reachable = fixtures[: len(observed) + clients - 1]
+    return len(ids) == len(observed) and ids <= set(reachable)
 
 
 def replay_messages(path, name, profile, arm):
