@@ -254,6 +254,20 @@ jobs:
           artifact-ids: ${{ steps.checkpoint.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/checkpoint-received
+      - name: Prepare the manifest retention check
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/benchmark-evidence/cycle"
+          echo '{}' > "$RUNNER_TEMP/benchmark-evidence/cycle/cohort.json"
+          echo '{}' > "$RUNNER_TEMP/benchmark-evidence/cycle/generator-host.json"
+      - name: Retain a manifest
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_RETAIN_MANIFEST: '1'
+      - name: Reconcile a previously retained manifest
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_RETAIN_MANIFEST: '1'
       - name: Verify downloaded bytes
         shell: bash
         working-directory: ${{ runner.temp }}/checkpoint-received

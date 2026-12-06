@@ -21,6 +21,8 @@ from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
+    check_fixture_disk,
+    cycle_fixture_rate,
     cycle_order,
     stage_inputs,
     window_plan,
@@ -31,6 +33,7 @@ from harness.host_inventory import (
     runner_identity,
     select_guest_cpus,
 )
+from harness.peak_http import rows_per_connection
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -85,6 +88,7 @@ def cycle_profile(scenario, profile):
     supported = {
         *fixed,
         *CPU_OPTIONS,
+        *({"fixture_rows_per_connection"} if scenario in ("json", "upload") else set()),
         "warmup_seconds",
         "later_warmup_seconds",
         "fixture_rate",
@@ -115,6 +119,15 @@ def cycle_profile(scenario, profile):
     cpus = load_cpu_ids(profile, scenario)
     check_cpu_cores(cpus)
     selected.pop("load_cores", None)
+    selected["fixture_rate"] = cycle_fixture_rate(scenario, selected)
+    if scenario in ("json", "upload"):
+        # Qualification can raise this floor after observing the busiest lane.
+        selected.setdefault(
+            "fixture_rows_per_connection",
+            rows_per_connection(
+                selected["fixture_rate"] * selected["seconds"], selected["concurrency"]
+            ),
+        )
     return {**selected, "load_cpus": cpus}
 
 
@@ -223,7 +236,13 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
         cohort["conformance_bundle"] = metadata["conformance"]
         manifest = results / COHORT_FILE
         write_manifest(manifest, cohort)
-        reference_env = {**environment, "BENCHMARK_SSH_CONFIG": str(ssh_path)}
+        reference_env = {
+            **environment,
+            "BENCHMARK_SSH_CONFIG": str(ssh_path),
+            "BENCHMARK_REFERENCE_CPUS": json.dumps(
+                sorted({cpu for profile in profiles.values() for cpu in profile["load_cpus"]})
+            ),
+        }
         try:
             with ExitStack() as stack:
                 with phase(phases, "prepare"):
@@ -254,7 +273,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                         row = {"launch": number, "order": order, "exit_code": 1}
                         cohort["launches"].append(row)
                         try:
-                            with phase(phases, name):
+                            with job.measure(number), phase(phases, name):
                                 row["exit_code"] = measure_launch(
                                     adapter,
                                     work,
@@ -283,12 +302,16 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                     )
         finally:
             write_manifest(manifest, cohort)
-            checkpoint(results, None, cohort, markers)
-            (runner / "benchmark-manifest-uploaded").touch()
+            # The post-run Actions step audits and retains this last manifest, even on failure.
         return int(any(row["exit_code"] for row in cohort["launches"]))
 
 
 if __name__ == "__main__":
     require_python()
     action = sys.argv[1] if len(sys.argv) == 2 else "run"
-    sys.exit(stage(os.environ) if action == "stage" else run_action(action, os.environ, run_cycle))
+    if action == "preflight":
+        check_fixture_disk(Path(os.environ["RUNNER_TEMP"]), validate_selection(os.environ))
+    else:
+        sys.exit(
+            stage(os.environ) if action == "stage" else run_action(action, os.environ, run_cycle)
+        )

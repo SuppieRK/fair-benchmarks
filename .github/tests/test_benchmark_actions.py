@@ -158,9 +158,9 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     )
     last = failed_launch or 6
     assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
-    assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1)), "manifest"]
+    assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
     cohort = read_json(results / "cohort.json")
-    assert cohort["target_contract_version"] == 3
+    assert cohort["target_contract_version"] == 4
     assert cohort["conformance_bundle"]["bytes"] == 50
     assert cohort["prepared_builds"]["java/javalin"]["bundle_sha256"] == "c" * 64
     assert set(cohort["reference_path"]) == {"before", "after"}
@@ -301,9 +301,6 @@ def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp
     write_json(tmp_path / "benchmark-evidence/cycle/cohort.json", {})
     benchmark_hosting.run_action("audit", runner, controller)
     assert (tmp_path / "outputs").read_text() == "ready=true\n"
-    (tmp_path / "benchmark-manifest-uploaded").touch()
-    benchmark_hosting.run_action("audit", runner, controller)
-    assert (tmp_path / "outputs").read_text() == "ready=true\n"
 
 
 def test_budget_reserves_remaining_launches_and_final_environment_check(monkeypatch):
@@ -311,12 +308,16 @@ def test_budget_reserves_remaining_launches_and_final_environment_check(monkeypa
     now = 0
     monkeypatch.setattr(benchmark_hosting, "monotonic", lambda: now)
     with pytest.raises(ValueError, match="target lease"):
-        benchmark_hosting.budget_launches(durations, SimpleNamespace(lease_seconds=330), now)
+        benchmark_hosting.budget_launches(durations, SimpleNamespace(lease_seconds=300), now)
     job = benchmark_hosting.budget_launches(durations, SimpleNamespace(lease_seconds=900), now)
     now = 1700
     with pytest.raises(TimeoutError, match="remaining launches"):
         job.check(2)
     job.check(6)
+    # Window seconds alone still fit, but the launch cannot be checkpointed.
+    now = 2200
+    with pytest.raises(TimeoutError, match="remaining launches"):
+        job.check(6)
 
 
 def test_audited_checkpoint_removes_evidence_only_after_upload(tmp_path, monkeypatch):

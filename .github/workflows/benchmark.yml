@@ -110,7 +110,7 @@ jobs:
           python -B -m harness.bundle_transfer verify
           echo "BENCHMARK_JDK_RELEASE_FILE=$RUNNER_TEMP/benchmark-input-bundles/temurin-release.json" >> "$GITHUB_ENV"
       - name: Validate the server and workload profiles before starting the target
-        run: python -B -c 'import os; from harness.benchmark_actions import validate_selection; validate_selection(os.environ)'
+        run: python -B -m harness.benchmark_actions preflight
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: site/.node-version
@@ -199,14 +199,10 @@ jobs:
         run: python -B -m harness.benchmark_actions audit
       - name: Upload audited fallback manifest
         if: always() && steps.audit.outcome == 'success' && steps.audit.outputs.ready == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: benchmark-cycle-${{ github.run_attempt }}-manifest
-          path: |
-            ${{ runner.temp }}/benchmark-evidence/cycle/cohort.json
-            ${{ runner.temp }}/benchmark-evidence/cycle/generator-host.json
-          if-no-files-found: error
-          retention-days: 30
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_RETAIN_MANIFEST: '1'
+
 
   power-off:
     name: Verify the benchmark target is released

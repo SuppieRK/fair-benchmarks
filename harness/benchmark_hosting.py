@@ -7,7 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +19,10 @@ from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, read_json, sha256_file, write_json
 
 REFERENCE_BUDGET = 120
-CHECKPOINT_TIMEOUT = 240
+CHECKPOINT_TIMEOUT = 60
+# Admission reserves include setup, warm-up transitions, postflight and packing.
+LAUNCH_OVERHEAD = 45
+CONFORMANCE_RESERVE = 90
 COHORT_BUDGET = 40 * 60
 
 COHORT_FILE = "cohort.json"
@@ -157,23 +160,50 @@ def run_reference_check(target_file, *, environment):
 
 
 class LaunchBudget:
-    def __init__(self, durations, started):
-        self.durations = durations
+    def __init__(self, durations, profile, started):
+        self.launches = [
+            seconds + LAUNCH_OVERHEAD + (CONFORMANCE_RESERVE if number in (0, 1) else 0)
+            for number, seconds in enumerate(durations)
+        ]
+        self.lease = profile.lease_seconds
         self.deadline = started + COHORT_BUDGET
 
+    def reserve(self, launch):
+        remaining = self.launches[launch:]
+        checkpoints = len(remaining) + 1  # Includes the final manifest.
+        return sum(remaining) + CHECKPOINT_TIMEOUT * checkpoints + REFERENCE_BUDGET
+
     def check(self, launch):
-        remaining = self.durations[launch:]
-        # Startup, conformance and checkpoints share the balance of the job budget.
-        if monotonic() + sum(remaining) + REFERENCE_BUDGET >= self.deadline:
+        if monotonic() + self.reserve(launch) >= self.deadline:
             raise TimeoutError(
-                "Insufficient time for the remaining launches and final reference check"
+                "Insufficient time for the remaining launches, uploads and reference"
             )
+
+    @contextmanager
+    def measure(self, launch):
+        # A slow launch can use spare time up to its lease or the deadline needed
+        # to retain this checkpoint and finish the remaining planned work.
+        available = self.deadline - monotonic() - self.reserve(launch + 1) - CHECKPOINT_TIMEOUT
+        timeout = min(self.lease, available)
+        if timeout <= 0:
+            raise TimeoutError("Launch would consume its evidence checkpoint reserve")
+
+        def expired(*_):
+            raise TimeoutError("Launch exceeded its reserved execution time")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def budget_launches(durations, profile, started):
-    if max(durations) + 120 >= profile.lease_seconds:
-        raise ValueError("Leave at least two minutes of the target lease for setup and evidence")
-    job = LaunchBudget(durations, started)
+    job = LaunchBudget(durations, profile, started)
+    if max(job.launches) + CHECKPOINT_TIMEOUT >= profile.lease_seconds:
+        raise ValueError("Insufficient target lease for launch setup, conformance and evidence")
     job.check(0)
     return job
 
@@ -181,9 +211,8 @@ def budget_launches(durations, profile, started):
 def run_action(action, environment, controller):
     runner = Path(environment["RUNNER_TEMP"])
     results = runner / "benchmark-evidence/cycle"
-    if action == "audit" and (
-        (runner / "benchmark-manifest-uploaded").exists()
-        or not all((results / name).is_file() for name in (COHORT_FILE, GENERATOR_INVENTORY))
+    if action == "audit" and not all(
+        (results / name).is_file() for name in (COHORT_FILE, GENERATOR_INVENTORY)
     ):
         return 0
     settings = connection_settings(environment, runner)

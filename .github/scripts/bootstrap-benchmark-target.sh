@@ -53,9 +53,8 @@ subuid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subuid
 subgid=$(awk -F: '$1=="fairbench-isolate" && $3>=2 {print $2; exit}' /etc/subgid)
 [[ "$subuid" =~ ^[0-9]+$ && "$subgid" =~ ^[0-9]+$ ]]
 # newuidmap/newgidmap check the caller's delegation even for root.
-uid_range="$subuid-$((subuid + 1))"
-gid_range="$subgid-$((subgid + 1))"
-usermod --add-subuids "$uid_range" --add-subgids "$gid_range" root
+printf 'root:%s:2\n' "$subuid" >> /etc/subuid
+printf 'root:%s:2\n' "$subgid" >> /etc/subgid
 install -d -m 755 /etc/fair-benchmarks "$checkout"
 printf '%s %s\n' "$subuid" "$subgid" > /etc/fair-benchmarks/subids
 install -d -o root -g root -m 711 /home/benchmark /home/benchmark/.local /home/benchmark/.local/state
