@@ -40,7 +40,7 @@ from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
 from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
-from harness.window_quality import STEAL_SHARE_LIMIT, steal_shares
+from harness.window_quality import steal_shares, steal_verdict
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
@@ -566,9 +566,7 @@ def classify_capacity(window):
         return "incomplete_workload_mix"
     if window.get("goodput_count", window["correct"]) == 0:
         return "no_completions"
-    if (window.get("target_steal_share") or 0) >= STEAL_SHARE_LIMIT:
-        return "target_cpu_steal"
-    return "pass"
+    return steal_verdict(window.get("target_steal_share"))
 
 
 def failure_details(error):

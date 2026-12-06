@@ -82,6 +82,15 @@ function validateScores(run) {
   }
 }
 
+function validateScenario(id, scenario) {
+  if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
+  for (const [phase, control] of Object.entries(scenario.anchor ?? {})) {
+    if (!["before", "after"].includes(phase) || !object(control)) throw new Error("Invalid control evidence");
+    validateEvidence(control, `anchor-${phase}--${id}.tar.gz`);
+  }
+  for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
+}
+
 export function validateSnapshot(run) {
   const ids = Object.keys(scenarios);
   if (
@@ -93,12 +102,7 @@ export function validateSnapshot(run) {
   ) throw new Error("Unrecognized benchmark snapshot");
   for (const [id, scenario] of Object.entries(run.scenarios)) {
     if (scenario === null) continue;
-    if (!object(scenario?.adapters)) throw new Error(`Invalid scenario ${id}`);
-    for (const [phase, control] of Object.entries(scenario.anchor ?? {})) {
-      if (!["before", "after"].includes(phase) || !object(control)) throw new Error("Invalid control evidence");
-      validateEvidence(control, `anchor-${phase}--${id}.tar.gz`);
-    }
-    for (const [adapter, result] of Object.entries(scenario.adapters)) validateAdapter(id, adapter, result);
+    validateScenario(id, scenario);
   }
   if (run.schema === 2) {
     const digest = /^[a-f0-9]{64}$/;

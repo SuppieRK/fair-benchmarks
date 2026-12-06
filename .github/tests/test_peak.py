@@ -53,8 +53,10 @@ def test_closed_loop_keeps_latency_as_evidence():
         "reported_completions": 5,
         "generator_busy": 0.1,
         "p95_ms": 250,
+        "target_steal_share": 0.0,
     }
     assert classify_capacity(window) == "pass"
+    assert classify_capacity({**window, "target_steal_share": None}) == "target_steal_unavailable"
     assert classify_capacity({**window, "target_overload": True}) == "failed"
     assert classify_capacity({**window, "corpus_exhausted": True}) == "generator_limited"
 
@@ -657,7 +659,13 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
 
 
 def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
-    window = {"generator_busy": 0.1, "wrong": 0, "correct": 0, "reported_completions": 0}
+    window = {
+        "generator_busy": 0.1,
+        "target_steal_share": 0.0,
+        "wrong": 0,
+        "correct": 0,
+        "reported_completions": 0,
+    }
     assert classify_capacity({**window, "goodput_count": 5}) == "pass"
     assert (
         classify_capacity({**window, "correct": 1, "reported_completions": 1, "goodput_count": 0})

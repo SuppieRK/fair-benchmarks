@@ -98,6 +98,7 @@ class Verification:
     request_bytes: int = 0
     latency: Counter = field(default_factory=Counter)
     failures: Counter = field(default_factory=Counter)
+    verified_receipt_bytes: int = 0
 
     @classmethod
     def from_row(cls, fields):
@@ -150,6 +151,8 @@ class Verification:
         else:
             self.correct += 1
             self.payload_bytes += credited_bytes
+            self.request_bytes += receipt.request_body_bytes
+            self.verified_receipt_bytes += len(receipt.body)
             self.latency[(receipt.latency_ns + 9999) // 10000] += 1
 
     def summary(self):
@@ -167,6 +170,7 @@ class Verification:
             "response_body_bytes": self.response_bytes,
             "verified_payload_bytes": self.payload_bytes,
             "verified_request_bytes": self.request_bytes,
+            "verified_receipt_bytes": self.verified_receipt_bytes,
             "latency_samples": self.correct,
             "latency_histogram_us": histogram,
             "p95_ms": p95,
@@ -180,6 +184,7 @@ class Receipt:
     phase: str
     latency_ns: int
     body: bytes
+    request_body_bytes: int = 0
 
 
 def worker_verification(path, worker, latency_limits):
@@ -372,8 +377,8 @@ def reconcile_http_window(
     verified_body_bytes = {"download": measured["verified_payload_bytes"]}
     if scenario == "upload":
         verified_body_bytes = {
-            "upload": measured["verified_payload_bytes"],
-            "download": measured["response_body_bytes"],
+            "upload": measured["verified_request_bytes"],
+            "download": measured["verified_receipt_bytes"],
         }
     elif scenario == "json":
         verified_body_bytes["upload"] = measured["verified_request_bytes"]

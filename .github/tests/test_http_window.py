@@ -56,8 +56,19 @@ def generator_observation():
     return {
         "exit_code": 0,
         "generator_busy": 0.1,
-        "target_before": {"cpu_seconds": 1, "monotonic_ns": 1_000_000_000},
-        "target_after": {"cpu_seconds": 2, "cpu_capacity": 1, "monotonic_ns": 4_000_000_000},
+        "target_before": {
+            "allocated_cpus": [0],
+            "host_cpu_ticks": {"cpu0": [0] * 8},
+            "cpu_seconds": 1,
+            "monotonic_ns": 1_000_000_000,
+        },
+        "target_after": {
+            "allocated_cpus": [0],
+            "host_cpu_ticks": {"cpu0": [100] + [0] * 7},
+            "cpu_seconds": 2,
+            "cpu_capacity": 1,
+            "monotonic_ns": 4_000_000_000,
+        },
     }
 
 
@@ -152,6 +163,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
             transport(4, [2], 1, read_errors=1, body_bytes=(len(payload), 0)),
         )
         expected.append((name, int(size), digest))
+        verified_body_bytes.update(upload=int(body_size), download=len(payload))
         return generator_observation()
 
     def verify_uploads(promised):
@@ -159,6 +171,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         return {}
 
     expected = []
+    verified_body_bytes = {}
     monkeypatch.setattr(peak, "resource_limits", lambda cpus: {"cpu_capacity": len(cpus)})
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "checked_zrk", lambda _: ("zrk", {"zrk": "zrk 3.0.5"}))
@@ -191,6 +204,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         for group in result["file_admissions_by_size_band"].values()
     )
     assert result["verified_bytes"] == expected[0][1]
+    assert result["verified_body_bytes"] == verified_body_bytes
     assert sum(group["issued"] for group in result["input"]["by_file_size_band"].values()) == 2
     assert not scratch.exists()
     assert (path / "files-on-disk.tsv").is_file()

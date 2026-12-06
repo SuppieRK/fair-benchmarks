@@ -73,6 +73,7 @@ def evidence_tree(tmp_path, *, versioned=False):
         )
     host = {
         "architecture": "x86_64",
+        "cpu_ids": [0, 1],
         "kernel": "Linux",
         "boot_id_sha256": "a" * 64,
         "cpu_models": {"0": {"model name": "Fixture CPU"}},

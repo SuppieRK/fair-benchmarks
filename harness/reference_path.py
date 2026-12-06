@@ -95,7 +95,11 @@ def transfer_sample(origin, direction, seconds):
             return count
 
         verified = sum(pool.map(stream, connections))
-        return {"verified_bytes": verified, "elapsed_ns": monotonic_ns() - started}
+        return {
+            "streams": TRANSFER_STREAMS,
+            "verified_bytes": verified,
+            "elapsed_ns": monotonic_ns() - started,
+        }
 
 
 def sample_reference(endpoint, *, transfer_seconds=TRANSFER_SECONDS):

@@ -331,6 +331,10 @@ def public_bundle(path, result, cohort, control=None):
     }
     if control is not None:
         documents["control.json"] = control
+    return write_public_documents(path, documents)
+
+
+def write_public_documents(path, documents):
     with tarfile.open(path, "w:gz") as archive:
         for name, document_data in documents.items():
             contents = (json.dumps(document_data, indent=2, allow_nan=False) + "\n").encode()
@@ -338,6 +342,22 @@ def public_bundle(path, result, cohort, control=None):
             member.size = len(contents)
             archive.addfile(member, io.BytesIO(contents))
     return sha256_file(path)
+
+
+def qualify_measurement_windows(windows, cohort, target):
+    if cohort["methodology_version"] < 3:
+        return
+    cpu_keys = {f"cpu{i}" for i in target.get("cpu_ids", [])}
+    for window in windows:
+        if set(window["target_steal_by_cpu"] or {}) != cpu_keys:
+            window["target_steal_share"] = None
+        window["measurement_verdict"] = window["verdict"]
+        if (
+            window["verdict"] == "pass"
+            and window.get("measured_seconds") != cohort["load_profile"]["seconds"]
+        ):
+            raise ValueError("Measured window duration differs from the cohort profile")
+        qualify_window(window, cohort["scenario"], cohort.get("reference_path"))
 
 
 def read_evidence(path, cohort):
@@ -375,12 +395,10 @@ def read_evidence(path, cohort):
             result["status"] == "measured" and profile.get("seed") != cohort["seed"]
         ):
             raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
+        details = target_details(spool)
         windows = measured_windows(documents, result, load_profile["repeat"])
         checked_median(windows, result.get("median_goodput"))
-        if cohort["methodology_version"] >= 3:
-            for window in windows:
-                window["measurement_verdict"] = window["verdict"]
-                qualify_window(window, scenario, cohort.get("reference_path"))
+        qualify_measurement_windows(windows, cohort, details.get("target") or {})
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
         return profile["adapter"], {
             "status": result["status"],
@@ -403,7 +421,7 @@ def read_evidence(path, cohort):
             "replay": {
                 name: json.loads(data) for name, data in documents.items() if REPLAY.fullmatch(name)
             },
-            **target_details(spool),
+            **details,
         }
 
 
@@ -535,6 +553,47 @@ def publish_launches(release, asset, cohort, launches, codes, expected_launches,
     return {**result, "asset": asset, "sha256": checksum}
 
 
+def missing_control_asset(path, directory, cohort, control):
+    log = directory / "python-aiohttp-control.log"
+    report = {**control, "failure_stage": "no_measurement_archive"}
+    if log.is_file():
+        report["log_sha256"] = sha256_file(log)
+        with log.open("rb") as file:
+            file.seek(max(0, log.stat().st_size - 256))
+            match = re.search(
+                rb"(?:^|\n)Benchmark controller exception: "
+                rb"(ValueError|AssertionError|RuntimeError|OSError|TimeoutError|"
+                rb"FileNotFoundError|PermissionError)\r?\n?\Z",
+                file.read(),
+            )
+        if match:
+            report["controller_exception"] = match[1].decode("ascii")
+    return write_public_documents(
+        path,
+        {
+            "control.json": report,
+            PROFILE_DOCUMENT: take(cohort, ("scenario", "revision", "load_profile", "seed")),
+        },
+    )
+
+
+def control_status(identifier, record, code, boots, targets):
+    fingerprint = target_fingerprint(record)
+    status = record["status"]
+    if identifier != CONTROL_ID:
+        status = "wrong_anchor"
+    elif (
+        not fingerprint
+        or targets != {fingerprint}
+        or not record.get("target_boot_sha256")
+        or boots != {record["target_boot_sha256"]}
+    ):
+        status = "target_mismatch"
+    elif code != 0 or any(window["verdict"] != "pass" for window in record["windows"]):
+        status = "failed"
+    return status
+
+
 def collect_anchor(directory, cohort, candidates, release):
     phases = {}
     boots = {
@@ -543,38 +602,35 @@ def collect_anchor(directory, cohort, candidates, release):
     targets = {
         target_fingerprint(launch) for launches in candidates.values() for launch in launches
     }
-    for phase, code in cohort.get("anchor_exit_codes", {}).items():
-        if phase not in {"before", "after"}:
-            raise ValueError("Unexpected anchor phase")
-        archives = list((directory / f"anchor-{phase}").glob("*/evidence.tar.gz"))
+    codes = cohort.get("anchor_exit_codes", {})
+    if codes.keys() - {"before", "after"}:
+        raise ValueError("Unexpected anchor phase")
+    for phase in ("before", "after"):
+        phase_dir = directory / f"anchor-{phase}"
+        if phase not in codes and not phase_dir.is_dir():
+            continue
+        code = codes.get(phase)
+        archives = list(phase_dir.glob("*/evidence.tar.gz"))
         if len(archives) > 1:
             raise ValueError(f"Duplicate evidence for the {phase} anchor")
         phases[phase] = {"status": "missing", "exit_code": code}
+        asset = f"anchor-{phase}--{cohort['scenario']}.tar.gz"
+        identity = {"phase": phase, "expected_id": CONTROL_ID}
         if not archives:
+            checksum = missing_control_asset(
+                release / asset, phase_dir, cohort, {**phases[phase], **identity}
+            )
+            phases[phase].update(asset=asset, sha256=checksum)
             continue
         identifier, record = read_evidence(archives[0], cohort)
-        fingerprint = target_fingerprint(record)
-        status = record["status"]
-        if identifier != CONTROL_ID:
-            status = "wrong_anchor"
-        elif (
-            not fingerprint
-            or targets != {fingerprint}
-            or not record.get("target_boot_sha256")
-            or boots != {record["target_boot_sha256"]}
-        ):
-            status = "target_mismatch"
-        elif code or any(window["verdict"] != "pass" for window in record["windows"]):
-            status = "failed"
         phases[phase] = {
-            "status": status,
+            "status": control_status(identifier, record, code, boots, targets),
             "exit_code": code,
             "id": identifier,
             "goodput": record["median_goodput"],
             **take(record, ("build_sha256", "dependencies_sha256", "source_sha256")),
         }
-        asset = f"anchor-{phase}--{cohort['scenario']}.tar.gz"
-        control = {**phases[phase], "phase": phase, "expected_id": CONTROL_ID}
+        control = {**phases[phase], **identity}
         published = publish_launches(
             release, asset, cohort, [{**record, "launch": 1}], {1: code}, 1, control
         )

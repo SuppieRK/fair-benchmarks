@@ -45,8 +45,8 @@ def network_share(window, directions, references):
 
 
 def steal_shares(before, after):
-    cpus = before.get("cpus")
-    if not cpus or cpus != after.get("cpus"):
+    cpus = before.get("allocated_cpus")
+    if not cpus or cpus != after.get("allocated_cpus"):
         return None
     shares = {}
     for cpu in cpus:
@@ -64,6 +64,14 @@ def steal_shares(before, after):
     return shares
 
 
+def steal_verdict(share):
+    if share is None:
+        return "target_steal_unavailable"
+    if share >= STEAL_SHARE_LIMIT:
+        return "target_cpu_steal"
+    return "pass"
+
+
 def qualify_window(window, scenario, references):
     if window["verdict"] != "pass":
         return
@@ -75,8 +83,4 @@ def qualify_window(window, scenario, references):
         elif max(shares.values()) >= NETWORK_SHARE_LIMIT:
             window["verdict"] = "network_limited"
     if window["verdict"] == "pass":
-        steal = window.get("target_steal_share")
-        if steal is None:
-            window["verdict"] = "target_steal_unavailable"
-        elif steal >= STEAL_SHARE_LIMIT:
-            window["verdict"] = "target_cpu_steal"
+        window["verdict"] = steal_verdict(window.get("target_steal_share"))

@@ -4,7 +4,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from publication_fixture import REPO, REVISION, RUN, evidence_tree, packed
+from publication_fixture import REPO, REVISION, RUN, WINDOW, evidence_tree, packed
 
 from harness import publish_results
 from harness.evidence_audit import audit_evidence, secret_markers
@@ -511,9 +511,14 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction):
 def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     from harness.window_quality import qualify_window, steal_shares
 
-    before = {"cpus": [0, 2], "host_cpu_ticks": {"cpu0": [0] * 10, "cpu2": [0] * 10}}
+    before = {
+        "cpus": [0],
+        "allocated_cpus": [0, 2],
+        "host_cpu_ticks": {"cpu0": [0] * 10, "cpu2": [0] * 10},
+    }
     after = {
-        "cpus": [0, 2],
+        "cpus": [0],
+        "allocated_cpus": [0, 2],
         "host_cpu_ticks": {
             "cpu0": [0, 0, 0, 100, 0, 0, 0, 0, 0, 0],
             "cpu2": [90, 0, 0, 5, 0, 0, 0, 5, 85, 0],
@@ -526,3 +531,82 @@ def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     assert window["verdict"] == "target_cpu_steal"
     del after["host_cpu_ticks"]["cpu2"]
     assert steal_shares(before, after) is None
+
+
+def test_version_three_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path):
+    health, original, _ = evidence_tree(tmp_path, versioned=True)
+    with tarfile.open(original, "r:gz") as source:
+        entries = {
+            item.name.removeprefix("evidence/"): source.extractfile(item).read() for item in source
+        }
+    directory = health.rename(tmp_path / "benchmark-json-2")
+    cohort = read_json(directory / "cohort.json")
+    transfer = {
+        direction: {"verified_bytes": 30_000, "elapsed_ns": 30_000_000_000}
+        for direction in ("upload", "download")
+    }
+    cohort.update(
+        scenario="json",
+        methodology_version=3,
+        reference_path={phase: {"transfer": transfer} for phase in ("before", "after")},
+    )
+    cohort["outcomes"].append({**cohort["outcomes"][0], "launch": 2})
+    write_json(directory / "cohort.json", cohort)
+    entries["profile.json"] = {**json.loads(entries["profile.json"]), "scenario": "json"}
+    original_result = json.loads(entries["result.json"])
+    original_window = json.loads(entries[WINDOW])
+    for number, (goodput, size) in enumerate(((12, 4_000), (32, 8_100)), 1):
+        archive = directory / f"launch-{number}" / original.parent.name / original.name
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        entries["result.json"] = {
+            **original_result,
+            "median_goodput": goodput,
+            "windows": [{"evidence": WINDOW, "verdict": "pass", "goodput": goodput}],
+        }
+        entries[WINDOW] = {
+            **original_window,
+            "goodput": goodput,
+            "measured_seconds": 10,
+            "verified_body_bytes": {"upload": size, "download": 20},
+        }
+        for name, ticks in (("target_before", 0), ("target_after", 100)):
+            entries[WINDOW][name] = {
+                "allocated_cpus": [0, 1],
+                "host_cpu_ticks": {key: [0, 0, 0, ticks, 0, 0, 0, 0] for key in ("cpu0", "cpu1")},
+            }
+        archive.write_bytes(packed(entries))
+        archive.with_suffix(".gz.sha256").write_text(f"{sha256_file(archive)}  {archive.name}")
+    release = tmp_path / "release"
+    build_snapshot(tmp_path, release, RUN, main_sequence=5)
+    result = read_json(release / "snapshot.json")["scenarios"]["json"]["adapters"]["java/javalin"]
+    assert result["median_goodput"] == 12
+    assert result["eligible_windows"] is False
+    assert [w["verdict"] for w in result["windows"]] == ["pass", "network_limited"]
+    with tarfile.open(release / result["asset"]) as asset:
+        second = json.load(asset.extractfile("windows.json"))[1]
+    assert second["measurement_verdict"] == "pass"
+    assert second["network_share"]["upload"] == 0.81
+
+
+def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path):
+    directory, _, _ = evidence_tree(tmp_path, versioned=True)
+    cohort = read_json(directory / "cohort.json")
+    write_json(directory / "cohort.json", {**cohort, "anchor_exit_codes": {"before": 1}})
+    phase = directory / "anchor-before"
+    phase.mkdir()
+    log = phase / "python-aiohttp-control.log"
+    log.write_text(
+        "private diagnostic on private.example\nBenchmark controller exception: ValueError\n"
+    )
+    release = tmp_path / "release"
+    build_snapshot(tmp_path, release, RUN, main_sequence=5)
+    control = read_json(release / "snapshot.json")["scenarios"]["health"]["anchor"]["before"]
+    assert control["status"] == "missing"
+    with tarfile.open(release / control["asset"]) as asset:
+        assert set(asset.getnames()) == {"control.json", "profile.json"}
+        contents = asset.extractfile("control.json").read()
+    assert b"private" not in contents
+    report = json.loads(contents)
+    assert report["exit_code"] == 1
+    assert report["controller_exception"] == "ValueError"
+    assert report["log_sha256"] == sha256_file(log)

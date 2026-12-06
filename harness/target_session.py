@@ -28,6 +28,7 @@ class LocalTargetSession:
         context.mkdir(parents=True)
         inventory = host_inventory(workspace, effective, role="target")
         self.limits = inventory["resource_limits"]
+        self.allocated_cpus = inventory["cpu_ids"]
         write_json(context / "host.json", inventory)
         if load_cpus:
             check_cpu_cores((*effective, *load_cpus))
@@ -138,7 +139,10 @@ class LocalTargetSession:
         return {
             **resources,
             "cpus": cpus,
-            "host_cpu_ticks": {f"cpu{i}": ticks[f"cpu{i}"] for i in cpus if f"cpu{i}" in ticks},
+            "allocated_cpus": self.allocated_cpus,
+            "host_cpu_ticks": {
+                f"cpu{i}": ticks[f"cpu{i}"] for i in self.allocated_cpus if f"cpu{i}" in ticks
+            },
             "cpu_capacity": self.limits["cpu_capacity"],
             "resource_read_started_ns": before,
             **clock_anchor(),

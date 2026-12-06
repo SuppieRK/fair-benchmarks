@@ -177,7 +177,12 @@ def bounded_reference_phase(phase, bounds, cpus):
     )
 
 
-def bounded_reference(readings, bounds, cpus=None):
+def bounded_reference(scenario, bounds, methodology_version):
+    readings = scenario.get("reference_path")
+    cpus = None
+    if methodology_version >= 3:
+        candidate = next(iter(scenario["adapters"].values()))
+        cpus = (candidate.get("target") or {}).get("cpu_ids") or []
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
         return False
     return all(bounded_reference_phase(phase, bounds, cpus) for phase in readings.values())
@@ -264,16 +269,12 @@ def qualified_environment(snapshot, qualification):
             return False
         profile = dict(scenario["load_profile"])
         profile["load_cores"] = len(profile.pop("load_cpus"))
-        cpus = None
-        if snapshot["methodology_version"] >= 3:
-            candidate = next(iter(scenario["adapters"].values()))
-            cpus = (candidate.get("target") or {}).get("cpu_ids") or []
         if (
             profile != expected_profiles.get(workload)
             or not expected_runner.get(workload)
             or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
             or not qualified_anchor(scenario.get("anchor"), qualification, workload)
-            or not bounded_reference(scenario.get("reference_path"), bounds, cpus)
+            or not bounded_reference(scenario, bounds, snapshot["methodology_version"])
         ):
             return False
     return True

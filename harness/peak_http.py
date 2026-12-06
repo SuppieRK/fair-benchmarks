@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 from collections import Counter
+from dataclasses import replace
 from math import ceil
 from urllib.parse import parse_qs, urlsplit
 
@@ -223,7 +224,8 @@ class HttpFixtures:
                 raise ValueError(
                     f"No upload fixture for connection {receipt.connection}, sequence {receipt.sequence}"
                 )
-            _, _, name, size, digest, _ = shards[worker][slot]
+            _, _, name, size, digest, body_size = shards[worker][slot]
+            receipt = replace(receipt, request_body_bytes=int(body_size))
             size = int(size)
             try:
                 assert_json(receipt.body, {"id": name, "bytes": size, "sha256": digest})
