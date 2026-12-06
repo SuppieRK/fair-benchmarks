@@ -199,6 +199,19 @@ def capacity_verdicts(window, scenario, references, version, profile):
     return verdicts
 
 
+def verified_count(window, seconds, concurrency):
+    count = window.get("goodput_count")
+    if (
+        window.get("concurrency") == concurrency
+        and window.get("measured_seconds") == seconds
+        and type(count) is int
+        and count > 0
+        and window.get("goodput") == count / seconds
+    ):
+        return count
+    return None
+
+
 def plateau_verdict(window, scenario, references, profile):
     probe = window.get("concurrency_probe")
     concurrency = profile["concurrency"]
@@ -206,22 +219,14 @@ def plateau_verdict(window, scenario, references, profile):
         return "concurrency_probe_inconclusive"
     verdicts = capacity_verdicts(probe, scenario, references, 6, {"concurrency": 2 * concurrency})
     probe["capacity_flags"] = list(dict.fromkeys(v for v in verdicts if v != "pass"))
-    if (
-        probe["capacity_flags"]
-        or window.get("concurrency") != concurrency
-        or probe.get("concurrency") != 2 * concurrency
-        or probe.get("measured_seconds") != profile["seconds"]
-        or not numeric(probe.get("goodput"))
-        or probe["goodput"] <= 0
-        or not numeric(window.get("goodput"))
-        or window["goodput"] <= 0
-    ):
+    primary_count = verified_count(window, profile["seconds"], concurrency)
+    probe_count = verified_count(probe, profile["seconds"], 2 * concurrency)
+    if probe["capacity_flags"] or not primary_count or not probe_count:
         return "concurrency_probe_inconclusive"
-    ratio = probe["goodput"] / window["goodput"]
-    probe["goodput_ratio"] = ratio
-    if ratio < 0.90:
+    probe["goodput_ratio"] = probe_count / primary_count
+    if 10 * probe_count < 9 * primary_count:
         return "throughput_regressed"
-    return "target_not_saturated" if ratio >= 1.10 else "pass"
+    return "target_not_saturated" if 10 * probe_count >= 11 * primary_count else "pass"
 
 
 def qualify_window(
@@ -233,6 +238,8 @@ def qualify_window(
     verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
     if not control and methodology_version == 5:
         verdicts.append(target_cpu_verdict(window, profile))
+    if methodology_version == 6 and window.get("warmup_verdict") != "pass":
+        verdicts.append("warmup_unverified")
     if not control and methodology_version == 6:
         verdicts.append(plateau_verdict(window, scenario, references, profile))
     flags = list(dict.fromkeys(verdict for verdict in verdicts if verdict != "pass"))

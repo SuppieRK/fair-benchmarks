@@ -685,6 +685,11 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
         "11",
     ]
 
+    doubled = driver.doubled_load()
+    assert doubled.prepare("http://target.example:8080", tmp_path / "probe-1", 4)[-1] == "22"
+    assert driver.config.concurrency == 11
+    assert doubled.connections == driver.connections == 5
+
 
 def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
     window = {
@@ -732,6 +737,7 @@ def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path,
     windows = SimpleNamespace(prepare=prepare, run=measured, seed="fixed")
     profile = SimpleNamespace(benchmark_endpoint=endpoint, lease_seconds=900)
     target = SimpleNamespace(running=running)
+    (tmp_path / "evidence/windows").mkdir(parents=True)
     peak.run_windows(config, tmp_path, target, windows, 15, [], [], target=profile)
     assert events == [
         ("measurement-1", False),
@@ -745,7 +751,7 @@ def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path,
         "measurement-2",
     ]
     retry = tmp_path / "short-lease"
-    retry.mkdir()
+    (retry / "evidence/windows").mkdir(parents=True)
     events.clear()
     times = iter((0, 60, 60, 100))
     monkeypatch.setattr(peak, "monotonic", lambda: next(times))
@@ -753,3 +759,71 @@ def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path,
     with pytest.raises(ValueError, match="fixture preparation"):
         peak.run_windows(config, retry, target, windows, 15, [], [], target=profile)
     assert events == [("measurement-1", False), ("warmup-1", False), "ready"]
+
+
+@pytest.mark.parametrize(
+    ("failed_phase", "expected"),
+    [("warmup-probe-1", "warmup_failed"), ("probe-1", "verification_failed"), (None, "pass")],
+)
+def test_probe_failure_preserves_baselines_and_reports_launch_outcome(
+    tmp_path, monkeypatch, failed_phase, expected
+):
+    calls = []
+
+    class Driver:
+        version = "fixture"
+        threads = 1
+        seed = "0" * 32
+
+        def __init__(self, config, workspace):
+            self.connections = config.concurrency
+
+        doubled_load = peak.ZrkWindows.doubled_load
+
+        def prepare(self, endpoint, path, seconds):
+            path.mkdir()
+            return []
+
+        def run(self, session, command, path, seconds):
+            calls.append((path.name, self.connections))
+            verdict = "verification_failed" if path.name == failed_phase else "pass"
+            return {"verdict": verdict, "goodput": 5}
+
+    class Session:
+        @contextmanager
+        def running(self, scenario, *, seed):
+            yield "http://localhost:8080"
+
+    monkeypatch.setattr(peak, "ZrkWindows", Driver)
+    monkeypatch.setattr(
+        peak, "measure_peak", partial(peak.measure_peak, session_factory=lambda *a, **k: Session())
+    )
+    result = harness_main(
+        [
+            "run",
+            *RUN_ARGUMENTS,
+            "--repeat",
+            "2",
+            "--probe-order",
+            "probe-first",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+    assert result == int(failed_phase is not None)
+    outcome = json.loads(next(tmp_path.glob("*/evidence/result.json")).read_text())
+    assert outcome["status"] == ("concurrency_probe_failed" if failed_phase else "measured")
+    assert [w["verdict"] for w in outcome["concurrency_probes"]] == [expected, "pass"]
+    assert [w["goodput"] for w in outcome["windows"]] == [5, 5]
+    assert calls == (
+        [("warmup-probe-1", 32)]
+        + ([] if failed_phase == "warmup-probe-1" else [("probe-1", 32)])
+        + [
+            ("warmup-1", 16),
+            ("measurement-1", 16),
+            ("warmup-2", 16),
+            ("measurement-2", 16),
+            ("warmup-probe-2", 32),
+            ("probe-2", 32),
+        ]
+    )

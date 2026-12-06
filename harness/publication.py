@@ -24,7 +24,7 @@ from harness.window_quality import (
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
-PROBE = re.compile(r"windows/(?:warmup-)?probe-[1-9]\d*/window\.json")
+PAIR_EVIDENCE = re.compile(r"windows/(?:warmup|probe|warmup-probe)-[1-9]\d*/window\.json")
 SAMPLE = re.compile(
     r"windows/(?:warmup(?:-probe)?|measurement|probe)-[1-9]\d*/generator-resources\.ndjson"
 )
@@ -332,18 +332,31 @@ def measured_windows(documents, result, repeat, cpu_context=None):
     return [sample_window(documents, sample, cpu_context) for sample in samples]
 
 
-def attach_concurrency_probes(windows, documents, details, profile):
+def warmup_verdict(documents, name, seconds, concurrency):
+    warmup = document(documents, name)
+    verdict = warmup.get("verdict", "missing")
+    if verdict == "pass" and (
+        warmup.get("measured_seconds") != seconds or warmup.get("concurrency") != concurrency
+    ):
+        return "profile_mismatch"
+    return verdict
+
+
+def attach_pair_evidence(windows, documents, details, profile, control):
+    seconds = profile["warmup_seconds"]
+    concurrency = profile["concurrency"]
     for index, window in enumerate(windows, 1):
+        window["warmup_verdict"] = warmup_verdict(
+            documents, f"windows/warmup-{index}/window.json", seconds, concurrency
+        )
+        if control:
+            continue
         name = f"windows/probe-{index}/window.json"
         raw = document(documents, name)
-        warmup = document(documents, f"windows/warmup-probe-{index}/window.json")
         probe = public_window(documents, name, raw, details) if raw else {}
-        probe["warmup_verdict"] = warmup.get("verdict", "missing")
-        if warmup.get("verdict") == "pass" and (
-            warmup.get("measured_seconds") != profile["warmup_seconds"]
-            or warmup.get("concurrency") != 2 * profile["concurrency"]
-        ):
-            raise ValueError("Concurrency probe warm-up differs from the cohort profile")
+        probe["warmup_verdict"] = warmup_verdict(
+            documents, f"windows/warmup-probe-{index}/window.json", seconds, 2 * concurrency
+        )
         window["concurrency_probe"] = probe
 
 
@@ -433,7 +446,7 @@ def read_evidence(path, cohort, *, control=False):
             archive,
             lambda name: (
                 name in CONTROLLER_DOCUMENTS
-                or PROBE.fullmatch(name)
+                or PAIR_EVIDENCE.fullmatch(name)
                 or INVOCATION.fullmatch(name)
                 or WINDOW.fullmatch(name)
                 or SAMPLE.fullmatch(name)
@@ -458,7 +471,11 @@ def read_evidence(path, cohort, *, control=False):
             "repetitions": load_profile["repeat"],
         }
         if any(profile.get(key) != value for key, value in expected.items()) or (
-            result["status"] == "measured" and profile.get("seed") != cohort["seed"]
+            (
+                result["status"] == "measured"
+                or (cohort["methodology_version"] == 6 and result["windows"])
+            )
+            and profile.get("seed") != cohort["seed"]
         ):
             raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
         details = target_details(spool)
@@ -468,8 +485,8 @@ def read_evidence(path, cohort, *, control=False):
             load_profile["repeat"],
             details if cohort["methodology_version"] >= 5 else None,
         )
-        if cohort["methodology_version"] == 6 and not control:
-            attach_concurrency_probes(windows, documents, details, load_profile)
+        if cohort["methodology_version"] == 6:
+            attach_pair_evidence(windows, documents, details, load_profile, control)
         checked_median(windows, result.get("median_goodput"))
         qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]

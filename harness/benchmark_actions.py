@@ -93,12 +93,25 @@ def profile_arguments(scenario, raw_profiles):
                 raise ValueError(f"Set {name} to an integer for {scenario}")
             arguments.extend((f"--{name.replace('_', '-')}", str(value)))
     validate_profile(Namespace(**{"fixture_rate": None, **profile}))
-    if (
-        profile["seconds"] < PLATEAU_MINIMUM_SECONDS
-        or profile["warmup_seconds"] < MINIMUM_WARMUP_SECONDS
-    ):
-        raise ValueError("Use at least 15 seconds of warm-up and 30 seconds per measurement")
+    check_publication_durations(profile, scenario)
     return profile, arguments
+
+
+def check_publication_durations(profile, scenario):
+    for key, minimum in (
+        ("warmup_seconds", MINIMUM_WARMUP_SECONDS),
+        ("seconds", PLATEAU_MINIMUM_SECONDS),
+    ):
+        value = profile.get(key)
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{scenario} requires {key} of at least {minimum}")
+
+
+def validate_selection(environment):
+    select_server(environment["BENCHMARK_SERVER"])
+    profiles = json.loads(environment["BENCHMARK_LOAD_PROFILES"])
+    for scenario in SCENARIOS:
+        check_publication_durations(profiles[scenario], scenario)
 
 
 def install_generator(scenario, directory):

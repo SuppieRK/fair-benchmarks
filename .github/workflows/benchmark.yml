@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   selection:
-    name: Validate the selected server
+    name: Validate server and measurement durations
     if: inputs.java_reviewed && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -35,7 +35,8 @@ jobs:
           python-version-file: .python-version
       - env:
           BENCHMARK_SERVER: ${{ inputs.server }}
-        run: python -B -c 'import os; from harness.benchmark_actions import select_server; select_server(os.environ["BENCHMARK_SERVER"])'
+          BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
+        run: python -B -c 'import os; from harness.benchmark_actions import validate_selection; validate_selection(os.environ)'
 
   allocate:
     needs: selection

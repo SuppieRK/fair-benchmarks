@@ -826,15 +826,16 @@ def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path)
 
 
 @pytest.mark.parametrize(
-    ("probe_rate", "probe_verdict", "expected"),
+    ("probe_count", "probe_verdict", "expected"),
     [
-        (1099, "pass", "pass"),
-        (1100, "pass", "target_not_saturated"),
-        (899, "pass", "throughput_regressed"),
-        (1000, "generator_limited", "concurrency_probe_inconclusive"),
+        (66021, "pass", "pass"),
+        (66022, "pass", "target_not_saturated"),
+        (54018, "pass", "pass"),
+        (54017, "pass", "throughput_regressed"),
+        (60020, "generator_limited", "concurrency_probe_inconclusive"),
     ],
 )
-def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_rate, probe_verdict, expected):
+def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_count, probe_verdict, expected):
     from harness.window_quality import qualify_window
 
     sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
@@ -847,24 +848,36 @@ def test_plateau_qualifies_by_goodput_independently_of_cpu(probe_rate, probe_ver
         "target_steal_share": 0.0,
         "measured_seconds": 30,
         "concurrency": 32,
-        "goodput": 1000,
+        "goodput_count": 60020,
+        "warmup_verdict": "pass",
+        "goodput": 60020 / 30,
         "http_message_bytes": {"upload": 50, "download": 100},
         "measured_target_cpu": {"lower": 0.30, "upper": 0.36},
     }
     window["concurrency_probe"] = dict(
-        window, concurrency=64, goodput=probe_rate, verdict=probe_verdict, warmup_verdict="pass"
+        window,
+        concurrency=64,
+        goodput=probe_count / 30,
+        goodput_count=probe_count,
+        verdict=probe_verdict,
+        warmup_verdict="pass",
     )
     qualify_window(window, "health", refs, 6, profile={"concurrency": 32, "seconds": 30})
     assert window["verdict"] == expected
-    assert window["goodput"] == 1000
+    assert window["goodput"] == 60020 / 30
 
 
 @pytest.mark.parametrize(
-    ("probe_goodput", "expected"),
-    [(105, "pass"), (115, "target_not_saturated"), (None, "concurrency_probe_inconclusive")],
+    ("probe_goodput", "primary_warmed", "expected"),
+    [
+        (105, True, "pass"),
+        (105, False, "warmup_unverified"),
+        (115, True, "target_not_saturated"),
+        (None, True, "concurrency_probe_inconclusive"),
+    ],
 )
 def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
-    tmp_path, probe_goodput, expected
+    tmp_path, probe_goodput, primary_warmed, expected
 ):
     from harness.publication import read_evidence
 
@@ -890,6 +903,7 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
         "verdict": "pass",
         "measured_seconds": 30,
         "goodput": 100,
+        "goodput_count": 3000,
         "http_message_bytes": {"upload": 50, "download": 100},
     }
     for field, ticks in [("target_before", 0), ("target_after", 100)]:
@@ -897,9 +911,13 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
             "allocated_cpus": [0, 1],
             "host_cpu_ticks": {cpu: [ticks, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")},
         }
+    if primary_warmed:
+        entries["windows/warmup-1/window.json"] = dict(sample, measured_seconds=15)
     entries[WINDOW] = sample
     if probe_goodput is not None:
-        entries["windows/probe-1/window.json"] = dict(sample, concurrency=8, goodput=probe_goodput)
+        entries["windows/probe-1/window.json"] = dict(
+            sample, concurrency=8, goodput=probe_goodput, goodput_count=probe_goodput * 30
+        )
         entries["windows/warmup-probe-1/window.json"] = dict(
             sample, concurrency=8, measured_seconds=15
         )

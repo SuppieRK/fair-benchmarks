@@ -72,7 +72,7 @@ const observation = (key) => {
                       {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
                       {source.methodology_version < 5 && stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}
                       {stats.rtt_limited > 0 && <small class="metric-note">{stats.rtt_limited} round-trip limited</small>}
-                      {stats.target_not_saturated > 0 && <small class="metric-note">{stats.target_not_saturated} below the qualified CPU floor</small>}
+                      {stats.target_not_saturated > 0 && <small class="metric-note">{stats.target_not_saturated} {source.methodology_version === 5 ? "below the qualified CPU floor" : "gained at least 10% at double concurrency"}</small>}
                     </td>
                   </tr>
                 );

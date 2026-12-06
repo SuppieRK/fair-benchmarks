@@ -689,9 +689,19 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
         return exit_code
 
 
+def record_pair(session, driver, measurement, warmup, scenario):
+    def run(prepared):
+        if scenario == "download":
+            record_download_cache(session, prepared.path)
+        return record_window(driver, session, prepared)
+
+    warmed = run(warmup)
+    return warmed, run(measurement) if warmed["verdict"] == "pass" else None
+
+
 def run_windows(
     config,
-    windows,
+    workspace,
     session,
     driver,
     warmup_seconds,
@@ -700,6 +710,8 @@ def run_windows(
     *,
     target=None,
 ):
+    windows = workspace / "evidence/windows"
+    probes = []
     probe_order = getattr(config, "probe_order", None)
     arms = [(driver, "measurement", "warmup")]
     if probe_order:
@@ -735,38 +747,43 @@ def run_windows(
         for arm, name, measurement, prepared_warmup in (
             staged if staged is not None else pairs(endpoint)
         ):
-            path, warmup_path = measurement.path, prepared_warmup.path
-            if config.scenario == "download":
-                record_download_cache(session, warmup_path)
-            warmup = record_window(arm, session, prepared_warmup)
-            if name == "measurement":
-                warmups.append(
+            warmed, window = record_pair(
+                session, arm, measurement, prepared_warmup, config.scenario
+            )
+            if window is None:
+                release_prepared_inputs(workspace)
+            if name == "probe":
+                probes.append(
                     {
-                        "evidence": f"windows/{warmup_path.name}/window.json",
-                        "verdict": warmup["verdict"],
+                        "evidence": f"windows/{measurement.path.name}/window.json"
+                        if window
+                        else None,
+                        "warmup_verdict": warmed["verdict"],
+                        "verdict": window["verdict"] if window else "warmup_failed",
                     }
                 )
-            if warmup["verdict"] != "pass":
-                if name == "probe":
-                    raise RuntimeError(f"Concurrency probe warm-up {warmup_path.name} failed")
-                break
-            if config.scenario == "download":
-                record_download_cache(session, path)
-            window = record_window(arm, session, measurement)
-            if name == "probe":
                 continue
+            warmups.append(
+                {
+                    "evidence": f"windows/{prepared_warmup.path.name}/window.json",
+                    "verdict": warmed["verdict"],
+                }
+            )
+            if window is None:
+                break
             measurements.append(
                 {
-                    "evidence": f"windows/{path.name}/window.json",
+                    "evidence": f"windows/{measurement.path.name}/window.json",
                     "verdict": window["verdict"],
                     "goodput": window["goodput"],
                 }
             )
             if window["verdict"] == "execution_failed":
                 break
+    return probes
 
 
-def run_status(measurements, warmups, valid, failure, interruption_status):
+def run_status(measurements, warmups, probes, valid, failure, interruption_status):
     verdicts = {window["verdict"] for window in measurements}
 
     if interruption_status is not None:
@@ -775,6 +792,8 @@ def run_status(measurements, warmups, valid, failure, interruption_status):
         status = "execution_failed"
     elif any(warmup["verdict"] != "pass" for warmup in warmups):
         status = "warmup_failed"
+    elif any(probe["verdict"] != "pass" for probe in probes):
+        status = "concurrency_probe_failed"
     elif "verification_failed" in verdicts:
         status = "verification_failed"
     else:
@@ -818,7 +837,7 @@ def run_peak(adapter, config, workspace, session_factory):
         profile["traffic_path"] = "loopback"
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
-    measurements, warmups = [], []
+    measurements, warmups, probes = [], [], []
     failure = None
     interruption_status = None
     try:
@@ -856,9 +875,9 @@ def run_peak(adapter, config, workspace, session_factory):
             session = RemoteTargetSession(
                 adapter, workspace, config.target_profile, load_cpus=config.load_cpus
             )
-        run_windows(
+        probes = run_windows(
             config,
-            windows,
+            workspace,
             session,
             driver,
             warmup_seconds,
@@ -876,11 +895,12 @@ def run_peak(adapter, config, workspace, session_factory):
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
-        status = run_status(measurements, warmups, valid, failure, interruption_status)
+        status = run_status(measurements, warmups, probes, valid, failure, interruption_status)
         outcome = {
             "status": status,
             "warmups": warmups,
             "windows": measurements,
+            **({"concurrency_probes": probes} if probes else {}),
             "median_goodput": median(valid) if valid else None,
             "failure": failure,
         }

@@ -101,7 +101,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   {window.rtt_share != null && <div><dt>Share of round-trip ceiling</dt><dd>{percentage(window.rtt_share)}</dd></div>}
                   {window.concurrency_probe && <div>
                     <dt>Goodput at double concurrency</dt>
-                    <dd>{window.concurrency_probe.goodput != null ? withUnit(window.concurrency_probe.goodput, window.goodput_unit ?? "") : "Unavailable"}
+                    <dd>{window.concurrency_probe.goodput != null ? withUnit(window.concurrency_probe.goodput, info.unit) : "Unavailable"}
                       {window.concurrency_probe.goodput_ratio != null && ` · ${percentage(window.concurrency_probe.goodput_ratio)} of scored rate`}
                       {window.concurrency_probe.capacity_flags?.length > 0 && ` · ${window.concurrency_probe.capacity_flags.join(", ").replaceAll("_", " ")}`}
                       {window.concurrency_probe.warmup_verdict !== "pass" && ` · warm-up ${window.concurrency_probe.warmup_verdict}`}
