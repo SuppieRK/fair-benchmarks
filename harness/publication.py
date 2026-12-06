@@ -11,9 +11,9 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
-from harness.http_window import generator_utilization, read_transport
+from harness.http_window import PHASES, Verification, generator_utilization, read_transport, worker_phase_rows
 from harness.jdk import BUILD_PATTERN, runtime_build
-from harness.receipt_replay import native_replays
+from harness.receipt_replay import latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
@@ -89,6 +89,15 @@ WINDOW_FIELDS = (
     "diagnostic_flags",
 )
 RUNTIME_JDK = "runtime-jdk.json"
+
+
+def matching_contract(measured, observed):
+    # Contracts 1–2 predate the snapshot field. Bundled cycles record it explicitly.
+    actual = observed.get("target_contract_version")
+    expected = measured.get("target_contract_version")
+    if actual in (3, 4) or expected in (3, 4):
+        return actual == expected
+    return actual in (None, 1, 2) and expected in (None, 1, 2)
 
 
 def take(record, fields):
@@ -361,7 +370,7 @@ def public_window(documents, name, window, cpu_context):
                 if type(value) is int and value >= 0
             }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
-    if cpu_context and cpu_context.get("target_contract_version") == 3:
+    if cpu_context and cpu_context.get("target_contract_version") in (3, 4):
         summary["target_invocation_steal_by_cpu"] = shares
         shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
     summary["target_steal_by_cpu"] = shares
@@ -991,18 +1000,27 @@ def cycle_generator(workload, scenario):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
-def native_http_responses(workload, prefix, workers, deferred):
-    responses = 0
+def native_http_responses(workload, prefix, workers, deferred, transport, arm):
+    totals = {phase: Verification() for phase in PHASES}
+    limits = {
+        phase: transport[key] - transport["start_ns"]
+        for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
+    }
     for worker in range(1, workers + 1):
-        data = workload[prefix + f"worker-{worker}.window.tsv"]
-        [fields] = [
-            row.split(b"\t") for row in data.splitlines() if row.startswith(b"measured\t0\t")
-        ]
-        correct, incorrect, pending = map(int, fields[2:5])
-        if min(correct, pending) < 0 or incorrect or (correct if deferred else pending):
-            return None
-        responses += correct + pending
-    return responses
+        rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
+        evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
+        for phase in PHASES:
+            totals[phase].merge(evidence[phase, 0])
+    for phase, key in (("measured", "correct"), ("drain", "late_correct")):
+        row = totals[phase]
+        observed = row.deferred if deferred else row.correct
+        if row.incorrect or (row.correct if deferred else row.deferred):
+            return False
+        if observed != transport[phase]["responses"] or observed != arm.get(key):
+            return False
+        if not deferred and not latency_matches(row, arm, phase):
+            return False
+    return True
 
 
 def native_generator_matches(workload, report, transport, arm, workers):
@@ -1057,8 +1075,7 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     deferred = profile["scenario"] in {"catalog", "upload"}
-    responses = native_http_responses(workload, prefix, workers, deferred)
-    if responses is None or responses != arm["goodput_count"]:
+    if not native_http_responses(workload, prefix, workers, deferred, transport, arm):
         return None
     return tuple(transport[key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
 
@@ -1166,7 +1183,7 @@ def cycle_target_phases(record, expected):
             or any(type(phase.get(key)) is not int or phase[key] < 0 for key in clocks)
             or phase["started_monotonic_ns"] >= phase["finished_monotonic_ns"]
             or phase.get("status")
-            not in ({"passed", "unavailable"} if name == DOWNLOAD_AUDIT else {"passed"})
+            not in ({"passed", "unavailable"} if name == DOWNLOAD_AUDIT and expected["contract_version"] < 4 else {"passed"})
         ):
             return None
         phases[name] = take(phase, ("status", *clocks))
@@ -1389,15 +1406,15 @@ def verify_launch_jdk(cohort, target, bundle):
         raise ValueError("Measured Java runtime differs from the selected JDK archive")
 
 
-def verify_launch_package(bundle, prepared, deployment, target):
+def verify_launch_package(bundle, prepared, deployment, target, contract):
     expected = {"bundle_sha256": bundle["sha256"], "bundle_bytes": bundle["bytes"]}
     if (
         any(
             take(record, expected) != expected
             for record in (prepared, deployment, target.get("_cycle", {}))
         )
-        or deployment.get("contract_version") != 3
-        or target.get("_cycle", {}).get("contract_version") != 3
+        or deployment.get("contract_version") != contract
+        or target.get("_cycle", {}).get("contract_version") != contract
         or target.get("bundle_sha256") != bundle["sha256"]
         or target.get("wheelhouse_sha256") != bundle.get("wheelhouse_sha256")
         or target.get("runtime", {}).get("framework_version") != bundle["version"]
@@ -1406,7 +1423,7 @@ def verify_launch_package(bundle, prepared, deployment, target):
 
 
 def verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target):
-    if cohort.get("target_contract_version") != 3:
+    if cohort.get("target_contract_version") not in (3, 4):
         return
     if any(
         name.endswith("/result.json") and json.loads(data).get("status") == "measured"
@@ -1415,7 +1432,7 @@ def verify_measured_package(cohort, documents, bundles, control, prepared, deplo
         if set(bundles) != {"candidate", "control"}:
             raise ValueError("Measured launches require both audited run bundles")
         bundle = bundles["control" if control else "candidate"]
-        verify_launch_package(bundle, prepared, deployment, target)
+        verify_launch_package(bundle, prepared, deployment, target, cohort["target_contract_version"])
         verify_launch_jdk(cohort, target, bundle)
 
 
@@ -1425,7 +1442,7 @@ def cycle_generator_phases(metadata, cohort, launch, probe):
     launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(launch["launch"])))
     session = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
     workloads = ordered_phases(phases.get("workloads") or {}, order, parent=session)
-    if not probe or cohort.get("target_contract_version") != 3:
+    if not probe or cohort.get("target_contract_version") not in (3, 4):
         return session, workloads, None
     probes = {}
     if session and all(workloads.values()):
@@ -1537,7 +1554,7 @@ def collect_cycle(directory, identity, release):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
     bundles = {}
-    if cohort.get("target_contract_version") == 3:
+    if cohort.get("target_contract_version") in (3, 4):
         bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
         bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
@@ -1649,7 +1666,7 @@ def collect_cycle(directory, identity, release):
     )
     return scenarios, {
         **take(cohort, ("target_contract_version", "jdk_build")),
-        **({"bundles": bundles} if cohort.get("target_contract_version") == 3 else {}),
+        **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4) else {}),
         "schedule": [take(entry, ("launch", "order", "exit_code")) for entry in schedule],
         "phases": ordered_phases(cohort.get("phases", {}), phase_names),
     }
@@ -1817,9 +1834,7 @@ def build_snapshot(
     scenarios, cycle_record = collect_snapshot_evidence(
         artifacts, release, identity, run["run_attempt"]
     )
-    if (run.get("target_contract_version") == 3) != (
-        (cycle_record or {}).get("target_contract_version") == 3
-    ):
+    if not matching_contract(run, cycle_record or {}):
         raise ValueError("Evidence target contract differs from the measured Git tree")
     if not any(scenario and scenario["adapters"] for scenario in scenarios.values()):
         raise ValueError("This attempt has no cohort evidence to publish")

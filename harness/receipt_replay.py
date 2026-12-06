@@ -21,7 +21,7 @@ from harness.corpus import (
     websocket_corpus,
 )
 from harness.http import assert_json
-from harness.http_window import cyclic_slot, keyed_receipts, read_transport, shard_slot
+from harness.http_window import PHASES, Verification, cyclic_slot, keyed_receipts, read_transport, shard_slot
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
@@ -82,7 +82,7 @@ def replay_http(path, name, profile, arm, documents, prefix):
     connections = len(transport["issued_by_connection"])
     seed = window_seed(profile["seed"], Path(name))
     files = set()
-    phases = {"measured": 0, "drain": 0}
+    verified = {phase: Verification() for phase in PHASES}
     upload = profile["scenario"] == "upload"
     pages = None
     if not upload:
@@ -100,15 +100,25 @@ def replay_http(path, name, profile, arm, documents, prefix):
             if verified_pages.get(slot) != receipt.body:
                 assert_json(receipt.body, pages[slot])
                 verified_pages[slot] = receipt.body
-        phases[receipt.phase] += 1
+        verified[receipt.phase].verify_receipt(receipt, 0)
         if receipt.phase == "measured":
             received_bytes += len(receipt.body)
     if upload and not matches_disk(files, path, transport["admitted_request_bytes"]):
         return False
-    return received_bytes <= transport["measured_response_bytes"] and phases == {
-        "measured": arm["correct"],
-        "drain": arm["late_correct"],
-    }
+    return received_bytes <= transport["measured_response_bytes"] and all(
+        latency_matches(verified[phase], arm, phase) for phase in PHASES
+    )
+
+
+def latency_matches(verified, arm, phase):
+    group = arm["groups"][phase]
+    observed = verified.summary()
+    return (
+        group.get("latency_samples") == observed["latency_samples"]
+        and group.get("latency_histogram_us") == [list(pair) for pair in observed["latency_histogram_us"]]
+        and group.get("p95_ms") == observed["p95_ms"]
+        and (phase != "measured" or arm.get("p95_ms") == observed["p95_ms"])
+    )
 
 
 def verify_saved_receipt(files, receipt, record):

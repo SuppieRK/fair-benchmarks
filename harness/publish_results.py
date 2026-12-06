@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 
 from harness.benchmark_identity import measured_target_contract, measurement_revision
 from harness.benchmark_run import completed_attempt, github
-from harness.publication import SNAPSHOT, build_snapshot
+from harness.publication import SNAPSHOT, build_snapshot, matching_contract
 from harness.runtime import read_json, sha256_file
 from harness.verify import SCENARIOS
 
@@ -111,9 +111,7 @@ def verify_published(repository, release, run):
         snapshot["revision"],
     ) != (run["id"], run["run_attempt"], run["head_sha"]):
         raise ValueError("The published snapshot does not match the benchmark run")
-    if (run.get("target_contract_version") == 3) != (
-        snapshot.get("cycle", {}).get("target_contract_version") == 3
-    ):
+    if not matching_contract(run, snapshot.get("cycle", {})):
         raise ValueError("Published target contract differs from the measured Git tree")
     expected = expected_evidence_assets(snapshot, run)
     expected[SNAPSHOT] = "sha256:" + hashlib.sha256(contents).hexdigest()
@@ -133,7 +131,7 @@ def expected_evidence_assets(snapshot, run):
     }
     bundles = snapshot.get("bundles") or {}
     if (
-        run.get("target_contract_version") == 3
+        run.get("target_contract_version") in (3, 4)
         and any(
             record.get("status") == "measured"
             or any(launch["status"] == "measured" for launch in record.get("launches", []))
@@ -465,7 +463,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
     if settings.get("enabled") is not True:
         raise ValueError("Enable immutable releases before publishing benchmark results")
     verify_tag_if_present(repository, tag, run["head_sha"])
-    if run["target_contract_version"] == 3:
+    if run["target_contract_version"] in (3, 4):
         run["outcomes"] = attempt_outcomes(repository, run_id, attempt)
     matching = evidence_artifacts(repository, run_id, attempt)
     scoring = read_json(policy_file) if policy_file.is_file() else None

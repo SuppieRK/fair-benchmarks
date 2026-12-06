@@ -366,6 +366,11 @@ def native_window(scenario, sample, at, name, seed):
             },
         }
         deferred = scenario in ("upload", "catalog")
+        sample["p95_ms"] = 0.01
+        sample["groups"] = {
+            "measured": {"latency_samples": count, "latency_histogram_us": [[10, count]], "p95_ms": 0.01},
+            "drain": {"latency_samples": 0, "latency_histogram_us": [], "p95_ms": None},
+        }
         if scenario == "upload":
             files["files-on-disk.tsv"] = b""
         for worker in (1, 2):
@@ -376,8 +381,10 @@ def native_window(scenario, sample, at, name, seed):
                 files[f"worker-{worker}.receipts"] = receipts
                 if stored:
                     files["files-on-disk.tsv"] += stored
+            histogram = "" if deferred else f"1={responses}"
+            payload_bytes = 0 if deferred else responses * 3
             files[f"worker-{worker}.window.tsv"] = (
-                f"measured\t0\t{row[0]}\t0\t{row[1]}\t{responses * 3}\t{responses * 3}\t1={responses}\t\n"
+                f"measured\t0\t{row[0]}\t0\t{row[1]}\t{payload_bytes}\t{payload_bytes}\t{histogram}\t\n"
                 "drain\t0\t0\t0\t0\t0\t0\t\t\n"
             ).encode()
         if deferred:
@@ -419,7 +426,9 @@ def bundle_fixture(directory, adapter, role):
     return {"bundle_bytes": path.stat().st_size, "bundle_sha256": sha256_file(path)}, manifest
 
 
-def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False):
+def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None):
+    bundles = bundles or contract in (3, 4)
+    contract = contract or (3 if bundles else 2)
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
     target = unpack(source["remote-target.tar.gz"])
@@ -479,7 +488,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
     }
     manifests = {}
     if bundles:
-        cohort["target_contract_version"] = 3
+        cohort["target_contract_version"] = contract
         cohort["jdk_build"] = JDK_BUILD
         cohort["jdk_release"] = {
             "build": JDK_BUILD,
@@ -561,8 +570,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         if bundles:
             prepared = cohort["prepared_builds"][adapter]
             package = {key: prepared[key] for key in ("bundle_bytes", "bundle_sha256")}
-            deployment.update(contract_version=3, **package)
-            target["target/cycle.json"].update(contract_version=3, **package)
+            deployment.update(contract_version=contract, **package)
+            target["target/cycle.json"].update(contract_version=contract, **package)
             target["bundle.json"] = {"package_sha256": package["bundle_sha256"]}
             if i and isinstance(target["runtime-profile.json"], bytes):
                 target["runtime-profile.json"] = {

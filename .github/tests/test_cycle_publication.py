@@ -719,3 +719,49 @@ def test_webhook_replay_allows_only_possible_admissions_at_cutoff(indices, valid
     generated = [f"event-{i}" for i in range(10)]
     observed = [f"event-{i}" for i in indices]
     assert valid_admissions(observed, generated, clients=2, webhook=True) is valid
+
+
+@pytest.mark.parametrize(("scenario","change"), [("health","drain"),("download","missing_drain"),("json","histogram"),("catalog","p95"),("upload","p95")])
+def test_native_http_drain_and_latency_must_match(tmp_path, monkeypatch, scenario, change):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != scenario:
+            return
+        window = prefix + "windows/probe-1/"
+        worker = window + "worker-1.window.tsv"
+        if change == "p95":
+            entries[window + "window.json"]["p95_ms"] = 5000
+        elif change == "drain":
+            entries[worker] = entries[worker].replace(b"drain\t0\t0\t0", b"drain\t0\t0\t1")
+        elif change == "missing_drain":
+            entries[worker] = entries[worker].split(b"drain")[0]
+        else:
+            entries[worker] = entries[worker].replace(b"1=", b"100=")
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert not snapshot_scores(snapshot)
+
+
+@pytest.mark.parametrize(("launch","status"), [(0, "unavailable"), (1, "failed"), (1, None)])
+def test_v4_audit_failure_remains_inspectable_and_unranked(tmp_path, launch, status):
+    def edit(i, key, entries, prefix):
+        if i == launch and key == "health":
+            target = unpack(entries["remote-target.tar.gz"])
+            record = json.loads(target["target/cycle.json"])
+            phase = next(p for p in record["phases"] if p["name"] == "download-audit")
+            if status:
+                phase["status"] = status
+            else:
+                record["phases"].remove(phase)
+            target["target/cycle.json"] = record
+            entries["remote-target.tar.gz"] = packed(target)
+
+    cycle_artifacts(tmp_path, contract=4, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 4})
+    run = read_json(tmp_path / "release/snapshot.json")
+    assert set(run["bundles"]) == {"candidate", "control"}
+    measured = run["scenarios"]["download"]
+    if launch:
+        assert not measured["adapters"][SERVER]["eligible_windows"]
+    else:
+        assert measured["anchor"]["before"]["status"] != "measured"
