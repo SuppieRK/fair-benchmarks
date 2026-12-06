@@ -10,6 +10,7 @@ import tarfile
 from statistics import median
 from tempfile import TemporaryFile
 
+from harness.cycle_inputs import cycle_order
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
@@ -861,8 +862,7 @@ def check_cycle(cohort, identity):
         type(record["launch"]) is not int
         or not 0 <= record["launch"] <= 6
         or type(record["exit_code"]) is not int
-        or len(record["order"]) != len(SCENARIOS)
-        or set(record["order"]) != set(SCENARIOS)
+        or record["order"] != cycle_order(cohort["order_seed"], record["launch"])
         for record in cohort["launches"]
     ):
         raise ValueError("Invalid benchmark cycle launch schedule")

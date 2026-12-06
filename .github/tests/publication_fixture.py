@@ -6,6 +6,7 @@ import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness.cycle_inputs import cycle_order
 from harness.publication import build_snapshot
 from harness.publish_results import restore_checkpoints
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -226,7 +227,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
         "reference_path": {"before": reference, "after": reference},
     }
     for i in range(through + 1):
-        order = list(SCENARIOS)[i:] + list(SCENARIOS)[:i]
+        order = cycle_order(cohort["order_seed"], i)
         launch = {"launch": i, "order": order, "exit_code": 0}
         cohort["launches"].append(launch)
         stage = "control" if i == 0 else f"launch-{i}"

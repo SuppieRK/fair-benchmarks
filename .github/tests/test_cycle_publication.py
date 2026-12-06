@@ -6,7 +6,8 @@ import pytest
 from publication_fixture import REVISION, RUN, SERVER, WINDOW, cycle_artifacts, packed, unpack
 
 from harness import publish_results
-from harness.runtime import read_json, write_json
+from harness.publication import build_snapshot
+from harness.runtime import read_json, sha256_file, write_json
 from harness.scoring import snapshot_scores
 from harness.verify import SCENARIOS
 
@@ -191,12 +192,28 @@ def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypat
     )
 
 
+def test_consistent_launch_and_manifest_must_match_seeded_order(tmp_path):
+    cohort = cycle_artifacts(tmp_path, through=0)
+    directory = tmp_path / "benchmark-cycle-2-control"
+    cohort["order_seed"] = "0" * 32
+    write_json(directory / "cohort.json", cohort)
+    archive = directory / "control/evidence.tar.gz"
+    contents = unpack(archive.read_bytes())
+    launch = json.loads(contents["launch.json"])
+    launch["order_seed"] = cohort["order_seed"]
+    contents["launch.json"] = launch
+    archive.write_bytes(packed(contents))
+    archive.with_suffix(".gz.sha256").write_text(f"{sha256_file(archive)}  evidence.tar.gz\n")
+    publish_results.restore_checkpoints(tmp_path, 2)
+    with pytest.raises(ValueError, match="launch schedule"):
+        build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
+
+
 def test_corrupt_cycle_checksum_stops_publication(tmp_path):
     cycle_artifacts(tmp_path, through=0)
     archive = tmp_path / "benchmark-cycle-2-control/control/evidence.tar.gz"
     archive.write_bytes(archive.read_bytes() + b"corrupt")
     publish_results.restore_checkpoints(tmp_path, 2)
-    from harness.publication import build_snapshot
 
     with pytest.raises(ValueError, match="checksum mismatch"):
         build_snapshot(tmp_path, tmp_path / "release", RUN, main_sequence=5)
