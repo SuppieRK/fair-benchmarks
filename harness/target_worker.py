@@ -113,6 +113,10 @@ def workspace_base(request):
     return base
 
 
+def managed_ubuntu():
+    return os.environ.get("BENCHMARK_TARGET_OS_PROFILE") == "managed-ubuntu"
+
+
 def install_received_bundles(directory, metadata, server):
     from harness.jdk import install_archive
     from harness.run_bundle import install_bundle, install_conformance
@@ -159,8 +163,9 @@ def serve_prepared_builds(request, reader, output):
             directory = Path(temporary)
             with target_lock():
                 metadata = request.get("bundles")
+                if managed_ubuntu():
+                    check_updates()
                 receive_bundles(reader, directory, metadata)
-                check_updates()
                 builds = install_received_bundles(directory, metadata, request["server"])
             send(output, {"contract_version": TARGET_CONTRACT_VERSION, "builds": builds})
             # EOF also releases the private build workspaces on controller cancellation.
@@ -244,7 +249,8 @@ def main(reader, output):
         if request["command"] == "reference":
             signal.alarm(120)
             check_revision(request)
-            check_updates()
+            if managed_ubuntu():
+                check_updates()
             with target_lock(), reference_server(check_port(request)):
                 send(
                     output,
@@ -252,7 +258,9 @@ def main(reader, output):
                         "ready": True,
                         "contract_version": TARGET_CONTRACT_VERSION,
                         "target_cpu": target_cpu_reference(),
-                        "target_environment": target_environment(),
+                        "target_environment": target_environment()
+                        if managed_ubuntu()
+                        else {"profile": "generic-linux"},
                     },
                 )
                 if json.loads(reader.readline()) != {"command": "stop"}:

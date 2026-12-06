@@ -404,8 +404,7 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     data = remote_target.check_reference_path(profile, environment={})
     assert durations == [5]
     snapshot = data.pop("target_environment")
-    assert snapshot["kernel"]
-    assert len(snapshot["packages_sha256"]) == 64
+    assert snapshot == {"profile": "generic-linux"}
     target = data.pop("target_cpu")
     assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())

@@ -377,8 +377,19 @@ def action_selection():
     if sonar is None:
         raise ValueError("Expected a pinned SonarQube scan action in ci.yml")
     month = datetime.now(timezone.utc).strftime("%Y-%m")
+    native = paths is None or any(
+        path in {"harness/zrk_build.py", "harness/measure.py", ".github/workflows/ci.yml"}
+        or path.startswith("harness/third_party/zrk/")
+        for path in paths
+    )
     action_file(
-        "GITHUB_OUTPUT", [f"matrix={selected}", f"maven_month={month}", f"sonar={sonar[1]}"]
+        "GITHUB_OUTPUT",
+        [
+            f"matrix={selected}",
+            f"maven_month={month}",
+            f"sonar={sonar[1]}",
+            f"native={json.dumps(native)}",
+        ],
     )
     print(selected)
 

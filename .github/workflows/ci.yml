@@ -59,6 +59,7 @@ jobs:
     outputs:
       matrix: ${{ steps.selection.outputs.matrix }}
       maven_month: ${{ steps.selection.outputs.maven_month }}
+      native: ${{ steps.selection.outputs.native }}
       sonar: ${{ steps.selection.outputs.sonar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -305,14 +306,35 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  native:
+    name: Verify native load generator
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Compile the patched source, run native tests and verify the release binary
+        shell: bash
+        run: python -B -m harness.zrk_build --test --out "$RUNNER_TEMP/native-zrk"
+
   sonar:
     name: SonarQube Cloud
     needs: [changes, harness, verify, site]
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login != 'dependabot[bot]')
+      !cancelled() && needs.changes.result == 'success' &&
+      needs.harness.result == 'success' && needs.site.result == 'success' &&
+      (needs.verify.result == 'success' ||
+       (needs.verify.result == 'skipped' && fromJSON(needs.changes.outputs.matrix).include[0] == null)) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

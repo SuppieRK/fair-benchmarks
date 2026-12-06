@@ -369,13 +369,28 @@ def persistent_target(monkeypatch, tmp_path):
     powers = []
     rules = []
 
+    # Recorded by the Scaleway provider after replacing editable rules with [].
+    default_rules = [
+        {
+            "editable": False,
+            "direction": "outbound",
+            "action": "drop",
+            "protocol": "TCP",
+            "ip_range": cidr,
+            "dest_port_from": port,
+            "dest_port_to": None,
+        }
+        for cidr in ("0.0.0.0/0", "::/0")
+        for port in (25, 465, 587)
+    ]
+
     def request(method, path, payload=None):
         if path.endswith("/action"):
             powers.append(payload["action"])
             server["state"] = {"poweron": "running", "poweroff": "stopped"}[payload["action"]]
         elif path.endswith("/rules"):
             if method == "GET":
-                return {"rules": rules[-1] if rules else []}
+                return {"rules": default_rules + (rules[-1] if rules else [])}
             rules.append(payload["rules"])
         elif method == "GET":
             return {"security_group": group} if path.endswith(group["id"]) else {"server": server}

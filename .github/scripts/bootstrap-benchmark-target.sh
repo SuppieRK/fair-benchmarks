@@ -62,6 +62,7 @@ cat > "$tools/benchmark-python" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
 export PILOT_DOWNLOAD_TRACE=/opt/fair-benchmarks-tools/strace/usr/bin/strace
+export BENCHMARK_TARGET_OS_PROFILE=managed-ubuntu
 export PYTHONNOUSERSITE=1
 export PATH=/usr/bin:/bin
 exec /opt/fair-benchmarks-tools/python "$@"
@@ -88,7 +89,7 @@ systemctl daemon-reload
 systemctl enable --now fair-benchmarks-route.service
 printf '%s\n' "$repository" > /etc/fair-benchmarks/repository
 printf 'cd %s && exec %s/benchmark-python -B -m harness.target_worker\n' "$checkout" "$tools" > /etc/fair-benchmarks/worker-command
-sha256sum .python-version harness/target_updates.py .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
+sha256sum "$tools/strace/usr/bin/strace" .python-version harness/automation.py harness/target_updates.py .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
 printf '%s\n' "$lease_seconds" > /etc/fair-benchmarks/lease-seconds
 cat > /usr/local/sbin/fairbench-allow-client <<'PY'
 #!/usr/bin/python3

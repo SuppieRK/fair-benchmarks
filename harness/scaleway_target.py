@@ -574,11 +574,27 @@ class PersistentTarget:
                 monotonic() + API_TIMEOUT,
             )
 
+    @staticmethod
+    def managed_mail_denial(rule):
+        return (
+            rule.get("editable") is False
+            and rule.get("direction") == "outbound"
+            and rule.get("action") == "drop"
+            and rule.get("protocol") == "TCP"
+            and rule.get("ip_range") in ("0.0.0.0/0", "::/0")
+            and rule.get("dest_port_from") in (25, 465, 587)
+            and "dest_port_to" in rule
+            and rule["dest_port_to"] is None
+        )
+
     def verify_off(self, server):
         if server["state"] != "stopped":
             raise ValueError("The persistent instance has not stopped")
         rules = f"{self.client.instances}/security_groups/{self.group(server)}/rules"
-        if retry(self.client.request, "GET", rules)["rules"]:
+        if any(
+            not self.managed_mail_denial(rule)
+            for rule in retry(self.client.request, "GET", rules)["rules"]
+        ):
             raise ValueError("The persistent target still has custom ingress rules")
 
     def teardown(self):
