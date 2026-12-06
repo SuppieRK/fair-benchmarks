@@ -121,6 +121,8 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
                     warmups.append(sample)
                 elif name == "measurement-1":
                     measurements.append({**sample, "goodput": window.get("goodput")})
+                    if verdict == "pass":
+                        outcome["median_goodput"] = window["goodput"]
                 elif name == "probe-1":
                     probes.append({**sample, "warmup_verdict": verdicts["warmup-probe-1"]})
             finally:
@@ -131,7 +133,7 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
         status = run_status(measurements, warmups, probes, valid, None, None)
         if any(probe["warmup_verdict"] != "pass" for probe in probes):
             status = "concurrency_probe_failed"
-        outcome.update(status=status, median_goodput=valid[0] if valid else None)
+        outcome["status"] = status
         return status == "measured"
     except (KeyboardInterrupt, BenchmarkInterrupted, *RUN_FAILURES) as error:
         outcome["failure"] = {"type": type(error).__name__, "stage": scenario}

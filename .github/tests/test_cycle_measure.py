@@ -35,8 +35,9 @@ def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates
     assert "generator_limited" in window["diagnostic_flags"]
 
 
+@pytest.mark.parametrize("fail_probe", (False, True))
 def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fail_probe
 ):
     import json
     import tarfile
@@ -70,8 +71,10 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         @contextmanager
         def running_cycle(self, selected, seeds, prepared_build, launch):
             events.append(("open", tuple(selected)))
-            yield "http://benchmark.invalid"
-            events.append(("close",))
+            try:
+                yield "http://benchmark.invalid"
+            finally:
+                events.append(("close",))
 
         def warm_download_cache(self):
             return {"files": 129, "bytes": 100}
@@ -89,6 +92,8 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
 
         def prepare(self, endpoint, destination, scenario, spec):
             name, seconds, doubled = spec
+            if fail_probe and doubled:
+                raise OSError("probe fixture unavailable")
             path = destination / name
             path.mkdir()
 
@@ -114,15 +119,21 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         order,
         generator_host=host,
     )
-    assert code == 0
+    assert code == int(fail_probe)
     assert events[0] == ("open", tuple(order)) and events[-1] == ("close",)
-    assert len([e for e in events if e == ("upload-reset",)]) == 4
+    assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
     with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
 
         def read(name):
             return json.load(archive.extractfile("evidence/" + name))
 
         assert read("launch.json")["order"] == order
+        if fail_probe:
+            outcome = read(f"workloads/{order[0]}/result.json")
+            assert outcome["status"] == "execution_failed"
+            assert outcome["median_goodput"] == outcome["windows"][0]["goodput"] == 5
+            assert read(f"workloads/{order[-1]}/result.json")["status"] == "not_run"
+            return
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
         for position, scenario in enumerate(order):
             prefix = f"workloads/{scenario}/"
