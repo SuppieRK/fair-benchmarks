@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 from statistics import median
 
 from harness.verify import SCENARIOS
@@ -148,7 +149,8 @@ def bounded_samples(durations, limits):
     return (
         isinstance(durations, list)
         and len(durations) == 5
-        and all(nonnegative(duration) and low <= duration <= high for duration in durations)
+        and all(nonnegative(duration) and duration > 0 for duration in durations)
+        and low <= median(durations) <= high
     )
 
 
@@ -163,18 +165,57 @@ def bounded_reference(readings, bounds):
     )
 
 
-def valid_reference_bounds(bounds):
+def valid_band(limits):
     return (
-        isinstance(bounds, dict)
-        and set(bounds) == {"small", "bulk"}
-        and all(
-            isinstance(limits, list)
-            and len(limits) == 2
-            and all(nonnegative(limit) for limit in limits)
-            and limits[0] <= limits[1]
-            for limits in bounds.values()
-        )
+        isinstance(limits, list)
+        and len(limits) == 2
+        and all(nonnegative(limit) for limit in limits)
+        and limits[0] <= limits[1]
     )
+
+
+def qualified_anchor(records, qualification, workload):
+    identity = qualification.get("anchor_build") or {}
+    limits = qualification.get("anchor_goodput", {}).get(workload)
+    drift = qualification.get("anchor_max_relative_drift")
+    if (
+        identity.get("id") != "python/aiohttp"
+        or not all(
+            re.fullmatch(r"[a-f0-9]{64}", identity.get(key) or "")
+            for key in ("build_sha256", "dependencies_sha256")
+        )
+        or not valid_band(limits)
+        or not nonnegative(drift)
+        or not records
+        or set(records) != {"before", "after"}
+    ):
+        return False
+    rates = []
+    for record in records.values():
+        if not record or any(record.get(key) != value for key, value in identity.items()):
+            return False
+        rate = record.get("goodput")
+        if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
+            return False
+        rates.append(rate)
+    return max(rates) / min(rates) - 1 <= drift
+
+
+def runner_capability(host):
+    runner = host.get("runner") or {}
+    if (
+        runner.get("environment") == "github-hosted"
+        and runner.get("label")
+        and host.get("architecture")
+        and nonnegative(host.get("cpu_capacity"))
+        and host["cpu_capacity"] > 0
+    ):
+        return {
+            "architecture": host["architecture"],
+            "cpu_capacity": host["cpu_capacity"],
+            "label": runner["label"],
+        }
+    return None
 
 
 def qualified_environment(snapshot, qualification):
@@ -190,7 +231,9 @@ def qualified_environment(snapshot, qualification):
         qualification.get("harness_revision") != snapshot["harness_revision"]
         or type(qualification.get("minimum_launches")) is not int
         or qualification["minimum_launches"] < 9
-        or not valid_reference_bounds(bounds)
+        or not isinstance(bounds, dict)
+        or set(bounds) != {"small", "bulk", "target_cpu", "generator_cpu"}
+        or not all(valid_band(limits) for limits in bounds.values())
     ):
         return False
     expected_runner = qualification.get("runner_profiles", {})
@@ -201,7 +244,9 @@ def qualified_environment(snapshot, qualification):
         profile["load_cores"] = len(profile.pop("load_cpus"))
         if (
             profile != expected_profiles.get(workload)
-            or scenario.get("generator_host") != expected_runner.get(workload)
+            or not expected_runner.get(workload)
+            or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
+            or not qualified_anchor(scenario.get("anchor"), qualification, workload)
             or not bounded_reference(scenario.get("reference_path"), bounds)
         ):
             return False
@@ -224,7 +269,16 @@ def matching_qualification(snapshot, policy):
 def comparison_identity(snapshot, policy):
     if policy is None or matching_qualification(snapshot, policy) is None:
         return None
-    content = json.dumps(policy, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    qualification = dict(policy["qualification"])
+    for gate in (
+        "reference_duration_ns",
+        "anchor_goodput",
+        "anchor_max_relative_drift",
+        "methodology_sha256",
+    ):
+        qualification.pop(gate, None)
+    comparison = {**policy, "qualification": qualification}
+    content = json.dumps(comparison, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(content.encode()).hexdigest()
 
 

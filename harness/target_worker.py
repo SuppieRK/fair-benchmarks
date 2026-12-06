@@ -15,15 +15,15 @@ from pathlib import Path
 
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
-from harness.reference_path import reference_server
-from harness.runtime import ROOT, Adapter, require_python, sha256_file, write_json
+from harness.reference_path import cpu_reference, reference_server
+from harness.runtime import ROOT, require_python, sha256_file, write_json
 from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     check_contract,
     execute_target_operation,
     target_ready,
 )
-from harness.target_session import LocalTargetSession
+from harness.target_session import external_session
 from harness.verify import SCENARIOS
 
 FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
@@ -96,7 +96,7 @@ def target_archive(request, reader, output):
     scenario = request["scenario"]
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
-    port = check_port(request)
+    check_port(request)
     lease = request["lease_seconds"]
     if type(lease) is not int or not 1 <= lease <= 86400:
         raise ValueError("Invalid target session lifetime")
@@ -123,9 +123,8 @@ def target_archive(request, reader, output):
                         scenario, request.get("machine"), request.get("traffic_path")
                     ),
                 )
-                adapter = Adapter(request["language"], request["adapter"])
-                session = LocalTargetSession(adapter, workspace, (), load_cpus=(), bind_port=port)
-                with session.running(scenario, seed=request["seed"]):
+                with external_session(request, workspace) as session:
+                    signal.alarm(lease)
                     try:
                         serve_target(session, reader, output, request)
                     finally:
@@ -164,11 +163,20 @@ def main(reader, output):
         request = json.loads(reader.readline())
         check_contract(request)
         if request["command"] == "reference":
+            signal.alarm(120)
             check_revision(request)
             with target_lock(), reference_server(check_port(request)):
-                send(output, {"ready": True, "contract_version": TARGET_CONTRACT_VERSION})
+                send(
+                    output,
+                    {
+                        "ready": True,
+                        "contract_version": TARGET_CONTRACT_VERSION,
+                        "target_cpu": cpu_reference(),
+                    },
+                )
                 if json.loads(reader.readline()) != {"command": "stop"}:
                     raise ValueError("Expected the reference session to stop")
+            signal.alarm(0)
             return
         if request["command"] != "start":
             raise ValueError("The target worker requires a start request")

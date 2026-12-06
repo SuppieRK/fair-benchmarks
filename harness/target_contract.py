@@ -1,9 +1,14 @@
 """Measurement operations shared by local targets and external hosting adapters."""
 
 import re
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, closing
+from http.client import HTTPConnection
+from itertools import batched
 from typing import Protocol
+from urllib.parse import urlsplit
 
+from harness.http import exchange
+from harness.lifecycle import expect_health
 from harness.resource_timeline import WINDOW_BOUNDARIES
 
 TARGET_CONTRACT_VERSION = 1
@@ -73,3 +78,27 @@ def execute_target_operation(session, command, request):
     if command == "warm_download_cache":
         return session.warm_download_cache()
     raise ValueError(f"Unknown target operation: {command}")
+
+
+class RemoteOperations:
+    """Measurement semantics shared by external transports implementing call()."""
+
+    def ready(self):
+        endpoint = urlsplit(self.profile.benchmark_endpoint)
+        with closing(HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)) as connection:
+            expect_health(exchange(connection, "GET", "/health"))
+
+    def sample(self, phase=None):
+        return self.call("sample", phase=phase) if phase else self.call("sample")
+
+    def warm_download_cache(self):
+        return self.call("warm_download_cache")
+
+    def verify_uploads(self, receipts):
+        failures = {}
+        for batch in batched(receipts, 256):
+            result = self.call("verify_uploads", receipts=batch)
+            if not isinstance(result, dict) or not result.keys() <= {row[0] for row in batch}:
+                raise ValueError("External target sent invalid upload verification evidence")
+            failures.update(result)
+        return failures

@@ -6,6 +6,9 @@ from harness.evidence_audit import secret_markers
 from harness.remote_target import TargetProfile
 from harness.runtime import read_json, write_json
 
+CHECKPOINT_TIMEOUT = 240
+COHORT_BUDGET = 170 * 60
+
 CONNECTION_FILE = "benchmark-connection.json"
 
 

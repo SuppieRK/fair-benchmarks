@@ -12,7 +12,12 @@ from pathlib import Path
 from time import monotonic
 
 from harness.automation import adapter_matrix, install_java
-from harness.benchmark_hosting import configure_target, connection_settings
+from harness.benchmark_hosting import (
+    CHECKPOINT_TIMEOUT,
+    COHORT_BUDGET,
+    configure_target,
+    connection_settings,
+)
 from harness.benchmark_identity import measurement_revision
 from harness.corpus import fixed_seed
 from harness.evidence_audit import audit_evidence, secret_markers
@@ -32,8 +37,6 @@ PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
 METHODOLOGY_VERSION = 2
-CHECKPOINT_TIMEOUT = 240
-COHORT_BUDGET = 170 * 60
 COHORT_FILE = "cohort.json"
 GENERATOR_INVENTORY = "generator-host.json"
 ARTIFACT_CREDENTIALS = ("ACTIONS_RUNTIME_TOKEN", "ACTIONS_RUNTIME_URL", "ACTIONS_RESULTS_URL")
@@ -140,6 +143,37 @@ def checkpoint_launch(results, output, cohort, markers, credentials):
     shutil.rmtree(output)
 
 
+def launch_adapter(adapter, output, scenario, target_file, arguments, child_environment):
+    name = f"{adapter['language']}-{adapter['adapter']}"
+    print(f"Running {scenario} for {name}, {output.name}", flush=True)
+    with (output / f"{name}.log").open("wb") as log:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "harness",
+                "run",
+                "--scenario",
+                scenario,
+                "--language",
+                adapter["language"],
+                "--adapter",
+                adapter["adapter"],
+                "--out",
+                str(output),
+                "--target-profile",
+                str(target_file),
+                *arguments,
+            ],
+            env=child_environment,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    return result.returncode
+
+
 def run_cohort(environment, *, results=None, credentials=None):
     deadline = monotonic() + COHORT_BUDGET
     # Actions expressions compare strings without regard to case.
@@ -197,7 +231,7 @@ def run_cohort(environment, *, results=None, credentials=None):
                 "Leave at least two minutes of the target lease for setup and evidence"
             )
         launch_budget = window_budget + 120 + CHECKPOINT_TIMEOUT
-        if profile["launches"] * launch_budget + 300 >= COHORT_BUDGET:
+        if (profile["launches"] + 2) * launch_budget + 300 >= COHORT_BUDGET:
             raise ValueError("Leave at least five minutes of the job budget for setup and evidence")
         results.mkdir(parents=True, exist_ok=True)
         write_json(manifest, cohort)
@@ -222,6 +256,22 @@ def run_cohort(environment, *, results=None, credentials=None):
             "before": check_reference_path(target_profile, environment=child_environment),
         }
         write_json(manifest, cohort)
+
+        def run_anchor(phase):
+            output = results / f"anchor-{phase}"
+            output.mkdir()
+            cohort["anchor_exit_codes"][phase] = launch_adapter(
+                select_server("python/aiohttp"),
+                output,
+                scenario,
+                target_file,
+                arguments,
+                child_environment,
+            )
+            write_json(manifest, cohort)
+
+        cohort["anchor_exit_codes"] = {}
+        run_anchor("before")
         for number, order in enumerate(rounds, start=1):
             if monotonic() + launch_budget >= deadline:
                 raise TimeoutError(
@@ -230,44 +280,22 @@ def run_cohort(environment, *, results=None, credentials=None):
             output = results / f"launch-{number}"
             output.mkdir()
             for adapter in order:
-                name = f"{adapter['language']}-{adapter['adapter']}"
-                print(f"Running {scenario} for {name}, launch {number}", flush=True)
-                with (output / f"{name}.log").open("wb") as log:
-                    result = subprocess.run(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-m",
-                            "harness",
-                            "run",
-                            "--scenario",
-                            scenario,
-                            "--language",
-                            adapter["language"],
-                            "--adapter",
-                            adapter["adapter"],
-                            "--out",
-                            str(output),
-                            "--target-profile",
-                            str(target_file),
-                            *arguments,
-                        ],
-                        env=child_environment,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        check=False,
-                    )
-                cohort["outcomes"].append(
-                    {**adapter, "launch": number, "exit_code": result.returncode}
+                code = launch_adapter(
+                    adapter, output, scenario, target_file, arguments, child_environment
                 )
+                cohort["outcomes"].append({**adapter, "launch": number, "exit_code": code})
                 write_json(manifest, cohort)
             if credentials:
                 checkpoint_launch(results, output, cohort, markers, credentials)
+        run_anchor("after")
         cohort["reference_path"]["after"] = check_reference_path(
             target_profile, environment=child_environment
         )
         write_json(manifest, cohort)
-    return int(any(outcome["exit_code"] for outcome in cohort["outcomes"]))
+    return int(
+        any(cohort["anchor_exit_codes"].values())
+        or any(outcome["exit_code"] for outcome in cohort["outcomes"])
+    )
 
 
 def run_action(action, environment):

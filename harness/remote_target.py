@@ -7,22 +7,23 @@ import re
 import select
 import shlex
 import subprocess
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from http.client import HTTPConnection
-from itertools import batched
 from pathlib import PurePosixPath
 from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from harness.host_inventory import check_cpu_cores, external_deployment, machine_labels
-from harness.http import exchange
-from harness.lifecycle import expect_health
 from harness.process_control import CHILD_SIGNALS, process_transition
-from harness.reference_path import sample_reference
+from harness.reference_path import cpu_reference, sample_reference
 from harness.runtime import read_json, write_json
-from harness.target_contract import TARGET_CONTRACT_VERSION, check_contract, check_target_ready
+from harness.target_contract import (
+    TARGET_CONTRACT_VERSION,
+    RemoteOperations,
+    check_contract,
+    check_target_ready,
+)
 
 CONTROL_SECONDS = 180
 
@@ -219,6 +220,7 @@ def check_reference_path(profile, *, environment):
                 raise ValueError("External benchmark reference endpoint did not become ready")
             check_contract(reply)
             samples = sample_reference(profile.benchmark_endpoint)
+            samples.update(target_cpu=reply["target_cpu"], generator_cpu=cpu_reference())
             channel.send("stop")
             if process.wait(timeout=15):
                 raise ValueError("External benchmark reference endpoint failed to stop")
@@ -228,7 +230,7 @@ def check_reference_path(profile, *, environment):
                 process.kill()
 
 
-class RemoteTargetSession:
+class RemoteTargetSession(RemoteOperations):
     """Use the same target operations on an external machine with a configured endpoint."""
 
     def __init__(self, adapter, workspace, profile, *, load_cpus):
@@ -350,23 +352,3 @@ class RemoteTargetSession:
         if "result" not in reply:
             raise ValueError(f"External target {operation} did not return a result")
         return reply["result"]
-
-    def ready(self):
-        endpoint = urlsplit(self.profile.benchmark_endpoint)
-        with closing(HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)) as connection:
-            expect_health(exchange(connection, "GET", "/health"))
-
-    def sample(self, phase=None):
-        return self.call("sample", phase=phase) if phase else self.call("sample")
-
-    def warm_download_cache(self):
-        return self.call("warm_download_cache")
-
-    def verify_uploads(self, receipts):
-        failures = {}
-        for batch in batched(receipts, 256):
-            result = self.call("verify_uploads", receipts=batch)
-            if not isinstance(result, dict) or not result.keys() <= {row[0] for row in batch}:
-                raise ValueError("External target sent invalid upload verification evidence")
-            failures.update(result)
-        return failures

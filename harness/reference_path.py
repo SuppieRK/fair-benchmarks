@@ -1,6 +1,7 @@
 """Independent HTTP path control on the same route as the benchmark traffic."""
 
 from contextlib import closing, contextmanager
+from hashlib import pbkdf2_hmac
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -47,7 +48,7 @@ def sample_reference(endpoint):
     with closing(HTTPConnection(origin.hostname, origin.port, timeout=5)) as connection:
         for path, expected in PAYLOADS.items():
             durations = []
-            for _ in range(5):
+            for _ in range(6):
                 started = monotonic_ns()
                 connection.request("GET", path)
                 response = connection.getresponse()
@@ -56,5 +57,15 @@ def sample_reference(endpoint):
                         "Reference endpoint returned unexpected benchmark control data"
                     )
                 durations.append(monotonic_ns() - started)
-            samples[path.rsplit("/", 1)[-1]] = durations
+            samples[path.rsplit("/", 1)[-1]] = durations[1:]
     return samples
+
+
+def cpu_reference():
+    """Elapsed wall time for fixed local compute work, independent of network latency."""
+    durations = []
+    for _ in range(6):
+        started = monotonic_ns()
+        pbkdf2_hmac("sha256", b"benchmark", b"cpu-reference-v1", 100_000)
+        durations.append(monotonic_ns() - started)
+    return durations[1:]

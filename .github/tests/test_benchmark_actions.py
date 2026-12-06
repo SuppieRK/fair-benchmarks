@@ -98,7 +98,7 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
         assert target.benchmark_endpoint == "http://target:8080"
         monkeypatch.setenv("BENCHMARK_SSH_CONFIG", str(config))
         assert target.command()[2:4] == ["-F", str(config)]
-        return SimpleNamespace(returncode=1 if len(calls) == 1 else 0)
+        return SimpleNamespace(returncode=1 if len(calls) == 2 else 0)
 
     monkeypatch.setattr(benchmark_actions.subprocess, "run", benchmark)
     monkeypatch.setattr(benchmark_actions, "install_generator", lambda *_: {"PILOT_ZRK": "/zrk"})
@@ -110,12 +110,19 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
     assert cohort["revision"] == "a" * 40
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
     assert cohort["load_profile"] == PROFILE
-    assert len(calls) == 2
+    assert [cmd[cmd.index("--adapter") + 1] for cmd, _ in calls] == [
+        "aiohttp",
+        "javalin",
+        "javalin",
+        "aiohttp",
+    ]
+    assert {env["BENCH_HEALTH_SEED"] for _, env in calls} == {cohort["seed"]}
+    assert cohort["anchor_exit_codes"] == {"before": 0, "after": 0}
     assert cohort["adapters"] == [{"language": "java", "adapter": "javalin"}]
     assert cohort["rounds"] == [cohort["adapters"]] * 2
     assert cohort["harness_revision"] == "f" * 64
     assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0]
-    for (command, env), outcome in zip(calls, cohort["outcomes"], strict=True):
+    for (command, env), outcome in zip(calls[1:-1], cohort["outcomes"], strict=True):
         assert command[2:5] == ["-m", "harness", "run"]
         assert command[command.index("--adapter") + 1] == outcome["adapter"]
         assert command[command.index("--load-cpus") + 1] == "0,2"
@@ -220,7 +227,7 @@ def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
         benchmark_actions.profile_arguments("health", json.dumps(profiles))
 
 
-@pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [0, 2]), ([0, 1, 0, 1], [0, 1])])
+@pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [2, 1]), ([0, 1, 0, 1], [1, 2])])
 def test_core_budget_resolves_distinct_cores_on_the_actual_runner(
     runner, monkeypatch, core_ids, expected
 ):

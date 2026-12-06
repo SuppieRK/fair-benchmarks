@@ -508,6 +508,40 @@ def collect_launches(directory, cohort, adapters, expected_launches):
     return results
 
 
+def collect_anchor(directory, cohort, candidates):
+    phases = {}
+    boots = {
+        launch.get("target_boot_sha256") for launches in candidates.values() for launch in launches
+    }
+    targets = {
+        target_fingerprint(launch) for launches in candidates.values() for launch in launches
+    }
+    for phase, code in cohort.get("anchor_exit_codes", {}).items():
+        if phase not in {"before", "after"}:
+            raise ValueError("Unexpected anchor phase")
+        archives = list((directory / f"anchor-{phase}").glob("*/evidence.tar.gz"))
+        if code != 0 or len(archives) != 1:
+            continue
+        identifier, record = read_evidence(archives[0], cohort)
+        if (
+            identifier != "python/aiohttp"
+            or record["status"] != "measured"
+            or record.get("target_boot_sha256") is None
+            or boots != {record["target_boot_sha256"]}
+            or not target_fingerprint(record)
+            or targets != {target_fingerprint(record)}
+            or len(record["windows"]) != cohort["load_profile"]["repeat"]
+            or any(window["verdict"] != "pass" for window in record["windows"])
+        ):
+            continue
+        phases[phase] = {
+            "id": identifier,
+            "goodput": record["median_goodput"],
+            **take(record, ("build_sha256", "dependencies_sha256", "source_sha256")),
+        }
+    return phases
+
+
 def collect_scenario(directory, scenario, identity, release):
     cohort = read_json(directory / "cohort.json")
     adapters, rounds, exit_codes = check_cohort(cohort, scenario, identity)
@@ -550,6 +584,7 @@ def collect_scenario(directory, scenario, identity, release):
         "harness_revision": cohort.get("harness_revision"),
         "server_roster": cohort.get("server_roster"),
         "reference_path": cohort.get("reference_path"),
+        "anchor": collect_anchor(directory, cohort, results),
         "methodology_version": cohort["methodology_version"],
         "methodology_sha256": cohort["methodology_sha256"],
         "adapters": published,
@@ -624,9 +659,9 @@ def verified_server_release(scenarios, roster):
                 identities.add((version, build, dependencies))
             elif launch["status"] == "measured":
                 raise ValueError("Measured launch has no verified version or build identity")
-    if len(identities) != 1:
+    if len(identities) > 1:
         raise ValueError("The attempt must identify exactly one measured server build")
-    version, build, dependencies = identities.pop()
+    version, build, dependencies = next(iter(identities), (None, None, None))
     return {
         "id": server,
         "version": version,

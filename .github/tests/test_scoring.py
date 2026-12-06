@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from harness.runtime import read_json
-from harness.scoring import median_interval, snapshot_scores
+from harness.scoring import comparison_identity, median_interval, snapshot_scores
 from harness.verify import SCENARIOS
 
 
@@ -113,15 +113,56 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     run.update(schema=2, harness_revision="f" * 64)
     qualification = run["scoring"]["qualification"]
     qualification["harness_revision"] = run["harness_revision"]
-    qualification["runner_profiles"] = {key: {"architecture": "x86_64"} for key in SCENARIOS}
-    qualification["reference_duration_ns"] = {"small": [9, 11], "bulk": [19, 21]}
+    capability = {"architecture": "x86_64", "cpu_capacity": 2, "label": "ubuntu-24.04"}
+    qualification["runner_profiles"] = dict.fromkeys(SCENARIOS, capability)
+    qualification["anchor_build"] = {
+        "id": "python/aiohttp",
+        "build_sha256": "a" * 64,
+        "dependencies_sha256": "b" * 64,
+    }
+    qualification["anchor_goodput"] = dict.fromkeys(SCENARIOS, [80, 120])
+    qualification["anchor_max_relative_drift"] = 0.1
+    qualification["reference_duration_ns"] = {
+        "small": [9, 11],
+        "bulk": [19, 21],
+        "target_cpu": [1, 3],
+        "generator_cpu": [1, 3],
+    }
     for key, result in run["scenarios"].items():
         result["load_profile"] = {**result["load_profile"], "load_cpus": [0, 2]}
         qualification["load_profiles"][key] = {"seconds": 20, "warmup_seconds": 30, "load_cores": 2}
-        result["generator_host"] = {"architecture": "x86_64"}
+        result["generator_host"] = {
+            "architecture": "x86_64",
+            "cpu_capacity": 2,
+            "kernel": "updated",
+            "cpu_models": {"0": "another CPU"},
+            "runner": {
+                "label": "ubuntu-24.04",
+                "environment": "github-hosted",
+                "image_version": "new",
+            },
+        }
+        result["anchor"] = {
+            phase: {**qualification["anchor_build"], "goodput": 100}
+            for phase in ("before", "after")
+        }
         result["reference_path"] = {
-            phase: {"small": [10] * 5, "bulk": [20] * 5} for phase in ("before", "after")
+            phase: {
+                "small": [10] * 5,
+                "bulk": [20] * 5,
+                "target_cpu": [2] * 5,
+                "generator_cpu": [2] * 5,
+            }
+            for phase in ("before", "after")
         }
     assert snapshot_scores(run)["java/javalin"]["displayed"] == 50.5
     run["scenarios"]["health"]["reference_path"]["after"]["bulk"][0] = 22
+    board = comparison_identity(run, run["scoring"])
+    assert board
+    qualification["reference_duration_ns"]["bulk"] = [19, 22]
+    assert comparison_identity(run, run["scoring"]) == board
+    run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 115
+    assert snapshot_scores(run) == {}
+    run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 100
+    run["scenarios"]["health"]["reference_path"]["after"]["target_cpu"] = [4] * 5
     assert snapshot_scores(run) == {}

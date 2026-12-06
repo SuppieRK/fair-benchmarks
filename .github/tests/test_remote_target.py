@@ -349,5 +349,5 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
         **{**PROFILE, "backend_port": port, "benchmark_endpoint": f"http://127.0.0.1:{port}"},
     )
     data = remote_target.check_reference_path(profile, environment={})
-    assert set(data) == {"small", "bulk"}
+    assert set(data) == {"small", "bulk", "target_cpu", "generator_cpu"}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in data.values())

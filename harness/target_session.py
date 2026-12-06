@@ -17,7 +17,7 @@ from harness.measure import open_upload_writers
 from harness.peak_messages import signing_key
 from harness.probes import complete_routes
 from harness.resource_timeline import ResourceTimeline, clock_anchor
-from harness.runtime import sha256_file, source_hashes, write_json
+from harness.runtime import Adapter, sha256_file, source_hashes, write_json
 from harness.verify import conformance, prepare_download_paths, verification_target
 
 
@@ -141,3 +141,13 @@ class LocalTargetSession:
             "resource_read_started_ns": before,
             **clock_anchor(),
         }
+
+
+@contextmanager
+def external_session(request, workspace):
+    adapter = Adapter(request["language"], request["adapter"])
+    session = LocalTargetSession(
+        adapter, workspace, (), load_cpus=(), bind_port=request["backend_port"]
+    )
+    with session.running(request["scenario"], seed=request["seed"]):
+        yield session
