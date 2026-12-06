@@ -177,7 +177,9 @@ def test_replacement_vm_preserves_capability_across_boots():
     )
     capped = {**replacement, "memory_limit_bytes": 2 * 2**30}
     assert identity(capped, "new-boot", deployment)[1] != capability
-    manual = {"declared_machine": {"allocation": "dedicated lab host"}}
+    for missing in (None, "", "   "):
+        assert identity(first, "old-boot", {**deployment, "traffic_path": missing})[1] is None
+    manual = {"declared_machine": {"allocation": "dedicated lab host"}, "traffic_path": "lab LAN"}
     _, manual_capability = identity(first, "old-boot", manual)
     assert manual_capability
     assert (

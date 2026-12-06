@@ -631,6 +631,9 @@ def target_capability(result):
     architecture = target.get("architecture")
     capacity = target.get("cpu_capacity")
     memory = target.get("memory_limit_bytes")
+    route = deployment.get("traffic_path")
+    if not isinstance(route, str) or not route.strip():
+        return None
     if not architecture or not nonnegative(capacity) or capacity == 0 or not nonnegative(memory):
         return None
     return json.dumps(
@@ -639,7 +642,7 @@ def target_capability(result):
             float(capacity),
             round(memory / 2**30),
             deployment.get("declared_machine"),
-            deployment.get("traffic_path"),
+            route,
         ),
         sort_keys=True,
     )
