@@ -6,15 +6,15 @@ import shutil
 import signal
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from pathlib import Path
 from time import monotonic
 
 from harness.evidence_audit import audit_evidence, secret_markers
 from harness.remote_target import TargetProfile
-from harness.runtime import ROOT, read_json, write_json
 from harness.resource_timeline import clock_anchor
+from harness.runtime import ROOT, read_json, write_json
 
 REFERENCE_BUDGET = 120
 CHECKPOINT_TIMEOUT = 240
@@ -126,6 +126,10 @@ def run_reference_check(target_file, *, environment):
             raise TimeoutError(
                 f"Benchmark reference check exceeded its {REFERENCE_BUDGET}s budget"
             ) from None
+        except BaseException:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, process.args)
         return json.loads(stdout)
@@ -141,10 +145,31 @@ def phase(phases, name):
         record["end"] = clock_anchor()
 
 
+class CycleDeadline(BaseException):
+    """Stop the complete dispatch even during a blocking build or measurement."""
+
+
 class LaunchBudget:
     def __init__(self, durations, started):
         self.durations = durations
         self.deadline = started + COHORT_BUDGET
+
+    @contextmanager
+    def enforce_deadline(self):
+        def expired(signum, frame):
+            # Propagate through window code which converts ordinary execution failures to evidence.
+            raise CycleDeadline("Benchmark controller exceeded the 40-minute budget")
+
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Benchmark controller budget exhausted")
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            yield
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
 
     def check(self, launch):
         remaining = self.durations[launch:]

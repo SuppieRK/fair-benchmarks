@@ -1,8 +1,8 @@
 """Measure one reviewed server in six fresh launches on a GitHub-hosted runner."""
 
 import json
-import sys
 import os
+import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -13,17 +13,17 @@ from harness.benchmark_hosting import (
     GENERATOR_INVENTORY,
     budget_launches,
     configure_target,
+    phase,
     run_action,
     run_reference_check,
-    phase,
 )
 from harness.benchmark_identity import measurement_revision
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
     cycle_order,
-    window_plan,
     stage_inputs,
+    window_plan,
 )
 from harness.host_inventory import (
     check_cpu_cores,
@@ -33,11 +33,11 @@ from harness.host_inventory import (
 )
 from harness.remote_target import prepared_target_builds
 from harness.runtime import (
-    Adapter,
     CONTROL_ADAPTER,
     ROOT,
-    require_python,
+    Adapter,
     read_json,
+    require_python,
     sha256_file,
     write_json,
 )
@@ -155,6 +155,31 @@ def generator_inventory(results, profiles, environment):
     return {**by_workload["health"], "by_workload": by_workload}
 
 
+def cycle_manifest(environment, selected, profiles, staged, phases):
+    revision = environment["GITHUB_SHA"]
+    return {
+        "revision": revision,
+        "harness_revision": measurement_revision(revision),
+        "methodology_version": METHODOLOGY_VERSION,
+        "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
+        "github_run_id": environment["GITHUB_RUN_ID"],
+        "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
+        "runner": environment.get("RUNNER_NAME"),
+        "runner_image": environment.get("ImageVersion"),
+        "adapters": [selected],
+        "server_roster": sorted(
+            f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
+        ),
+        "seeds": staged["seeds"],
+        "order_seed": staged["order_seed"],
+        "load_profiles": profiles,
+        "launches": [],
+        "reference_path": {},
+        "prepared_builds": {},
+        "phases": phases,
+    }
+
+
 def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
     from harness.cycle_measure import measure_launch
 
@@ -187,32 +212,13 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
         inventory = generator_inventory(results, profiles, environment)
         write_json(results / GENERATOR_INVENTORY, inventory)
         phases = {"stage": staged["phase"]}
-        cohort = {
-            "revision": revision,
-            "harness_revision": measurement_revision(revision),
-            "methodology_version": METHODOLOGY_VERSION,
-            "methodology_sha256": sha256_file(ROOT / "site/METHODOLOGY.md"),
-            "github_run_id": environment["GITHUB_RUN_ID"],
-            "github_run_attempt": environment["GITHUB_RUN_ATTEMPT"],
-            "runner": environment.get("RUNNER_NAME"),
-            "runner_image": environment.get("ImageVersion"),
-            "adapters": [selected],
-            "server_roster": sorted(
-                f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
-            ),
-            "seeds": staged["seeds"],
-            "order_seed": staged["order_seed"],
-            "load_profiles": profiles,
-            "launches": [],
-            "reference_path": {},
-            "prepared_builds": {},
-            "phases": phases,
-        }
+        cohort = cycle_manifest(environment, selected, profiles, staged, phases)
         manifest = results / COHORT_FILE
         write_json(manifest, cohort)
         reference_env = {**environment, "BENCHMARK_SSH_CONFIG": str(ssh_path)}
         try:
             with ExitStack() as stack:
+                stack.enter_context(job.enforce_deadline())
                 with phase(phases, "prepare"):
                     builds = stack.enter_context(
                         prepared_target_builds(profile, [control, candidate], ssh_config=ssh_path)

@@ -2,6 +2,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -11,17 +12,13 @@ import pytest
 from harness import benchmark_actions, benchmark_hosting, host_inventory
 from harness.benchmark_hosting import CONNECTION_FILE
 from harness.remote_target import TargetProfile
-from harness.runtime import read_json
+from harness.runtime import read_json, write_json
 from harness.verify import SCENARIOS
 
 PROFILE = {
     "load_cpus": [0, 2],
-    "seconds": 30,
-    "warmup_seconds": 15,
     "concurrency": 32,
-    "repeat": 2,
     "fixture_rate": 2500,
-    "launches": 2,
 }
 
 
@@ -70,129 +67,92 @@ def runner(tmp_path, monkeypatch):
     return values
 
 
-@pytest.mark.parametrize("nested_results", (False, True))
-def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_environment(
-    runner, tmp_path, monkeypatch, nested_results
-):
-    calls = []
-
-    def benchmark(command, *, env, stdout, stderr, check):
-        calls.append((command, env))
-        assert not check
-        assert stderr == benchmark_actions.subprocess.STDOUT
-        stdout.write(b"synthetic benchmark log\n")
-        assert {
-            "BENCHMARK_TARGET_PROFILE",
-            "BENCHMARK_SSH_DESTINATION",
-            "BENCHMARK_ENDPOINT",
-            "BENCHMARK_SSH_PRIVATE_KEY",
-            "BENCHMARK_SSH_HOST_KEYS",
-        }.isdisjoint(env)
-        config = Path(env["BENCHMARK_SSH_CONFIG"])
-        assert (config.parent / "target.key").stat().st_mode & 0o777 == 0o600
-        assert (config.parent / "known_hosts").read_text() == "known-host-key\n"
-        assert not config.is_relative_to(tmp_path / "benchmark-evidence")
-        target_file = Path(command[command.index("--target-profile") + 1])
-        assert target_file.stat().st_mode & 0o777 == 0o600
-        assert not target_file.is_relative_to(tmp_path / "benchmark-evidence")
-        target = TargetProfile.read(target_file)
-        assert target.ssh_destination == "user@target"
-        assert target.benchmark_endpoint == "http://target:8080"
-        monkeypatch.setenv("BENCHMARK_SSH_CONFIG", str(config))
-        assert target.command()[2:4] == ["-F", str(config)]
-        return SimpleNamespace(returncode=1 if len(calls) == 2 else 0)
-
-    monkeypatch.setattr(benchmark_actions.subprocess, "run", benchmark)
-    monkeypatch.setattr(benchmark_actions, "install_generator", lambda *_: {"PILOT_ZRK": "/zrk"})
-    evidence = tmp_path / "benchmark-evidence"
-    if nested_results:
-        evidence /= "health"
-    checkpoints = []
-
-    def checkpoint(results, output, cohort, markers):
-        assert results == evidence
-        assert read_json(results / "cohort.json") == cohort
-        assert markers
-        checkpoints.append(output.name)
-
-    assert benchmark_actions.run_cohort(runner, results=evidence, checkpoint=checkpoint) == 1
-    assert checkpoints == ["anchor-before", "launch-1", "launch-2", "anchor-after"]
-    cohort = read_json(evidence / "cohort.json")
-    assert cohort["revision"] == "a" * 40
-    assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
-    assert cohort["load_profile"] == PROFILE
-    assert [
-        cmd[cmd.index("--probe-order") + 1] if "--probe-order" in cmd else None for cmd, _ in calls
-    ] == [None, "baseline-first", "probe-first", None]
-    assert [cmd[cmd.index("--adapter") + 1] for cmd, _ in calls] == [
-        "aiohttp-control",
-        "javalin",
-        "javalin",
-        "aiohttp-control",
-    ]
-    assert {env["BENCH_HEALTH_SEED"] for _, env in calls} == {cohort["seed"]}
-    assert cohort["anchor_exit_codes"] == {"before": 0, "after": 0}
-    assert cohort["adapters"] == [{"language": "java", "adapter": "javalin"}]
-    assert cohort["rounds"] == [cohort["adapters"]] * 2
-    assert cohort["harness_revision"] == "f" * 64
-    assert [outcome["exit_code"] for outcome in cohort["outcomes"]] == [1, 0]
-    for (command, env), outcome in zip(calls[1:-1], cohort["outcomes"], strict=True):
-        assert command[2:5] == ["-m", "harness", "run"]
-        assert command[command.index("--adapter") + 1] == outcome["adapter"]
-        assert command[command.index("--load-cpus") + 1] == "0,2"
-        assert env["BENCH_HEALTH_SEED"] == cohort["seed"]
-        assert not Path(env["BENCHMARK_SSH_CONFIG"]).exists()
-        log = (
-            evidence
-            / f"launch-{outcome['launch']}"
-            / f"{outcome['language']}-{outcome['adapter']}.log"
-        )
-        assert log.read_text() == "synthetic benchmark log\n"
-
-
-def test_target_revision_must_match_dispatch_before_tool_setup(runner, monkeypatch):
-    def unexpected(*args):
-        pytest.fail("A mismatched revision started setup")
-
-    runner["GITHUB_SHA"] = "b" * 40
-    monkeypatch.setattr(benchmark_actions, "install_generator", unexpected)
-    with pytest.raises(ValueError, match="target revision must match"):
-        benchmark_actions.run_cohort(runner)
-
-
-def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohort(
-    runner, tmp_path, monkeypatch
-):
-    settings = {
-        "BENCHMARK_ENDPOINT": "http://192.0.2.10:8080",
-        "BENCHMARK_SSH_DESTINATION": "bench@192.0.2.10",
-        "BENCHMARK_SSH_PRIVATE_KEY": "ephemeral-example-private-key",
+def staged_runner(env, runner):
+    stage = runner / "benchmark-stage"
+    stage.mkdir()
+    record = {
+        "identity": benchmark_actions.stage_identity(env),
+        "profiles": benchmark_actions.validate_selection(env),
+        "order_seed": "f" * 32,
+        "seeds": {s: "a" * 32 for s in SCENARIOS},
+        "phase": {"start": {"monotonic_ns": int(monotonic() * 1e9)}, "end": {}},
     }
-    (tmp_path / CONNECTION_FILE).write_text(json.dumps(settings))
-    runner["BENCHMARK_MANAGED_TARGET"] = "true"
-    runner["ACTIONS_RUNTIME_TOKEN"] = "fixture-token"
-    runner["ACTIONS_RESULTS_URL"] = "https://fixture"
+    write_json(stage / "stage.json", record)
+    return runner / "benchmark-evidence/cycle"
 
-    def cohort(env, *, results, checkpoint, budget):
-        assert callable(budget)
-        assert callable(checkpoint)
-        assert "ACTIONS_RUNTIME_TOKEN" not in env
-        assert "ACTIONS_RUNTIME_TOKEN" not in runner
-        assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
-        assert "BENCHMARK_SSH_PRIVATE_KEY" not in runner
-        results.mkdir(parents=True)
-        (results / "generator.log").write_text(settings["BENCHMARK_ENDPOINT"])
-        return 0
 
-    assert benchmark_hosting.run_action("run", runner, cohort) == 0
-    with pytest.raises(ValueError, match="private connection"):
-        benchmark_hosting.run_action("audit", runner, cohort)
-    runner["BENCHMARK_SCENARIO"] = "json"
-    assert benchmark_hosting.run_action("audit", runner, cohort) == 0
+@pytest.mark.parametrize("failed_launch", [None, 2])
+def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
+    runner, tmp_path, monkeypatch, failed_launch
+):
+    from harness import cycle_measure
+
+    builds = {}
+    observed = []
+
+    @contextmanager
+    def prepare(profile, adapters, ssh_config):
+        assert isinstance(profile, TargetProfile)
+        assert profile.ssh_destination == "user@target"
+        assert not ssh_config.is_relative_to(tmp_path / "benchmark-evidence")
+        assert (ssh_config.parent / "target.key").stat().st_mode & 0o777 == 0o600
+        assert (ssh_config.parent / "known_hosts").read_text() == "known-host-key\n"
+        for a in adapters:
+            builds[f"{a.language}/{a.name}"] = {
+                "build_sha256": "a" * 64,
+                "dependencies_sha256": "d" * 64,
+                "build_id": "private",
+            }
+        yield builds
+
+    def measure(adapter, work, profile, stage, build, n, order, *, ssh_config, generator_host):
+        assert ssh_config.is_file() and set(order) == set(SCENARIOS)
+        assert build is builds[f"{adapter.language}/{adapter.name}"]
+        assert generator_host["by_workload"]["health"]["cpu_ids"] == [0, 2]
+        observed.append((adapter.name, n))
+        (work / "evidence.tar.gz").write_bytes(b"synthetic archive")
+        (work / "evidence.tar.gz.sha256").write_text("checksum")
+        return int(n == failed_launch)
+
+    def reference(target, *, environment):
+        assert not any(key.startswith("ACTIONS_") or "PRIVATE_KEY" in key for key in environment)
+        assert target.is_file()
+        return {"small": [1] * 5}
+
+    monkeypatch.setattr(benchmark_actions, "prepared_target_builds", prepare)
+    monkeypatch.setattr(cycle_measure, "measure_launch", measure)
+    monkeypatch.setattr(benchmark_actions, "run_reference_check", reference)
+    results = staged_runner(runner, tmp_path)
+    uploads = []
+
+    def checkpoint(root, folder, cohort, markers):
+        assert markers and root == results
+        assert read_json(root / "cohort.json")["launches"] == cohort["launches"]
+        assert folder is None or sorted(p.name for p in folder.iterdir()) == [
+            "evidence.tar.gz",
+            "evidence.tar.gz.sha256",
+        ]
+        uploads.append(folder.name if folder else "manifest")
+
+    assert benchmark_actions.run_cycle(runner, results=results, checkpoint=checkpoint) == int(
+        failed_launch is not None
+    )
+    last = failed_launch or 6
+    assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
+    assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1)), "manifest"]
+    cohort = read_json(results / "cohort.json")
+    assert set(cohort["reference_path"]) == {"before", "after"}
+    assert cohort["harness_revision"] == "f" * 64
+    assert "private" not in json.dumps(cohort)
+    assert all(
+        row["order"] == benchmark_actions.cycle_order(cohort["order_seed"], row["launch"])
+        for row in cohort["launches"]
+    )
+    assert all(set(span) == {"start", "end"} for span in cohort["phases"].values())
 
 
 @pytest.mark.parametrize(
-    ("name", "value"),
+    ("key", "value"),
     [
         ("GITHUB_REF", "refs/heads/develop"),
         ("GITHUB_REF", "refs/heads/Main"),
@@ -200,15 +160,14 @@ def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohor
         ("GITHUB_EVENT_NAME", "push"),
     ],
 )
-def test_cohort_requires_manual_dispatch_on_exact_main(runner, tmp_path, name, value):
-    runner[name] = value
-    with pytest.raises(ValueError, match="Dispatch the benchmark manually from refs/heads/main"):
-        benchmark_actions.run_cohort(runner)
-    assert not (tmp_path / "benchmark-evidence").exists()
+def test_dispatch_requires_reviewed_main(runner, key, value):
+    runner[key] = value
+    with pytest.raises(ValueError, match="Dispatch the benchmark manually"):
+        benchmark_actions.stage(runner)
 
 
 @pytest.mark.parametrize(
-    "name",
+    "key",
     [
         "BENCHMARK_SSH_DESTINATION",
         "BENCHMARK_ENDPOINT",
@@ -216,39 +175,41 @@ def test_cohort_requires_manual_dispatch_on_exact_main(runner, tmp_path, name, v
         "BENCHMARK_SSH_HOST_KEYS",
     ],
 )
-def test_cohort_requires_each_connection_secret(runner, tmp_path, name):
-    runner[name] = ""
-    with pytest.raises(ValueError, match=f"Configure {name} in the benchmark-handoff environment"):
-        benchmark_actions.run_cohort(runner)
-    assert not (tmp_path / "benchmark-evidence").exists()
+def test_connection_credentials_are_required(runner, tmp_path, key):
+    runner[key] = ""
+    with pytest.raises(ValueError, match=key):
+        benchmark_hosting.configure_target(runner, tmp_path, runner["GITHUB_SHA"])
 
 
-def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
+def test_target_revision_and_private_endpoint_validation(runner, tmp_path):
+    with pytest.raises(ValueError, match="target revision must match"):
+        benchmark_hosting.configure_target(runner.copy(), tmp_path, "b" * 40)
+    (tmp_path / "target.json").unlink()
     runner["BENCHMARK_ENDPOINT"] = "http://secret-host：8080"
     with pytest.raises(ValueError, match="benchmark_endpoint") as error:
-        benchmark_actions.run_cohort(runner)
+        benchmark_hosting.configure_target(runner, tmp_path, runner["GITHUB_SHA"])
     assert "secret-host" not in str(error.value)
 
 
 @pytest.mark.parametrize(
-    ("setting", "value"),
+    ("key", "value"),
     [
         ("load_cpus", [0, 0]),
         ("load_cores", 2),
         ("concurrency", True),
-        ("seconds", 29),
-        ("warmup_seconds", 14),
-        ("minimum_target_busy", 0),
-        ("minimum_target_busy", True),
-        ("minimum_target_busy", 1.0),
-        ("minimum_target_busy", 1.01),
+        ("seconds", 9),
+        ("warmup_seconds", 9),
+        ("later_warmup_seconds", 4),
+        ("launches", 9),
+        ("repeat", 3),
+        ("fixture_rate", -1),
     ],
 )
-def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
+def test_v7_rejects_ambiguous_measurement_profile(runner, key, value):
     profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
-    profiles["health"][setting] = value
+    profiles["health"][key] = value
     with pytest.raises(ValueError):
-        benchmark_actions.profile_arguments("health", json.dumps(profiles))
+        benchmark_actions.cycle_profiles(json.dumps(profiles))
 
 
 @pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [2, 1]), ([0, 1, 0, 1], [1, 2])])
@@ -265,11 +226,10 @@ def test_core_budget_resolves_distinct_cores_on_the_actual_runner(
     profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
     profiles["health"].pop("load_cpus")
     profiles["health"]["load_cores"] = 2
-    resolved, arguments = benchmark_actions.profile_arguments("health", json.dumps(profiles))
+    resolved = benchmark_actions.cycle_profiles(json.dumps(profiles))["health"]
 
     assert resolved["load_cpus"] == expected
     assert "load_cores" not in resolved
-    assert arguments[:2] == ["--load-cpus", ",".join(map(str, expected))]
 
 
 def test_core_budget_rejects_insufficient_guest_cores(runner, monkeypatch):
@@ -283,80 +243,96 @@ def test_core_budget_rejects_insufficient_guest_cores(runner, monkeypatch):
     profiles["health"].pop("load_cpus")
     profiles["health"]["load_cores"] = 2
     with pytest.raises(ValueError, match="only 1 distinct guest core"):
-        benchmark_actions.profile_arguments("health", json.dumps(profiles))
+        benchmark_actions.cycle_profiles(json.dumps(profiles))
 
 
-def test_runner_inventory_survives_generator_setup_failure(runner, tmp_path, monkeypatch):
-    def failed(*args):
-        raise ValueError("fixture build failure")
-
-    monkeypatch.setattr(benchmark_actions, "install_generator", failed)
-    with pytest.raises(ValueError, match="fixture build failure"):
-        benchmark_actions.run_cohort(runner)
-    assert (tmp_path / "benchmark-evidence/generator-host.json").is_file()
-
-
-def test_rejects_profiles_that_cannot_finish_before_target_lease(runner, monkeypatch):
-    runner["BENCHMARK_LOAD_PROFILES"] = json.dumps(
-        {scenario: {**PROFILE, "repeat": 80} for scenario in SCENARIOS}
+def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp_path):
+    settings = {
+        "BENCHMARK_ENDPOINT": "http://192.0.2.10:8080",
+        "BENCHMARK_SSH_DESTINATION": "bench@192.0.2.10",
+        "BENCHMARK_SSH_PRIVATE_KEY": "ephemeral-example-private-key",
+    }
+    write_json(tmp_path / CONNECTION_FILE, settings)
+    runner.update(
+        BENCHMARK_MANAGED_TARGET="true",
+        ACTIONS_RUNTIME_TOKEN="fixture-token",
+        ACTIONS_RESULTS_URL="https://fixture",
+        GITHUB_OUTPUT=str(tmp_path / "outputs"),
     )
-    monkeypatch.setattr(
-        benchmark_actions, "install_generator", lambda *_: pytest.fail("Started tool setup")
-    )
-    with pytest.raises(ValueError, match="target lease"):
-        benchmark_actions.run_cohort(runner)
 
+    def controller(env, *, results, checkpoint, budget):
+        assert callable(checkpoint) and callable(budget)
+        assert "ACTIONS_RUNTIME_TOKEN" not in env and "ACTIONS_RUNTIME_TOKEN" not in runner
+        assert "BENCHMARK_SSH_PRIVATE_KEY" not in runner
+        assert env["BENCHMARK_ENDPOINT"] == settings["BENCHMARK_ENDPOINT"]
+        results.mkdir(parents=True)
+        write_json(results / "generator-host.json", {})
+        write_json(results / "cohort.json", settings["BENCHMARK_SSH_DESTINATION"])
+        return 0
 
-def test_checkpoint_only_releases_disk_after_audited_evidence_is_uploaded(tmp_path, monkeypatch):
-    output = tmp_path / "launch-1"
-    output.mkdir()
-    log = output / "java-javalin.log"
-    log.write_text("completed")
-    for name in ("cohort.json", "generator-host.json"):
-        (tmp_path / name).write_text("{}")
-    uploads = []
-
-    def upload(command, *, check, timeout, env):
-        assert check
-        assert timeout > 0
-        assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
-        assert log.is_file()
-        uploads.append(command[2:])
-
-    monkeypatch.setattr(benchmark_hosting.subprocess, "run", upload)
-    cohort = {"scenario": "health", "github_run_attempt": "1"}
-    credentials = {"ACTIONS_RUNTIME_TOKEN": "fixture-token"}
+    assert benchmark_hosting.run_action("run", runner, controller) == 0
     with pytest.raises(ValueError, match="private connection"):
-        benchmark_hosting.checkpoint_launch(tmp_path, output, cohort, (b"completed",), credentials)
-    assert log.exists()
-    assert not uploads
-    benchmark_hosting.checkpoint_launch(tmp_path, output, cohort, (b"secret",), credentials)
-    assert uploads == [
-        [
-            "benchmark-health-1-launch-1",
-            tmp_path,
-            tmp_path / "cohort.json",
-            tmp_path / "generator-host.json",
-            log,
-        ]
-    ]
-    assert not output.exists()
+        benchmark_hosting.run_action("audit", runner, controller)
+    write_json(tmp_path / "benchmark-evidence/cycle/cohort.json", {})
+    benchmark_hosting.run_action("audit", runner, controller)
+    assert (tmp_path / "outputs").read_text() == "ready=true\n"
+    (tmp_path / "benchmark-manifest-uploaded").touch()
+    benchmark_hosting.run_action("audit", runner, controller)
+    assert (tmp_path / "outputs").read_text() == "ready=true\n"
 
 
-def test_slow_control_is_reserved_before_starting_a_candidate(monkeypatch):
+def test_budget_reserves_remaining_launches_and_final_environment_check(monkeypatch):
+    durations = [70, 110, 215, 110, 110, 215, 110]
     now = 0
     monkeypatch.setattr(benchmark_hosting, "monotonic", lambda: now)
-    budget = benchmark_hosting.budget_launches(PROFILE, SimpleNamespace(lease_seconds=900), now)
-    with budget.launch(anchor=True):
-        now = benchmark_hosting.COHORT_BUDGET // 2
-    with pytest.raises(TimeoutError, match="another launch"), budget.launch(anchor=False):
-        pytest.fail("Started a candidate without reserving the observed control time")
+    with pytest.raises(ValueError, match="target lease"):
+        benchmark_hosting.budget_launches(durations, SimpleNamespace(lease_seconds=330), now)
+    job = benchmark_hosting.budget_launches(durations, SimpleNamespace(lease_seconds=900), now)
+    now = 1700
+    with pytest.raises(TimeoutError, match="remaining launches"):
+        job.check(2)
+    job.check(6)
 
-    # A slow opening control reserves time while scheduling candidates. Once the final
-    # control is due, try it if the original launch estimate and final path check still fit.
-    now = benchmark_hosting.COHORT_BUDGET - 600
-    with budget.launch(anchor=True):
-        pass
+
+def test_audited_checkpoint_removes_evidence_only_after_upload(tmp_path, monkeypatch):
+    import tarfile
+    from subprocess import CalledProcessError
+
+    output = tmp_path / "launch-1"
+    output.mkdir()
+    source = tmp_path / "example"
+    source.write_text("completed")
+    for name in ("cohort.json", "generator-host.json"):
+        write_json(tmp_path / name, {})
+    with tarfile.open(output / "evidence.tar.gz", "w:gz") as archive:
+        archive.add(source, arcname="example")
+    (output / "evidence.tar.gz.sha256").write_text("checksum")
+    calls = []
+
+    def upload(cmd, *, check, timeout, env):
+        assert check and timeout > 0 and env["ACTIONS_RUNTIME_TOKEN"] == "fixture"
+        calls.append(cmd)
+        if len(calls) == 1:
+            raise CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(benchmark_hosting.subprocess, "run", upload)
+    args = (tmp_path, output, {"github_run_attempt": "1"})
+    creds = {"ACTIONS_RUNTIME_TOKEN": "fixture"}
+    with pytest.raises(ValueError, match="private connection"):
+        benchmark_hosting.checkpoint_launch(*args, (b"completed",), creds)
+    with pytest.raises(CalledProcessError):
+        benchmark_hosting.checkpoint_launch(*args, (b"SECRET",), creds)
+    assert output.exists()
+    benchmark_hosting.checkpoint_launch(*args, (b"SECRET",), creds)
+    assert calls[-1][2:] == [
+        "benchmark-cycle-1-launch-1",
+        tmp_path,
+        tmp_path / "cohort.json",
+        tmp_path / "generator-host.json",
+        output / "evidence.tar.gz",
+        output / "evidence.tar.gz.sha256",
+    ]
+    assert not output.exists()
 
 
 def test_reference_deadline_includes_stalled_ssh_setup(tmp_path, runner, monkeypatch):
@@ -385,3 +361,15 @@ exec sleep 20
         sleep(0.01)
     else:
         assert not stat.exists(), "Reference check left the SSH child running"
+
+
+def test_deadline_interrupts_a_blocked_launch_and_restores_the_handler():
+    import signal
+
+    previous = signal.getsignal(signal.SIGALRM)
+    job = benchmark_hosting.LaunchBudget([0], monotonic())
+    job.deadline = monotonic() + 0.05
+    with pytest.raises(benchmark_hosting.CycleDeadline), job.enforce_deadline():
+        sleep(1)
+    assert signal.getsignal(signal.SIGALRM) == previous
+    assert signal.getitimer(signal.ITIMER_REAL) == (0, 0)

@@ -68,7 +68,7 @@ jobs:
             ${{ runner.temp }}/benchmark-tools/gatling
             ${{ runner.temp }}/benchmark-tools/temurin-27
             ~/.m2/repository
-          key: benchmark-gatling-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
+          key: benchmark-gatling-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
       - name: Record the target and attempt before any provider mutation
         id: record
         if: inputs.target_mode != 'external'
@@ -137,3 +137,26 @@ jobs:
             ${{ runner.temp }}/benchmark-evidence/cycle/generator-host.json
           if-no-files-found: error
           retention-days: 30
+
+  power-off:
+    name: Verify the benchmark target is released
+    needs: benchmark
+    if: always() && inputs.java_reviewed && github.ref == 'refs/heads/main' && inputs.target_mode != 'external'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: benchmark-lifecycle
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - uses: ./.github/actions/delete-benchmark-target
+        with:
+          run-id: ${{ github.run_id }}
+          attempt: ${{ github.run_attempt }}
+          scaleway-key: ${{ secrets.BENCHMARK_SCALEWAY_SECRET_KEY }}
