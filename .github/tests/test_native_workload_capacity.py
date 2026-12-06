@@ -399,7 +399,7 @@ def test_websocket_replay_measures_continuous_and_accumulated_sender_idle(tmp_pa
 @pytest.mark.parametrize(
     ("scenario", "file", "expected"),
     [
-        ("catalog", "zrk.json", "insufficient_client_load"),
+        ("download", "zrk.json", "insufficient_client_load"),
         ("json", "zrk.json", "missing_http_occupancy"),
         ("webhook", "measurement/signatures.tsv", "webhook_signature_mismatch"),
         ("websocket", "sender.tsv", "websocket_write_wait_mismatch"),
@@ -412,7 +412,7 @@ def test_current_publisher_replays_occupancy_and_webhook_signatures(
         if i != 2 or key != scenario:
             return
         path = prefix + "windows/probe-1/" + file
-        if key == "catalog":
+        if key == "download":
             # Other lanes and the optimistic summary still claim full participation.
             lane = entries[path]["closed_window"]["occupancy_by_connection"][0]
             lane.update(idle_ns=250_000_001, longest_gap_ns=250_000_001)
@@ -521,13 +521,19 @@ def test_deferred_latency_cannot_move_busy_time_between_lanes(tmp_path):
         check()
 
 
-def test_each_workload_freezes_both_idle_limits_into_qualified_board_identity(tmp_path, monkeypatch):
+def test_each_workload_freezes_both_idle_limits_into_qualified_board_identity(
+    tmp_path, monkeypatch
+):
     from harness.scoring import comparison_identity
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
-    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6)
+    monkeypatch.setitem(RUN, "outcomes", {"measurement": "success", "cleanup": "success"})
+    snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, manifest=True)
     qualify_snapshot(snapshot)
     policy = snapshot["scoring"]
+    policy["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"]["control"][
+        "wheelhouse_sha256"
+    ]
     original = comparison_identity(snapshot, policy)
     assert original
     frozen = policy["qualification"]["load_profiles"]["websocket"]
