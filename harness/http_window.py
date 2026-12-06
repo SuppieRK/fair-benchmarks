@@ -1,6 +1,6 @@
 """Reconcile native HTTP/1.1 window counts with workload verification evidence."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from math import ceil
 from mmap import ACCESS_READ, mmap
@@ -312,10 +312,26 @@ def verify_histogram_time(evidence, transport, worker, workers):
 
 
 def keyed_receipts(path, worker, workers, issued, expected, latency_limits, *, transport=None):
+    records = read_keyed_receipts(path, worker, workers, issued, expected, latency_limits)
+    if transport is None or transport["schema"] < 4:
+        yield from records
+        return
+    duration = latency_limits["measured"]
+    drain = latency_limits["drain"] - duration
+    timings = defaultdict(ConnectionTime)
+    for record in records:
+        timings[record.connection].include(
+            record.phase, record.latency_ns, record.latency_ns, 1, duration, drain
+        )
+        yield record
+    for lane, bounds in timings.items():
+        bounds.verify(transport, [lane])
+
+
+def read_keyed_receipts(path, worker, workers, issued, expected, latency_limits):
     receipts = path / f"worker-{worker}.receipts"
     observed = Counter()
     seen = {}
-    timings = {}
     if receipts.exists() and receipts.stat().st_size:
         with receipts.open("rb") as file, mmap(file.fileno(), 0, access=ACCESS_READ) as data:
             start = 0
@@ -338,23 +354,9 @@ def keyed_receipts(path, worker, workers, issued, expected, latency_limits, *, t
                     raise ValueError("Unreconciled HTTP receipt identity or phase")
                 seen[connection] = sequence
                 observed[phase] += 1
-                if transport is not None and transport["schema"] >= 4:
-                    if connection not in timings:
-                        timings[connection] = ConnectionTime()
-                    duration = latency_limits["measured"]
-                    timings[connection].include(
-                        phase,
-                        latency_ns,
-                        latency_ns,
-                        1,
-                        duration,
-                        latency_limits["drain"] - duration,
-                    )
                 yield Receipt(connection, sequence, phase, latency_ns, body)
     if any(observed[phase] != expected[phase] for phase in PHASES):
         raise ValueError(f"HTTP receipt file does not reconcile for worker {worker}")
-    for lane, bounds in timings.items():
-        bounds.verify(transport, [lane])
 
 
 def generator_utilization(transport, cpu_capacity):
