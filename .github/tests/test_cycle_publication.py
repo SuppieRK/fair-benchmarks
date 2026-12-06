@@ -518,6 +518,9 @@ def test_qualified_v3_measurement_is_independent_of_cleanup(tmp_path):
     )
     snapshot = read_json(release / "snapshot.json")
     qualify_snapshot(snapshot)
+    webhook = snapshot["scenarios"]["webhook"]["adapters"][SERVER]
+    assert webhook["windows"][0]["generator_invocation_busy"] == 0.1
+    assert webhook["windows"][0]["generator_busy"] == pytest.approx(0.05)
     snapshot["conclusion"] = "failure"
     qualification = snapshot["scoring"]["qualification"]
     assert snapshot_scores(snapshot) == {}
@@ -654,3 +657,47 @@ def test_probe_must_match_native_zrk_capacity_evidence(tmp_path, monkeypatch, ch
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
     qualify_snapshot(snapshot)
     assert not snapshot_scores(snapshot)
+
+
+def test_bundled_probe_requires_headroom_during_native_traffic(tmp_path):
+    def edit(i, key, entries, prefix):
+        if i not in (2, 5) or key != "webhook":
+            return
+        probe = prefix + "windows/probe-1/"
+        readings = [
+            json.loads(row) for row in entries[probe + "generator-resources.ndjson"].splitlines()
+        ]
+        for point in readings:
+            point["values"]["workload_process"]["cpu_seconds"] = (
+                point["clock"]["monotonic_ns"] * 2 / 1e9
+            )
+        entries[probe + "generator-resources.ndjson"] = b"".join(
+            json.dumps(point).encode() + b"\n" for point in readings
+        )
+
+    cycle_artifacts(tmp_path, bundles=True, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    release = tmp_path / "release"
+    build_snapshot(
+        tmp_path,
+        release,
+        {
+            **RUN,
+            "target_contract_version": 3,
+            "outcomes": {"measurement": "success", "cleanup": "success"},
+        },
+        read_json(Path("site/scoring.json")),
+        main_sequence=5,
+    )
+    snapshot = read_json(release / "snapshot.json")
+    result = snapshot["scenarios"]["webhook"]["adapters"][SERVER]
+    for window in (result["windows"][1], result["windows"][4]):
+        probe = window["concurrency_probe"]
+        assert probe["generator_busy"] == 1
+        assert probe["generator_invocation_busy"] == 0.1
+    assert result["qualification"]["flags"] == ["concurrency_probe_inconclusive"]
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    assert snapshot_scores(snapshot) == {}

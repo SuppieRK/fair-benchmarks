@@ -306,7 +306,7 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     native = window.get("window") or {}
     seconds = window.get("measured_seconds")
     interval = target_interval(native, invocation, seconds)
-    edges = traffic_edges(context["target_timeline"], interval)
+    edges = traffic_edges(context.get("target_timeline", []), interval)
     shares = None
     if edges:
         cpus = context["target"].get("cpu_ids")
@@ -358,7 +358,7 @@ def public_window(documents, name, window, cpu_context):
                 if type(value) is int and value >= 0
             }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
-    if cpu_context and cpu_context.get("_cycle", {}).get("contract_version") == 3:
+    if cpu_context and cpu_context.get("target_contract_version") == 3:
         summary["target_invocation_steal_by_cpu"] = shares
         shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
     summary["target_steal_by_cpu"] = shares
@@ -588,17 +588,18 @@ def workload_result(documents, details, digest, cohort, *, control, include_prob
     result = document(documents, RESULT_DOCUMENT)
     validate_evidence_profile(cohort, profile, deployment, result)
     load_profile = cohort["load_profile"]
+    cpu_context = {**details, "target_contract_version": cohort.get("target_contract_version")}
     windows = measured_windows(
         documents,
         result,
         load_profile["repeat"],
-        details if cohort["methodology_version"] >= 5 else None,
+        cpu_context if cohort["methodology_version"] >= 5 else None,
     )
     if cohort["methodology_version"] >= 6:
         attach_pair_evidence(
             windows,
             documents,
-            details,
+            cpu_context,
             load_profile,
             control or not include_probe,
             cycle=cohort["methodology_version"] == 7,
