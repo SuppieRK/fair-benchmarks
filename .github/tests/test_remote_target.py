@@ -412,6 +412,7 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     durations = []
 
     def sample_short_reference(endpoint, *, transfer_seconds=None):
+        assert os.sched_getaffinity(0) == set(selected)
         durations.append(transfer_seconds)
         return sample(endpoint, transfer_seconds=0.1)
 

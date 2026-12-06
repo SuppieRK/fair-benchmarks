@@ -22,6 +22,8 @@ RESULT_DOCUMENT = "result.json"
 
 def cycle_window_verdict(window):
     """Preserve hard failures even when CPU saturation was the first legacy verdict."""
+    if window.get("corpus_exhausted"):
+        return "fixture_exhausted"
     observed = window["verdict"]
     if observed not in {"generator_limited", "target_cpu_steal"}:
         return observed
@@ -57,6 +59,11 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "load_cpus": load["load_cpus"],
         "concurrency": load["concurrency"],
         "fixture_rate": cycle_fixture_rate(scenario, load),
+        **(
+            {"fixture_rows_per_connection": load["fixture_rows_per_connection"]}
+            if "fixture_rows_per_connection" in load
+            else {}
+        ),
         "seconds": specs[1][1],
         "warmup_seconds": specs[0][1],
         "repetitions": 1,

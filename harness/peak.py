@@ -34,7 +34,7 @@ from harness.measure import (
     gatling_command,
     websocket_endpoint,
 )
-from harness.peak_http import HttpFixtures, offered_json, shard_sizes
+from harness.peak_http import HttpFixtures, fixture_capacity, offered_json, shard_sizes
 from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
@@ -435,10 +435,11 @@ class ZrkWindows:
         threads = self.threads
         fixture_count = fixture_rate(config) * seconds
         args = ()
+        minimum_rows = getattr(config, "fixture_rows_per_connection", 0)
         if config.scenario == "json":
             corpus = self.workspace / "json-input" / path.name
             corpus.parent.mkdir(exist_ok=True)
-            sizes = shard_sizes(fixture_count, self.connections, threads)
+            sizes = shard_sizes(fixture_count, self.connections, threads, minimum_rows)
             required_bytes = sum(sizes) * (max(EVENTS) + 1024)
             if shutil.disk_usage(corpus.parent).free < required_bytes:
                 raise ValueError(
@@ -449,7 +450,9 @@ class ZrkWindows:
             write_hash_manifest(path / "corpus.sha256", corpus, corpus.iterdir())
             args = (corpus, "sharded")
         elif self.fixtures:
-            args = self.fixtures.arguments(path, seed, fixture_count, self.connections, threads)
+            args = self.fixtures.arguments(
+                path, seed, fixture_count, self.connections, threads, minimum_rows
+            )
         url = f"{endpoint}/{LOAD[config.scenario][0]}"
         command = [
             *self.prefix,
@@ -515,6 +518,15 @@ class ZrkWindows:
                 verify if config.scenario in {"upload", "catalog"} else None,
                 cpu_capacity=self.cpu_capacity,
             )
+            if config.scenario in {"json", "upload"}:
+                details["fixture_capacity"] = fixture_capacity(
+                    config.scenario,
+                    fixture_rate(config) * seconds,
+                    details["issued_by_connection"],
+                    self.threads,
+                    getattr(config, "fixture_rows_per_connection", 0),
+                    details["generator_capacity"]["exhausted_connections"],
+                )
             self.record_offered_inputs(path, details)
             body_bytes = details.get("input", {}).get("request_body_bytes", 0)
             if details["http_message_bytes"]["upload"] < body_bytes + details["issued"] * len(

@@ -23,11 +23,33 @@ from harness.http_window import cyclic_slot, file_band, shard_slot
 from harness.runtime import write_json
 
 
-def shard_sizes(planned, connections, workers):
-    per_connection = ceil(planned * 1.15 / connections) + 32
+def rows_per_connection(planned, connections):
+    return ceil(planned * 1.15 / connections) + 32
+
+
+def shard_sizes(planned, connections, workers, minimum_rows=0):
+    per_connection = max(rows_per_connection(planned, connections), minimum_rows)
     return tuple(
         per_connection * ((connections - worker) // workers + 1) for worker in range(1, workers + 1)
     )
+
+
+def fixture_capacity(scenario, nominal, issued, workers, minimum_rows, exhausted):
+    sizes = shard_sizes(nominal, len(issued), workers, minimum_rows)
+    shards = []
+    for worker, count in enumerate(sizes):
+        capacity = ceil(count / 128) * 128 if scenario == "upload" else count
+        lanes = issued[worker::workers]
+        if any(n > (capacity - 1 - index) // len(lanes) + 1 for index, n in enumerate(lanes)):
+            raise ValueError("Generator admissions exceed the prepared fixture shard")
+        shards.append({"capacity": capacity, "consumed": sum(lanes)})
+    return {
+        "nominal_rows": nominal,
+        "busiest_connection_rows": max(issued),
+        "minimum_rows_per_connection": minimum_rows,
+        "shards": shards,
+        "exhausted_connections": exhausted,
+    }
 
 
 def upload_bytes(seed, slot, size):
@@ -101,10 +123,10 @@ class HttpFixtures:
     def catalog_inputs(self, path):
         return self.base / ("warmup" if path.name.startswith("warmup") else "measurement")
 
-    def arguments(self, path, seed, planned, connections, workers):
+    def arguments(self, path, seed, planned, connections, workers, minimum_rows=0):
         if self.scenario == "upload":
             scratch = self.workspace / "upload-input" / path.name
-            shards = shard_sizes(planned, connections, workers)
+            shards = shard_sizes(planned, connections, workers, minimum_rows)
             # Corpus blocks contain equally many files from each size band.
             # Allow for multipart framing, manifests and filesystem block rounding.
             required_bytes = sum(ceil(count / 128) * 128 for count in shards) * (

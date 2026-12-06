@@ -227,23 +227,33 @@ def bounded_samples(durations, limits):
     )
 
 
-def bounded_reference_phase(phase, bounds, cpus, methodology_version):
+def bounded_reference_phase(phase, bounds, cpus, methodology_version, generator_cpus=None):
     if not isinstance(phase, dict):
         return False
     if cpus is None:  # Frozen methodology 2 used one target CPU observation.
         return set(phase) == set(bounds) and all(
             bounded_samples(phase[name], limits) for name, limits in bounds.items()
         )
+    generator = phase.get("generator_cpu")
+    if generator_cpus is None:
+        generator_passes = bounded_samples(generator, bounds["generator_cpu"])
+    else:
+        generator_passes = (
+            bool(generator_cpus)
+            and isinstance(generator, dict)
+            and all(
+                bounded_samples(generator.get(str(cpu)), bounds["generator_cpu"])
+                for cpu in generator_cpus
+            )
+        )
     cores = phase.get("target_cpu")
     return (
-        bool(cpus)
+        generator_passes
+        and bool(cpus)
         and isinstance(cores, dict)
         and set(cores) == {str(cpu) for cpu in cpus}
         and all(bounded_samples(samples, bounds["target_cpu"]) for samples in cores.values())
-        and all(
-            bounded_samples(phase.get(name), bounds[name])
-            for name in ("small", "bulk", "generator_cpu")
-        )
+        and all(bounded_samples(phase.get(name), bounds[name]) for name in ("small", "bulk"))
         and all(
             transfer_rate(phase, direction, NETWORK_GATES[methodology_version].minimum_seconds)
             for direction in ("upload", "download")
@@ -265,7 +275,7 @@ def stable_target_environment(reference):
     )
 
 
-def bounded_reference(scenario, bounds, methodology_version):
+def bounded_reference(scenario, bounds, methodology_version, generator_cpus=None):
     readings = scenario.get("reference_path")
     cpus = None
     if methodology_version >= 3:
@@ -274,7 +284,7 @@ def bounded_reference(scenario, bounds, methodology_version):
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
         return False
     return all(
-        bounded_reference_phase(phase, bounds, cpus, methodology_version)
+        bounded_reference_phase(phase, bounds, cpus, methodology_version, generator_cpus)
         for phase in readings.values()
     )
 
@@ -429,7 +439,14 @@ def qualified_environment(snapshot, qualification):
             or not expected_runner.get(workload)
             or runner_capability(scenario.get("generator_host") or {}) != expected_runner[workload]
             or not qualified_anchor(scenario.get("anchor"), qualification, workload, version)
-            or not bounded_reference(scenario, bounds, snapshot["methodology_version"])
+            or not bounded_reference(
+                scenario,
+                bounds,
+                snapshot["methodology_version"],
+                scenario["load_profile"]["load_cpus"]
+                if snapshot.get("cycle", {}).get("target_contract_version", 0) >= 4
+                else None,
+            )
         ):
             return False
     return True

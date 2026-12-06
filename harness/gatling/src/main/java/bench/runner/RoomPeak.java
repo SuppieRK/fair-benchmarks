@@ -6,6 +6,7 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -21,6 +22,8 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -40,6 +43,18 @@ final class RoomPeak {
     private record Window(long start, long cutoff, long drainEnd) {}
     private record Publish(String id, int recipients, String body) {}
     private record SendOutcome(long completedAt, String status) {}
+    private record SenderReading(long sampledAt, long cpuNanos) {}
+
+    private static FutureTask<SenderReading> sampleSenderAtCutoff(long cutoff, long sender, long initialCpu) {
+        var metrics = ManagementFactory.getThreadMXBean();
+        var sample = new FutureTask<>(() -> {
+            await(cutoff);
+            long cpu = metrics.isThreadCpuTimeEnabled() ? metrics.getThreadCpuTime(sender) : -1;
+            return new SenderReading(System.nanoTime(), cpu < 0 || initialCpu < 0 ? -1 : cpu - initialCpu);
+        });
+        Thread.ofPlatform().daemon().name("sender-cutoff").start(sample);
+        return sample;
+    }
     private record Membership(String peer, String room) {}
     private record PendingPublish(int recipients, long admittedAt) {}
 
@@ -182,7 +197,7 @@ final class RoomPeak {
         }
     }
 
-    public static void main(String[] args) throws IOException, InterruptedException {
+    public static void main(String[] args) throws IOException, InterruptedException, ExecutionException {
         Path directory = Path.of(args[0]);
         URI endpoint = URI.create(args[1]);
         int seconds = Integer.parseInt(args[2]);
@@ -215,26 +230,40 @@ final class RoomPeak {
                 Files.write(directory.resolve("subscriptions.tsv"), subscriptionAcks, UTF_8);
                 try (var admissions = Files.newBufferedWriter(directory.resolve("admitted.tsv"), UTF_8);
                      var outcomes = Files.newBufferedWriter(directory.resolve("send-outcomes.tsv"), UTF_8)) {
+                    var metrics = ManagementFactory.getThreadMXBean();
+                    long initialCpu = metrics.isThreadCpuTimeEnabled() ? metrics.getCurrentThreadCpuTime() : -1;
                     long start = System.nanoTime();
                     long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
                     var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
+                    var sample = sampleSenderAtCutoff(cutoff, Thread.currentThread().threadId(), initialCpu);
+                    long ackWait = 0;
+                    long writeWait = 0;
                     peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
                     Files.writeString(directory.resolve("window.tsv"),
                             window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
                     var remaining = fixtures.iterator();
                     boolean canPublish = true;
-                    while (canPublish && remaining.hasNext() && slots.acquireBefore(window.cutoff())) {
+                    while (canPublish && remaining.hasNext()) {
+                        long waiting = System.nanoTime();
+                        boolean available = slots.acquireBefore(cutoff);
                         long admittedAt = System.nanoTime();
-                        if (admittedAt >= window.cutoff()) {
+                        ackWait += Math.max(0, Math.min(cutoff, admittedAt) - waiting);
+                        if (!available || admittedAt >= cutoff) {
                             break;
                         }
                         var fixture = remaining.next();
                         slots.admit(fixture.id(), fixture.recipients(), admittedAt);
                         admissions.write(fixture.id() + "\t" + admittedAt + "\n");
+                        long writing = System.nanoTime();
                         var outcome = send(publisher, fixture, window);
+                        writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
                         outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\n");
                         canPublish = outcome.status().equals("sent");
                     }
+                    var reading = sample.get();
+                    Files.writeString(directory.resolve("sender.tsv"), start + "\t" + cutoff + "\t"
+                            + reading.sampledAt() + "\t" + reading.cpuNanos() + "\t"
+                            + writeWait + "\t" + ackWait + "\n", UTF_8);
                     await(window.drainEnd());
                 }
             } finally {

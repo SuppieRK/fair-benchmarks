@@ -4,11 +4,12 @@ import hashlib
 import os
 import shutil
 from argparse import Namespace
+from math import ceil
 from pathlib import Path
 from random import Random
 
 from harness.automation import install_java
-from harness.corpus import fixed_seed
+from harness.corpus import EVENTS, FILES, ROOMS, WEBHOOK, fixed_seed
 from harness.measure import build_gatling, gatling_prefix, generator_java, websocket_endpoint
 from harness.peak import (
     MessageWindows,
@@ -18,6 +19,7 @@ from harness.peak import (
     record_window_input,
     timestamp,
 )
+from harness.peak_http import shard_sizes
 from harness.runtime import ROOT, read_json, sha256_file, write_hash_manifest, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk, checked_zrk
@@ -51,6 +53,47 @@ def window_plan(profile, launch, position):
     if launch in PROBE_LAUNCHES:
         windows.extend((("warmup-probe-1", 5, True), ("probe-1", 10, True)))
     return windows
+
+
+def staged_bytes(scenario, profile, seconds, doubled):
+    nominal = cycle_fixture_rate(scenario, profile) * seconds
+    if scenario in ("json", "upload"):
+        connections = profile["concurrency"] * (2 if doubled else 1)
+        workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+        sizes = shard_sizes(
+            nominal, connections, workers, profile.get("fixture_rows_per_connection", 0)
+        )
+        if scenario == "upload":
+            # Round each shard to full 128-row corpus blocks plus the sentinel.
+            return sum(ceil(count / 128) * 129 for count in sizes) * (
+                sum(FILES) // len(FILES) + 8192
+            )
+        return sum(sizes) * (max(EVENTS) + 1024)
+    if scenario in ("webhook", "websocket"):
+        sizes = WEBHOOK if scenario == "webhook" else ROOMS
+        return (nominal + 128) * (max(sizes) + 1024)
+    # Catalog's two query sets and the 129 download files have fixed sizes.
+    return 32 * 1024**2 if scenario in ("catalog", "download") else 0
+
+
+def check_fixture_disk(runner, profiles):
+    required = 0
+    for scenario, profile in profiles.items():
+        # Include every possible shuffled workload position before reserving the VM.
+        variants = {
+            spec
+            for launch in (0, 1, 2)
+            for position in (0, 1)
+            for spec in window_plan(profile, launch, position)
+        }
+        required += sum(
+            staged_bytes(scenario, profile, seconds, doubled) for _, seconds, doubled in variants
+        )
+    available = shutil.disk_usage(runner).free
+    if available < required:
+        raise ValueError(
+            f"Insufficient fixture disk on the load runner: {required} bytes required, {available} available"
+        )
 
 
 def gatling_command_prefix(directory, java_home):

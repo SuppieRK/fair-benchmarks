@@ -302,7 +302,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
         }
 
 
-def native_window(scenario, sample, at, name, seed):
+def native_window(scenario, sample, at, name, seed, contract=2):
     seconds = sample["measured_seconds"]
     end = at + seconds
     start, cutoff, drain = (t * 10**9 for t in (at, end, end + 1))
@@ -321,6 +321,11 @@ def native_window(scenario, sample, at, name, seed):
             monotonic_ns=stamp + 1,
             monotonic_after_ns=stamp + 2,
         )
+    if contract >= 4:
+        for edge, tick in (("target_before", at), ("target_after", end + 1)):
+            sample[edge]["host_cpu_ticks"] = {
+                f"cpu{i}": [tick * 100, 0, 0, 0, 0, 0, 0, 0] for i in range(2)
+            }
     invocation = phase_span(at, end + 1)
     invocation["target_roundtrips"] = dict.fromkeys(
         ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
@@ -332,10 +337,18 @@ def native_window(scenario, sample, at, name, seed):
 
     if scenario in ("webhook", "websocket"):
         files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain))
+        if scenario == "websocket" and contract >= 4:
+            files["sender.tsv"] = (
+                f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t0\t0\n".encode()
+            )
     else:
         conns = sample["concurrency"]
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
         sample["generator_resource_limits"] = {"cpu_capacity": 2}
+        if contract >= 4 and scenario in ("json", "upload"):
+            from harness.peak_http import fixture_capacity
+
+            sample["fixture_capacity"] = fixture_capacity(scenario, 8 * seconds, issued, 2, 256, 0)
         files["zrk.json"] = {
             "config": {"launched": conns},
             "errors": {"connect": 0},
@@ -368,7 +381,11 @@ def native_window(scenario, sample, at, name, seed):
         deferred = scenario in ("upload", "catalog")
         sample["p95_ms"] = 0.01
         sample["groups"] = {
-            "measured": {"latency_samples": count, "latency_histogram_us": [[10, count]], "p95_ms": 0.01},
+            "measured": {
+                "latency_samples": count,
+                "latency_histogram_us": [[10, count]],
+                "p95_ms": 0.01,
+            },
             "drain": {"latency_samples": 0, "latency_histogram_us": [], "p95_ms": None},
         }
         if scenario == "upload":
@@ -457,6 +474,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
             for key in ("upload", "download")
         },
     }
+    if contract >= 4:
+        reference["generator_cpu"] = {str(cpu): [10] * 5 for cpu in (0, 1)}
     if bundles:
         reference["target_environment"] = {"kernel": "fixture-kernel", "packages_sha256": "d" * 64}
     profile = {
@@ -486,6 +505,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         "launches": [],
         "reference_path": {"before": reference, "after": reference},
     }
+    if contract >= 4:
+        for scenario in ("json", "upload"):
+            cohort["load_profiles"][scenario]["fixture_rows_per_connection"] = 256
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -641,6 +663,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "concurrency": 4,
                 "seed": cohort["seeds"][scenario],
             }
+            if contract >= 4 and scenario in ("json", "upload"):
+                entries[prefix + "profile.json"]["fixture_rows_per_connection"] = 256
             baseline_rate = RATES.get(scenario, 100)
             entries[prefix + "result.json"] = {
                 "status": "measured",
@@ -701,7 +725,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                     end = at + sample_window["measured_seconds"] + 1
                     entries[directory_name + "phase.json"] = phase_span(at, end)
                     for file, value in native_window(
-                        scenario, sample_window, at, name, cohort["seeds"][scenario]
+                        scenario, sample_window, at, name, cohort["seeds"][scenario], contract
                     ).items():
                         entries[directory_name + file] = value
                     at = end

@@ -119,6 +119,41 @@ def steal_shares(before, after):
     return shares
 
 
+def bounded_steal(cpus, before, first, last, after):
+    """Bound the worst core's native-window steal with interior and enclosing samples."""
+    bounds = []
+    for cpu in cpus or ():
+        key = f"cpu{cpu}"
+        samples = [(point or {}).get(key, [])[:8] for point in (before, first, last, after)]
+        if any(len(row) != 8 or any(type(t) is not int or t < 0 for t in row) for row in samples):
+            return None
+        if any(a > b for start, end in zip(samples, samples[1:]) for a, b in zip(start, end)):
+            return None
+        outer = sum(samples[3]) - sum(samples[0])
+        inner = sum(samples[2]) - sum(samples[1])
+        if inner <= 0 or outer < inner:
+            return None
+        bounds.append(
+            (
+                (samples[2][7] - samples[1][7]) / outer,
+                min(1, (samples[3][7] - samples[0][7]) / inner),
+            )
+        )
+    if not bounds:
+        return None
+    return {"lower": max(row[0] for row in bounds), "upper": max(row[1] for row in bounds)}
+
+
+def steal_bound_verdict(bounds):
+    if bounds is None:
+        return "target_steal_unavailable"
+    if bounds["lower"] >= STEAL_SHARE_LIMIT:
+        return "target_cpu_steal"
+    if bounds["upper"] >= STEAL_SHARE_LIMIT:
+        return "target_steal_inconclusive"
+    return "pass"
+
+
 def steal_verdict(share):
     if share is None:
         return "target_steal_unavailable"
@@ -233,7 +268,13 @@ def plateau_verdict(window, scenario, references, profile):
 # High individual observations remain in evidence for cycle medians. A missing
 # reading or a failed correctness, generator or warm-up check cannot be averaged away.
 GENERATOR_SHARE_LIMIT = 0.90
-CYCLE_DIAGNOSTICS = {"network_limited", "rtt_limited", "target_cpu_steal", "generator_limited"}
+CYCLE_DIAGNOSTICS = {
+    "network_limited",
+    "rtt_limited",
+    "target_cpu_steal",
+    "target_steal_inconclusive",
+    "generator_limited",
+}
 
 
 def qualify_cycle_arm(window, scenario, references, profile):
@@ -244,6 +285,10 @@ def qualify_cycle_arm(window, scenario, references, profile):
         else ("measurement_cpu_share_upper_bound", "verification_thread_share")
     )
     readings = [window.get(key) for key in cpu_fields]
+    if "sender_cpu_share" in window:
+        readings.append(window["sender_cpu_share"])
+    if "target_steal_bounds" in window:
+        verdicts.append(steal_bound_verdict(window["target_steal_bounds"]))
     if all(numeric(value) and value >= 0 for value in readings):
         window["generator_share"] = max(readings)
         if max(readings) >= GENERATOR_SHARE_LIMIT:
@@ -251,7 +296,9 @@ def qualify_cycle_arm(window, scenario, references, profile):
     else:
         verdicts.append("generator_evidence_missing")
     reasons = set(window.get("generator_limit_reasons") or [])
-    if window.get("verdict") == "generator_limited" or reasons - {
+    if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
+        verdicts.append("fixture_exhausted")
+    elif window.get("verdict") == "generator_limited" or reasons - {
         "process_cpu_at_or_near_capacity",
         "lua_worker_saturation",
     }:
@@ -270,6 +317,14 @@ def qualify_cycle_arm(window, scenario, references, profile):
 def cycle_qualification(windows):
     flags = []
     summary = {"flags": flags, "probe_ratio": None}
+    exhausted = any(
+        arm.get("verdict") == "fixture_exhausted"
+        or arm.get("warmup_verdict") == "fixture_exhausted"
+        for window in windows
+        for arm in (window, window.get("concurrency_probe") or {})
+    )
+    if exhausted:
+        flags.append("fixture_exhausted")
     if [w["launch"] for w in windows] != list(range(1, 7)) or any(
         w["verdict"] != "pass" for w in windows
     ):
@@ -292,7 +347,16 @@ def cycle_qualification(windows):
         flags.append("network_limited")
     if rtt >= RTT_SHARE_LIMIT:
         flags.append("rtt_limited")
-    if steal >= STEAL_SHARE_LIMIT:
+    if any("target_steal_bounds" in window for window in windows):
+        bounds = {
+            key: median(w["target_steal_bounds"][key] for w in windows)
+            for key in ("lower", "upper")
+        }
+        summary["median_target_steal_bounds"] = bounds
+        verdict = steal_bound_verdict(bounds)
+        if verdict != "pass":
+            flags.append(verdict)
+    elif steal >= STEAL_SHARE_LIMIT:
         flags.append("target_cpu_steal")
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(

@@ -53,18 +53,26 @@ def check_reference_path(profile, *, environment):
             if reply.get("ready") is not True:
                 raise ValueError("External benchmark reference endpoint did not become ready")
             check_contract(reply)
-            samples = sample_reference(
-                profile.benchmark_endpoint, transfer_seconds=TRANSFER_SECONDS
+            affinity = os.sched_getaffinity(0)
+            selected = (
+                set(json.loads(environment["BENCHMARK_REFERENCE_CPUS"]))
+                if "BENCHMARK_REFERENCE_CPUS" in environment
+                else affinity
             )
-            samples.update(
-                target_cpu=reply["target_cpu"],
-                generator_cpu=target_cpu_reference(
-                    json.loads(environment["BENCHMARK_REFERENCE_CPUS"])
-                    if "BENCHMARK_REFERENCE_CPUS" in environment
-                    else None
-                ),
-                target_environment=reply["target_environment"],
-            )
+            if not selected or not selected <= affinity:
+                raise ValueError("Reference CPUs are outside the generator affinity")
+            try:
+                os.sched_setaffinity(0, selected)
+                samples = sample_reference(
+                    profile.benchmark_endpoint, transfer_seconds=TRANSFER_SECONDS
+                )
+                samples.update(
+                    target_cpu=reply["target_cpu"],
+                    generator_cpu=target_cpu_reference(),
+                    target_environment=reply["target_environment"],
+                )
+            finally:
+                os.sched_setaffinity(0, affinity)
             channel.send("stop")
             if process.wait(timeout=15):
                 raise ValueError("External benchmark reference endpoint failed to stop")
