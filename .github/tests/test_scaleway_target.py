@@ -346,3 +346,88 @@ def test_recovery_uses_completed_source_attempt_identity(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="cleanup from main"):
         target.run("recover", {**environment, "GITHUB_REF": "refs/heads/develop"})
     assert seen == [(LABEL, "/instance/v1/zones/nl-ams-2")]
+
+
+def test_persistent_target_survives_cleanup_and_stale_receipt_cannot_stop_next_attempt(
+    monkeypatch, tmp_path
+):
+    from harness.scaleway_lifecycle import Instance
+
+    provider = Provider()
+    server = provider.add(
+        "servers",
+        state="stopped",
+        tags=["retained", "fair-benchmarks-11"],
+        commercial_type="STANDARD2-A2C-8G",
+        public_ips=[{"address": "192.0.2.10", "family": "inet"}],
+    )
+    group = provider.add(
+        "security_groups",
+        project_default=False,
+        inbound_default_policy="drop",
+        stateful=True,
+        servers=[{"id": server["id"]}],
+    )
+    server["security_group"] = {"id": group["id"]}
+    powers = []
+    rules = []
+
+    def request(method, path, payload=None):
+        if path.endswith("/action"):
+            powers.append(payload["action"])
+            server["state"] = {"poweron": "running", "poweroff": "stopped"}[payload["action"]]
+        elif path.endswith("/rules"):
+            rules.append(payload["rules"])
+        elif method == "GET":
+            return {"security_group": group} if path.endswith(group["id"]) else {"server": server}
+        else:
+            assert method == "PATCH" and path.endswith(server["id"])
+            server.update(payload)
+        return {}
+
+    monkeypatch.setattr(provider, "request", request)
+    monkeypatch.setattr(provider, "instance", lambda identity: Instance(provider, identity))
+    monkeypatch.setattr(target, "Scaleway", lambda *_: provider)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr("harness.scaleway_lifecycle.sleep", lambda _: None)
+    revision = "c" * 40
+
+    def ssh(argv, **kwargs):
+        assert "StrictHostKeyChecking=yes" in argv
+        assert argv[-1] == f"fair-benchmarks-prepare {revision}"
+        return CompletedProcess(argv, 0, revision + "\n")
+
+    monkeypatch.setattr(target.subprocess, "run", ssh)
+    env = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_RUN_ID": "220",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_REPOSITORY_ID": "11",
+        "GITHUB_REPOSITORY": "example/fair-benchmarks",
+        "GITHUB_SHA": revision,
+        "RUNNER_TEMP": str(tmp_path),
+        "BENCHMARK_TARGET_MODE": "persistent",
+        "BENCHMARK_SCALEWAY_PROJECT_ID": PROJECT,
+        "BENCHMARK_SCALEWAY_INSTANCE_ID": server["id"],
+        "BENCHMARK_SCALEWAY_ZONE": "nl-ams-1",
+        "BENCHMARK_SCALEWAY_SECRET_KEY": "fixture",
+        "BENCHMARK_SSH_PRIVATE_KEY": "fixture private key",
+        "BENCHMARK_SSH_HOST_KEYS": "192.0.2.10 ssh-ed25519 fixture",
+    }
+    target.run("record", env)
+    target.run("provision", env)
+    assert powers == ["poweron"]
+    assert LABEL in server["tags"]
+    assert [r["ip_range"] for r in rules[-1]] == ["1.1.1.1/32"] * 2
+    connection = json.loads((tmp_path / target.CONNECTION_FILE).read_text())
+    assert json.loads(connection["BENCHMARK_TARGET_PROFILE"])["revision"] == revision
+    target.run("teardown", env)
+    target.run("teardown", env)
+    assert powers == ["poweron", "poweroff"]
+    assert rules[-1] == []
+    assert server["tags"] == ["retained", "fair-benchmarks-11"]
+    server["tags"].append("fair-benchmarks-11-221-1")
+    server["state"] = "running"
+    target.run("teardown", env)
+    assert server["state"] == "running" and powers == ["poweron", "poweroff"]

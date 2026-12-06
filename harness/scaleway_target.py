@@ -1,4 +1,4 @@
-"""Own a disposable Scaleway target for one GitHub Actions run attempt."""
+"""Lease a persistent or disposable Scaleway target for one GitHub Actions attempt."""
 
 import argparse
 import base64
@@ -14,7 +14,6 @@ from time import monotonic, sleep
 from urllib.parse import urlencode
 from uuid import UUID
 
-from harness.benchmark_handoff import handoff_key
 from harness.benchmark_hosting import CONNECTION_FILE, ssh_config
 from harness.benchmark_run import completed_attempt
 from harness.remote_target import worker_command
@@ -369,13 +368,81 @@ def host_key(instance, address, deadline):
     raise TimeoutError("Scaleway did not confirm the new SSH host key")
 
 
-def provision(lease, environment, runner):
+def reviewed_revision(environment):
     revision = environment["GITHUB_SHA"]
     repository = environment["GITHUB_REPOSITORY"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(
         r"[\w.-]+/[\w.-]+", repository
     ):
         raise ValueError("Expected the GitHub repository and exact reviewed revision")
+    return revision, repository
+
+
+def verify_connection(
+    runner, root, address, private_key, known_hosts, zone, plan, revision, command, deadline
+):
+    destination = f"benchmark@{address}"
+    settings = {
+        # The workload contract measures plain HTTP to the isolated benchmark target.
+        "BENCHMARK_ENDPOINT": f"http://{address}:{PUBLIC_PORT}",  # NOSONAR(S5332)
+        "BENCHMARK_SSH_DESTINATION": destination,
+        "BENCHMARK_SSH_PRIVATE_KEY": private_key,
+        "BENCHMARK_SSH_HOST_KEYS": known_hosts,
+        "BENCHMARK_TARGET_PROFILE": json.dumps(
+            {
+                "checkout": CHECKOUT,
+                "python": WORKER,
+                "workspace_dir": WORKSPACE,
+                "revision": revision,
+                "backend_port": BACKEND_PORT,
+                "traffic_path": "Scaleway IPv4 to target loopback via nftables "
+                + sha256_file(BOOTSTRAP.with_name("install-benchmark-route.sh")),
+                "lease_seconds": SESSION_LEASE,
+                "machine": {
+                    "provider": "Scaleway",
+                    "plan": plan,
+                    "zone": zone,
+                },
+            }
+        ),
+    }
+    ssh = ssh_config(root, private_key, known_hosts)
+    while monotonic() < deadline:
+        ready = subprocess.run(
+            [
+                "ssh",
+                "-T",
+                "-F",
+                ssh,
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "--",
+                destination,
+                command,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if ready.returncode == 0 and ready.stdout.strip() == revision:
+            path = runner / CONNECTION_FILE
+            path.touch(mode=0o600, exist_ok=False)
+            write_json(path, settings)
+            print("Verified the reviewed target checkout over pinned SSH.")
+            return
+        if command.startswith("fair-benchmarks-prepare ") and ready.returncode not in {0, 255}:
+            raise RuntimeError("The target rejected preparation of the reviewed checkout")
+        sleep(5)
+    raise TimeoutError("Pinned SSH did not confirm the reviewed revision")
+
+
+def provision(lease, environment, runner):
+    revision, repository = reviewed_revision(environment)
     plan = environment.get("BENCHMARK_SCALEWAY_INSTANCE_TYPE") or "STANDARD2-A2C-8G"
     with TemporaryDirectory(dir=runner, prefix="benchmark-bootstrap-") as directory:
         root = Path(directory)
@@ -388,8 +455,7 @@ def provision(lease, environment, runner):
         )
         instance, address = lease.create(plan)
         print(f"::add-mask::{address}", flush=True)
-        destination = f"benchmark@{address}"
-        print(f"::add-mask::{destination}", flush=True)
+        print(f"::add-mask::benchmark@{address}", flush=True)
         config = cloud_init(
             repository, revision, address, key.with_suffix(".pub").read_text().strip()
         )
@@ -397,63 +463,114 @@ def provision(lease, environment, runner):
         set_power(instance, running=True)
         deadline = monotonic() + BOOTSTRAP_TIMEOUT
         known_hosts = host_key(instance, address, deadline)
-        settings = {
-            # The workload contract measures plain HTTP to the isolated benchmark target.
-            "BENCHMARK_ENDPOINT": f"http://{address}:{PUBLIC_PORT}",  # NOSONAR(S5332)
-            "BENCHMARK_SSH_DESTINATION": destination,
-            "BENCHMARK_SSH_PRIVATE_KEY": key.read_text(),
-            "BENCHMARK_SSH_HOST_KEYS": known_hosts,
-            "BENCHMARK_TARGET_PROFILE": json.dumps(
-                {
-                    "checkout": CHECKOUT,
-                    "python": WORKER,
-                    "workspace_dir": WORKSPACE,
-                    "revision": revision,
-                    "backend_port": BACKEND_PORT,
-                    "traffic_path": "Scaleway IPv4 to target loopback via nftables "
-                    + sha256_file(BOOTSTRAP.with_name("install-benchmark-route.sh")),
-                    "lease_seconds": SESSION_LEASE,
-                    "machine": {
-                        "provider": "Scaleway",
-                        "plan": plan,
-                        "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
-                    },
-                }
-            ),
-        }
-        ssh = ssh_config(root, settings["BENCHMARK_SSH_PRIVATE_KEY"], known_hosts)
-        while monotonic() < deadline:
-            ready = subprocess.run(
-                [
-                    "ssh",
-                    "-T",
-                    "-F",
-                    ssh,
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "StrictHostKeyChecking=yes",
-                    "-o",
-                    "ConnectTimeout=5",
-                    "--",
-                    destination,
-                    "fair-benchmarks-preflight",
-                ],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=12,
+        verify_connection(
+            runner,
+            root,
+            address,
+            key.read_text(),
+            known_hosts,
+            environment["BENCHMARK_SCALEWAY_ZONE"],
+            plan,
+            revision,
+            "fair-benchmarks-preflight",
+            deadline,
+        )
+
+
+class PersistentTarget:
+    def __init__(self, lease, instance_id, repository_id):
+        self.lease = lease
+        self.client = lease.client
+        self.instance_id = str(UUID(instance_id))
+        self.instance = self.client.instance(self.instance_id)
+        self.repository_tag = f"fair-benchmarks-{repository_id}"
+
+    def server(self):
+        server = retry(self.client.request, "GET", self.instance.path)["server"]
+        if (
+            server["id"] != self.instance_id
+            or server["project"] != self.lease.project
+            or self.repository_tag not in server["tags"]
+        ):
+            raise ValueError(
+                "The persistent instance must belong to this benchmark repository and project"
             )
-            if ready.returncode == 0 and ready.stdout.strip() == revision:
-                path = runner / CONNECTION_FILE
-                path.touch(mode=0o600, exist_ok=False)
-                write_json(path, settings)
-                print(
-                    "Verified the disposable target's toolchain and exact checkout over pinned SSH."
-                )
-                return
-            sleep(5)
-        raise TimeoutError(f"Target bootstrap did not write {MARKER} for the reviewed revision")
+        return server
+
+    def group(self, server):
+        group_id = str(UUID(server["security_group"]["id"]))
+        group = retry(
+            self.client.request, "GET", f"{self.client.instances}/security_groups/{group_id}"
+        )["security_group"]
+        if (
+            group["id"] != group_id
+            or group["project"] != self.lease.project
+            or group["project_default"]
+            or not group["stateful"]
+            or group["inbound_default_policy"] != "drop"
+            or [entry["id"] for entry in group["servers"]] != [self.instance_id]
+        ):
+            raise ValueError(
+                "The persistent target needs a dedicated stateful, default-deny security group"
+            )
+        return group_id
+
+    def tags(self, tags):
+        retry(self.client.request, "PATCH", self.instance.path, {"tags": tags})
+
+    def provision(self, environment, runner):
+        revision, _ = reviewed_revision(environment)
+        private_key = environment["BENCHMARK_SSH_PRIVATE_KEY"].strip()
+        known_hosts = environment["BENCHMARK_SSH_HOST_KEYS"].strip()
+        if not private_key or not known_hosts:
+            raise ValueError(
+                "Configure the persistent benchmark SSH key and pinned known_hosts entry"
+            )
+        server = self.server()
+        if server["state"] != "stopped" or any(
+            re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag) for tag in server["tags"]
+        ):
+            raise ValueError(
+                "The persistent target must be powered off and free of any attempt lease"
+            )
+        group = self.group(server)
+        addresses = [ip["address"] for ip in server["public_ips"] if ip["family"] == "inet"]
+        if len(addresses) != 1:
+            raise ValueError("Configure one reserved public IPv4 on the persistent target")
+        address = str(IPv4Address(addresses[0]))
+        print(f"::add-mask::{address}", flush=True)
+        self.tags([*server["tags"], self.lease.label])
+        self.lease.allow_runner(group)
+        set_power(self.instance, running=True)
+        with TemporaryDirectory(dir=runner, prefix="benchmark-prepare-") as directory:
+            verify_connection(
+                runner,
+                Path(directory),
+                address,
+                private_key,
+                known_hosts,
+                environment["BENCHMARK_SCALEWAY_ZONE"],
+                server["commercial_type"],
+                revision,
+                f"fair-benchmarks-prepare {revision}",
+                monotonic() + API_TIMEOUT,
+            )
+
+    def teardown(self):
+        server = self.server()
+        if self.lease.label not in server["tags"]:
+            print("No persistent target lease belongs to this attempt.")
+            return
+        set_power(self.instance, running=False)
+        group = self.group(server)
+        retry(
+            self.client.request,
+            "PUT",
+            f"{self.client.instances}/security_groups/{group}/rules",
+            {"rules": []},
+        )
+        self.tags([tag for tag in server["tags"] if tag != self.lease.label])
+        print("Verified the persistent instance is stopped and revoked runner ingress.")
 
 
 def run(action, environment):
@@ -475,11 +592,20 @@ def run(action, environment):
     runner = Path(environment["RUNNER_TEMP"])
     receipt = runner / RECEIPT
     if action == "record":
-        handoff_key(environment)
+        mode = environment["BENCHMARK_TARGET_MODE"]
+        if mode not in {"persistent", "disposable"}:
+            raise ValueError("Choose a managed target mode")
+        identity = (
+            {"instance": str(UUID(environment["BENCHMARK_SCALEWAY_INSTANCE_ID"]))}
+            if mode == "persistent"
+            else {}
+        )
         receipt.parent.mkdir(exist_ok=True)
         write_json(
             receipt,
             {
+                **identity,
+                "mode": mode,
                 "lease": label,
                 "zone": environment["BENCHMARK_SCALEWAY_ZONE"],
                 "project": str(UUID(environment["BENCHMARK_SCALEWAY_PROJECT_ID"])),
@@ -491,7 +617,15 @@ def run(action, environment):
         raise ValueError("The allocation receipt belongs to a different benchmark run attempt")
     client = Scaleway(scope["zone"], environment["BENCHMARK_SCALEWAY_SECRET_KEY"])
     lease = TargetLease(client, scope["project"], label)
-    if action == "provision":
+    if scope.get("mode", "disposable") == "persistent":
+        target = PersistentTarget(lease, scope["instance"], environment["GITHUB_REPOSITORY_ID"])
+        if action == "provision":
+            target.provision({**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
+        elif action in {"teardown", "recover"}:
+            target.teardown()
+        else:
+            raise ValueError("Invalid persistent target operation")
+    elif action == "provision":
         provision(lease, {**environment, "BENCHMARK_SCALEWAY_ZONE": scope["zone"]}, runner)
     elif action == "authorize-runner":
         lease.authorize_runner()
