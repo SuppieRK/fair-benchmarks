@@ -600,6 +600,7 @@ def collect_scenario(directory, scenario, identity, release):
 
 def check_target_consistency(scenarios):
     fingerprints = set()
+    capability = None
     boots = set()
     launches = (
         (result, launch)
@@ -613,6 +614,7 @@ def check_target_consistency(scenarios):
         boot = launch.pop("target_boot_sha256", None)
         if fingerprint is not None:
             fingerprints.add(fingerprint)
+            capability = target_capability(launch)
         if boot:
             boots.add(boot)
         if launch["status"] == "measured" and (fingerprint is None or not boot):
@@ -620,7 +622,20 @@ def check_target_consistency(scenarios):
             result["target_identity_missing"] = True
     if len(fingerprints) > 1 or len(boots) > 1:
         raise ValueError("Benchmark results report different target machines or resource limits")
-    return next(iter(fingerprints), None)
+    return next(iter(fingerprints), None), capability
+
+
+def target_capability(result):
+    target = result.get("target") or {}
+    deployment = result["deployment"]
+    machine = deployment.get("declared_machine") or {}
+    labels = {key: machine.get(key) for key in ("provider", "plan", "zone")}
+    route = deployment.get("traffic_path")
+    architecture = target.get("architecture")
+    capacity = target.get("cpu_capacity")
+    if not architecture or not capacity or not all(labels.values()) or not route:
+        return None
+    return json.dumps((architecture, capacity, labels, route), sort_keys=True)
 
 
 def target_fingerprint(result):
@@ -730,7 +745,7 @@ def build_snapshot(
     rosters = {frozenset(scenario["adapters"]) for scenario in scenarios.values() if scenario}
     if len(rosters) != 1:
         raise ValueError("Scenario cohorts do not have the same adapter roster")
-    target = check_target_consistency(scenarios)
+    target, capability = check_target_consistency(scenarios)
     methods = {
         (scenario["methodology_version"], scenario["methodology_sha256"])
         for scenario in scenarios.values()
@@ -755,9 +770,10 @@ def build_snapshot(
         "scenarios": scenarios,
     }
     add_server_version(snapshot, scenarios, rosters, main_sequence)
-    snapshot["scores"] = snapshot_scores(snapshot)
     if snapshot["schema"] == 2:
+        snapshot["target_capability"] = capability
         snapshot["comparison_id"] = comparison_identity(snapshot, scoring)
+    snapshot["scores"] = snapshot_scores(snapshot)
     manifest = release / SNAPSHOT
     write_json(manifest, snapshot)
     if manifest.stat().st_size > 10 * 1024**2:

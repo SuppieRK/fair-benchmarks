@@ -109,7 +109,8 @@ def test_rejects_short_profiles_and_disagreement_with_the_measured_median(tmp_pa
         checked_median(windows, 80)
 
 
-def test_rejects_mismatched_target_even_inside_one_scenario():
+@pytest.mark.parametrize("change", [{"cpu_capacity": 3}, {"kernel": "updated kernel"}])
+def test_rejects_mismatched_target_even_inside_one_scenario(change):
     base = {
         "target": {
             "kernel": "Linux",
@@ -126,13 +127,55 @@ def test_rejects_mismatched_target_even_inside_one_scenario():
             "java/javalin": {
                 "launches": [
                     base,
-                    {**base, "target": {**base["target"], "cpu_capacity": 3}},
+                    {**base, "target": {**base["target"], **change}},
                 ]
             }
         }
     }
     with pytest.raises(ValueError, match="different target machines"):
         check_target_consistency({"health": scenario})
+
+
+def test_replacement_vm_preserves_capability_across_boots():
+    deployment = {
+        "declared_machine": {"provider": "Scaleway", "plan": "DEV1", "zone": "fr-par-1"},
+        "traffic_path": "route-v1",
+    }
+    first = {
+        "architecture": "x86_64",
+        "cpu_capacity": 2,
+        "kernel": "old",
+        "cpu_models": {"0": "EPYC"},
+        "memory_limit_bytes": 4 * 2**30,
+    }
+
+    def identity(target, boot, deployment):
+        launch = {
+            "status": "measured",
+            "deployment": deployment,
+            "target": target,
+            "target_boot_sha256": boot,
+        }
+        return check_target_consistency(
+            {"health": {"adapters": {"server": {"launches": [launch]}}}}
+        )
+
+    strict, capability = identity(first, "old-boot", deployment)
+    replacement = {
+        **first,
+        "kernel": "new",
+        "cpu_models": {"0": "Xeon"},
+        "memory_limit_bytes": first["memory_limit_bytes"] - 4096,
+    }
+    new_strict, new_capability = identity(replacement, "new-boot", deployment)
+    assert strict != new_strict
+    assert capability and capability == new_capability
+    assert identity({**replacement, "cpu_capacity": 4}, "new-boot", deployment)[1] != capability
+    assert (
+        identity(replacement, "new-boot", {**deployment, "traffic_path": "route-v2"})[1]
+        != capability
+    )
+    assert identity(replacement, "new-boot", {**deployment, "traffic_path": None})[1] is None
 
 
 def test_exports_observed_latency_at_matching_scope_and_units():
@@ -312,6 +355,12 @@ def test_publishes_versioned_checkpoint_and_keeps_raw_histogram_in_evidence(tmp_
 
     snapshot = read_json(release / "snapshot.json")
     assert snapshot["schema"] == 2
+    assert json.loads(snapshot["target_capability"]) == [
+        "x86_64",
+        2,
+        {"provider": "fixture", "plan": "fixture", "zone": "zone"},
+        "fixture route",
+    ]
     assert snapshot["server"]["id"] == "java/javalin"
     assert snapshot["server"]["version"] == "7.0.0"
     assert snapshot["main_sequence"] == 5

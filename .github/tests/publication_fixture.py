@@ -121,7 +121,8 @@ def evidence_tree(tmp_path, *, versioned=False):
                 "windows/measurement-1/corpus-replay.json": {"seed": "seed", "shard_sizes": [2]},
                 "remote-target.json": {
                     "revision": REVISION,
-                    "declared_machine": {"plan": "fixture"},
+                    "declared_machine": {"provider": "fixture", "plan": "fixture", "zone": "zone"},
+                    "traffic_path": "fixture route",
                 },
                 "generator-host.json": host,
                 "remote-target.tar.gz": packed(

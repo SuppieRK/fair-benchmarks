@@ -112,6 +112,8 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     run = qualified_snapshot()
     run.update(schema=2, harness_revision="f" * 64)
     qualification = run["scoring"]["qualification"]
+    qualification.pop("target_fingerprint")
+    qualification["target_capability"] = run["target_capability"] = "qualified VM plan and route"
     qualification["harness_revision"] = run["harness_revision"]
     capability = {"architecture": "x86_64", "cpu_capacity": 2, "label": "ubuntu-24.04"}
     qualification["runner_profiles"] = dict.fromkeys(SCENARIOS, capability)
@@ -159,6 +161,15 @@ def test_versioned_score_uses_same_harness_runner_and_path_bounds():
     run["scenarios"]["health"]["reference_path"]["after"]["bulk"][0] = 22
     board = comparison_identity(run, run["scoring"])
     assert board
+    run["target_fingerprint"] = "replacement kernel and CPU"
+    assert comparison_identity(run, run["scoring"]) == board
+    assert snapshot_scores(run)["java/javalin"]["displayed"] == 50.5
+    run["target_capability"] = "different plan"
+    assert comparison_identity(run, run["scoring"]) is None
+    assert snapshot_scores(run) == {}
+    qualification["target_capability"] = run["target_capability"]
+    assert comparison_identity(run, run["scoring"]) not in (None, board)
+    run["target_capability"] = qualification["target_capability"] = "qualified VM plan and route"
     qualification["reference_duration_ns"]["bulk"] = [19, 22]
     assert comparison_identity(run, run["scoring"]) == board
     run["scenarios"]["health"]["anchor"]["after"]["goodput"] = 110

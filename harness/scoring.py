@@ -260,11 +260,13 @@ def qualified_environment(snapshot, qualification):
 
 def matching_qualification(snapshot, policy):
     qualification = policy.get("qualification")
+    target_key = "target_capability" if snapshot.get("schema") == 2 else "target_fingerprint"
     if (
         not qualification
         or not snapshot["target_fingerprint"]
         or policy["methodology_version"] != snapshot["methodology_version"]
-        or qualification["target_fingerprint"] != snapshot["target_fingerprint"]
+        or not snapshot.get(target_key)
+        or qualification.get(target_key) != snapshot[target_key]
         or not qualified_environment(snapshot, qualification)
     ):
         return None
@@ -285,7 +287,7 @@ def comparison_identity(snapshot, policy):
             key: qualification[key]
             for key in (
                 "harness_revision",
-                "target_fingerprint",
+                "target_capability",
                 "load_profiles",
                 "runner_profiles",
                 "references",
