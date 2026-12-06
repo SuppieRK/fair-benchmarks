@@ -132,6 +132,18 @@ def test_missing_meminfo_records_unavailability_without_losing_cpu_limits(tmp_pa
     assert "Cannot read /proc/meminfo" in limits["memory_unavailable"]["machine_memory_bytes"]
 
 
+def test_large_topology_fits_inventory_document_and_preserves_every_sibling():
+    cpus = list(range(1536))
+    siblings, groups = host_inventory.sibling_groups(
+        cpus, lambda cpu, level: [cpu] if level == "core" else cpus
+    )
+    document = json.dumps({"cpu_siblings": siblings, "sibling_groups": groups}, indent=2)
+    assert len(document.encode()) < 10 * 1024**2
+    for cpu in cpus:
+        assert groups[siblings[cpu]["core"]] == [cpu]
+        assert groups[siblings[cpu]["package"]] == cpus
+
+
 def test_github_inventory_uses_only_allowlisted_job_fields():
     environment = {
         "GITHUB_ACTIONS": "true",
@@ -199,7 +211,9 @@ def test_archive_keeps_generator_inventory_when_tool_setup_stops(tmp_path, monke
         inventory = json.loads(archive.extractfile("evidence/generator-host.json").read())
         assert inventory["role"] == "generator"
         assert inventory["interfaces"]["lo"]["loopback"]
-        assert inventory["cpu_siblings"][str(cpus[0])]["core"] == list(cpus)
+        assert inventory["sibling_groups"][inventory["cpu_siblings"][str(cpus[0])]["core"]] == list(
+            cpus
+        )
         if interrupt in {"setup", "before_archive"}:
             assert (
                 json.loads(archive.extractfile("evidence/result.json").read())["status"]

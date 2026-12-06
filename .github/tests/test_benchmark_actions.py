@@ -126,7 +126,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         assert ssh_config.is_file()
         assert set(order) == set(SCENARIOS)
         assert build is builds[f"{adapter.language}/{adapter.name}"]
-        assert generator_host["by_workload"]["health"]["cpu_ids"] == [0, 2]
+        assert generator_host["cpu_ids"] == [0, 2]
+        assert generator_host["allocations"]["health"] == "health"
         observed.append((adapter.name, n))
         (work / "evidence.tar.gz").write_bytes(b"synthetic archive")
         (work / "evidence.tar.gz.sha256").write_text("checksum")
@@ -160,7 +161,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
     assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
     cohort = read_json(results / "cohort.json")
-    assert cohort["target_contract_version"] == 4
+    assert cohort["target_contract_version"] == 5
     assert cohort["conformance_bundle"]["bytes"] == 50
     assert cohort["prepared_builds"]["java/javalin"]["bundle_sha256"] == "c" * 64
     assert set(cohort["reference_path"]) == {"before", "after"}

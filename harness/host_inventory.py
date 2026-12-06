@@ -85,6 +85,50 @@ def scoped_siblings(cpu, name, cpus):
     return sorted(ids.intersection(cpus))
 
 
+def sibling_groups(cpus, observe):
+    groups = []
+    indices = {}
+    siblings = {}
+    for cpu in cpus:
+        siblings[cpu] = {}
+        for level in ("core", "package"):
+            members = observe(cpu, level)
+            index = None
+            if members is not None:
+                key = tuple(members)
+                index = indices.setdefault(key, len(groups))
+                if index == len(groups):
+                    groups.append(members)
+            siblings[cpu][level] = index
+    return siblings, groups
+
+
+def workload_inventory(host, workload):
+    if "allocations" not in host:
+        return host.get("by_workload", {}).get(workload, {})
+    key = host["allocations"][workload]
+    if key == "health":
+        return {k: v for k, v in host.items() if k not in {"allocations", "other_allocations"}}
+    return host["other_allocations"][key]
+
+
+def allocated_inventories(profiles, collect):
+    names = {}
+    inventories = {}
+    allocations = {}
+    for workload in ("health", *(name for name in profiles if name != "health")):
+        cpus = tuple(sorted(profiles[workload]["load_cpus"]))
+        if cpus not in names:
+            names[cpus] = workload
+            inventories[workload] = collect(list(cpus))
+        allocations[workload] = names[cpus]
+    return {
+        **inventories.pop("health"),
+        "allocations": allocations,
+        "other_allocations": inventories,
+    }
+
+
 def check_cpu_cores(cpus):
     cores = cpu_topology(cpus)
     locations = {tuple(core.values()) for core in cores.values()}
@@ -439,20 +483,15 @@ def host_inventory(workspace, cpus, *, role, environment=None):
         "online_cpu_list", lambda: optional_text(SYS / "devices/system/cpu/online")
     )
     cores = observe("guest_cores", lambda: cpu_topology(cpus))
-    siblings = {
-        cpu: {
-            name: observe(
-                f"cpu_siblings.{cpu}.{name}",
-                lambda cpu=cpu, name=name: scoped_siblings(cpu, name, cpus),
-            )
-            for name in ("core", "package")
-        }
-        for cpu in cpus
-    }
+
+    def read_siblings(cpu, name):
+        return observe(f"cpu_siblings.{cpu}.{name}", lambda: scoped_siblings(cpu, name, cpus))
+
+    siblings, groups = sibling_groups(cpus, read_siblings)
     interfaces = observe("interfaces", lambda: network_interfaces(observe))
     runner = reported_runner(role, environment, unavailable)
     return {
-        "schema": 1,
+        "schema": 2,
         "role": role,
         "location": "wsl2" if "microsoft" in info.release.lower() else "linux",
         "kernel": info.release,
@@ -471,6 +510,7 @@ def host_inventory(workspace, cpus, *, role, environment=None):
         "cpu_models": models,
         "guest_cores": cores,
         "cpu_siblings": siblings,
+        "sibling_groups": groups,
         "resource_limits": resource_limits(cpus, mounts=mounts),
         "workspace_filesystem": filesystem,
         "interfaces": interfaces,

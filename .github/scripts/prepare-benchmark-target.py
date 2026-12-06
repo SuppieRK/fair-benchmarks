@@ -108,7 +108,12 @@ def prepare(revision, repository, checkout, workspace, *, verify_installation=No
     with tempfile.TemporaryDirectory(dir=checkout.parent) as temp:
         fresh = Path(temp) / "checkout"
         fresh.mkdir()
-        git(fresh, "init", "--quiet", "--object-format=" + ("sha256" if len(revision) == 64 else "sha1"))
+        git(
+            fresh,
+            "init",
+            "--quiet",
+            "--object-format=" + ("sha256" if len(revision) == 64 else "sha1"),
+        )
         git(fresh, "fetch", "--quiet", "--no-tags", "--depth=1", source_url(repository), revision)
         git(fresh, "checkout", "--quiet", "--detach", revision)
         verify_tree(fresh, revision)

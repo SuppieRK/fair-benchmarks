@@ -249,10 +249,10 @@ class TargetLease:
                 unresolved.append(server["id"])
                 continue
             path = f"{self.client.instances}/servers/{UUID(server['id'])}"
-            for slot, volume in server["volumes"].items():
-                if slot != "0":
-                    self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(volume["id"]))})
-            if len(server["volumes"]) > 1:
+            data_disks = [v["id"] for slot, v in server["volumes"].items() if slot != "0"]
+            for disk in data_disks:
+                self.client.request("POST", path + "/detach-volume", {"volume_id": str(UUID(disk))})
+            if data_disks:
                 fresh = self.client.request("GET", path)["server"]
                 if {v["id"] for v in fresh["volumes"].values()} != {boot}:
                     raise RuntimeError("Unexpected attached volumes remain after detachment")
@@ -283,7 +283,9 @@ class TargetLease:
         unresolved = self.delete_servers()
         failures = self.delete_remaining()
         if unresolved:
-            raise RuntimeError(f"Boot disk ownership unverified for stopped servers {unresolved}; inspect retained resources")
+            raise RuntimeError(
+                f"Boot disk ownership unverified for stopped servers {unresolved}; inspect retained resources"
+            )
         if failures:
             raise RuntimeError(
                 "Could not delete all benchmark resources. " + " ".join(map(str, failures))

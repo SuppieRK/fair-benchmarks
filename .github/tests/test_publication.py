@@ -83,11 +83,13 @@ def test_secret_audit_reads_nested_archives(tmp_path, secret):
 
 
 def test_audit_distinguishes_ssh_alias_from_public_jar_vocabulary(tmp_path):
-    markers = secret_markers({
-        "BENCHMARK_ENDPOINT": "http://192.0.2.7:8080",
-        "BENCHMARK_SSH_DESTINATION": "benchmark@target",
-        "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-key-material",
-    })
+    markers = secret_markers(
+        {
+            "BENCHMARK_ENDPOINT": "http://192.0.2.7:8080",
+            "BENCHMARK_SSH_DESTINATION": "benchmark@target",
+            "BENCHMARK_SSH_PRIVATE_KEY": "synthetic-private-key-material",
+        }
+    )
     path = tmp_path / "outer.tar.gz"
     path.write_bytes(packed({"target/host.json": b'{"role":"target"}'}))
     audit_evidence(path, markers)

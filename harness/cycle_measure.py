@@ -1,7 +1,12 @@
 """Measure one fresh external process across the seven staged workloads."""
 
 from harness.cycle_inputs import cycle_fixture_rate, window_plan
-from harness.host_inventory import host_inventory, workload_protocol
+from harness.host_inventory import (
+    allocated_inventories,
+    host_inventory,
+    workload_inventory,
+    workload_protocol,
+)
 from harness.measure import bundle
 from harness.peak import (
     RUN_FAILURES,
@@ -165,11 +170,9 @@ def measure_launch(
     exit_code = 1
     try:
         if generator_host is None:
-            hosts = {
-                name: host_inventory(workspace, profiles[name]["load_cpus"], role="generator")
-                for name in order
-            }
-            generator_host = {**hosts["health"], "by_workload": hosts}
+            generator_host = allocated_inventories(
+                profiles, lambda cpus: host_inventory(workspace, cpus, role="generator")
+            )
         write_json(evidence / "generator-host.json", generator_host)
         workloads = []
         for position, scenario in enumerate(order):
@@ -181,7 +184,9 @@ def measure_launch(
                 adapter, scenario, profiles[scenario], seeds[scenario], specs
             )
             write_json(directory / "profile.json", workload)
-            write_json(directory / "generator-host.json", generator_host["by_workload"][scenario])
+            write_json(
+                directory / "generator-host.json", workload_inventory(generator_host, scenario)
+            )
             write_json(
                 directory / RESULT_DOCUMENT,
                 {

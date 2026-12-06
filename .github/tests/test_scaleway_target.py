@@ -42,7 +42,9 @@ class Provider:
         items = self.items[kind]
         if method == "POST" and path.endswith("/detach-volume"):
             server = items[parts[1]]
-            server["volumes"] = {k: v for k, v in server["volumes"].items() if v["id"] != payload["volume_id"]}
+            server["volumes"] = {
+                k: v for k, v in server["volumes"].items() if v["id"] != payload["volume_id"]
+            }
             return {}
         if method == "POST":
             if kind == "servers":
@@ -76,7 +78,7 @@ class Provider:
         if method == "PATCH":
             items[identity].update(payload)
         if method == "GET":
-            return items[identity]
+            return {"server": items[identity]} if kind == "servers" else items[identity]
         return {}
 
 

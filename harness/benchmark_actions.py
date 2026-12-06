@@ -28,6 +28,7 @@ from harness.cycle_inputs import (
     window_plan,
 )
 from harness.host_inventory import (
+    allocated_inventories,
     check_cpu_cores,
     host_inventory,
     runner_identity,
@@ -154,13 +155,10 @@ def stage(environment):
 
 
 def generator_inventory(results, profiles, environment):
-    by_workload = {
-        workload: host_inventory(
-            results, profile["load_cpus"], role="generator", environment=environment
-        )
-        for workload, profile in profiles.items()
-    }
-    return {**by_workload["health"], "by_workload": by_workload}
+    return allocated_inventories(
+        profiles,
+        lambda cpus: host_inventory(results, cpus, role="generator", environment=environment),
+    )
 
 
 def cycle_manifest(environment, selected, profiles, staged, phases):
