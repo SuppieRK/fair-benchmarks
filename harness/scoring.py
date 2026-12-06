@@ -156,7 +156,7 @@ def bounded_samples(durations, limits):
     )
 
 
-def bounded_reference_phase(phase, bounds, cpus):
+def bounded_reference_phase(phase, bounds, cpus, methodology_version):
     if not isinstance(phase, dict):
         return False
     if cpus is None:  # Frozen methodology 2 used one target CPU observation.
@@ -173,7 +173,10 @@ def bounded_reference_phase(phase, bounds, cpus):
             bounded_samples(phase.get(name), bounds[name])
             for name in ("small", "bulk", "generator_cpu")
         )
-        and all(transfer_rate(phase, direction) for direction in ("upload", "download"))
+        and all(
+            transfer_rate(phase, direction, methodology_version)
+            for direction in ("upload", "download")
+        )
     )
 
 
@@ -185,7 +188,10 @@ def bounded_reference(scenario, bounds, methodology_version):
         cpus = (candidate.get("target") or {}).get("cpu_ids") or []
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
         return False
-    return all(bounded_reference_phase(phase, bounds, cpus) for phase in readings.values())
+    return all(
+        bounded_reference_phase(phase, bounds, cpus, methodology_version)
+        for phase in readings.values()
+    )
 
 
 def valid_band(limits):

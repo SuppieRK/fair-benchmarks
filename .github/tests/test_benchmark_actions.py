@@ -1,7 +1,9 @@
 """Verify the Actions cohort plumbing without launching a benchmark."""
 
 import json
+import os
 from pathlib import Path
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +60,7 @@ def runner(tmp_path, monkeypatch):
     monkeypatch.setattr(benchmark_actions, "measurement_revision", lambda revision: "f" * 64)
     monkeypatch.setattr(
         benchmark_actions,
-        "check_reference_path",
+        "run_reference_check",
         lambda *_args, **_kwargs: {"small": [1] * 5, "bulk": [2] * 5},
     )
     monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
@@ -342,3 +344,33 @@ def test_slow_control_is_reserved_before_starting_a_candidate(monkeypatch):
     now = benchmark_hosting.COHORT_BUDGET - 600
     with budget.launch(anchor=True):
         pass
+
+
+def test_reference_deadline_includes_stalled_ssh_setup(tmp_path, runner, monkeypatch):
+    profile = tmp_path / "target.json"
+    profile.write_text(runner["BENCHMARK_TARGET_PROFILE"])
+    connected = tmp_path / "connected"
+    stopped = tmp_path / "stopped"
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        """#!/bin/sh
+trap 'touch "$STOPPED"; exit 0' TERM
+touch "$CONNECTED"
+while :; do sleep 1; done
+"""
+    )
+    ssh.chmod(0o700)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CONNECTED": str(connected),
+        "STOPPED": str(stopped),
+    }
+    monkeypatch.setattr(benchmark_hosting, "REFERENCE_BUDGET", 4)
+    with pytest.raises(TimeoutError, match="reference"):
+        benchmark_hosting.run_reference_check(profile, environment=env)
+    assert connected.exists()
+    deadline = monotonic() + 2
+    while not stopped.exists() and monotonic() < deadline:
+        sleep(0.01)
+    assert stopped.exists()

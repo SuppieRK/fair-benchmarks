@@ -475,13 +475,20 @@ def test_recovered_checkpoint_requires_identical_fallback_evidence(tmp_path):
         ("json", "download"),
     ],
 )
-def test_window_at_directional_path_limit_is_excluded(scenario, direction):
+@pytest.mark.parametrize("version", (3, 4))
+def test_window_at_directional_path_limit_is_excluded(scenario, direction, version):
     from harness.window_quality import qualify_window
 
+    field = "estimated_transfer_bytes" if version == 4 else "verified_body_bytes"
+    duration = 15 if version == 4 else 30
     reference = {
         phase: {
             "transfer": {
-                key: {"streams": 4, "verified_bytes": rate * 30, "elapsed_ns": 30_000_000_000}
+                key: {
+                    "streams": 4,
+                    "verified_bytes": rate * duration,
+                    "elapsed_ns": duration * 10**9,
+                }
                 for key in ("upload", "download")
             }
         }
@@ -491,20 +498,43 @@ def test_window_at_directional_path_limit_is_excluded(scenario, direction):
         "verdict": "pass",
         "measured_seconds": 10,
         "target_steal_share": 0.0,
-        "verified_body_bytes": {"upload": 10, "download": 20},
+        field: {"upload": 10, "download": 20},
     }
-    window["verified_body_bytes"][direction] = 7_999
-    qualify_window(window, scenario, reference)
+    window[field][direction] = 7_999
+    qualify_window(window, scenario, reference, version)
     assert window["verdict"] == "pass"
-    window["verified_body_bytes"][direction] = 8_000
-    qualify_window(window, scenario, reference)
+    window[field][direction] = 8_000
+    qualify_window(window, scenario, reference, version)
     assert window["verdict"] == "network_limited"
     assert window["network_share"][direction] == 0.8
     window["verdict"] = "verification_failed"
-    qualify_window(window, scenario, reference)
+    qualify_window(window, scenario, reference, version)
     assert window["verdict"] == "verification_failed"
     window["verdict"] = "pass"
-    qualify_window(window, scenario, {"before": reference["before"]})
+    qualify_window(window, scenario, {"before": reference["before"]}, version)
+    assert window["verdict"] == "network_evidence_missing"
+
+
+@pytest.mark.parametrize("scenario", ("webhook", "websocket", "health"))
+@pytest.mark.parametrize("direction", ("upload", "download"))
+def test_message_and_health_path_limits_apply_only_to_new_runs(scenario, direction):
+    from harness.window_quality import qualify_window
+
+    sample = {"streams": 4, "verified_bytes": 15_000, "elapsed_ns": 15_000_000_000}
+    phase = {"transfer": dict.fromkeys(("upload", "download"), sample)}
+    refs = dict.fromkeys(("before", "after"), phase)
+    window = {"verdict": "pass", "measured_seconds": 1, "target_steal_share": 0.0}
+    qualify_window(window, scenario, refs, 3)
+    assert window["verdict"] == "pass"
+    qualify_window(window, scenario, refs, 4)
+    assert window["verdict"] == "network_evidence_missing"
+    window.update(verdict="pass", estimated_transfer_bytes={"upload": 1, "download": 1})
+    window["estimated_transfer_bytes"][direction] = 800
+    qualify_window(window, scenario, refs, 4)
+    assert window["verdict"] == "network_limited"
+    sample["elapsed_ns"] -= 1
+    window["verdict"] = "pass"
+    qualify_window(window, scenario, refs, 4)
     assert window["verdict"] == "network_evidence_missing"
 
 
@@ -527,13 +557,14 @@ def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     shares = steal_shares(before, after)
     assert shares == {"cpu0": 0.0, "cpu2": 0.05}
     window = {"verdict": "pass", "target_steal_share": max(shares.values())}
-    qualify_window(window, "health", {})
+    qualify_window(window, "health", {}, 3)
     assert window["verdict"] == "target_cpu_steal"
     del after["host_cpu_ticks"]["cpu2"]
     assert steal_shares(before, after) is None
 
 
-def test_version_three_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path):
+@pytest.mark.parametrize("version", (3, 4))
+def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path, version):
     health, original, _ = evidence_tree(tmp_path, versioned=True)
     with tarfile.open(original, "r:gz") as source:
         entries = {
@@ -547,7 +578,7 @@ def test_version_three_snapshot_excludes_a_saturated_launch_from_the_published_m
     }
     cohort.update(
         scenario="json",
-        methodology_version=3,
+        methodology_version=version,
         reference_path={phase: {"transfer": transfer} for phase in ("before", "after")},
     )
     cohort["outcomes"].append({**cohort["outcomes"][0], "launch": 2})
@@ -567,7 +598,8 @@ def test_version_three_snapshot_excludes_a_saturated_launch_from_the_published_m
             **original_window,
             "goodput": goodput,
             "measured_seconds": 10,
-            "verified_body_bytes": {"upload": size, "download": 20},
+            "verified_body_bytes": {"upload": size if version == 3 else 1, "download": 20},
+            "estimated_transfer_bytes": {"upload": size, "download": 20},
         }
         for name, ticks in (("target_before", 0), ("target_after", 100)):
             entries[WINDOW][name] = {

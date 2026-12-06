@@ -17,6 +17,7 @@ from harness.benchmark_hosting import (
     budget_launches,
     configure_target,
     run_action,
+    run_reference_check,
 )
 from harness.benchmark_identity import measurement_revision
 from harness.corpus import fixed_seed
@@ -27,7 +28,6 @@ from harness.host_inventory import (
     select_guest_cpus,
 )
 from harness.peak import validate_profile
-from harness.remote_target import check_reference_path
 from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk
@@ -35,7 +35,7 @@ from harness.zrk_build import build_zrk
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = 3
+METHODOLOGY_VERSION = 4
 
 
 def load_cpu_ids(profile, scenario):
@@ -222,7 +222,7 @@ def run_cohort(environment, *, results=None, checkpoint=None, budget=budget_laun
             seed_key: seed,
         }
         cohort["reference_path"] = {
-            "before": check_reference_path(target_profile, environment=child_environment),
+            "before": run_reference_check(target_file, environment=child_environment),
         }
         write_json(manifest, cohort)
 
@@ -257,8 +257,8 @@ def run_cohort(environment, *, results=None, checkpoint=None, budget=budget_laun
                 if checkpoint:
                     checkpoint(results, output, cohort, markers)
         run_anchor("after")
-        cohort["reference_path"]["after"] = check_reference_path(
-            target_profile, environment=child_environment
+        cohort["reference_path"]["after"] = run_reference_check(
+            target_file, environment=child_environment
         )
         write_json(manifest, cohort)
     return int(

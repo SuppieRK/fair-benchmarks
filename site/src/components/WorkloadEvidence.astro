@@ -94,7 +94,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                 <strong>Window {window.repetition ?? index + 1}{window.launch && ` · launch ${window.launch}`}</strong>
                 <dl class="fact-grid">
                   {Object.entries(window.network_share ?? {}).map(([direction, share]) => (
-                    <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput</dt><dd>{percentage(share)}</dd></div>
+                    <div><dt>{direction === "upload" ? "Upload" : "Download"} share of reference throughput{run.methodology_version >= 4 ? " (estimated)" : ""}</dt><dd>{percentage(share)}</dd></div>
                   ))}
                   {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
                   <div><dt>Target CPU share</dt><dd>{percentage(window.target_busy)}</dd></div>

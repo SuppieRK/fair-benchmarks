@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, read_json, write_json
 from harness.verify import SCENARIOS
 
+REFERENCE_BUDGET = 120
 CHECKPOINT_TIMEOUT = 240
 COHORT_BUDGET = 170 * 60
 
@@ -107,6 +109,29 @@ def checkpoint_launch(results, output, cohort, markers, credentials):
     shutil.rmtree(output)
 
 
+def run_reference_check(target_file, *, environment):
+    # Bound the whole process group, including ssh, HTTP workers and their shutdown.
+    result = subprocess.run(
+        [
+            "timeout",
+            "--kill-after=2s",
+            f"{REFERENCE_BUDGET - 2}s",
+            sys.executable,
+            "-B",
+            "-m",
+            "harness.remote_target",
+            target_file,
+        ],
+        env=environment,
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode in (124, 137, -9):
+        raise TimeoutError(f"Benchmark reference check exceeded its {REFERENCE_BUDGET}s budget")
+    result.check_returncode()
+    return json.loads(result.stdout)
+
+
 class LaunchBudget:
     def __init__(self, deadline, estimate):
         self.deadline = deadline
@@ -119,7 +144,7 @@ class LaunchBudget:
         started = monotonic()
         # Every launch must leave room for the final path check. Candidates also owe a control.
         required = self.estimate if anchor else self.candidate_seconds + self.anchor_seconds
-        if started + required + 120 >= self.deadline:
+        if started + required + REFERENCE_BUDGET >= self.deadline:
             phase = (
                 "the anchor and final path check"
                 if anchor

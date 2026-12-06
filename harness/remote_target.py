@@ -7,9 +7,10 @@ import re
 import select
 import shlex
 import subprocess
+import sys
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -354,3 +355,11 @@ class RemoteTargetSession(RemoteOperations):
         if "result" not in reply:
             raise ValueError(f"External target {operation} did not return a result")
         return reply["result"]
+
+
+if __name__ == "__main__":
+    print(
+        json.dumps(
+            check_reference_path(TargetProfile.read(Path(sys.argv[1])), environment=os.environ)
+        )
+    )

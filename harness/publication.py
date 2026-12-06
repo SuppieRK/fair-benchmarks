@@ -58,6 +58,7 @@ WINDOW_FIELDS = (
     "generator_peak_rss_kib",
     "target_busy",
     "verified_body_bytes",
+    "estimated_transfer_bytes",
     "generator_limit_reasons",
 )
 
@@ -357,7 +358,9 @@ def qualify_measurement_windows(windows, cohort, target):
             and window.get("measured_seconds") != cohort["load_profile"]["seconds"]
         ):
             raise ValueError("Measured window duration differs from the cohort profile")
-        qualify_window(window, cohort["scenario"], cohort.get("reference_path"))
+        qualify_window(
+            window, cohort["scenario"], cohort.get("reference_path"), cohort["methodology_version"]
+        )
 
 
 def read_evidence(path, cohort):
