@@ -235,7 +235,9 @@ def evidence_artifacts(repository, run_id, attempt):
         ".artifacts[] | {name, expired} | @json",
     )
     names = "|".join(SCENARIOS)
-    evidence_name = re.compile(rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*|-anchor-(?:before|after))?")
+    evidence_name = re.compile(
+        rf"benchmark-(?:{names})-{attempt}(?:-launch-[1-9]\d*|-anchor-(?:before|after))?"
+    )
     matching = [
         asset
         for line in artifact_lines.splitlines()
