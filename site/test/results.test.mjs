@@ -241,7 +241,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     const methodology = html("methodology");
     assert.match(methodology, /whole machine/i);
     assert.match(methodology, /Start six fresh candidate processes/);
-    assert.match(methodology, /launches 2 and 5/);
+    assert.match(methodology, /launches 2 and 5 finish all seven baseline workloads first/i);
     assert.match(methodology, /1\.15 or higher/);
     assert.match(methodology, /lowest and highest give the 95% interval/);
     assert.match(html("methodology"), /id="workloads"/);

@@ -382,6 +382,7 @@ from harness import target_worker
 os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
 target_worker.TARGET_LOCK = Path(sys.argv[1])
 target_worker.check_revision = lambda request: None
+target_worker.check_updates = lambda: None
 target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
 """
     monkeypatch.setattr(

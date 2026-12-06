@@ -21,7 +21,7 @@ const workloadDescriptions = {
   <article class="prose">
     <h2>Every framework does the same work</h2>
     <p>The workload contract defines the inputs, expected replies, and application work for seven scenarios. Untimed checks cover cases such as duplicate uploads, incorrect webhook signatures, and messages that must stay inside one WebSocket room. Maintainers also read the adapter source to check work that is invisible on the wire.</p>
-    <p>Each language uses a pinned runtime and dependency policy. Frameworks in a scenario receive the same input mix and load profile. The run records the seed and build identifiers so readers can trace the results back to the code that produced them.</p>
+    <p>Java servers run on Temurin 27. Patch releases can vary between runs, and each Java result shows its exact build. Frameworks in a scenario receive the same input mix and load profile. The run records the seed and dependency identifiers alongside the measurements.</p>
     <h2 id="workloads" tabindex="-1">What the workloads measure</h2>
     <dl class="method-workloads">
       {Object.entries(scenarios).map(([id, scenario]) => (
