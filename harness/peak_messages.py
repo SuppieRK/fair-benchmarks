@@ -270,8 +270,10 @@ def room_send_outcomes(path, issued):
 
 
 def websocket_frame_bytes(size, *, masked):
-    extended_length = 0 if size < 126 else 2 if size <= 65_535 else 8
-    return size + 2 + extended_length + (4 if masked else 0)
+    header = 2 + (4 if masked else 0)
+    if size >= 126:
+        header += 2 if size <= 65_535 else 8
+    return size + header
 
 
 def decode_room_frame(raw):

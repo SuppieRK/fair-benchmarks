@@ -58,7 +58,6 @@ WINDOW_FIELDS = (
     "generator_peak_rss_kib",
     "target_busy",
     "verified_body_bytes",
-    "estimated_transfer_bytes",
     "generator_limit_reasons",
 )
 
@@ -244,6 +243,13 @@ def sample_window(documents, sample):
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
     summary = take(window, WINDOW_FIELDS)
+    traffic = window.get("estimated_transfer_bytes")
+    if isinstance(traffic, dict):
+        summary["estimated_transfer_bytes"] = {
+            key: value
+            for key, value in take(traffic, ("upload", "download")).items()
+            if type(value) is int and value >= 0
+        }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
     summary["target_steal_by_cpu"] = shares
     summary["target_steal_share"] = max(shares.values()) if shares else None

@@ -599,7 +599,7 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path
             "goodput": goodput,
             "measured_seconds": 10,
             "verified_body_bytes": {"upload": size if version == 3 else 1, "download": 20},
-            "estimated_transfer_bytes": {"upload": size, "download": 20},
+            "estimated_transfer_bytes": {"upload": size, "download": 20, "note": "private"},
         }
         for name, ticks in (("target_before", 0), ("target_after", 100)):
             entries[WINDOW][name] = {
@@ -618,6 +618,7 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path
         second = json.load(asset.extractfile("windows.json"))[1]
     assert second["measurement_verdict"] == "pass"
     assert second["network_share"]["upload"] == 0.81
+    assert second["estimated_transfer_bytes"] == {"upload": 8100, "download": 20}
 
 
 def test_control_exit_before_archive_still_has_public_failure_evidence(tmp_path):

@@ -538,6 +538,10 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
         )
     }
 
+    # The driver sends the original serialized text, including optional whitespace.
+    fixtures["partial"]["payload"] = "x" * 1700
+    publish_text = {key: json.dumps(body) + " " for key, body in fixtures.items()}
+
     def ack(id_, recipients, when):
         return (
             "publisher",
@@ -550,7 +554,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
 
     write_rows(
         tmp_path / "corpus.tsv",
-        [("measured", id_, body["room"], json.dumps(body)) for id_, body in fixtures.items()],
+        [("measured", id_, body["room"], publish_text[id_]) for id_, body in fixtures.items()],
     )
     write_rows(tmp_path / "window.tsv", [(start, cutoff, drain_end)])
     write_rows(tmp_path / "admitted.tsv", [(key, start) for key in fixtures if key != "unissued"])
@@ -581,12 +585,14 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (5, 2)
     assert report["correct_completion_share"] == 0
     assert report["estimated_transfer_bytes"] == {
-        "upload": sum(
-            len(json.dumps(fixtures[key]).encode()) + 6 for key in ("boundary", "partial", "empty")
-        ),
-        "download": sum(
-            len(base64.b64decode(raw)) + 2 for _, when, raw in receipts if when < cutoff
-        ),
+        "upload": sum(len(publish_text[key].encode()) for key in ("boundary", "partial", "empty"))
+        + 6
+        + 8
+        + 6,
+        "download": sum(len(base64.b64decode(raw)) for _, when, raw in receipts if when < cutoff)
+        + 2
+        + 2
+        + 4,
     }
     assert report["target_overload"]
     assert report["groups"]["acknowledgments"]["correct"] == 2
