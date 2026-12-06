@@ -10,6 +10,7 @@ from time import monotonic
 import pytest
 
 from harness import remote_target, runtime
+from harness.bundle_transfer import ROLES, archive_path, bundle_metadata
 from harness.peak_messages import signing_key
 from harness.remote_target import TargetProfile
 from harness.target_contract import check_target_ready, target_ready
@@ -62,8 +63,11 @@ def loopback_profile(tmp_path, monkeypatch):
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from harness import runtime, target_worker
-def prepare(adapter, workspace):
+def install_bundle(path, adapter, workspace):
+    assert path.read_text() == path.name
+
     build = workspace / 'build'
     build.mkdir(parents=True)
     (build / 'app.py').write_text("""
@@ -85,9 +89,15 @@ print(json.dumps({
     (evidence / 'runtime-artifacts.txt').write_text('dep')
     return runtime.PreparedAdapter(adapter, 'fixture', [sys.executable, build / 'app.py'], {})
 
-runtime.Adapter.prepare = prepare
+def install_conformance(path, workspace):
+    assert path.read_text() == path.name
+    return workspace / 'venv/bin/python'
+
+sys.modules['harness.jdk'] = SimpleNamespace(install_archive=lambda path, home, release: home)
+sys.modules['harness.run_bundle'] = SimpleNamespace(install_bundle=install_bundle, install_conformance=install_conformance)
 target_worker.TARGET_LOCK = Path(sys.argv[1])
 target_worker.check_revision = lambda request: None
+target_worker.check_updates = lambda: None
 with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     target_worker.main(sys.stdin.buffer, output)
@@ -100,19 +110,46 @@ with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
     return profile
 
 
+def bundle_inputs(path):
+    for role in ROLES:
+        archive = archive_path(path, role)
+        archive.write_text(archive.name)
+    runtime.write_json(archive_path(path, "release"), {"build": "27.0.1+1"})
+    return bundle_metadata(path)
+
+
+def test_worker_rejects_mismatched_bundle_before_installation(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from harness import target_worker
+
+    monkeypatch.setattr(target_worker, "TARGET_LOCK", tmp_path / "lock")
+    monkeypatch.setattr(target_worker, "check_revision", lambda request: None)
+    request = {
+        "workspace_dir": str(tmp_path / "work"),
+        "server": "java/javalin",
+        "bundles": dict.fromkeys(ROLES, {"sha256": "0" * 64, "bytes": 5}),
+    }
+    with pytest.raises(ValueError, match="candidate bundle checksum"):
+        target_worker.serve_prepared_builds(request, BytesIO(b"wrong"), BytesIO())
+    assert not list((tmp_path / "work").iterdir())
+
+
 def test_remote_builds_are_scoped_to_one_run_and_removed_on_cancel(tmp_path, monkeypatch):
 
     profile = loopback_profile(tmp_path, monkeypatch)
     base = Path(profile.workspace_dir)
-    adapters = [runtime.Adapter("python", "aiohttp-control"), runtime.Adapter("python", "aiohttp")]
+    candidate = runtime.Adapter("python", "aiohttp")
+    expected = bundle_inputs(tmp_path)
 
     def cancel_during_build_lease():
-        with remote_target.prepared_target_builds(profile, adapters, None) as builds:
+        with remote_target.prepared_target_builds(profile, candidate, tmp_path, expected) as builds:
             assert set(builds) == {"python/aiohttp-control", "python/aiohttp"}
             assert all(
                 len(value["build_sha256"]) == len(value["dependencies_sha256"]) == 64
                 for value in builds.values()
             )
+            assert builds["python/aiohttp"]["bundle_sha256"] == expected["candidate"]["sha256"]
             assert len(list(base.rglob("app.py"))) == 2
             raise KeyboardInterrupt
 
@@ -125,6 +162,8 @@ def test_cycle_readiness_binds_every_seed_launch_and_prepared_build():
 
     build = {
         "build_id": "prepared-fixture",
+        "bundle_bytes": 100,
+        "bundle_sha256": "7" * 64,
         "build_sha256": "a" * 64,
         "dependencies_sha256": "b" * 64,
         "launch_sha256": "c" * 64,
@@ -165,7 +204,9 @@ def test_cycle_launch_prepares_seeded_fixtures_before_process_starts(
     adapter = runtime.Adapter("python", "aiohttp")
     seeds = {key: f"{index:032x}" for index, key in enumerate(SCENARIOS)}
     (tmp_path / "evidence").mkdir()
-    with remote_target.prepared_target_builds(profile, [adapter]) as builds:
+    with remote_target.prepared_target_builds(
+        profile, adapter, tmp_path, bundle_inputs(tmp_path)
+    ) as builds:
         session = remote_target.RemoteTargetSession(
             adapter, tmp_path, profile, load_cpus=(min(os.sched_getaffinity(0)),)
         )
@@ -221,6 +262,8 @@ time.sleep(5)
     )
     build = dict(
         build_id="prepared-fixture",
+        bundle_bytes=100,
+        bundle_sha256="7" * 64,
         build_sha256="0" * 64,
         dependencies_sha256="1" * 64,
         launch_sha256="2" * 64,

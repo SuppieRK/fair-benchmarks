@@ -10,11 +10,13 @@ import sys
 from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
+from harness.bundle_transfer import archive_path, check_metadata
 from harness.evidence_audit import audit_evidence, secret_markers
 from harness.remote_target import TargetProfile
-from harness.runtime import ROOT, read_json, write_json
+from harness.runtime import ROOT, read_json, sha256_file, write_json
 
 REFERENCE_BUDGET = 120
 CHECKPOINT_TIMEOUT = 240
@@ -84,6 +86,25 @@ def configure_target(environment, directory, revision):
     if profile.revision != revision:
         raise ValueError("Benchmark target revision must match the reviewed Actions revision")
     return profile, target_file, ssh_config(directory, key, host_keys), secret_markers(connection)
+
+
+def stage_public_bundles(runner, expected, markers):
+    check_metadata(expected)
+    # Only the audited copy receives the artifact name consumed by the publisher.
+    with TemporaryDirectory(dir=runner) as temp:
+        staging = Path(temp) / "audited"
+        staging.mkdir()
+        for role in ("control", "candidate"):
+            source = archive_path(runner / "benchmark-input-bundles", role)
+            path = staging / source.name
+            shutil.copyfile(source, path)
+            if (path.stat().st_size, sha256_file(path)) != (
+                expected[role]["bytes"],
+                expected[role]["sha256"],
+            ):
+                raise ValueError(f"{role} bundle differs from the build job output")
+            audit_evidence(path, markers)
+        staging.rename(runner / "benchmark-audited-bundles")
 
 
 def checkpoint_launch(results, output, cohort, markers, credentials):
@@ -166,6 +187,11 @@ def run_action(action, environment, controller):
     ):
         return 0
     settings = connection_settings(environment, runner)
+    if action == "audit-bundles":
+        stage_public_bundles(
+            runner, json.loads(environment["BENCHMARK_BUNDLE_METADATA"]), secret_markers(settings)
+        )
+        return 0
     if action == "audit":
         for name in (COHORT_FILE, GENERATOR_INVENTORY):
             audit_evidence(results / name, secret_markers(settings))

@@ -40,7 +40,7 @@ tar --no-same-owner -xzf "$temp/python.tar.gz" -C "$python_dir"
 printf '%s\n' "$python_dir/lib" > /etc/ld.so.conf.d/fair-benchmark-python.conf
 ldconfig
 "$python_dir/bin/python3.15" -c 'import sys; assert sys.version_info[:3] == (3, 15, 2)'
-"$python_dir/bin/python3.15" -m venv "$tools/venv"
+ln -sfn "$python_dir/bin/python3.15" "$tools/python"
 
 install -d -o benchmark -g benchmark -m 755 "$checkout"
 install -d -o benchmark -g benchmark -m 700 "$workspace" /home/benchmark/.ssh
@@ -50,27 +50,21 @@ runuser -u benchmark -- git -C "$checkout" checkout --detach FETCH_HEAD
 [[ "$(runuser -u benchmark -- git -C "$checkout" rev-parse HEAD)" == "$revision" ]]
 [[ -z "$(runuser -u benchmark -- git -C "$checkout" status --porcelain)" ]]
 
-curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$temp/maven.tar.gz"
-printf '%s  %s\n' 57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119 "$temp/maven.tar.gz" | sha512sum --check
-tar --no-same-owner -xzf "$temp/maven.tar.gz" -C "$tools"
 cd "$checkout"
-"$tools/venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r requirements-test.txt
-"$tools/venv/bin/python" -B - <<'PY'
+"$tools/python" -B -m harness.target_updates mask
+"$tools/python" -B - <<'PYTHON'
 from pathlib import Path
-from harness.automation import install_java, install_strace
-
-tools = Path("/opt/fair-benchmarks-tools")
-install_java(tools / "temurin-27")
-install_strace(tools)
-PY
+from harness.automation import install_strace
+install_strace(Path("/opt/fair-benchmarks-tools"))
+PYTHON
 
 cat > "$tools/benchmark-python" <<'WRAPPER'
 #!/usr/bin/env bash
 set -euo pipefail
-export JAVA_HOME=/opt/fair-benchmarks-tools/temurin-27
 export PILOT_DOWNLOAD_TRACE=/opt/fair-benchmarks-tools/strace/usr/bin/strace
-export PATH="$JAVA_HOME/bin:/opt/fair-benchmarks-tools/apache-maven-3.10.2/bin:/usr/bin:/bin"
-exec /opt/fair-benchmarks-tools/venv/bin/python "$@"
+export PYTHONNOUSERSITE=1
+export PATH=/usr/bin:/bin
+exec /opt/fair-benchmarks-tools/python "$@"
 WRAPPER
 chmod 755 "$tools/benchmark-python"
 runuser -u benchmark -- "$tools/benchmark-python" -V
@@ -94,7 +88,7 @@ systemctl daemon-reload
 systemctl enable --now fair-benchmarks-route.service
 printf '%s\n' "$repository" > /etc/fair-benchmarks/repository
 printf 'cd %s && exec %s/benchmark-python -B -m harness.target_worker\n' "$checkout" "$tools" > /etc/fair-benchmarks/worker-command
-sha256sum .python-version requirements-test.txt .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
+sha256sum .python-version harness/target_updates.py .github/scripts/{bootstrap-benchmark-target.sh,prepare-benchmark-target.py,install-benchmark-route.sh} > /etc/fair-benchmarks/installation.sha256
 printf '%s\n' "$lease_seconds" > /etc/fair-benchmarks/lease-seconds
 cat > /usr/local/sbin/fairbench-allow-client <<'PY'
 #!/usr/bin/python3

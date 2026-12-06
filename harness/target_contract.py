@@ -12,7 +12,7 @@ from harness.lifecycle import expect_health
 from harness.resource_timeline import WINDOW_BOUNDARIES
 from harness.verify import SCENARIOS
 
-TARGET_CONTRACT_VERSION = 2
+TARGET_CONTRACT_VERSION = 3
 TARGET_IDENTITY_FIELDS = ("revision", "language", "adapter", "scenario", "run_id")
 
 
@@ -44,7 +44,9 @@ def check_prepared_build(build):
         r"prepared-[A-Za-z0-9_-]{1,64}", str(build.get("build_id", ""))
     ):
         raise ValueError("Invalid prepared build ID")
-    for key in ("build_sha256", "dependencies_sha256", "launch_sha256"):
+    if type(build.get("bundle_bytes")) is not int or build["bundle_bytes"] < 1:
+        raise ValueError("Invalid prepared bundle size")
+    for key in ("build_sha256", "dependencies_sha256", "launch_sha256", "bundle_sha256"):
         if not isinstance(build.get(key), str) or not re.fullmatch("[0-9a-f]{64}", build[key]):
             raise ValueError("Invalid prepared build checksum")
 
@@ -72,7 +74,7 @@ def identity_fields(identity):
     fields = (
         ("order", "seeds", "launch", "prepared_build")
         if identity["scenario"] == "cycle"
-        else ("seed",)
+        else ("seed", "prepared_build")
     )
     return (*TARGET_IDENTITY_FIELDS, *fields)
 

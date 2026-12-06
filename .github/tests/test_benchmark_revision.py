@@ -88,8 +88,8 @@ def test_manifest_excludes_submission_and_provider_but_hashes_control_changes(tm
 
 
 def test_rejects_an_incompatible_target_before_workload():
-    check_contract({"contract_version": 2})
-    for version in (None, True, 1, 3):
+    check_contract({"contract_version": 3})
+    for version in (None, True, 1, 2):
         with pytest.raises(ValueError, match="Incompatible benchmark target session contract"):
             check_contract({"contract_version": version})
 
@@ -135,3 +135,32 @@ def test_audit_recurses_into_partial_nested_archives(tmp_path):
         archive.addfile(member, io.BytesIO(nested))
     with pytest.raises(ValueError, match="private connection information"):
         audit_evidence(outer, (payload,))
+
+
+def test_bundle_upload_requires_clean_contents_and_exact_build_output(tmp_path):
+    from harness.benchmark_hosting import stage_public_bundles
+    from harness.bundle_transfer import ROLES, archive_path, bundle_metadata
+
+    inputs = tmp_path / "benchmark-input-bundles"
+    inputs.mkdir()
+    for role in ROLES:
+        with tarfile.open(archive_path(inputs, role), "w:gz") as archive:
+            packed = io.BytesIO()
+            with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as jar:
+                jar.writestr("payload.bin", gzip.compress(b"unique-marker"))
+            payload = packed.getvalue()
+            member = tarfile.TarInfo("lib.jar")
+            member.size = len(payload)
+            archive.addfile(member, io.BytesIO(payload))
+    expected = bundle_metadata(inputs)
+    with pytest.raises(ValueError, match="private connection"):
+        stage_public_bundles(tmp_path, expected, (b"unique-marker",))
+    public = tmp_path / "benchmark-audited-bundles"
+    assert not public.exists()
+    with pytest.raises(ValueError, match="build job"):
+        stage_public_bundles(
+            tmp_path, {**expected, "candidate": expected["candidate"] | {"bytes": 1}}, (b"other",)
+        )
+    assert not public.exists()
+    stage_public_bundles(tmp_path, expected, (b"other",))
+    assert sorted(p.name for p in public.iterdir()) == ["candidate.tar.gz", "control.tar.gz"]

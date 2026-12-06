@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -13,12 +14,15 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from harness.bundle_transfer import archive_path, receive_bundles
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
 from harness.reference_path import reference_server, target_cpu_reference
 from harness.runtime import (
+    CONTROL_ADAPTER,
     ROOT,
     Adapter,
+    read_json,
     require_python,
     seal_prepared_build,
     sha256_file,
@@ -28,10 +32,12 @@ from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     check_contract,
     check_cycle,
+    check_prepared_build,
     execute_target_operation,
     target_ready,
 )
 from harness.target_session import external_session
+from harness.target_updates import check_updates
 from harness.verify import SCENARIOS
 
 FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
@@ -107,6 +113,42 @@ def workspace_base(request):
     return base
 
 
+def install_received_bundles(directory, metadata, server):
+    from harness.jdk import install_archive
+    from harness.run_bundle import install_bundle, install_conformance
+
+    candidate = Adapter(*server.split("/", 1))
+    control = Adapter("python", CONTROL_ADAPTER)
+    if candidate == control:
+        raise ValueError("Select a submitted server for the candidate bundle")
+    release_path = archive_path(directory, "release")
+    release = read_json(release_path)
+    home = install_archive(archive_path(directory, "jdk"), directory / "jdk", release)
+    os.environ.update(
+        JAVA_HOME=str(home), PILOT_JAVA_HOME=str(home), BENCHMARK_JDK_RELEASE_FILE=str(release_path)
+    )
+    installed_jdk = {
+        "build": release["build"],
+        "architecture": platform.machine(),
+        "archive_sha256": metadata["jdk"]["sha256"],
+    }
+    install_conformance(archive_path(directory, "conformance"), directory / "conformance")
+    builds = {}
+    for role, adapter in (("candidate", candidate), ("control", control)):
+        key = f"{adapter.language}/{adapter.name}"
+        workspace = directory / key
+        prepared = install_bundle(archive_path(directory, role), adapter, workspace)
+        write_json(workspace / "evidence/runtime-jdk.json", installed_jdk)
+        write_json(workspace / "bundle-transfer.json", metadata[role])
+        builds[key] = {
+            **seal_prepared_build(prepared, workspace),
+            "build_id": directory.name,
+            "bundle_sha256": metadata[role]["sha256"],
+            "bundle_bytes": metadata[role]["bytes"],
+        }
+    return builds
+
+
 def serve_prepared_builds(request, reader, output):
     check_revision(request)
     base = workspace_base(request)
@@ -114,19 +156,11 @@ def serve_prepared_builds(request, reader, output):
     try:
         with tempfile.TemporaryDirectory(dir=base, prefix="prepared-") as temporary:
             directory = Path(temporary)
-            builds = {}
             with target_lock():
-                for spec in request["adapters"]:
-                    adapter = Adapter(spec["language"], spec["adapter"])
-                    key = f"{adapter.language}/{adapter.name}"
-                    if key in builds:
-                        raise ValueError("Duplicate adapter in prepared build request")
-                    workspace = directory / key
-                    prepared = adapter.prepare(workspace)
-                    builds[key] = {
-                        **seal_prepared_build(prepared, workspace),
-                        "build_id": directory.name,
-                    }
+                metadata = request.get("bundles")
+                receive_bundles(reader, directory, metadata)
+                check_updates()
+                builds = install_received_bundles(directory, metadata, request["server"])
             send(output, {"contract_version": TARGET_CONTRACT_VERSION, "builds": builds})
             # EOF also releases the private build workspaces on controller cancellation.
             line = reader.readline()
@@ -143,6 +177,7 @@ def target_archive(request, reader, output):
         check_cycle(request)
     elif scenario not in SCENARIOS:
         raise ValueError(f"Unknown benchmark scenario {scenario}")
+    check_prepared_build(request.get("prepared_build"))
     check_port(request)
     lease = request["lease_seconds"]
     if type(lease) is not int or not 1 <= lease <= 86400:
@@ -208,6 +243,7 @@ def main(reader, output):
         if request["command"] == "reference":
             signal.alarm(120)
             check_revision(request)
+            check_updates()
             with target_lock(), reference_server(check_port(request)):
                 send(
                     output,

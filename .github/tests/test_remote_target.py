@@ -8,12 +8,14 @@ import signal
 import socket
 import sys
 import tarfile
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from harness import lifecycle, remote_target, target_contract, target_worker
 from harness.__main__ import arguments
+from harness.bundle_transfer import ROLES, archive_path
 from harness.http import Response
 from harness.remote_target import RemoteTargetSession, TargetProfile
 from harness.runtime import Adapter, write_json
@@ -154,8 +156,8 @@ if outcome == 'startup_failure':
     sys.exit(0)
 if outcome == 'expired':
     os.close(sys.stdin.fileno())
-identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed')}
-print(json.dumps({'ready': True, 'contract_version': 2, **identity}), flush=True)
+identity = {key: start[key] for key in ('revision','language','adapter','scenario','run_id','seed','prepared_build')}
+print(json.dumps({'ready': True, 'contract_version': 3, **identity}), flush=True)
 if outcome == 'expired':
     result = {'error': 'target lease expired', 'archive': {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}}
     sys.stdout.buffer.write((json.dumps(result) + '\\n').encode() + data)
@@ -202,7 +204,22 @@ sys.stdout.buffer.flush()
 
         monkeypatch.setattr(remote_target.ControlChannel, "reply", delayed_sample)
     adapter = SimpleNamespace(language="python", name="aiohttp")
-    session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2))
+    descriptor = dict(
+        build_id="prepared-fixture",
+        build_sha256="b" * 64,
+        dependencies_sha256="d" * 64,
+        launch_sha256="a" * 64,
+        bundle_sha256="e" * 64,
+        bundle_bytes=5,
+    )
+    for role in ROLES:
+        archive_path(tmp_path, role).write_bytes(b"input")
+    monkeypatch.setattr(
+        remote_target,
+        "prepared_target_builds",
+        lambda *args, **kwargs: nullcontext({"python/aiohttp": descriptor}),
+    )
+    session = RemoteTargetSession(adapter, tmp_path, path, load_cpus=(0, 2), bundle_dir=tmp_path)
 
     scenario = "websocket" if outcome == "startup_failure" else "upload"
 
@@ -289,7 +306,7 @@ def test_worker_samples_known_resource_phases():
     session = SimpleNamespace(sample=sample, warm_download_cache=lambda: None)
     target_worker.serve_target(session, requests, output)
     ready, snapshot, failure = (json.loads(row) for row in output.getvalue().splitlines())
-    assert ready == {"ready": True, "contract_version": 2}
+    assert ready == {"ready": True, "contract_version": 3}
     assert snapshot["result"]["monotonic_after_ns"] == 11
     assert failure == {"error": "Invalid resource sampling phase"}
     assert seen == ["measurement-end"]
@@ -304,7 +321,7 @@ def test_lease_interrupt_is_not_a_recoverable_target_command_error():
     output = io.BytesIO()
     with pytest.raises(target_worker.TargetInterrupted, match="lease expired"):
         target_worker.serve_target(session, request, output)
-    assert output.getvalue() == b'{"ready": true, "contract_version": 2}\n'
+    assert output.getvalue() == b'{"ready": true, "contract_version": 3}\n'
 
 
 @pytest.mark.parametrize("transition", ["launch", "restart"])

@@ -27,7 +27,61 @@ concurrency:
   queue: max
 
 jobs:
+  build-bundles:
+    name: Build run bundles on the target architecture
+    if: inputs.java_reviewed && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.BENCHMARK_TARGET_ARCH == 'x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 20
+    outputs:
+      bundles: ${{ steps.describe.outputs.bundles }}
+      jdk_release_sha: ${{ steps.describe.outputs.jdk_release_sha }}
+    env:
+      BENCHMARK_SERVER: ${{ inputs.server }}
+      BENCHMARK_TARGET_ARCH: ${{ vars.BENCHMARK_TARGET_ARCH || 'arm64' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Validate the revision, architecture and submitted server
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$BENCHMARK_TARGET_ARCH" == "${RUNNER_ARCH,,}" ]]
+          python -B -c 'import os; from harness.benchmark_actions import select_server; select_server(os.environ["BENCHMARK_SERVER"])'
+      - name: Resolve Temurin 27 and download the target JDK
+        run: |
+          inputs="$RUNNER_TEMP/benchmark-input-bundles"
+          mkdir "$inputs"
+          python -B -m harness.jdk resolve --out "$inputs/temurin-release.json"
+          python -B -m harness.jdk archive --release "$inputs/temurin-release.json" --out "$inputs/target-temurin.tar.gz"
+          echo "BENCHMARK_JDK_RELEASE_FILE=$inputs/temurin-release.json" >> "$GITHUB_ENV"
+      - name: Install build tools for a Java submission
+        if: startsWith(inputs.server, 'java/')
+        run: |
+          ln "$RUNNER_TEMP/benchmark-input-bundles/target-temurin.tar.gz" "$RUNNER_TEMP/temurin-27.tar.gz"
+          python -B -m harness.automation setup-java
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$RUNNER_TEMP/maven.tar.gz"
+          echo "57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119  $RUNNER_TEMP/maven.tar.gz" | sha512sum --check
+          tar --no-same-owner -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-3.10.2/bin" >> "$GITHUB_PATH"
+      - name: Build server and offline conformance bundles
+        run: python -B -m harness.run_bundle --server "$BENCHMARK_SERVER" --out "$RUNNER_TEMP/benchmark-input-bundles"
+      - name: Record input sizes and checksums
+        id: describe
+        run: |
+          python -B -m harness.bundle_transfer describe
+          echo "jdk_release_sha=$(sha256sum "$BENCHMARK_JDK_RELEASE_FILE" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-input-bundles/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   benchmark:
+    needs: build-bundles
     name: Benchmark one server
     if: inputs.java_reviewed && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -35,6 +89,7 @@ jobs:
     environment: ${{ inputs.target_mode == 'external' && 'benchmark-handoff' || 'benchmark-lifecycle' }}
     env:
       BENCHMARK_SERVER: ${{ inputs.server }}
+      BENCHMARK_BUNDLE_METADATA: ${{ needs.build-bundles.outputs.bundles }}
       BENCHMARK_TARGET_MODE: ${{ inputs.target_mode }}
       BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
       BENCHMARK_MANAGED_TARGET: ${{ inputs.target_mode != 'external' }}
@@ -49,6 +104,15 @@ jobs:
         id: python
         with:
           python-version-file: .python-version
+      - name: Download the build from this dispatch attempt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: benchmark-inputs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-input-bundles
+      - name: Verify the build outputs before admitting the target
+        run: |
+          python -B -m harness.bundle_transfer verify
+          echo "BENCHMARK_JDK_RELEASE_FILE=$RUNNER_TEMP/benchmark-input-bundles/temurin-release.json" >> "$GITHUB_ENV"
       - name: Validate the server and workload profiles before starting the target
         run: python -B -c 'import os; from harness.benchmark_actions import validate_selection; validate_selection(os.environ)'
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -68,9 +132,9 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/benchmark-tools/gatling
-            ${{ runner.temp }}/benchmark-tools/temurin-27
+            ${{ runner.temp }}/benchmark-tools/temurin-27.tar.gz
             ~/.m2/repository
-          key: benchmark-gatling-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
+          key: benchmark-gatling-${{ needs.build-bundles.outputs.jdk_release_sha }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
       - name: Record the target and attempt before any provider mutation
         id: record
         if: inputs.target_mode != 'external'
@@ -96,6 +160,20 @@ jobs:
           BENCHMARK_SSH_PRIVATE_KEY: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
           BENCHMARK_SSH_HOST_KEYS: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         run: python -B -m harness.benchmark_hosting prepare
+      - name: Audit the public bundles with this target's connection markers
+        env:
+          BENCHMARK_SSH_DESTINATION: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_SSH_DESTINATION || '' }}
+          BENCHMARK_ENDPOINT: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_ENDPOINT || '' }}
+          BENCHMARK_SSH_PRIVATE_KEY: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
+        run: python -B -m harness.benchmark_actions audit-bundles
+      - name: Upload the audited server bundles
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: benchmark-bundles-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/benchmark-audited-bundles/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
       - name: Measure and checkpoint all seven workloads
         id: cycle
         uses: ./.github/benchmark-artifacts
