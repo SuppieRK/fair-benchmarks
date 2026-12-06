@@ -9,7 +9,7 @@ import re
 import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 MAJOR = 27
 BUILD_PATTERN = r"27(?:\.\d+)*\+\d+"
@@ -32,7 +32,10 @@ def check_java_version(output):
 
 
 def resolve_release():
-    with urlopen(RELEASES, timeout=30) as response:
+    request = Request(
+        RELEASES, headers={"User-Agent": "fair-benchmarks", "Accept": "application/json"}
+    )
+    with urlopen(request, timeout=30) as response:
         [release] = json.load(response)
     build = release["version_data"]["openjdk_version"]
     if release["release_type"] != "ga" or not re.fullmatch(BUILD_PATTERN, build):
