@@ -181,7 +181,7 @@ function snapshotReader(repository, request, cacheDirectory) {
   };
 }
 
-export async function fetchCatalog(repository, token, requiredTag, request = fetch, cacheDirectory) {
+export async function fetchCatalog(repository, token, requiredTag, request = fetch, cacheDirectory = null) {
   const root = `https://api.github.com/repos/${repository}`;
   const endpoint = `${root}/releases`;
   const get = githubReader(token, request);

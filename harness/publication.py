@@ -129,15 +129,19 @@ def evidence_documents(archive, selected, target_spool=None):
         with archive.extractfile(member) as file:
             if nested_target:
                 shutil.copyfileobj(file, target_spool)
-            elif name == TARGET_TIMELINE or name.endswith("/generator-resources.ndjson"):
-                if member.size > 64 * 1024**2:
-                    raise ValueError(f"Oversized resource journal {name}")
-                documents[name] = read_resource_journal(file)
-            elif member.size <= 10 * 1024**2:
-                documents[name] = file.read()
             else:
-                raise ValueError(f"Oversized evidence document {name}")
+                documents[name] = read_evidence_document(name, member.size, file)
     return documents
+
+
+def read_evidence_document(name, size, file):
+    if name == TARGET_TIMELINE or name.endswith("/generator-resources.ndjson"):
+        if size > 64 * 1024**2:
+            raise ValueError(f"Oversized resource journal {name}")
+        return read_resource_journal(file)
+    if size > 10 * 1024**2:
+        raise ValueError(f"Oversized evidence document {name}")
+    return file.read()
 
 
 def document(documents, name):
@@ -368,11 +372,7 @@ def sender_telemetry(data, native):
     }
 
 
-def native_resource_shares(documents, name, window, context, invocation, summary):
-    prefix = name.removesuffix("window.json")
-    native = window.get("window") or {}
-    seconds = window.get("measured_seconds")
-    interval = target_interval(native, invocation, seconds)
+def native_target_steal(context, window, interval, summary):
     edges = traffic_edges(context.get("target_timeline", []), interval)
     shares = None
     if edges:
@@ -391,6 +391,15 @@ def native_resource_shares(documents, name, window, context, invocation, summary
             edges[1]["resources"].get("host_cpu_ticks") if edges else None,
             window.get("target_after", {}).get("host_cpu_ticks"),
         )
+    return shares
+
+
+def native_resource_shares(documents, name, window, context, invocation, summary):
+    prefix = name.removesuffix("window.json")
+    native = window.get("window") or {}
+    seconds = window.get("measured_seconds")
+    interval = target_interval(native, invocation, seconds)
+    shares = native_target_steal(context, window, interval, summary)
     profile = document(documents, PROFILE_DOCUMENT)
     if context.get("target_contract_version", 0) >= 4 and profile.get("scenario") == "websocket":
         sender = sender_telemetry(documents.get(prefix + "sender.tsv"), native)
@@ -402,9 +411,6 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     invocation_flags = {"target_cpu_steal"}
     if profile.get("scenario") in ("webhook", "websocket"):
         invocation_flags.add("generator_limited")
-    summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
-    summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
-    if profile.get("scenario") in ("webhook", "websocket"):
         summary["generator_invocation_busy"] = summary.get("generator_busy")
         timeline = public_timeline(documents.get(prefix + "generator-resources.ndjson", b""))
         capacity = (
@@ -415,6 +421,8 @@ def native_resource_shares(documents, name, window, context, invocation, summary
             summary["generator_busy"] = traffic_cpu_share(
                 timeline, (native["start_ns"], native["cutoff_ns"]) if interval else None, capacity
             )
+    summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
+    summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
     return shares
 
 
@@ -606,16 +614,8 @@ def qualify_measurement_windows(windows, cohort, target, *, control):
         )
 
 
-def validate_evidence_profile(cohort, profile, deployment, result):
-    scenario, revision = cohort["scenario"], cohort["revision"]
-    if (
-        profile.get("scenario") != scenario
-        or profile.get("target_mode") != "external"
-        or (deployment or cohort["methodology_version"] < 7)
-        and deployment.get("revision") != revision
-        or not result
-    ):
-        raise ValueError(f"Evidence does not match the cohort for {scenario}")
+def expected_load_fields(cohort, profile):
+    scenario = cohort["scenario"]
     load_profile = cohort["load_profile"]
     expected = {
         **take(load_profile, (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection")),
@@ -630,21 +630,33 @@ def validate_evidence_profile(cohort, profile, deployment, result):
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
         expected["fixture_rate"] = rate
+    return expected
+
+
+def validate_evidence_profile(cohort, profile, deployment, result):
+    scenario, revision = cohort["scenario"], cohort["revision"]
+    if (
+        profile.get("scenario") != scenario
+        or profile.get("target_mode") != "external"
+        or (deployment or cohort["methodology_version"] < 7)
+        and deployment.get("revision") != revision
+        or not result
+    ):
+        raise ValueError(f"Evidence does not match the cohort for {scenario}")
+    expected = expected_load_fields(cohort, profile)
     recorded_cpus = expected.pop("load_cpus", None)
     selected_cpus = cpu_membership(recorded_cpus)
-    if (
-        recorded_cpus is not None
-        and (not selected_cpus or selected_cpus != cpu_membership(profile.get("load_cpus")))
-        or any(profile.get(key) != value for key, value in expected.items())
-        or (
-            (
-                result["status"] == "measured"
-                or (cohort["methodology_version"] >= 6 and result["windows"])
-            )
-            and profile.get("seed") != cohort["seed"]
-        )
-    ):
-        raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
+    cpu_mismatch = recorded_cpus is not None and (
+        not selected_cpus or selected_cpus != cpu_membership(profile.get("load_cpus"))
+    )
+    mismatch = f"Evidence load or seed does not match the cohort for {scenario}"
+    if cpu_mismatch or any(profile.get(key) != value for key, value in expected.items()):
+        raise ValueError(mismatch)
+    measured = result["status"] == "measured" or (
+        cohort["methodology_version"] >= 6 and result["windows"]
+    )
+    if measured and profile.get("seed") != cohort["seed"]:
+        raise ValueError(mismatch)
 
 
 def workload_document(name):
@@ -1081,7 +1093,7 @@ def cycle_generator(workload, scenario):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
-def native_http_responses(workload, prefix, workers, deferred, transport, arm):
+def native_http_totals(workload, prefix, workers, transport):
     totals = {phase: Verification() for phase in PHASES}
     limits = {
         phase: transport[key] - transport["start_ns"]
@@ -1092,12 +1104,16 @@ def native_http_responses(workload, prefix, workers, deferred, transport, arm):
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
         for phase in PHASES:
             totals[phase].merge(evidence[phase, 0])
+    return totals
+
+
+def native_http_responses(workload, prefix, workers, deferred, transport, arm):
+    totals = native_http_totals(workload, prefix, workers, transport)
     for phase, key in (("measured", "correct"), ("drain", "late_correct")):
         row = totals[phase]
-        observed = row.deferred if deferred else row.correct
-        if row.incorrect or (row.correct if deferred else row.deferred):
-            return False
-        if observed != transport[phase]["responses"] or observed != arm.get(key):
+        responses = transport[phase]["responses"]
+        expected = (0, responses) if deferred else (responses, 0)
+        if row.incorrect or (row.correct, row.deferred) != expected or arm.get(key) != responses:
             return False
         if not deferred and not latency_matches(row, arm, phase):
             return False

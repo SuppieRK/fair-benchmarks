@@ -289,7 +289,8 @@ def test_release_retry_reuses_draft_or_completed_release(
             query = args[args.index("-f") + 1]
             if "release(tagName:" in query:
                 return json.dumps({"databaseId": 75} if release else None)
-            assert "ref(qualifiedName:" in query and f"value=refs/tags/{tag}" in args
+            assert "ref(qualifiedName:" in query
+            assert f"value=refs/tags/{tag}" in args
             return json.dumps(
                 {"target": {"__typename": "Commit", "oid": REVISION}}
                 if release and not release["draft"]
