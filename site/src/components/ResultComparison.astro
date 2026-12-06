@@ -1,7 +1,7 @@
 ---
 import Site from "../layouts/Site.astro";
 import ResultBar from "./ResultBar.astro";
-import { frameworkProfile, intervalText, workloadRanking } from "../lib/presentation.mjs";
+import { concurrencySummary, frameworkProfile, intervalText, workloadRanking } from "../lib/presentation.mjs";
 import {
   adaptersFor, format, keyFor, mib, passingStats, percentage, formatDate, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
 } from "../lib/results.mjs";
@@ -68,6 +68,7 @@ const observation = (key) => {
                     <td>
                       <span class="metric-number comparison-range">{stats.min == null ? "—" : `${format(stats.min)}–${format(stats.max)}`}</span>
                       <small class="metric-note">{status}</small>
+                      {result?.concurrency_assessment && <small class="metric-note">{concurrencySummary(result.concurrency_assessment)}</small>}
                       {result?.target_identity_missing && <small class="metric-note">Target identity incomplete</small>}
                       {stats.generator_limited > 0 && <small class="metric-note">{stats.generator_limited} generator-limited</small>}
                       {source.methodology_version < 5 && stats.low_target_cpu > 0 && <small class="metric-note">{stats.low_target_cpu} below 50% target CPU</small>}

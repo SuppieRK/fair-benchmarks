@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+from fractions import Fraction
 from statistics import median
 
 from harness.runtime import CONTROL_ID
@@ -28,6 +29,40 @@ def median_interval(values, alpha=0.05, *, upper_values=None):
         if tail_probability <= alpha:
             return {"low": ordered[trim], "high": upper[-1 - trim], "confidence": 1 - alpha}
     return None
+
+
+def workload_probe_assessment(launches):
+    """Estimate the typical response to doubled concurrency across fresh launches."""
+    ratios = []
+    probe_rates = []
+    for launch in launches:
+        windows = launch["windows"]
+        # Equal measured durations cancel. Keep exact counts, including half-integer medians.
+        baseline = median(Fraction(w["goodput_count"]) for w in windows)
+        probes = [w["concurrency_probe"] for w in windows]
+        ratios.append(median(Fraction(p["goodput_count"]) for p in probes) / baseline)
+        probe_rates.extend(p["goodput"] for p in probes)
+    interval = median_interval(ratios)
+    verdict = "insufficient_launches"
+    if interval:
+        low, high = interval["low"], interval["high"]
+        lower_limit, upper_limit = Fraction(9, 10), Fraction(11, 10)
+        if low > upper_limit:
+            verdict = "target_not_saturated"
+        elif high < lower_limit:
+            verdict = "throughput_regressed"
+        elif low >= lower_limit and high <= upper_limit:
+            verdict = "within_band"
+        else:
+            verdict = "overlaps_band"
+        interval = {**interval, "low": float(low), "high": float(high)}
+    return {
+        "verdict": verdict,
+        "launch_count": len(ratios),
+        "median_probe_goodput": median(probe_rates),
+        "median_ratio": float(median(ratios)),
+        "interval": interval,
+    }
 
 
 def valid_weights(weights, keys):

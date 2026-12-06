@@ -32,8 +32,8 @@ from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, 
 from harness.verify import SCENARIOS
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
-    PLATEAU_METHODOLOGY,
     PLATEAU_MINIMUM_SECONDS,
+    WORKLOAD_PROBE_METHODOLOGY,
     validate_cpu_floor,
 )
 from harness.zrk_build import build_zrk
@@ -41,7 +41,7 @@ from harness.zrk_build import build_zrk
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = PLATEAU_METHODOLOGY
+METHODOLOGY_VERSION = WORKLOAD_PROBE_METHODOLOGY
 
 
 def load_cpu_ids(profile, scenario):
