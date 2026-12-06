@@ -20,7 +20,7 @@ from harness.verify import SCENARIOS
 
 INDEX_BRANCH = "benchmark-release-index"
 INDEX_FILE = "benchmark-releases.json"
-RELEASE_TAG = re.compile(r"benchmark-[1-9][0-9]*-[1-9][0-9]*")
+RELEASE_TAG = re.compile(r"benchmark-[1-9]\d*-[1-9]\d*", re.ASCII)
 INDEX_IDENTITY = {
     "tag": RELEASE_TAG,
     "revision": re.compile(r"[0-9a-f]{40}"),
@@ -157,7 +157,10 @@ def read_release_index(repository):
         )
     else:
         contents = base64.b64decode(current["content"])
-    records = json.loads(contents)
+    return current["sha"], validate_index(json.loads(contents))
+
+
+def validate_index(records):
     if not isinstance(records, list):
         raise ValueError("The release index must contain a list of records")
     tags = set()
@@ -175,7 +178,7 @@ def read_release_index(repository):
             if not isinstance(decision, dict) or decision.keys() != {"reason", "date"}:
                 raise ValueError("Invalid withdrawal in benchmark release index")
             withdrawal_decision(decision["reason"], decision["date"])
-    return current["sha"], records
+    return records
 
 
 def commit_release_index(repository, sha, records, message):
