@@ -22,6 +22,8 @@ TRANSFER_BODY = shake_128(b"benchmark path control v1").digest(2 * 1024**2)
 
 class ReferenceHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Flush the small response head and body together at the end of the request.
+    wbufsize = 8192
 
     def do_GET(self):
         payload = TRANSFER_BODY if self.path == TRANSFER_PATH else PAYLOADS.get(self.path)

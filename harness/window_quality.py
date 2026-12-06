@@ -2,8 +2,11 @@
 
 from dataclasses import dataclass
 from math import isfinite
+from statistics import median
 
 NETWORK_SHARE_LIMIT = 0.80
+RTT_SHARE_LIMIT = 0.80
+DEFAULT_MINIMUM_TARGET_BUSY = 0.70
 STEAL_SHARE_LIMIT = 0.05
 TRANSFER_SECONDS = 15
 TRANSFER_STREAMS = 4
@@ -20,6 +23,12 @@ class NetworkGate:
     minimum_seconds: int
     byte_field: str
     scenario_directions: dict | None = None
+    http_byte_field: str | None = None
+
+    def traffic(self, window, scenario):
+        if self.http_byte_field and scenario not in {"webhook", "websocket"}:
+            return window.get(self.http_byte_field)
+        return window.get(self.byte_field)
 
     def directions(self, scenario):
         if self.scenario_directions is None:
@@ -30,6 +39,9 @@ class NetworkGate:
 NETWORK_GATES = {
     3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
     4: NetworkGate(TRANSFER_SECONDS, "estimated_transfer_bytes"),
+    5: NetworkGate(
+        TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
+    ),
 }
 
 
@@ -61,15 +73,15 @@ def transfer_rate(phase, direction, minimum_seconds):
     return None
 
 
-def network_share(window, directions, references, gate):
-    traffic = window.get(gate.byte_field)
+def network_share(window, scenario, references, gate):
+    traffic = gate.traffic(window, scenario)
     if not isinstance(traffic, dict):
         return None
     seconds = window.get("measured_seconds")
     if type(seconds) not in (int, float) or not isfinite(seconds) or seconds <= 0:
         return None
     shares = {}
-    for direction in directions:
+    for direction in gate.directions(scenario):
         count = traffic.get(direction)
         rates = [
             transfer_rate((references or {}).get(phase), direction, gate.minimum_seconds)
@@ -109,13 +121,63 @@ def steal_verdict(share):
     return "pass"
 
 
-def qualify_window(window, scenario, references, methodology_version):
+def numeric(value):
+    return type(value) in (float, int) and isfinite(value)
+
+
+def validate_cpu_floor(value):
+    if not numeric(value) or not 0 < value <= 1:
+        raise ValueError("Set minimum_target_busy to a CPU share greater than zero and at most one")
+    return value
+
+
+def reference_rtt_ceiling(references, concurrency):
+    if type(concurrency) is not int or concurrency <= 0:
+        return None
+    durations = []
+    for phase in ("before", "after"):
+        reading = (references or {}).get(phase)
+        samples = reading.get("small") if isinstance(reading, dict) else None
+        if (
+            not isinstance(samples, list)
+            or len(samples) != 5
+            or any(type(ns) is not int or ns <= 0 for ns in samples)
+        ):
+            return None
+        durations.extend(samples)
+    return concurrency * 1e9 / median(durations)
+
+
+def rtt_verdict(window, scenario, references, profile):
+    ceiling = reference_rtt_ceiling(references, profile.get("concurrency"))
+    window["rtt_ceiling_per_second"] = ceiling
+    rate = window.get("goodput")
+    if scenario == "websocket":
+        acks = window.get("publisher_acknowledgments")
+        seconds = window.get("measured_seconds")
+        rate = acks / seconds if type(acks) is int and numeric(seconds) and seconds > 0 else None
+    if not ceiling or not numeric(rate) or rate <= 0:
+        return "rtt_evidence_missing"
+    window["rtt_share"] = rate / ceiling
+    return "rtt_limited" if window["rtt_share"] >= RTT_SHARE_LIMIT else "pass"
+
+
+def target_cpu_verdict(window, profile):
+    floor = validate_cpu_floor(profile.get("minimum_target_busy"))
+    busy = window.get("target_busy")
+    if not numeric(busy) or busy < 0:
+        return "target_cpu_evidence_missing"
+    return "target_not_saturated" if busy < floor else "pass"
+
+
+def qualify_window(
+    window, scenario, references, methodology_version, *, profile=None, control=False
+):
     if window["verdict"] != "pass":
         return
     gate = NETWORK_GATES[methodology_version]
-    directions = gate.directions(scenario)
-    if directions:
-        shares = network_share(window, directions, references, gate)
+    if gate.directions(scenario):
+        shares = network_share(window, scenario, references, gate)
         window["network_share"] = shares
         if shares is None:
             window["verdict"] = "network_evidence_missing"
@@ -123,3 +185,10 @@ def qualify_window(window, scenario, references, methodology_version):
             window["verdict"] = "network_limited"
     if window["verdict"] == "pass":
         window["verdict"] = steal_verdict(window.get("target_steal_share"))
+    if methodology_version >= 5:
+        verdicts = [window["verdict"], rtt_verdict(window, scenario, references, profile)]
+        if not control:
+            verdicts.append(target_cpu_verdict(window, profile))
+        flags = [verdict for verdict in verdicts if verdict != "pass"]
+        window["capacity_flags"] = flags
+        window["verdict"] = flags[0] if flags else "pass"

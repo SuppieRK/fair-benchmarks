@@ -538,6 +538,79 @@ def test_message_and_health_path_limits_apply_only_to_new_runs(scenario, directi
     assert window["verdict"] == "network_evidence_missing"
 
 
+@pytest.mark.parametrize(
+    ("scenario", "cycles", "busy", "expected"),
+    [
+        ("health", 2559, 0.7, "pass"),
+        ("json", 2560, 0.7, "rtt_limited"),
+        ("catalog", 2559, 0.699, "target_not_saturated"),
+        ("websocket", 2559, 0.8, "pass"),
+        ("websocket", 2560, 0.8, "rtt_limited"),
+    ],
+)
+def test_candidate_must_demonstrate_rtt_headroom_and_target_load(scenario, cycles, busy, expected):
+    from harness.window_quality import qualify_window
+
+    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    refs = {
+        phase: {"small": [ms * 1_000_000] * 5, "transfer": {"upload": sample, "download": sample}}
+        for phase, ms in (("before", 60), ("after", 100))
+    }
+    profile = {"concurrency": 256, "minimum_target_busy": 0.7}
+    traffic = {"upload": 100, "download": 100}
+    window = {
+        "verdict": "pass",
+        "http_message_bytes": traffic,
+        "estimated_transfer_bytes": traffic,
+        "target_busy": busy,
+        "target_steal_share": 0.0,
+        "measured_seconds": 10,
+        "goodput": cycles if scenario != "websocket" else 4500,
+        "publisher_acknowledgments": 10 * cycles,
+    }
+    qualify_window(window, scenario, refs, 5, profile=profile)
+    assert window["verdict"] == expected
+    assert window["rtt_ceiling_per_second"] == pytest.approx(3200)
+    assert window["rtt_share"] == pytest.approx(cycles / 3200)
+
+
+def test_candidate_cpu_floor_is_frozen_per_workload_and_controls_still_require_rtt_headroom():
+    from harness.window_quality import qualify_window
+
+    sample = {"streams": 4, "verified_bytes": 1_500_000, "elapsed_ns": 15_000_000_000}
+    refs = dict.fromkeys(
+        ("before", "after"),
+        {"small": [80_000_000] * 5, "transfer": dict.fromkeys(("upload", "download"), sample)},
+    )
+    profile = {"concurrency": 256, "minimum_target_busy": 0.45}
+    initial = {
+        "verdict": "pass",
+        "http_message_bytes": {"upload": 100, "download": 100},
+        "target_busy": 0.45,
+        "target_steal_share": 0.0,
+        "measured_seconds": 10,
+        "goodput": 2500,
+    }
+    candidate = dict(initial)
+    qualify_window(candidate, "catalog", refs, 5, profile=profile)
+    assert candidate["capacity_flags"] == []
+    profile["minimum_target_busy"] = 0.7
+    control = dict(initial)
+    qualify_window(control, "catalog", refs, 5, profile=profile, control=True)
+    assert control["verdict"] == "pass"
+    for is_control in (False, True):
+        limited = dict(initial, goodput=2560)
+        qualify_window(limited, "catalog", refs, 5, profile=profile, control=is_control)
+        assert limited["capacity_flags"] == (
+            ["rtt_limited"] if is_control else ["rtt_limited", "target_not_saturated"]
+        )
+    missing = dict(
+        initial, http_message_bytes=None, estimated_transfer_bytes={"upload": 100, "download": 100}
+    )
+    qualify_window(missing, "catalog", refs, 5, profile=profile)
+    assert missing["capacity_flags"] == ["network_evidence_missing", "target_not_saturated"]
+
+
 def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     from harness.window_quality import qualify_window, steal_shares
 
@@ -563,8 +636,21 @@ def test_one_stolen_vcpu_fails_a_window_even_when_the_other_is_idle():
     assert steal_shares(before, after) is None
 
 
-@pytest.mark.parametrize("version", (3, 4))
-def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path, version):
+@pytest.mark.parametrize(
+    ("version", "excluded"),
+    [
+        (3, "network_limited"),
+        (4, "network_limited"),
+        (5, "network_limited"),
+        (5, "rtt_limited"),
+        (5, "target_not_saturated"),
+        (5, "rtt_evidence_missing"),
+        (5, "target_cpu_evidence_missing"),
+    ],
+)
+def test_snapshot_excludes_a_saturated_launch_from_the_published_median(
+    tmp_path, version, excluded
+):
     health, original, _ = evidence_tree(tmp_path, versioned=True)
     with tarfile.open(original, "r:gz") as source:
         entries = {
@@ -581,6 +667,12 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path
         methodology_version=version,
         reference_path={phase: {"transfer": transfer} for phase in ("before", "after")},
     )
+    if version == 5:
+        cohort["load_profile"]["minimum_target_busy"] = 0.7
+        for phase in cohort["reference_path"].values():
+            phase["small"] = [100_000_000 if excluded == "rtt_limited" else 10_000_000] * 5
+        if excluded == "rtt_evidence_missing":
+            del cohort["reference_path"]["after"]["small"]
     cohort["outcomes"].append({**cohort["outcomes"][0], "launch": 2})
     write_json(directory / "cohort.json", cohort)
     entries["profile.json"] = {**json.loads(entries["profile.json"]), "scenario": "json"}
@@ -601,6 +693,16 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path
             "verified_body_bytes": {"upload": size if version == 3 else 1, "download": 20},
             "estimated_transfer_bytes": {"upload": size, "download": 20, "note": "private"},
         }
+        if version == 5:
+            entries[WINDOW]["http_message_bytes"] = {
+                "upload": size if excluded == "network_limited" else 10,
+                "download": 20,
+            }
+            entries[WINDOW]["target_busy"] = 0.7
+            if number == 2 and excluded == "target_not_saturated":
+                entries[WINDOW]["target_busy"] = 0.69
+            if number == 2 and excluded == "target_cpu_evidence_missing":
+                del entries[WINDOW]["target_busy"]
         for name, ticks in (("target_before", 0), ("target_after", 100)):
             entries[WINDOW][name] = {
                 "allocated_cpus": [0, 1],
@@ -611,13 +713,20 @@ def test_snapshot_excludes_a_saturated_launch_from_the_published_median(tmp_path
     release = tmp_path / "release"
     build_snapshot(tmp_path, release, RUN, main_sequence=5)
     result = read_json(release / "snapshot.json")["scenarios"]["json"]["adapters"]["java/javalin"]
-    assert result["median_goodput"] == 12
+    all_missing = excluded == "rtt_evidence_missing"
+    assert result["median_goodput"] == (None if all_missing else 12)
     assert result["eligible_windows"] is False
-    assert [w["verdict"] for w in result["windows"]] == ["pass", "network_limited"]
+    assert [w["verdict"] for w in result["windows"]] == [
+        excluded if all_missing else "pass",
+        excluded,
+    ]
     with tarfile.open(release / result["asset"]) as asset:
         second = json.load(asset.extractfile("windows.json"))[1]
     assert second["measurement_verdict"] == "pass"
-    assert second["network_share"]["upload"] == 0.81
+    if excluded == "network_limited":
+        assert second["network_share"]["upload"] == 0.81
+    if version == 5:
+        assert second["capacity_flags"] == [excluded]
     assert second["estimated_transfer_bytes"] == {"upload": 8100, "download": 20}
 
 

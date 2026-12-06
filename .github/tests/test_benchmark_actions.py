@@ -120,7 +120,7 @@ def test_scenario_runs_selected_server_with_one_profile_and_no_credentials_in_en
     cohort = read_json(evidence / "cohort.json")
     assert cohort["revision"] == "a" * 40
     assert read_json(evidence / "generator-host.json")["cpu_ids"] == [0, 2]
-    assert cohort["load_profile"] == PROFILE
+    assert cohort["load_profile"] == {**PROFILE, "minimum_target_busy": 0.7}
     assert [cmd[cmd.index("--adapter") + 1] for cmd, _ in calls] == [
         "aiohttp-control",
         "javalin",
@@ -229,7 +229,15 @@ def test_invalid_secret_endpoint_error_omits_the_supplied_host(runner):
 
 @pytest.mark.parametrize(
     ("setting", "value"),
-    [("load_cpus", [0, 0]), ("load_cores", 2), ("concurrency", True), ("seconds", 1)],
+    [
+        ("load_cpus", [0, 0]),
+        ("load_cores", 2),
+        ("concurrency", True),
+        ("seconds", 1),
+        ("minimum_target_busy", 0),
+        ("minimum_target_busy", True),
+        ("minimum_target_busy", 1.01),
+    ],
 )
 def test_invalid_profile_cannot_start_a_cohort(runner, setting, value):
     profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])

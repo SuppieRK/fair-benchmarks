@@ -30,12 +30,13 @@ from harness.host_inventory import (
 from harness.peak import validate_profile
 from harness.runtime import CONTROL_ADAPTER, ROOT, require_python, sha256_file, write_json
 from harness.verify import SCENARIOS
+from harness.window_quality import DEFAULT_MINIMUM_TARGET_BUSY, validate_cpu_floor
 from harness.zrk_build import build_zrk
 
 PROFILE_OPTIONS = ("concurrency", "seconds", "warmup_seconds", "repeat")
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 DEFAULT_LAUNCHES = 9
-METHODOLOGY_VERSION = 4
+METHODOLOGY_VERSION = 5
 
 
 def load_cpu_ids(profile, scenario):
@@ -61,7 +62,10 @@ def profile_arguments(scenario, raw_profiles):
         not isinstance(profile, dict)
         or not set(PROFILE_OPTIONS) <= profile.keys()
         or len(profile.keys() & CPU_OPTIONS) != 1
-        or (profile.keys() - {*PROFILE_OPTIONS, *CPU_OPTIONS, "fixture_rate", "launches"})
+        or (
+            profile.keys()
+            - {*PROFILE_OPTIONS, *CPU_OPTIONS, "fixture_rate", "launches", "minimum_target_busy"}
+        )
     ):
         raise ValueError(
             f"Set {', '.join(PROFILE_OPTIONS)} and one of load_cpus or load_cores for {scenario}"
@@ -70,6 +74,9 @@ def profile_arguments(scenario, raw_profiles):
     if type(launches) is not int or launches < 2:
         raise ValueError(f"Set launches to an integer of at least two for {scenario}")
     profile["launches"] = launches
+    profile["minimum_target_busy"] = validate_cpu_floor(
+        profile.get("minimum_target_busy", DEFAULT_MINIMUM_TARGET_BUSY)
+    )
     cpus = load_cpu_ids(profile, scenario)
     profile["load_cpus"] = cpus
     profile.pop("load_cores", None)

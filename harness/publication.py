@@ -13,7 +13,7 @@ from tempfile import TemporaryFile
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
-from harness.window_quality import qualify_window, steal_shares
+from harness.window_quality import qualify_window, steal_shares, validate_cpu_floor
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 WINDOW = re.compile(r"windows/measurement-[1-9]\d*/window\.json", re.ASCII)
@@ -243,17 +243,21 @@ def sample_window(documents, sample):
     ):
         raise ValueError(f"Measurement evidence does not match the result for {name}")
     summary = take(window, WINDOW_FIELDS)
-    traffic = window.get("estimated_transfer_bytes")
-    if isinstance(traffic, dict):
-        summary["estimated_transfer_bytes"] = {
-            key: value
-            for key, value in take(traffic, ("upload", "download")).items()
-            if type(value) is int and value >= 0
-        }
+    for field in ("http_message_bytes", "estimated_transfer_bytes"):
+        traffic = window.get(field)
+        if isinstance(traffic, dict):
+            summary[field] = {
+                key: value
+                for key, value in take(traffic, ("upload", "download")).items()
+                if type(value) is int and value >= 0
+            }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
     summary["target_steal_by_cpu"] = shares
     summary["target_steal_share"] = max(shares.values()) if shares else None
     groups = window.get("groups", {})
+    acks = groups.get("acknowledgments", {}).get("correct")
+    if type(acks) is int and acks >= 0:
+        summary["publisher_acknowledgments"] = acks
     summary["latency_ms"] = latency_groups(groups)
     summary["latency_histograms"] = {
         group: take(values, ("latency_histogram_us", "histogram_ms"))
@@ -351,7 +355,7 @@ def write_public_documents(path, documents):
     return sha256_file(path)
 
 
-def qualify_measurement_windows(windows, cohort, target):
+def qualify_measurement_windows(windows, cohort, target, *, control):
     if cohort["methodology_version"] < 3:
         return
     cpu_keys = {f"cpu{i}" for i in target.get("cpu_ids", [])}
@@ -365,11 +369,16 @@ def qualify_measurement_windows(windows, cohort, target):
         ):
             raise ValueError("Measured window duration differs from the cohort profile")
         qualify_window(
-            window, cohort["scenario"], cohort.get("reference_path"), cohort["methodology_version"]
+            window,
+            cohort["scenario"],
+            cohort.get("reference_path"),
+            cohort["methodology_version"],
+            profile=cohort["load_profile"],
+            control=control,
         )
 
 
-def read_evidence(path, cohort):
+def read_evidence(path, cohort, *, control=False):
     checksum = path.with_suffix(".gz.sha256").read_text(encoding="utf-8").split()
     if len(checksum) != 2 or checksum[1] != path.name or sha256_file(path) != checksum[0]:
         raise ValueError(f"Evidence checksum mismatch for {path.parent.name}")
@@ -407,7 +416,7 @@ def read_evidence(path, cohort):
         details = target_details(spool)
         windows = measured_windows(documents, result, load_profile["repeat"])
         checked_median(windows, result.get("median_goodput"))
-        qualify_measurement_windows(windows, cohort, details.get("target") or {})
+        qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
         passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
         return profile["adapter"], {
             "status": result["status"],
@@ -502,6 +511,8 @@ def check_cohort(cohort, scenario, identity):
         or not re.fullmatch(r"[a-f\d]{64}", cohort.get("methodology_sha256", ""), re.ASCII)
     ):
         raise ValueError(f"{scenario} does not identify a versioned methodology")
+    if cohort["methodology_version"] >= 5:
+        validate_cpu_floor(load_profile.get("minimum_target_busy"))
     if any(
         type(load_profile.get(key)) is not int or load_profile[key] < threshold
         for key, threshold in PUBLISH_MINIMUM.items()
@@ -631,7 +642,7 @@ def collect_anchor(directory, cohort, candidates, release):
             )
             phases[phase].update(asset=asset, sha256=checksum)
             continue
-        identifier, record = read_evidence(archives[0], cohort)
+        identifier, record = read_evidence(archives[0], cohort, control=True)
         phases[phase] = {
             "status": control_status(identifier, record, code, boots, targets),
             "exit_code": code,
