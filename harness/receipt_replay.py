@@ -232,7 +232,9 @@ def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
         verified[receipt.phase].verify_receipt(receipt, 0)
     if strict:
         for phase in PHASES:
-            verify_response_bytes(transport, phase, verified[phase].response_bytes, verified[phase].correct)
+            verify_response_bytes(
+                transport, phase, verified[phase].response_bytes, verified[phase].correct
+            )
         if transport["admitted_request_bytes"] < minimum_http_request_bytes(
             admitted_body, transport["issued"]
         ):
