@@ -1,6 +1,8 @@
 """Exercise the freeze boundaries and the failure cases that guard publication."""
 
+import hashlib
 import io
+import subprocess
 import tarfile
 
 import pytest
@@ -11,31 +13,29 @@ from harness.reference_path import reference_server, sample_reference
 from harness.target_contract import check_contract
 
 
-def test_hosting_edits_preserve_measurement_identity(monkeypatch):
-    objects = {
-        "harness/peak.py": "a",
-        "harness/target_contract.py": "b",
-        "harness/remote_target.py": "c",
-        "harness/scaleway_target.py": "d",
-        "harness/publication.py": "e",
-    }
+def test_publication_reads_the_measured_commits_input_policy(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path)
 
-    def tree(*_args, **_kwargs):
-        return b"".join(
-            f"100644 blob {digest}\t{name}\0".encode() for name, digest in objects.items()
-        )
-
-    monkeypatch.setattr(benchmark_identity.subprocess, "check_output", tree)
-    original = benchmark_identity.measurement_revision("HEAD")
-    for file in (
-        "harness/remote_target.py",
-        "harness/scaleway_target.py",
-        "harness/publication.py",
-    ):
-        objects[file] = "changed"
-    assert benchmark_identity.measurement_revision("HEAD") == original
-    objects["harness/target_contract.py"] = "changed"
-    assert benchmark_identity.measurement_revision("HEAD") != original
+    git("init", "--quiet")
+    module = tmp_path / "harness"
+    module.mkdir()
+    (module / "peak.py").write_text("measured")
+    (module / "retired_host.py").write_text("hosting")
+    (module / "benchmark_identity.py").write_text(
+        "HOSTING_MODULES = {'harness/retired_host.py'}\nPUBLICATION_MODULES = {'harness/publication.py'}\n"
+        "SHARED_INPUTS = ('old.lock',)\nraise AssertionError('must never execute')\n"
+    )
+    (tmp_path / "old.lock").write_text("pinned")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "measured")
+    entries = git("ls-tree", "-r", "-z", "HEAD", "--", "harness", "old.lock")
+    expected = hashlib.sha256(b"".join(
+        entry + b"\0" for entry in entries.split(b"\0")
+        if entry and not entry.endswith(b"retired_host.py")
+    )).hexdigest()
+    (module / "benchmark_identity.py").write_text("raise RuntimeError('publisher checkout')")
+    assert benchmark_identity.measurement_revision("HEAD", root=tmp_path) == expected
 
 
 def test_rejects_an_incompatible_target_before_workload():
