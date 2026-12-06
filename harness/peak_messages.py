@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import heapq
 import json
 from collections import Counter
 
@@ -70,6 +71,19 @@ WEBHOOK_CLASSES = {"200": "valid", "403": "invalid"}
 
 
 def webhook_result(status, body, ok, expected):
+def peak_pending(admissions, completions):
+    """Replay occupied slots; a terminal at a timestamp frees its slot for reuse."""
+    pending = []
+    peak = 0
+    intervals = ((at, completions.get(id_, float("inf"))) for id_, at in admissions.items())
+    for at, until in sorted(intervals):
+        while pending and pending[0] <= at:
+            heapq.heappop(pending)
+        heapq.heappush(pending, until)
+        peak = max(peak, len(pending))
+    return peak
+
+
     if status == "-":
         return "terminal_failures", 0
     try:
@@ -164,6 +178,7 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
         "goodput_unit": "verified_webhooks/s",
         "latency_scope": "pooled_credited_webhooks",
         "p95_ms": pooled_p95,
+        "peak_pending": peak_pending(admitted, {id_: t for id_, (t, _, _) in terminals.items()}),
         "wrong": totals["incorrect"] + totals["late_incorrect"] + unexpected + duplicate,
         "incomplete_workload_mix": any(group["issued"] == 0 for group in groups.values()),
         "reported_completions": totals["correct"] + totals["incorrect"],
@@ -429,6 +444,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
             ),
             "download": download_bytes,
         },
+        "peak_pending": peak_pending(issued, acknowledgments),
         "issued_by_room": dict(Counter(expected[id_]["room"] for id_ in issued)),
         "issued_payload_bytes": sum(len(expected[id_]["payload"]) for id_ in issued),
         "wrong": sum(discrepancies.values()),

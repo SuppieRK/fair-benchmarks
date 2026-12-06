@@ -8,9 +8,9 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from harness.corpus import CORPUS_FILE, catalog_corpus, catalog_fixture, read_rows
+from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, plan, read_rows
 from harness.cycle_inputs import cycle_order
-from harness.http_window import TERMINALS, cyclic_slot, shard_slot
+from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
@@ -254,6 +254,55 @@ def base64_json(value):
     return base64.b64encode(json.dumps(value).encode()).decode()
 
 
+@lru_cache(maxsize=32)
+def download_manifest(seed):
+    return [row.size for row in plan(seed, 128, 128, 0, FILES, 64)][:128]
+
+
+def download_fixture(files, sample, seed, issued):
+    sizes = download_manifest(seed)
+    total_bytes = {"measured": 0, "drain": 0}
+    # One additional admission on connection zero completes during the receive drain.
+    last_sequence = issued[0]
+    issued[0] += 1
+    files["worker-1.drain.tsv"] = f"0\t{last_sequence}\n".encode()
+    for worker in (1, 2):
+        groups = {}
+        for connection in range(worker - 1, len(issued), 2):
+            for sequence in range(issued[connection]):
+                size = sizes[(8 * connection + sequence) % 128]
+                phase = "drain" if (connection, sequence) == (0, last_sequence) else "measured"
+                total_bytes[phase] += size
+                for band in (0, file_band(size)):
+                    n, length = groups.get((phase, band), (0, 0))
+                    groups[phase, band] = n + 1, length + size
+        groups.setdefault(("drain", 0), (0, 0))
+        rows = []
+        for (phase, band), (n, length) in groups.items():
+            histogram = f"1={n}" if n else ""
+            rows.append(f"{phase}\t{band}\t{n}\t0\t0\t{length}\t{length}\t{histogram}\t\n")
+        files[f"worker-{worker}.window.tsv"] = "".join(rows).encode()
+    transport = files["zrk.json"]["closed_window"]
+    sample["issued"] = transport["issued"] = sum(issued)
+    sample["late_correct"] = transport["outstanding_at_cutoff"] = transport["drain"][
+        "responses"
+    ] = 1
+    for phase in ("measured", "drain"):
+        count = transport[phase]["responses"]
+        payload_bytes = total_bytes[phase]
+        transport[f"{phase}_response_body_bytes"] = payload_bytes
+        transport[f"{phase}_response_bytes"] = payload_bytes + 128 * count
+        sample["groups"][phase].update(
+            correct=count,
+            verified_payload_bytes=payload_bytes,
+            response_body_bytes=payload_bytes,
+            latency_samples=count,
+            latency_histogram_us=[[10, count]],
+            p95_ms=0.01,
+        )
+    sample["http_message_bytes"]["download"] = transport["measured_response_bytes"]
+
+
 def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
     sec = sample["measured_seconds"]
     with TemporaryDirectory() as temp:
@@ -264,7 +313,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
         )
         dest = path / "measurement" if scenario == "webhook" else path
         rows = read_rows(dest / CORPUS_FILE)
-        ids, frames, sent = [], [], []
+        admissions, frames, sent = [], [], []
         if scenario == "websocket":
             alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
             peers = {alpha: ["a", "b"], beta: ["c"], empty: []}
@@ -277,22 +326,24 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
             )
             (dest / "socket-events.tsv").touch()
             for _, id_, room, body in rows[: 8 * sec // 5]:
-                ids.append(id_)
+                at = start + len(admissions) // sample["concurrency"] * 1000
+                admissions.append(f"{id_}\t{at}\n")
                 for peer in peers[room]:
                     raw = base64_json({**json.loads(body), "type": "message"})
-                    frames.append(f"{peer}\t{start + 1000}\t{raw}\n")
+                    frames.append(f"{peer}\t{at + 1000}\t{raw}\n")
                 raw = base64_json(dict(type="published", id=id_, recipients=len(peers[room])))
-                frames.append(f"publisher\t{start + 1000}\t{raw}\n")
-                sent.append(f"{id_}\t{start + 10}\tsent\n")
+                frames.append(f"publisher\t{at + 1000}\t{raw}\n")
+                sent.append(f"{id_}\t{at + 10}\tsent\n")
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
             for id_, status, _, body, _ in rows[: sec * 2]:
-                ids.append(id_)
+                at = start + len(admissions) // sample["concurrency"] * 1000
+                admissions.append(f"{id_}\t{at}\n")
                 frames.append(
-                    f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{start}\t{start + 1000}\t0\ttrue\n"
+                    f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{at}\t{at + 1000}\t0\ttrue\t1,1,1,1,0\n"
                 )
         (dest / "window.tsv").write_text(f"{start}\t{cutoff}\t{drain}\n")
-        (dest / "admitted.tsv").write_text("".join(f"{id_}\t{start}\n" for id_ in ids))
+        (dest / "admitted.tsv").write_text("".join(admissions))
         (dest / "received.tsv").write_text("".join(frames))
         report = webhook_report if scenario == "webhook" else room_report
         sample.update(report(path, sec, closed=True))
@@ -405,6 +456,8 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 f"measured\t0\t{row[0]}\t0\t{row[1]}\t{payload_bytes}\t{payload_bytes}\t{histogram}\t\n"
                 "drain\t0\t0\t0\t0\t0\t0\t\t\n"
             ).encode()
+        if scenario == "download":
+            download_fixture(files, sample, seed, issued)
         if deferred:
             transport = files["zrk.json"]["closed_window"]
             saved = files.get("files-on-disk.tsv", b"").splitlines()
@@ -471,8 +524,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         "generator_cpu": [10] * 5,
         "target_cpu": {"0": [10] * 5, "1": [10] * 5},
         "transfer": {
-            key: {"verified_bytes": 500_000, "elapsed_ns": 5_000_000_000, "streams": 4}
-            for key in ("upload", "download")
+            key: {"verified_bytes": amount, "elapsed_ns": 5_000_000_000, "streams": 4}
+            for key, amount in (("upload", 500_000), ("download", 500_000_000))
         },
     }
     if contract >= 4:

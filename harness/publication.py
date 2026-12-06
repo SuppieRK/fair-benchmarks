@@ -18,11 +18,12 @@ from harness.http_window import (
     generator_utilization,
     read_transport,
     worker_phase_rows,
+    verified_phase_counts,
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.peak_http import fixture_capacity
-from harness.receipt_replay import latency_matches, native_replays
+from harness.receipt_replay import download_worker_matches, latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
@@ -1121,7 +1122,7 @@ def cycle_document(name):
             or parts[2] in {"generator-build.json", GENERATOR_DOCUMENT}
             or re.fullmatch(
                 r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
-                r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.window\.tsv|(?:measurement/)?window\.tsv)",
+                r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.(?:window|drain)\.tsv|(?:measurement/)?window\.tsv)",
                 parts[2],
             )
             or re.fullmatch(
@@ -1159,8 +1160,8 @@ def cycle_generator(workload, scenario):
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
-def native_http_totals(workload, prefix, workers, transport):
-    totals = {phase: Verification() for phase in PHASES}
+def native_http_totals(workload, prefix, workers, transport, profile):
+    totals = {}
     limits = {
         phase: transport[key] - transport["start_ns"]
         for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
@@ -1168,15 +1169,35 @@ def native_http_totals(workload, prefix, workers, transport):
     for worker in range(1, workers + 1):
         rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
-        for phase in PHASES:
-            totals[phase].merge(evidence[phase, 0])
+        if profile["scenario"] == "download" and not download_worker_matches(
+            profile["seed"],
+            worker,
+            workers,
+            transport["issued_by_connection"],
+            workload.get(prefix + f"worker-{worker}.drain.tsv", b""),
+            evidence,
+        ):
+            raise ValueError("Seeded download sizes differ from the worker evidence")
+        for key, row in evidence.items():
+            totals.setdefault(key, Verification()).merge(row)
     return totals
 
 
-def native_http_responses(workload, prefix, workers, deferred, transport, arm):
-    totals = native_http_totals(workload, prefix, workers, transport)
+def native_http_responses(workload, prefix, workers, profile, transport, arm):
+    totals = native_http_totals(workload, prefix, workers, transport, profile)
+    deferred = profile["scenario"] in {"catalog", "upload"}
+    if profile["scenario"] == "download":
+        groups = verified_phase_counts(totals, transport, "download")
+        if not all(
+            all(
+                arm["groups"][phase].get(field) == group[field]
+                for field in ("correct", "response_body_bytes", "verified_payload_bytes")
+            )
+            for phase, group in groups.items()
+        ):
+            return False
     for phase, key in (("measured", "correct"), ("drain", "late_correct")):
-        row = totals[phase]
+        row = totals[phase, 0]
         responses = transport[phase]["responses"]
         expected = (0, responses) if deferred else (responses, 0)
         if row.incorrect or (row.correct, row.deferred) != expected or arm.get(key) != responses:
@@ -1248,8 +1269,7 @@ def native_http_window(workload, prefix, arm, profile):
         workload, report, transport, arm, workers
     ):
         return None
-    deferred = profile["scenario"] in {"catalog", "upload"}
-    if not native_http_responses(workload, prefix, workers, deferred, transport, arm):
+    if not native_http_responses(workload, prefix, workers, profile, transport, arm):
         return None
     return tuple(transport[key] for key in ("start_ns", "cutoff_ns", "drain_end_ns"))
 

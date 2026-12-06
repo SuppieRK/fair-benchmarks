@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import tarfile
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ from harness.http_window import (
     Verification,
     cyclic_slot,
     keyed_receipts,
+    file_band,
     read_transport,
     shard_slot,
 )
@@ -35,6 +37,74 @@ from harness.peak_messages import room_report, signing_key, webhook_report
 
 RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
+
+@lru_cache(maxsize=32)
+def download_sizes(seed):
+    return tuple(row.size for row in plan(seed, 128, 128, 0, FILES, 64))[:128]
+
+
+def download_drain_connections(worker, workers, issued, records):
+    drain = set()
+    for line in records.splitlines():
+        connection, sequence = map(int, line.split(b"\t"))
+        if (
+            not 0 <= connection < len(issued)
+            or connection % workers != worker - 1
+            or connection in drain
+            or sequence < 0
+            or sequence + 1 != issued[connection]
+        ):
+            raise ValueError("Invalid drained download identity")
+        drain.add(connection)
+    return drain
+
+
+def download_size_counts(sizes, worker, workers, issued, drain):
+    expected = {phase: Counter() for phase in PHASES}
+    cycles = 0
+    for connection in range(worker - 1, len(issued), workers):
+        measured = issued[connection] - int(connection in drain)
+        periods, tail = divmod(measured, len(sizes))
+        cycles += periods
+        for i in range(tail):
+            expected["measured"][sizes[cyclic_slot(connection, i, len(sizes))]] += 1
+        if connection in drain:
+            expected["drain"][sizes[cyclic_slot(connection, measured, len(sizes))]] += 1
+    for size in sizes:
+        expected["measured"][size] += cycles
+    return expected
+
+
+def download_band_counts(counts):
+    requests, payload = Counter(), Counter()
+    for size, n in counts.items():
+        for bucket in (0, file_band(size)):
+            requests[bucket] += n
+            payload[bucket] += n * size
+    return requests, payload
+
+
+def download_worker_matches(seed, worker, workers, issued, drain_ids, rows):
+    drain = download_drain_connections(worker, workers, issued, drain_ids)
+    expected = download_size_counts(download_sizes(seed), worker, workers, issued, drain)
+    for phase in PHASES:
+        counts, payload = download_band_counts(expected[phase])
+        observed = {band: row for (p, band), row in rows.items() if p == phase}
+        if any(n and band not in observed for band, n in counts.items()):
+            return False
+        if any(
+            row.correct != counts[band]
+            or row.payload_bytes != payload[band]
+            or row.response_bytes != row.payload_bytes
+            or row.incorrect
+            or row.deferred
+            or row.failures
+            for band, row in observed.items()
+        ):
+            return False
+    return True
+
+
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
     r"((?:measurement/)?(?:admitted|received|window)\.tsv|"
     r"(?:subscriptions|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
@@ -222,6 +292,7 @@ def extract_native_records(archive_path, root):
                 if destination.exists() or not member.isfile():
                     raise ValueError("Duplicate or invalid native receipt file")
                 destination.parent.mkdir(exist_ok=True, parents=True)
+        and result["peak_pending"] <= arm["concurrency"]
                 with archive.extractfile(member) as source, destination.open("xb") as file:
                     shutil.copyfileobj(source, file)
 
