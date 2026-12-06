@@ -16,10 +16,10 @@ export function getStaticPaths() {
       return current && keyFor(current) === keyFor(run);
     });
     const rank = board ? rankings(board.run).find((row) => row.id === id)?.rank : null;
-    return { params: { run: keyFor(run), language, adapter }, props: { run, id, rank, boardId: board?.id } };
+    return { params: { run: keyFor(run), language, adapter }, props: { run, id, rank, comparison: board?.run, boardId: board?.id } };
   }));
 }
-const { run, id, rank: boardRank, boardId } = Astro.props;
+const { run, id, rank: boardRank, boardId, comparison } = Astro.props;
 const { name, language, frameworkVersion, runtimeVersion } = frameworkProfile(run, id);
 const overall = run.withdrawal ? null : rankings(run).find((row) => row.id === id);
 const score = overall?.score;
@@ -54,7 +54,7 @@ const workloads = Object.entries(scenarios);
         : "Measured results appear below. An overall score requires qualification and eligible results for every workload."}
       {" "}<a href={methodologyURL(run)}>Scoring method at this revision</a>
     </p>
-    <ScoreBreakdown run={run} id={id} intervals />
+    <ScoreBreakdown run={run} id={id} comparison={comparison} intervals />
   </section>}
   <section class="section workload-section" aria-labelledby="evidence-heading" data-workload-switcher>
     <div class="section-heading">

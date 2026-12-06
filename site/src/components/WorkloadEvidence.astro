@@ -1,7 +1,7 @@
 ---
 import Hardware from "./Hardware.astro";
 import { assetURL, format, mib, passingStats, percentage, scaled, scenarios, websocketMetrics } from "../lib/results.mjs";
-import { intervalText, warmupText, workloadStatus } from "../lib/presentation.mjs";
+import { webhookLatencyScope, intervalText, warmupText, workloadStatus } from "../lib/presentation.mjs";
 
 const { run, id, workload } = Astro.props;
 const info = scenarios[workload];
@@ -12,6 +12,7 @@ const stats = passingStats(result);
 const qualification = result?.qualification;
 const windows = result?.windows ?? [];
 const starts = result?.startup ?? [];
+const latencyScope = webhookLatencyScope(workload, windows.filter((window) => window.verdict === "pass"));
 const passing = windows.filter((window) => window.verdict === "pass").length;
 const generator = result?.generator_host?.architecture ? result.generator_host : cohort?.generator_host;
 const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scaled(value, divisor)} ${unit}` : "—";
@@ -26,7 +27,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         {result.launch_interval && ` Launch median 95% interval ${intervalText([result.launch_interval.low, result.launch_interval.high])}.`}
       </p>
       <dl class="fact-grid brief-facts">
-        <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}</dd></div>
+        <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}{latencyScope && <small class="metric-note">{latencyScope}</small>}</dd></div>
         <div><dt>Completed correctly</dt><dd>{percentage(stats.correct_completion_share)}</dd></div>
         <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>
         <div><dt>Warm-up</dt><dd>{warmupText(cohort.load_profile)}</dd></div>
@@ -67,7 +68,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                       <td>{run.methodology_version === 7 ? <>{window.verdict.replaceAll("_", " ")}{window.capacity_flags?.length > 0 && <small class="metric-note">{window.capacity_flags.join(" · ").replaceAll("_", " ")}</small>}</> : (window.capacity_flags?.length ? window.capacity_flags.join(" · ") : window.verdict).replaceAll("_", " ")}{run.methodology_version < 5 && window.target_busy != null && window.target_busy < 0.5 && <small class="metric-note">Target CPU below 50%</small>}</td>
                       <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
                       <td class="number">{percentage(window.correct_completion_share)}</td>
-                      <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
+                      <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}<small class="metric-note">{webhookLatencyScope(workload, [window])}</small></td>
                       <td class="number">{format(window.outstanding_at_cutoff)}</td>
                     </tr>
                   ))}

@@ -63,6 +63,24 @@ function verifyAssets(release, run) {
   }
 }
 
+async function downloadSnapshots(releases, load) {
+  const results = [];
+  let next = 0;
+  async function worker() {
+    try {
+      while (next < releases.length) {
+        const index = next++;
+        results[index] = await load(releases[index]);
+      }
+    } catch (error) {
+      next = releases.length;
+      throw error;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, releases.length) }, worker));
+  return results;
+}
+
 export async function collectReleases(releases, download, requiredTag, index) {
   const published = releases.filter((release) => !release.draft && releaseTag.test(release.tag_name));
   if (requiredTag && !published.some((release) => release.tag_name === requiredTag)) {
@@ -74,7 +92,7 @@ export async function collectReleases(releases, download, requiredTag, index) {
   }
   const unindexed = index && published.find((release) => !expected.has(release.tag_name));
   if (unindexed) throw new MembershipError(`The release ${unindexed.tag_name} is absent from the committed index`);
-  return Promise.all(published.map(async (release) => {
+  return downloadSnapshots(published, async (release) => {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
@@ -89,20 +107,47 @@ export async function collectReleases(releases, download, requiredTag, index) {
     }
     verifyAssets(release, run);
     return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
-  }));
+  });
+}
+
+async function rateLimitDelay(response, attempt) {
+  if (![403, 429].includes(response.status)) return null;
+  const retry = response.headers.get("retry-after");
+  if (retry !== null && /^\d+$/.test(retry)) return Number(retry) * 1000;
+  const reset = response.headers.get("x-ratelimit-reset");
+  if (response.headers.get("x-ratelimit-remaining") === "0" && reset && /^\d+$/.test(reset)) {
+    return Math.max(0, Number(reset) * 1000 - Date.now());
+  }
+  const limited = response.status === 429 || /rate limit/i.test(await response.text());
+  return limited ? 60_000 * 2 ** attempt : null;
+}
+
+function githubReader(token, request) {
+  // A rate limit affects all workers sharing this token.
+  let resumeAt = 0;
+  return async function get(url, accept, allowMissing = false) {
+    const headers = { Accept: accept };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    for (let attempt = 0; ; attempt++) {
+      while (Date.now() < resumeAt) {
+        await new Promise((resolve) => setTimeout(resolve, resumeAt - Date.now()));
+      }
+      const response = await request(url, { headers });
+      if (allowMissing && response.status === 404) return null;
+      if (response.ok) return response;
+      const delay = await rateLimitDelay(response, attempt);
+      if (delay === null || attempt >= 3 || delay > 300_000) {
+        throw new Error(`GitHub Releases returned HTTP ${response.status}`);
+      }
+      resumeAt = Math.max(resumeAt, Date.now() + delay);
+    }
+  };
 }
 
 export async function fetchCatalog(repository, token, requiredTag, request = fetch) {
   const root = `https://api.github.com/repos/${repository}`;
   const endpoint = `${root}/releases`;
-  async function get(url, accept, allowMissing = false) {
-    const headers = { Accept: accept };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const response = await request(url, { headers });
-    if (allowMissing && response.status === 404) return null;
-    if (!response.ok) throw new Error(`GitHub Releases returned HTTP ${response.status}`);
-    return response;
-  }
+  const get = githubReader(token, request);
   try {
     return await readCatalog(root, endpoint, get, requiredTag);
   } catch (error) {

@@ -140,9 +140,9 @@ test("uses each run's points policy and ranks workloads against eligible results
   assert.equal(leaderboard(next).defaultMetric, "health");
   assert.deepEqual(workloadRanking(next, "health").map(({ rank, share }) => [rank, share]), [[1, 1], [2, 0.5]]);
   next.scenarios.health.adapters["python/aiohttp"].eligible_windows = false;
-  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, 1, "Measured"], [null, null, "Unqualified"]]);
+  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, null, "Measured"], [null, null, "Unqualified"]]);
   next.scoring.exclusions = { health: ["python/aiohttp"] };
-  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, 1, "Measured"], [null, null, "Excluded"]]);
+  assert.deepEqual(workloadRanking(next, "health").map(({ rank, share, status }) => [rank, share, status]), [[1, null, "Measured"], [null, null, "Excluded"]]);
   next.scenarios.health.adapters[id].status = "incomplete_launches";
   assert.equal(workloadRanking(next, "health").find((entry) => entry.id === id).status, "Incomplete");
 });
@@ -379,6 +379,7 @@ test("renders the first server publication and picks up a second release on rebu
       median_network_share: {upload: 0.1, download: 0.2},
       median_rtt_share: 0.02, median_target_steal_share: 0, median_generator_share: 0.5,
     };
+    first.scenarios.health.adapters[first.server.id].median_goodput = 50;
     let page = build([first]);
     const evidence = readFileSync(join(out, "runs","131-2","java","javalin","index.html"), "utf8");
     const setup = readFileSync(join(out, "runs","131-2","index.html"), "utf8");
@@ -387,6 +388,8 @@ test("renders the first server publication and picks up a second release on rebu
     }
     assert.match(setup, /<dt>Target cleanup<\/dt><dd>failure<\/dd>/);
     assert.match(setup, /href="https:\/\/api.github.com\/repos\/SuppieRK\/fair-benchmarks\/actions\/runs\/131\/attempts\/2\/jobs"/);
+    assert.doesNotMatch(evidence, /Share of best measured result/);
+    assert.match(evidence, /Worst signature-class p95/);
     assert.match(evidence, /Not run/);
     assert.match(evidence, /Double-concurrency probe ratio/);
     assert.match(evidence, /target not saturated/i);
@@ -394,9 +397,17 @@ test("renders the first server publication and picks up a second release on rebu
     assert.match(page, /<span class="sr-only">Rank <\/span>1/);
     assert.doesNotMatch(page, /python · 4\.0/);
     page = build([first, second]);
+    const compared = readFileSync(join(out, "runs", "131-2", "java", "javalin", "index.html"), "utf8");
+    assert.match(compared, /<small>50%<\/small>/);
+    assert.match(page, /<small>50%<\/small>/);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /python · 4\.0/);
     assert.match(page, /href="\/fair-benchmarks\/runs\/132-2\/python\/aiohttp\/"/);
+    const failed = { ...second, conclusion: "failure", scores: {} };
+    page = build([snapshot(), failed]);
+    assert.match(page, /data-rankings/);
+    assert.match(page, /Published attempts/);
+    assert.doesNotMatch(page, /Complete measurements are pending/);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -446,4 +457,29 @@ test("a measured bundled release requires both named archives with immutable dig
   await assert.rejects(collectReleases([release], () => bytes), /changed.*control.tar.gz/);
   run.bundles.candidate.asset = "../candidate.tar.gz";
   assert.throws(() => validateSnapshot(run), /bundle/);
+});
+
+test("links score intervals across the whole board before assigning competition ranks", () => {
+  const run = snapshot();
+  const values = [[95, [90, 100]], [80, [75, 85]], [70, [60, 92]], [40, [38, 42]]];
+  run.scenarios = { health: { adapters: {} } };
+  run.scores = {};
+  for (const [displayed, bounds] of values) {
+    const id = "adapter-" + displayed;
+    run.scenarios.health.adapters[id] = {};
+    run.scores[id] = { displayed, bounds };
+  }
+  assert.deepEqual(rankings(run).map(({ rank }) => rank), [1, 1, 1, 4]);
+});
+
+test("uses the board for relative performance and the snapshot for points", () => {
+  const first = serverSnapshot("java/javalin", "7", 1);
+  first.scenarios.health.adapters[first.server.id].median_goodput = 50;
+  const second = serverSnapshot("python/aiohttp", "4", 2);
+  const own = scoreBreakdown(first, first.server.id);
+  assert.equal(own.workload[0].share, null);
+  const [board] = qualifiedBoards([first, second]);
+  const detail = scoreBreakdown(first, first.server.id, board.run);
+  assert.equal(detail.workload[0].share, 0.5);
+  assert.deepEqual(detail.score, own.score);
 });

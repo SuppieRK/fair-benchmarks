@@ -1,7 +1,7 @@
 ---
 import Site from "../layouts/Site.astro";
 import ResultBar from "./ResultBar.astro";
-import { frameworkProfile, intervalText, workloadRanking } from "../lib/presentation.mjs";
+import { webhookLatencyScope, frameworkProfile, intervalText, workloadRanking } from "../lib/presentation.mjs";
 import {
   adaptersFor, format, keyFor, mib, passingStats, percentage, formatDate, route, runPath, scaled, scenarios, startupFor, websocketMetrics,
 } from "../lib/results.mjs";
@@ -97,7 +97,7 @@ const observation = (key) => {
                       <th scope="row">{id}</th>
                       <td class="number">{intervalText(interval && [interval.low, interval.high])}</td>
                       <td class="number">{percentage(stats.correct_completion_share)}</td>
-                      <td class="number">{format(stats.p95_ms)}</td>
+                      <td class="number">{format(stats.p95_ms)}<small class="metric-note">{webhookLatencyScope(scenario, result?.windows?.filter((window) => window.verdict === "pass") ?? [])}</small></td>
                       <td class="number">{scaled(startup?.readiness_elapsed_ns, 1e6)}</td>
                       <td class="number">{format(startup?.cpu_seconds)}</td>
                       <td class="number">{scaled(startup?.peak_rss_kib, 1024)}</td>
@@ -140,7 +140,7 @@ const observation = (key) => {
                             <td>{(window?.verdict ?? "missing").replaceAll("_", " ")}{window?.generator_limit_reasons?.length > 0 && <small class="metric-note">{window.generator_limit_reasons.join(", ").replaceAll("_", " ")}</small>}</td>
                             <td class="number">{format(window?.goodput)}</td>
                             <td class="number">{percentage(window?.correct_completion_share)}</td>
-                            <td class="number">{format(window?.p95_ms)}</td>
+                            <td class="number">{format(window?.p95_ms)}<small class="metric-note">{webhookLatencyScope(scenario, [window])}</small></td>
                           </tr>
                         );
                       })}

@@ -246,17 +246,25 @@ export const scoreFor = (run, adapter) => run.scores?.[adapter] ?? null;
 export function rankings(run) {
   const scored = adaptersFor(run).map((id) => ({ id, score: scoreFor(run, id) }));
   scored.sort((a, b) => (b.score?.displayed ?? -1) - (a.score?.displayed ?? -1));
+  // Scan by upper bound so a wide interval can connect otherwise separate scores.
+  const groups = Map.groupBy(scored.filter((entry) => entry.score), (entry) => entry.score.displayed);
+  const intervals = [...groups.values()].map((members) => ({
+    members,
+    low: Math.min(...members.map(({ score }) => score.bounds[0])),
+    high: Math.max(...members.map(({ score }) => score.bounds[1])),
+  })).sort((a, b) => b.high - a.high);
+  let count = 0;
   let rank = 0;
   let floor = Infinity;
-  return scored.map((entry, index) => {
-    if (!entry.score) return { ...entry, rank: null };
-    const [low, high] = entry.score.bounds;
-    if (high < floor && entry.score.displayed !== scored[index - 1]?.score?.displayed) {
-      rank = index + 1;
+  for (const { members, low, high } of intervals) {
+    if (high < floor) {
+      rank = count + 1;
       floor = low;
     } else {
       floor = Math.min(floor, low);
     }
-    return { ...entry, rank: entry.score ? rank : null };
-  });
+    for (const entry of members) entry.rank = rank;
+    count += members.length;
+  }
+  return scored.map(({ id, score, rank = null }) => ({ id, score, rank }));
 }

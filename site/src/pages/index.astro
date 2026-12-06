@@ -20,7 +20,7 @@ const previews = latestServerRuns(runs);
   </div>
   {board ? (
     <RunOverview run={board.run} board={board} showRunId={false} />
-  ) : versioned ? (
+  ) : previews.length || (versioned && !legacy.some(complete)) ? (
     <section class="panel notice" aria-labelledby="latest-releases">
       <h2 id="latest-releases">Latest measured versions</h2>
       <p>Ranks appear when measurements qualify for comparison.</p>
@@ -40,7 +40,7 @@ const previews = latestServerRuns(runs);
     </section>
   ) : latest ? (
     <>
-      <RunOverview run={latest} hasNewerRuns={latest !== legacy[0]} />
+      <RunOverview run={latest} hasNewerRuns={latest !== currentRuns[0]} />
       <p class="run-details-link">
         <a href={route(`${runPath(latest)}#run-details`)}>Run details and evidence <span aria-hidden="true">→</span></a>
       </p>

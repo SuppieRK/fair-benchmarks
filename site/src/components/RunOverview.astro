@@ -73,7 +73,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
           <details open data-collapsed data-score-details class="ranking-details">
             <summary>Score details<span class="sr-only"> for {name}</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
             <div class="ranking-detail-body">
-              <ScoreBreakdown run={run} id={id} />
+              <ScoreBreakdown run={source} comparison={run} id={id} />
               <a href={frameworkURL}>Measurements and evidence for {name}</a>
             </div>
           </details>

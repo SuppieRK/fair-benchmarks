@@ -12,6 +12,14 @@ export const warmupText = (profile) => profile.later_warmup_seconds == null ? `$
 export const intervalText = (bounds) => bounds ? `${format(bounds[0])}–${format(bounds[1])}` : "—";
 export const excludedFromScoring = (run, workload, id) => run.scoring?.exclusions?.[workload]?.includes(id) ?? false;
 
+export function webhookLatencyScope(workload, windows) {
+  if (workload !== "webhook") return null;
+  const measured = windows.filter((window) => Number.isFinite(window?.p95_ms));
+  if (!measured.length) return null;
+  return measured.every((window) => window.latency_scope === "pooled_credited_webhooks")
+    ? "Pooled credited responses" : "Worst signature-class p95";
+}
+
 export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";
   if (!result || result.status === "missing") return "Missing";
@@ -29,7 +37,8 @@ export function workloadRanking(run, workload) {
     return { id, result, value, ranked: value !== null && status === "Measured", status };
   });
   entries.sort((a, b) => Number(b.ranked) - Number(a.ranked) || (b.value ?? -1) - (a.value ?? -1));
-  const best = entries.find((entry) => entry.ranked)?.value;
+  const eligible = entries.filter((entry) => entry.ranked);
+  const best = eligible.length > 1 ? eligible[0].value : null;
   let rank = 0;
   return entries.map((entry, index) => {
     if (entry.ranked && entry.value !== entries[index - 1]?.value) rank = index + 1;
@@ -73,19 +82,21 @@ function startupValue(run, id, metric) {
   return part?.measurement ?? startupFor(run.scenarios.health?.adapters[id])[metric];
 }
 
-export function scoreBreakdown(run, id) {
+export function scoreBreakdown(run, id, comparison = run) {
   const score = scoreFor(run, id);
   const policy = run.scoring;
   const workload = Object.entries(scenarios).map(([key, info]) => {
-    const entry = workloadRanking(run, key).find((row) => row.id === id);
+    const result = run.scenarios[key]?.adapters[id];
+    const ranking = workloadRanking(comparison, key);
+    const entry = ranking.find((row) => row.id === id);
     const part = score?.workload.find((value) => value.id === key);
-    const value = part?.measurement ?? entry?.value;
+    const value = result?.median_goodput ?? part?.measurement;
     return {
       label: info.name,
       unit: info.unit,
       result: Number.isFinite(value) ? format(value) : null,
-      status: entry?.status,
-      share: entry?.share,
+      status: workloadStatus(run, key, id, result),
+      share: entry?.share ?? null,
       ...scorePart(policy, "workloads", key, part),
     };
   });
@@ -94,9 +105,11 @@ export function scoreBreakdown(run, id) {
     key !== (legacy ? "peak_rss_kib" : "peak_memory_bytes"),
   ).map(([key, metric]) => {
     const value = startupValue(run, id, key);
-    const best = Math.min(...adaptersFor(run).map((other) => startupValue(run, other, key)).filter(Number.isFinite));
+    const cohort = workloadRanking(comparison, "health").filter((row) => row.ranked);
+    const peers = cohort.filter((row) => row.id !== id).map((row) => startupValue(comparison, row.id, key)).filter(Number.isFinite);
+    const best = Math.min(value, ...peers);
     let share = null;
-    if (Number.isFinite(value)) share = value === best ? 1 : best / value;
+    if (peers.length && cohort.some((row) => row.id === id) && Number.isFinite(value)) share = value === best ? 1 : best / value;
     return {
       label: metric.name,
       unit: metric.unit,

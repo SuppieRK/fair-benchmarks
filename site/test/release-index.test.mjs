@@ -59,3 +59,43 @@ test("rechecks index membership when a release was indexed during pagination", a
 test("identifies which immutable release today's validator cannot read", async () => {
   await assert.rejects(catalog((entry) => [entry], { schema: -1 }), /benchmark-34-1.*Unrecognized benchmark snapshot/);
 });
+
+test("downloads a large archive with four simultaneous snapshots at most", async () => {
+  const { collectReleases } = await import("../scripts/fetch-results.mjs");
+  const bodies = [];
+  const releases = Array.from({ length: 150 }, (_, index) => {
+    const id = index + 1;
+    const body = Buffer.from(JSON.stringify({
+      schema: 1, revision, run_id: id, attempt: 1, started_at: "2024-01-02T03:04:05Z",
+      scenarios: Object.fromEntries(Object.keys(scenarios).map((key) => [key, null])),
+    }));
+    bodies[id] = body;
+    return { tag_name: `benchmark-${id}-1`, immutable: true, draft: false,
+      assets: [{ id, name: "snapshot.json", size: body.length, digest: "sha256:" + createHash("sha256").update(body).digest("hex") }] };
+  });
+  let active = 0;
+  let peak = 0;
+  const results = await collectReleases(releases, async (id) => {
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setImmediate(resolve));
+    active--;
+    return bodies[id];
+  });
+  assert.equal(peak, 4);
+  assert.deepEqual(results.map((result) => result.run_id), releases.map((release) => release.assets[0].id));
+});
+
+test("retries throttling and stops immediately on permission denial", async () => {
+  let calls = 0;
+  const request = async () => ++calls === 1
+    ? new Response("", { status: 429, headers: { "Retry-After": "0" } }) : Response.json([]);
+  assert.deepEqual(await fetchCatalog("org/repo", "", "", request), []);
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(fetchCatalog("org/repo", "", "", async () => {
+    calls++;
+    return Response.json({message: "Access denied"}, {status: 403});
+  }), /403/);
+  assert.equal(calls, 1);
+});

@@ -2,8 +2,8 @@
 import ResultBar from "./ResultBar.astro";
 import { format } from "../lib/results.mjs";
 import { intervalText, scoreBreakdown } from "../lib/presentation.mjs";
-const { run, id, intervals = false } = Astro.props;
-const { score, maximum, workload, startup } = scoreBreakdown(run, id);
+const { run, id, comparison = run, intervals = false } = Astro.props;
+const { score, maximum, workload, startup } = scoreBreakdown(run, id, comparison);
 const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", rows: startup }];
 ---
 <div class:list={["score-breakdown", intervals && "score-breakdown-intervals"]}>

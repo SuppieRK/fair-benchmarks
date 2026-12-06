@@ -21,7 +21,7 @@ const workloadDescriptions = {
   <article class="prose">
     <h2>Every framework does the same work</h2>
     <p>The workload contract defines the inputs, expected replies, and application work for seven scenarios. Untimed checks cover cases such as duplicate uploads, incorrect webhook signatures, and messages that must stay inside one WebSocket room. Maintainers also read the adapter source to check work that is invisible on the wire.</p>
-    <p>Java servers run on Temurin 27. Patch releases can vary between runs, and each Java result shows its exact build. Frameworks in a scenario receive the same input mix and load profile. The run records the seed and dependency identifiers alongside the measurements.</p>
+    <p>Java servers run on Temurin 27. Patch releases can vary between runs, and each Java result shows its exact build. Servers on the same leaderboard receive the same workload inputs, launch order and load profiles. The first release publishes their seeds. The run records the seed and dependency identifiers alongside the measurements.</p>
     <h2 id="workloads" tabindex="-1">What the workloads measure</h2>
     <dl class="method-workloads">
       {Object.entries(scenarios).map(([id, scenario]) => (
@@ -44,9 +44,9 @@ const workloadDescriptions = {
     <p>Goodput counts correct completions before cutoff per second of measurement. A short drain accounts for late or missing work. Closed-loop clients issue more slowly when responses slow down, so latency describes service at the tested load. {websocketMetrics}</p>
     <h2>When a workload can count toward a rank</h2>
     <p>The six baseline windows must have valid evidence. We compare their median network and round-trip shares to an 80% limit, median generator CPU share to 90%, and median target steal to 5%. An isolated capacity warning stays visible in the window details. The workload median determines whether it affects ranking.</p>
-    <p>We also divide the mean goodput of the two doubled-load windows by the median baseline goodput. A ratio of 1.15 or higher means the shared concurrency left throughput on the table. Below 0.85, throughput fell under additional load. Either result leaves the run unranked. A run can still be published and inspected when it misses a gate or its environment has yet to qualify.</p>
+    <p>Both doubled-load windows must have generator CPU and network headroom, acceptable round-trip share and low target steal. We divide the mean goodput of the two doubled-load windows by the median baseline goodput. A ratio of 1.15 or higher means the shared concurrency left throughput on the table. Below 0.85, throughput fell under additional load. Either result leaves the run unranked. A run can still be published and inspected when it misses a gate or its environment has yet to qualify.</p>
     <h2>How scores work</h2>
-    <p>Each launch earns one score for its seven workload rates and its startup measurements against frozen references. The middle two of the six launch scores are averaged. The lowest and highest give the 95% interval for the median. Frameworks with overlapping intervals share a rank.</p>
+    <p>Each launch earns one score for its seven workload rates and its startup measurements against frozen references. The middle two of the six launch scores are averaged. The lowest and highest give the 95% interval for the median. Frameworks connected by overlapping intervals share a rank, including when a third interval overlaps two otherwise separate groups.</p>
     <p>Throughput makes up 90% of the score. The table shows each workload’s share of those points. Startup makes up the other 10%, split between readiness time (half), CPU time (a quarter), and peak resident memory (a quarter). The run preserves its references and weights. Historical runs link to the methodology used at the time.</p>
     <div class="scroll-table" tabindex="0" role="region" aria-label="Workload scoring weights">
       <table>
