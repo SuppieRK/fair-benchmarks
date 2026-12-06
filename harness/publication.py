@@ -21,6 +21,7 @@ from harness.window_quality import (
     qualify_window,
     steal_shares,
     validate_cpu_floor,
+    verified_count,
 )
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -352,22 +353,24 @@ def measured_windows(documents, result, repeat, cpu_context=None):
     return [sample_window(documents, sample, cpu_context) for sample in samples]
 
 
-def warmup_verdict(documents, name, seconds, concurrency):
+def warmup_verdict(documents, name, seconds, concurrency, *, cycle):
     warmup = document(documents, name)
     verdict = warmup.get("verdict", "missing")
     if verdict == "pass" and (
         warmup.get("measured_seconds") != seconds or warmup.get("concurrency") != concurrency
     ):
         return "profile_mismatch"
+    if cycle and verdict == "pass" and not verified_count(warmup, seconds, concurrency):
+        return "invalid_goodput_count"
     return verdict
 
 
-def attach_pair_evidence(windows, documents, details, profile, control, probe_warmup=None):
+def attach_pair_evidence(windows, documents, details, profile, control, *, cycle):
     seconds = profile["warmup_seconds"]
     concurrency = profile["concurrency"]
     for index, window in enumerate(windows, 1):
         window["warmup_verdict"] = warmup_verdict(
-            documents, f"windows/warmup-{index}/window.json", seconds, concurrency
+            documents, f"windows/warmup-{index}/window.json", seconds, concurrency, cycle=cycle
         )
         if control:
             continue
@@ -377,8 +380,9 @@ def attach_pair_evidence(windows, documents, details, profile, control, probe_wa
         probe["warmup_verdict"] = warmup_verdict(
             documents,
             f"windows/warmup-probe-{index}/window.json",
-            probe_warmup or seconds,
+            5 if cycle else seconds,
             2 * concurrency,
+            cycle=cycle,
         )
         window["concurrency_probe"] = probe
 
@@ -467,7 +471,8 @@ def validate_evidence_profile(cohort, profile, deployment, result):
     if (
         profile.get("scenario") != scenario
         or profile.get("target_mode") != "external"
-        or deployment.get("revision") != revision
+        or (deployment or cohort["methodology_version"] < 7)
+        and deployment.get("revision") != revision
         or not result
     ):
         raise ValueError(f"Evidence does not match the cohort for {scenario}")
@@ -512,9 +517,7 @@ def read_evidence(path, cohort, *, control=False):
     return workload_result(documents, details, digest, cohort, control=control)
 
 
-def workload_result(
-    documents, details, digest, cohort, *, control, include_probe=True, probe_warmup=None
-):
+def workload_result(documents, details, digest, cohort, *, control, include_probe=True):
     profile = document(documents, PROFILE_DOCUMENT)
     deployment = document(documents, "remote-target.json")
     result = document(documents, "result.json")
@@ -528,7 +531,12 @@ def workload_result(
     )
     if cohort["methodology_version"] >= 6:
         attach_pair_evidence(
-            windows, documents, details, load_profile, control or not include_probe, probe_warmup
+            windows,
+            documents,
+            details,
+            load_profile,
+            control or not include_probe,
+            cycle=cohort["methodology_version"] == 7,
         )
     checked_median(windows, result.get("median_goodput"))
     qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
@@ -916,17 +924,21 @@ def cycle_target_phases(record, expected):
         name = phase.get("name")
         if name not in TARGET_PHASES:
             continue
-        start, end = phase.get("started_utc_ns"), phase.get("finished_utc_ns")
+        clocks = (
+            "started_utc_ns",
+            "finished_utc_ns",
+            "started_monotonic_ns",
+            "finished_monotonic_ns",
+        )
         if (
             name in phases
-            or type(start) is not int
-            or type(end) is not int
-            or not 0 <= start <= end
+            or any(type(phase.get(key)) is not int or phase[key] < 0 for key in clocks)
+            or phase["started_monotonic_ns"] > phase["finished_monotonic_ns"]
             or phase.get("status")
             not in ({"passed", "unavailable"} if name == "download-audit" else {"passed"})
         ):
             return None
-        phases[name] = take(phase, ("status", "started_utc_ns", "finished_utc_ns"))
+        phases[name] = take(phase, ("status", *clocks))
     return phases if required <= phases.keys() else None
 
 
@@ -959,7 +971,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
     metadata = document(documents, "launch.json")
     number = launch["launch"]
     if (
-        any(metadata.get(key) != launch[key] for key in ("launch", "order"))
+        any(metadata.get(key) != launch[key] for key in ("launch", "order", "exit_code"))
         or metadata.get("order_seed") != cohort["order_seed"]
     ):
         raise ValueError("Cycle launch evidence disagrees with recorded workload order")
@@ -1041,15 +1053,22 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
             arm,
             control=control,
             include_probe=number in (2, 5),
-            probe_warmup=5,
         )
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")
-        if result["status"] == "measured" and any(
-            not target.get(key) or target[key] != prepared.get(key)
-            for key in ("build_sha256", "dependencies_sha256")
+        if not result["failure"]:
+            result["failure"] = take(metadata.get("failure") or {}, ("type", "stage"))
+        build_fields = ("build_sha256", "dependencies_sha256")
+        if any(
+            target.get(key) and prepared.get(key) and target[key] != prepared[key]
+            for key in build_fields
         ):
             raise ValueError("Cycle launch does not match the prepared build")
+        if result["status"] == "measured" and (
+            not all(target.get(key) and prepared.get(key) for key in build_fields)
+            or not target.get("runtime", {}).get("framework_version")
+        ):
+            result["status"] = "target_identity_missing"
         if (
             not generator.get("boot_id_sha256")
             or workload_host.get("cpu_ids") != profile["load_cpus"]

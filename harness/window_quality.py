@@ -238,10 +238,12 @@ CYCLE_DIAGNOSTICS = {"network_limited", "rtt_limited", "target_cpu_steal", "gene
 
 def qualify_cycle_arm(window, scenario, references, profile):
     verdicts = capacity_verdicts(window, scenario, references, 7, profile)
-    readings = [
-        window.get("measurement_cpu_share_upper_bound", window.get("generator_busy")),
-        window.get("verification_thread_share", 0),
-    ]
+    cpu_fields = (
+        ("generator_busy",)
+        if scenario in {"webhook", "websocket"}
+        else ("measurement_cpu_share_upper_bound", "verification_thread_share")
+    )
+    readings = [window.get(key) for key in cpu_fields]
     if all(numeric(value) and value >= 0 for value in readings):
         window["generator_share"] = max(readings)
         if max(readings) >= GENERATOR_SHARE_LIMIT:

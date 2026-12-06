@@ -254,7 +254,14 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             **builds,
             "pid": pid,
             "phases": [
-                {"name": name, "started_utc_ns": 10, "finished_utc_ns": 11, "status": "passed"}
+                {
+                    "name": name,
+                    "started_utc_ns": 12,
+                    "finished_utc_ns": 11,
+                    "started_monotonic_ns": 20,
+                    "finished_monotonic_ns": 21,
+                    "status": "passed",
+                }
                 for name in (
                     ["fixtures", "startup", "preflight", "postflight", "shutdown"]
                     + (["full-conformance", "download-audit"] if i < 2 else [])
@@ -320,6 +327,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 "http_message_bytes": traffic,
                 "groups": {"acknowledgments": {"correct": 100 * seconds}},
             }
+            if scenario not in ("webhook", "websocket"):
+                sample.update(measurement_cpu_share_upper_bound=0.1, verification_thread_share=0.1)
             for field, ticks in [("target_before", 0), ("target_after", 100)]:
                 sample[field] = {
                     "allocated_cpus": [0, 1],
@@ -354,6 +363,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                     entries[name.removesuffix("window.json") + "phase.json"] = phase
             if edit:
                 edit(i, scenario, entries, prefix)
+        launch["exit_code"] = entries["launch.json"]["exit_code"]
         path.write_bytes(packed(entries))
         path.with_suffix(".gz.sha256").write_text(f"{sha256_file(path)}  evidence.tar.gz\n")
         write_json(directory / "cohort.json", cohort)
