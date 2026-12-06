@@ -106,3 +106,38 @@ def measured_cpu_share(native, invocation, timeline, target, seconds):
         "cpu_seconds_delta": cpu,
         "clock_ticks_per_second": first.ticks_per_second,
     }
+
+
+def traffic_edges(points, interval):
+    """Select ordered interior samples spanning most of the native traffic interval."""
+    if interval is None:
+        return None
+    start, end = interval
+    selected = []
+    for point in points:
+        begin = point.get("clock", {}).get("monotonic_ns")
+        finish = point.get("sample_finished_monotonic_ns")
+        if type(begin) is int and type(finish) is int and start <= begin <= finish <= end:
+            if selected and begin <= selected[-1]["sample_finished_monotonic_ns"]:
+                return None
+            selected.append(point)
+    if len(selected) < 2:
+        return None
+    first, last = selected[0], selected[-1]
+    covered = last["clock"]["monotonic_ns"] - first["sample_finished_monotonic_ns"]
+    if covered < 0.8 * (end - start):
+        return None
+    return first, last, covered
+
+
+def traffic_cpu_share(points, interval, cores):
+    edges = traffic_edges(points, interval)
+    if not edges or cores <= 0:
+        return None
+    first, last, covered = edges
+    a, b = (point["process"].get("cpu_seconds") for point in (first, last))
+    if not all(type(v) in (float, int) and isfinite(v) for v in (a, b)) or b < a:
+        return None
+    # Charge uncovered edges at full capacity so sampling gaps cannot hide saturation.
+    duration = interval[1] - interval[0]
+    return min(1.0, ((b - a) * 1e9 / cores + duration - covered) / duration)

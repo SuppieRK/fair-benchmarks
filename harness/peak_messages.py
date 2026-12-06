@@ -131,7 +131,8 @@ def webhook_counts(expected, admitted, terminals, cutoff):
         label: {**measured_group(latencies[code], planned[code]), **counts[code]}
         for code, label in WEBHOOK_CLASSES.items()
     }
-    return totals, groups
+    pooled = [value for readings in latencies.values() for value in readings]
+    return totals, groups, latency(pooled)["p95"] if pooled else None
 
 
 def closed_webhook_report(directory, seconds, expected, request_sizes):
@@ -147,7 +148,7 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
         admitted[id_] = time
     terminals, unexpected, duplicate = webhook_terminals(directory, expected, admitted, drained)
 
-    totals, groups = webhook_counts(expected, admitted, terminals, cutoff)
+    totals, groups, pooled_p95 = webhook_counts(expected, admitted, terminals, cutoff)
     response_bytes = sum(size for completed, _, size in terminals.values() if completed < cutoff)
     traffic = http_transfer_bytes(
         len(admitted),
@@ -155,15 +156,14 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
         totals["correct"] + totals["incorrect"],
         response_bytes,
     )
-    p95s = [group["latency_ms"].get("p95") for group in groups.values()]
     return {
         **totals,
         "estimated_transfer_bytes": traffic,
         "groups": groups,
         "measured_seconds": (cutoff - start) / 1e9,
         "goodput_unit": "verified_webhooks/s",
-        "latency_scope": "logical_admission_to_verifier",
-        "p95_ms": max(p95s) if None not in p95s else None,
+        "latency_scope": "pooled_credited_webhooks",
+        "p95_ms": pooled_p95,
         "wrong": totals["incorrect"] + totals["late_incorrect"] + unexpected + duplicate,
         "incomplete_workload_mix": any(group["issued"] == 0 for group in groups.values()),
         "reported_completions": totals["correct"] + totals["incorrect"],

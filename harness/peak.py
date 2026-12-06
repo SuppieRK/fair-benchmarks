@@ -196,7 +196,7 @@ def run_generator(session: TargetSession, command, log, timeout, cpus):
     started = timestamp()
     finished = None
     start_sampled = False
-    timeline = ResourceTimeline(log.parent / "generator-resources.ndjson")
+    timeline = ResourceTimeline(log.parent / "generator-resources.ndjson", interval=0.25)
     try:
         before = sample_target("start")
         start_sampled = True

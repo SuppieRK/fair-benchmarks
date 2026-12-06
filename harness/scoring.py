@@ -381,6 +381,20 @@ def qualified_control_bundle(snapshot, qualification):
     )
 
 
+def comparison_inputs(snapshot):
+    seeds = {key: (record or {}).get("seed") for key, record in snapshot["scenarios"].items()}
+    orders = {(record or {}).get("order_seed") for record in snapshot["scenarios"].values()}
+    if len(orders) != 1 or set(seeds) != set(SCENARIOS):
+        return None
+    seeds["order"] = orders.pop()
+    if not all(
+        isinstance(seed, str) and re.fullmatch(r"[a-f0-9]{32}", seed) for seed in seeds.values()
+    ):
+        return None
+    encoded = json.dumps(seeds, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def qualified_environment(snapshot, qualification):
     scenarios = snapshot["scenarios"]
     expected_profiles = qualification.get("load_profiles", {})
@@ -390,6 +404,10 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
+    if version == 7:
+        digest = comparison_inputs(snapshot)
+        if not digest or digest != qualification.get("comparison_inputs_sha256"):
+            return False
     if not qualified_control_bundle(snapshot, qualification):
         return False
     if not matches_measurement_policy(snapshot, qualification):
@@ -449,6 +467,11 @@ def comparison_identity(snapshot, policy):
             )
         },
     )
+    if snapshot["methodology_version"] == 7:
+        comparison["comparison_inputs_sha256"] = qualification["comparison_inputs_sha256"]
+    comparison["exclusions"] = {
+        key: sorted(set(names)) for key, names in policy.get("exclusions", {}).items() if names
+    }
     content = json.dumps(comparison, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(content.encode()).hexdigest()
 

@@ -98,6 +98,9 @@ class HttpFixtures:
             self.base.mkdir()
             catalog_corpus(self.base, seed, catalog_fixture(seed))
 
+    def catalog_inputs(self, path):
+        return self.base / ("warmup" if path.name.startswith("warmup") else "measurement")
+
     def arguments(self, path, seed, planned, connections, workers):
         if self.scenario == "upload":
             scratch = self.workspace / "upload-input" / path.name
@@ -124,7 +127,7 @@ class HttpFixtures:
             return scratch, path, "sharded"
         if self.scenario == "download":
             return self.base / CORPUS_FILE, path, "sharded"
-        return self.base / "measurement/requests.txt", path, "sharded"
+        return self.catalog_inputs(path) / "requests.txt", path, "sharded"
 
     def upload_shard(self, directory, seed, worker, count):
         records = []
@@ -138,8 +141,8 @@ class HttpFixtures:
             )
         write_rows(directory / CORPUS_FILE, records)
 
-    def offered_catalog(self, issued):
-        rows = read_rows(self.base / "measurement" / CORPUS_FILE)
+    def offered_catalog(self, path, issued):
+        rows = read_rows(self.catalog_inputs(path) / CORPUS_FILE)
         categories, page_sizes, page_kinds = Counter(), Counter(), Counter()
         for (query, _, kind), count in zip(rows, cyclic_admissions(issued, len(rows))):
             if count:
@@ -156,7 +159,7 @@ class HttpFixtures:
 
     def offered(self, path, issued, workers):
         if self.scenario == "catalog":
-            return self.offered_catalog(issued)
+            return self.offered_catalog(path, issued)
         counts = Counter()
         request_bytes = 0
         if self.scenario == "upload":
@@ -199,7 +202,7 @@ class HttpFixtures:
 
     def verify_catalog(self, path, receipts):
         expected = [
-            json.loads(row[1]) for row in read_rows(self.base / "measurement" / CORPUS_FILE)
+            json.loads(row[1]) for row in read_rows(self.catalog_inputs(path) / CORPUS_FILE)
         ]
         verified = {}
         records = Counter({"measured": 0, "drain": 0})

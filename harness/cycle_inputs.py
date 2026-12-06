@@ -1,5 +1,6 @@
 """Stage immutable generator inputs on the Actions runner and replay them across launches."""
 
+import hashlib
 import os
 import shutil
 from argparse import Namespace
@@ -131,8 +132,12 @@ def stage_inputs(runner, profiles, identity):
     root = runner / "benchmark-stage"
     root.mkdir(mode=0o700)
     tools = cycle_tools(runner)
-    seeds = {scenario: fixed_seed(scenario) for scenario in SCENARIOS}
-    order_seed = fixed_seed("order")
+    master = fixed_seed("comparison", os.environ.get("BENCHMARK_COMPARISON_SEED"))
+    seeds = {
+        label: hashlib.sha256(f"{master}/{label}".encode()).hexdigest()[:32]
+        for label in (*SCENARIOS, "order")
+    }
+    order_seed = seeds.pop("order")
     variants = set()
     for launch in range(CANDIDATE_LAUNCHES + 1):
         for position, scenario in enumerate(cycle_order(order_seed, launch)):

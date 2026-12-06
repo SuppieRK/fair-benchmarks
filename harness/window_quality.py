@@ -295,7 +295,10 @@ def cycle_qualification(windows):
     if steal >= STEAL_SHARE_LIMIT:
         flags.append("target_cpu_steal")
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
-    if not all(probe and probe.get("verdict") == "pass" for probe in probes):
+    if not all(
+        probe and probe.get("verdict") == "pass" and probe.get("capacity_flags") == []
+        for probe in probes
+    ):
         flags.append("concurrency_probe_inconclusive")
         return summary
     # All arms run ten seconds. Compare integer counts exactly at the boundaries.

@@ -180,7 +180,7 @@ class LocalTargetSession:
                 if not self.download_audit():
                     span["status"] = "unavailable"
             reuse_prepared_build(target.adapter.adapter, build_directory, descriptor)
-        with ResourceTimeline(target.context / "target-resources.ndjson").recording() as timeline:
+        with ResourceTimeline(target.context / "target-resources.ndjson", interval=0.25).recording() as timeline:
             target.resource_timeline = timeline
             try:
                 with ExitStack() as process:

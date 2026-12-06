@@ -13,7 +13,7 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
     tools = {"zrk": "/tools/zrk", "gatling": ["/tools/java", "-cp", "/tools/gatling"]}
     monkeypatch.setattr(cycle_inputs, "cycle_tools", lambda _: tools)
     monkeypatch.setattr(peak, "checked_zrk", lambda binary: (binary, {"zrk": "pinned"}))
-    monkeypatch.setattr(cycle_inputs, "fixed_seed", lambda _: "31" * 16)
+    monkeypatch.setenv("BENCHMARK_COMPARISON_SEED", "31" * 16)
     cpu = min(os.sched_getaffinity(0))
     profiles = {
         scenario: {
