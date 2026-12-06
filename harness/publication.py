@@ -21,6 +21,7 @@ from harness.window_quality import (
     qualify_window,
     steal_shares,
     validate_cpu_floor,
+    verified_count,
 )
 
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -352,22 +353,24 @@ def measured_windows(documents, result, repeat, cpu_context=None):
     return [sample_window(documents, sample, cpu_context) for sample in samples]
 
 
-def warmup_verdict(documents, name, seconds, concurrency):
+def warmup_verdict(documents, name, seconds, concurrency, *, cycle):
     warmup = document(documents, name)
     verdict = warmup.get("verdict", "missing")
     if verdict == "pass" and (
         warmup.get("measured_seconds") != seconds or warmup.get("concurrency") != concurrency
     ):
         return "profile_mismatch"
+    if cycle and verdict == "pass" and not verified_count(warmup, seconds, concurrency):
+        return "invalid_goodput_count"
     return verdict
 
 
-def attach_pair_evidence(windows, documents, details, profile, control, probe_warmup=None):
+def attach_pair_evidence(windows, documents, details, profile, control, *, cycle):
     seconds = profile["warmup_seconds"]
     concurrency = profile["concurrency"]
     for index, window in enumerate(windows, 1):
         window["warmup_verdict"] = warmup_verdict(
-            documents, f"windows/warmup-{index}/window.json", seconds, concurrency
+            documents, f"windows/warmup-{index}/window.json", seconds, concurrency, cycle=cycle
         )
         if control:
             continue
@@ -377,8 +380,9 @@ def attach_pair_evidence(windows, documents, details, profile, control, probe_wa
         probe["warmup_verdict"] = warmup_verdict(
             documents,
             f"windows/warmup-probe-{index}/window.json",
-            probe_warmup or seconds,
+            5 if cycle else seconds,
             2 * concurrency,
+            cycle=cycle,
         )
         window["concurrency_probe"] = probe
 
@@ -513,9 +517,7 @@ def read_evidence(path, cohort, *, control=False):
     return workload_result(documents, details, digest, cohort, control=control)
 
 
-def workload_result(
-    documents, details, digest, cohort, *, control, include_probe=True, probe_warmup=None
-):
+def workload_result(documents, details, digest, cohort, *, control, include_probe=True):
     profile = document(documents, PROFILE_DOCUMENT)
     deployment = document(documents, "remote-target.json")
     result = document(documents, "result.json")
@@ -529,7 +531,12 @@ def workload_result(
     )
     if cohort["methodology_version"] >= 6:
         attach_pair_evidence(
-            windows, documents, details, load_profile, control or not include_probe, probe_warmup
+            windows,
+            documents,
+            details,
+            load_profile,
+            control or not include_probe,
+            cycle=cohort["methodology_version"] == 7,
         )
     checked_median(windows, result.get("median_goodput"))
     qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
@@ -1046,7 +1053,6 @@ def read_cycle_launch(path, cohort, launch, server, host, processes):
             arm,
             control=control,
             include_probe=number in (2, 5),
-            probe_warmup=5,
         )
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")

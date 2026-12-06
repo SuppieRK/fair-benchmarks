@@ -327,6 +327,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 "http_message_bytes": traffic,
                 "groups": {"acknowledgments": {"correct": 100 * seconds}},
             }
+            if scenario not in ("webhook", "websocket"):
+                sample.update(measurement_cpu_share_upper_bound=0.1, verification_thread_share=0.1)
             for field, ticks in [("target_before", 0), ("target_after", 100)]:
                 sample[field] = {
                     "allocated_cpus": [0, 1],
