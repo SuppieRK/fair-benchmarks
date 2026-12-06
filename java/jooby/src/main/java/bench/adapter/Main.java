@@ -16,6 +16,7 @@ import io.jooby.MediaType;
 import io.jooby.ServerOptions;
 import io.jooby.jackson3.Jackson3Module;
 import io.jooby.jetty.JettyServer;
+import org.eclipse.jetty.http.HttpException;
 import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.MultiPart;
 import org.eclipse.jetty.http.MultiPartFormData;
@@ -155,6 +156,11 @@ public final class Main {
                 var answer = Workloads.store(uploads, id, Content.Source.asInputStream(file.getContentSource()));
                 return json(ctx, 201, answer);
             }
+        } catch (HttpException.RuntimeException invalidRequest) {
+            if (invalidRequest.getCode() == 400) {
+                return json(ctx, 400, Map.of("error", "invalid_upload"));
+            }
+            throw invalidRequest;
         } catch (Rejection rejection) {
             return json(ctx, rejection.status(), rejection.body());
         }

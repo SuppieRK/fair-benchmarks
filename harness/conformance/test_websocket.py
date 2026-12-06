@@ -154,6 +154,13 @@ def payload_limits(session):
     session.quiet()
 
 
+def escaped_delivery(session):
+    subscriber, publisher = session.connect(session.alpha), session.connect()
+    # Servers can choose a six-byte Unicode escape for every one of these printable characters.
+    publish(publisher, session.alpha, "escaped", "<>&/" * 4096, subscriber)
+    session.quiet()
+
+
 def empty_room(session):
     publisher = session.connect()
     session.connect()
@@ -204,6 +211,7 @@ def sessions(target):
         "TCP disconnect": partial(disconnect, graceful=False),
         "invalid JSON": invalid_json,
         "payload limits": payload_limits,
+        "escaped delivery": escaped_delivery,
         "empty room": empty_room,
         "publisher IDs": publisher_ids,
         "binary": binary_frame,

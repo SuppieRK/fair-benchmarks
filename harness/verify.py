@@ -10,12 +10,11 @@ from time import monotonic
 from harness.catalog import records_from_words
 from harness.events import wire
 from harness.lifecycle import Target, prepare_fixtures
-from harness.probes import complete_routes
 from harness.runtime import source_hashes
 from harness.trace import download_trace
 
 SCENARIOS = ("health", "json", "download", "catalog", "webhook", "websocket", "upload")
-SPEC = {"json": "events"}
+SPEC = {"json": "test_events.py", "postflight": "postflight.py"}
 SUITE = Path(__file__).parent / "conformance"
 
 
@@ -58,9 +57,8 @@ def verify_adapter(adapter, names, workspace, *, ci=False, review=False):
         print(
             f"Prepared and started {adapter.language}/{adapter.name} in {monotonic() - started:.2f}s"
         )
-        status = run_checks(names, target=target, report=review)
-        if (ci or review) and not status:
-            complete_routes(target)
+        checks = (*names, "postflight") if set(SCENARIOS).issubset(names) else names
+        status = run_checks(checks, target=target, report=review or ci)
     if status or "download" not in names:
         return status
     audit = verification_target(
@@ -71,7 +69,7 @@ def verify_adapter(adapter, names, workspace, *, ci=False, review=False):
         return 0
     print("Download syscall audit on a separate adapter process")
     with audit.running():
-        return run_checks(("download",), target=audit, report=review)
+        return run_checks(("download",), target=audit, report=review or ci)
 
 
 def run_checks(names, *, target, measurement=False, report=False):
@@ -84,7 +82,7 @@ def run_checks(names, *, target, measurement=False, report=False):
         args.extend(("--junitxml", str(target.context / "results.xml")))
     if measurement:
         args.append("--measure")
-    args.extend(str(SUITE / f"test_{SPEC.get(name, name)}.py") for name in names)
+    args.extend(str(SUITE / SPEC.get(name, f"test_{name}.py")) for name in names)
 
     class ExistingTarget:
         def pytest_configure(self, config):

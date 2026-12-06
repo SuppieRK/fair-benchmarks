@@ -13,6 +13,7 @@ Feature: Multipart upload
       | fixture   | variant          |
       | text      | regular          |
       | binary    | ascii-text-field |
+      | binary    | ascii-alias      |
       | binary    | binary-first     |
       | empty     | regular          |
       | binary    | longest-filename |
@@ -76,6 +77,9 @@ Feature: Multipart upload
       | duplicate-wrong-type    | 400    | invalid_upload         |
       | wrong-boundary          | 400    | invalid_upload         |
       | missing-boundary        | 400    | invalid_upload         |
+      | empty-parameter         | 400    | invalid_upload         |
+      | empty-boundary          | 400    | invalid_upload         |
+      | unclosed-boundary       | 400    | invalid_upload         |
       | unsupported-media       | 415    | unsupported_media_type |
       | overlong-file           | 413    | body_too_large         |
 

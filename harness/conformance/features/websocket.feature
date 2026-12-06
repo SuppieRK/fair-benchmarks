@@ -12,6 +12,7 @@ Feature: WebSocket room fan-out
       | TCP disconnect |
       | invalid JSON   |
       | payload limits |
+      | escaped delivery |
       | empty room     |
       | publisher IDs  |
       | binary         |

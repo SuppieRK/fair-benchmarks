@@ -27,6 +27,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -211,7 +212,8 @@ public final class Main {
             }
             var parameters = new TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
             var type = HttpField.getValueParameters(field.getHeaders().get(HttpHeader.CONTENT_TYPE), parameters);
-            if ("text/plain".equalsIgnoreCase(type) && "US-ASCII".equalsIgnoreCase(parameters.get("charset"))) {
+            if ("text/plain".equalsIgnoreCase(type)
+                    && StandardCharsets.US_ASCII.equals(Charset.forName(parameters.getOrDefault("charset", ""), null))) {
                 return Map.of(field.getName(), List.of(field.getContentAsString(StandardCharsets.US_ASCII)));
             }
             throw rejected;

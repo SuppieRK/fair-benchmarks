@@ -9,6 +9,7 @@ import stat
 import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from email import policy
 from email.message import Message
 from functools import partial
 from pathlib import Path
@@ -266,6 +267,10 @@ def upload_field(part) -> str:
 
 
 async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int, str]:
+    content_type = request.headers["Content-Type"]
+    # aiohttp strips unmatched quotes when extracting a multipart boundary.
+    if '"' in content_type and policy.default.header_factory("Content-Type", content_type).defects:
+        raise ValueError("Malformed quoted multipart boundary")
     reader = await request.multipart()
     document_id = None
     file = None

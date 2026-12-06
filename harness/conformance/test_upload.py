@@ -213,6 +213,9 @@ def invalid_multipart(target, variant):
     media = {
         "wrong-boundary": "multipart/form-data; boundary=wrong-boundary",
         "missing-boundary": "multipart/form-data",
+        "empty-parameter": "multipart/form-data; boundary=",
+        "empty-boundary": 'multipart/form-data; boundary=""',
+        "unclosed-boundary": f'multipart/form-data; boundary="{BOUNDARY}',
         "unsupported-media": "application/octet-stream",
     }.get(variant, MEDIA)
     before = names(target.uploads)

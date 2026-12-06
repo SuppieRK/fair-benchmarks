@@ -11,6 +11,9 @@ import sys
 import time
 from contextlib import ExitStack, closing
 
+# A legal 16 KiB printable-ASCII payload can use six JSON wire bytes per character.
+MAX_SERVER_MESSAGE = 128 * 1024
+
 
 class WebSocketClosed(Exception):
     def __init__(self, code):
@@ -64,12 +67,22 @@ class WireSocket:
             while (line := headers_input.readline()) != b"\r\n":
                 require(bool(line), "Incomplete upgrade headers")
                 name, value = line.split(b":", 1)
-                headers[name.lower()] = value.strip()
+                headers.setdefault(name.lower(), []).append(value.strip())
+        require(
+            [value.lower() for value in headers.get(b"upgrade", ())] == [b"websocket"],
+            "Invalid Upgrade header",
+        )
+        tokens = {
+            token.strip().lower()
+            for value in headers.get(b"connection", ())
+            for token in value.split(b",")
+        }
+        require(b"upgrade" in tokens, "Invalid Connection header")
         # RFC 6455 requires SHA-1 for this public protocol challenge.
         challenge = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
         checksum = hashlib.sha1(challenge, usedforsecurity=False).digest()
         require(
-            headers.get(b"sec-websocket-accept") == base64.b64encode(checksum),
+            headers.get(b"sec-websocket-accept") == [base64.b64encode(checksum)],
             "Incorrect upgrade proof",
         )
         require(
@@ -88,41 +101,58 @@ class WireSocket:
     def send_json(self, value):
         self.send_frame(1, json.dumps(value, separators=(",", ":")).encode("utf-8"))
 
-    def read_exact(self, size):
+    def read_exact(self, size, deadline=None):
         result = bytearray()
         while len(result) < size:
+            if deadline is not None:
+                remaining = max(0, deadline - time.monotonic())
+                readable, _, _ = select.select([self.socket], [], [], remaining)
+                require(readable, "Incomplete WebSocket frame at the quiet-window deadline")
             part = self.socket.recv(size - len(result))
             require(bool(part), "Connection ended without a complete frame")
             result.extend(part)
         return bytes(result)
 
+    def receive_frame(self, remaining, *, deadline=None):
+        first, second = self.read_exact(2, deadline)
+        opcode = first & 15
+        final = bool(first & 128)
+        size = second & 127
+        require(first & 112 == 0 and second & 128 == 0, "Unexpected frame flags from server")
+        if opcode >= 8:
+            require(final and size <= 125, "Invalid WebSocket control frame")
+        if size == 126:
+            (size,) = struct.unpack("!H", self.read_exact(2, deadline))
+        elif size == 127:
+            (size,) = struct.unpack("!Q", self.read_exact(8, deadline))
+        if opcode < 8:
+            require(size <= remaining, "Oversized response message")
+        return opcode, final, self.read_exact(size, deadline)
+
+    def heartbeat(self, opcode, payload):
+        if opcode == 9:
+            self.send_frame(10, payload)
+        return opcode in (9, 10)
+
     def receive_json(self, *, reply_to_close=True):
-        parts = []
+        message = bytearray()
+        expected = 1
         while True:
-            first, second = self.read_exact(2)
-            opcode = first & 15
-            size = second & 127
-            require(first & 112 == 0 and second & 128 == 0, "Unexpected frame flags from server")
-            if size == 126:
-                (size,) = struct.unpack("!H", self.read_exact(2))
-            elif size == 127:
-                (size,) = struct.unpack("!Q", self.read_exact(8))
-            require(size <= 32768, "Oversized response frame")
-            payload = self.read_exact(size)
+            opcode, final, payload = self.receive_frame(MAX_SERVER_MESSAGE - len(message))
+            if self.heartbeat(opcode, payload):
+                continue
             if opcode == 8:
-                require(first & 128 and size <= 125 and size != 1, "Invalid WebSocket close frame")
+                require(len(payload) != 1, "Invalid WebSocket close frame")
                 code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
                 payload[2:].decode("utf-8")
                 if reply_to_close:
                     self.send_frame(8, payload)
                 raise WebSocketClosed(code)
-            if opcode == 9:
-                self.send_frame(10, payload)
-                continue
-            require(opcode == (0 if parts else 1), f"Unexpected server frame opcode {opcode}")
-            parts.append(payload)
-            if first & 128:
-                return json.loads(b"".join(parts).decode("utf-8"), object_pairs_hook=unique_object)
+            require(opcode == expected, f"Unexpected server frame opcode {opcode}")
+            message.extend(payload)
+            if final:
+                return json.loads(message.decode("utf-8"), object_pairs_hook=unique_object)
+            expected = 0
 
     def subscribe(self, room):
         self.send_json({"type": "subscribe", "room": room})
@@ -149,8 +179,16 @@ class WireSocket:
 
 
 def quiet(seconds, *connections):
-    readable, _, _ = select.select([peer.socket for peer in connections], [], [], seconds)
-    require(not readable, "Received an unexpected frame or socket close during the quiet window")
+    peers = {peer.socket: peer for peer in connections}
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        readable, _, _ = select.select(list(peers), [], [], remaining)
+        for sock in readable:
+            peer = peers[sock]
+            opcode, _, payload = peer.receive_frame(MAX_SERVER_MESSAGE, deadline=deadline)
+            require(
+                peer.heartbeat(opcode, payload), "Unexpected server frame during the quiet window"
+            )
 
 
 def text_limits(port, mode):

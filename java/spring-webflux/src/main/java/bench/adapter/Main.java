@@ -17,6 +17,7 @@ import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.DataBuffers;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.InvalidMediaTypeException;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.codec.ServerCodecConfigurer;
@@ -159,10 +160,16 @@ public class Main {
         }
     }
 
-    private static Flux<DataBuffer> normalizeBoundaryPadding(Flux<DataBuffer> body, MediaType media) {
-        var boundary = media == null ? null : media.getParameter("boundary");
-        if (boundary == null || boundary.isEmpty()) {
-            return body;
+    private static Flux<DataBuffer> normalizeBoundaryPadding(Flux<DataBuffer> body, HttpHeaders headers) {
+        final MediaType media;
+        try {
+            media = headers.getContentType();
+        } catch (InvalidMediaTypeException _) {
+            throw new Workloads.Rejection(400, INVALID_UPLOAD);
+        }
+        var boundary = media.getParameter("boundary");
+        if (boundary == null || boundary.isEmpty() || boundary.equals("\"\"")) {
+            throw new Workloads.Rejection(400, INVALID_UPLOAD);
         }
         if (boundary.length() >= 2 && boundary.startsWith("\"") && boundary.endsWith("\"")) {
             boundary = boundary.substring(1, boundary.length() - 1);
@@ -219,7 +226,7 @@ public class Main {
         Workloads.requireMediaType(request.getHeaders().getFirst(HttpHeaders.CONTENT_TYPE),
                 MediaType.MULTIPART_FORM_DATA_VALUE);
         Workloads.requireUploadSize(request.getHeaders().getContentLength());
-        return normalizeBoundaryPadding(limitMultipartBody(request.getBody()), request.getHeaders().getContentType())
+        return normalizeBoundaryPadding(limitMultipartBody(request.getBody()), request.getHeaders())
                 .publish(body -> parseAndStoreUpload(request, body), 1)
                 .doOnDiscard(DataBuffer.class, DataBuffers::release)
                 .single()
