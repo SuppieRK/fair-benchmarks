@@ -343,7 +343,8 @@ def room_window_counts(issued_at, received_at, cutoff, latency_scope):
 
 def room_send_outcomes(path, issued):
     send_outcomes = {}
-    for id_, raw_time, status in iter_rows(path / "send-outcomes.tsv"):
+    writes = {}
+    for id_, raw_time, status, *writing in iter_rows(path / "send-outcomes.tsv"):
         time = int(raw_time)
         if (
             id_ not in issued
@@ -353,7 +354,10 @@ def room_send_outcomes(path, issued):
         ):
             raise ValueError(f"Unreconciled WebSocket send outcome {id_}")
         send_outcomes[id_] = (time, status)
-    return send_outcomes
+        if writing:
+            [begin] = writing
+            writes[id_] = int(begin)
+    return send_outcomes, writes
 
 
 def websocket_frame_bytes(size, *, masked):
@@ -456,7 +460,48 @@ def room_socket_events(path, rooms, drain_end):
     return socket_events
 
 
-def closed_room_report(path, seconds, rooms, expected, publish_sizes):
+MAX_SENDER_IDLE_NS = 250_000_000
+
+
+def websocket_sender_load(path, issued, outcomes, writes, acks, boundary, concurrency):
+    """Bound idle time whenever the serial sender has both a free slot and a free writer."""
+    start, cutoff, drain = boundary
+    [(reason, last_operation, exited)] = read_rows(path / "sender-loop.tsv")
+    wait, end = int(last_operation), int(exited)
+    if not start <= wait <= end <= drain or concurrency < 1:
+        raise ValueError("Invalid WebSocket sender loop bounds")
+    pending = []
+    completed = start
+    longest = 0
+
+    def next_slot():
+        while pending and pending[0] <= completed:
+            heapq.heappop(pending)
+        return max(completed, pending[0]) if len(pending) == concurrency else completed
+
+    for id_, admitted in issued.items():
+        ready = next_slot()
+        begin = writes[id_]
+        completed = outcomes[id_][0]
+        if not ready <= admitted <= begin <= completed <= drain:
+            raise ValueError("WebSocket admissions do not follow the serial writer and slots")
+        longest = max(longest, admitted - ready, begin - admitted)
+        while pending and pending[0] <= admitted:
+            heapq.heappop(pending)
+        heapq.heappush(pending, acks.get(id_, drain))
+
+    if reason == "cutoff":
+        if not completed <= wait <= end or end < cutoff:
+            raise ValueError("WebSocket sender cutoff contradicts the final operation")
+        longest = max(longest, min(cutoff, wait) - completed, cutoff - next_slot())
+    return {
+        "exit_reason": reason,
+        "max_idle_gap_ns": longest,
+        "qualified": bool(issued) and reason == "cutoff" and longest <= MAX_SENDER_IDLE_NS,
+    }
+
+
+def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
@@ -468,7 +513,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
         if id_ not in expected or id_ in issued or not start <= time < cutoff:
             raise ValueError(f"Unreconciled WebSocket admission {id_}")
         issued[id_] = time
-    send_outcomes = room_send_outcomes(path, issued)
+    send_outcomes, writes = room_send_outcomes(path, issued)
 
     wanted_deliveries = {
         (id_, peer): time for id_, time in issued.items() for peer in rooms[expected[id_]["room"]]
@@ -476,6 +521,17 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
     acknowledgments, deliveries, discrepancies, download_bytes = receive_room_frames(
         path, (start, cutoff, drain_end), issued, rooms, expected, wanted_deliveries
     )
+    load = {}
+    if concurrency is not None:
+        load["client_load"] = websocket_sender_load(
+            path,
+            issued,
+            send_outcomes,
+            writes,
+            acknowledgments,
+            (start, cutoff, drain_end),
+            concurrency,
+        )
     complete = completed_publishes(acknowledgments, deliveries, rooms, expected)
 
     socket_events = room_socket_events(path, rooms, drain_end)
@@ -503,6 +559,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
     return {
         "issued": len(issued),
         "peak_pending": peak_pending(issued, acknowledgments),
+        **load,
         "correct": publishes["correct"],
         "reported_completions": publishes["correct"],
         "correct_completion_share": publishes["correct_completion_share"],
@@ -576,7 +633,7 @@ def subscribed_rooms(path):
     return rooms
 
 
-def room_report(path, seconds, *, closed=False):
+def room_report(path, seconds, *, closed=False, concurrency=None):
     rooms = subscribed_rooms(path)
     templated = closed and (path / RECIPE_FILE).is_file()
     fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
@@ -602,7 +659,7 @@ def room_report(path, seconds, *, closed=False):
             body["payload"] = payloads.setdefault(body["payload"], body["payload"])
         expected[id_] = body
     if closed:
-        result = closed_room_report(path, seconds, rooms, expected, publish_sizes)
+        result = closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency)
         if templated:
             result["corpus_exhausted"] = False
         return result

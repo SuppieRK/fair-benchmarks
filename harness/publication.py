@@ -22,6 +22,8 @@ from harness.http_window import (
     minimum_http_request_bytes,
     read_transport,
     verified_phase_counts,
+    verify_response_bytes,
+    verify_worker_admissions,
     worker_phase_rows,
 )
 from harness.jdk import BUILD_PATTERN, runtime_build
@@ -817,7 +819,12 @@ def verified_documents(path, selected, *, cycle_contract=None, startup_seed=None
         details = target_details(spool, cycle_contract=cycle_contract, startup_seed=startup_seed)
     if cycle_contract is not None:
         documents.update(
-            native_replays(path, documents, require_webhook_headers=cycle_contract >= 4)
+            native_replays(
+                path,
+                documents,
+                require_webhook_headers=cycle_contract >= 4,
+                strict=cycle_contract >= 6,
+            )
         )
     return documents, details, checksum[0]
 
@@ -1247,6 +1254,10 @@ def native_http_totals(workload, prefix, workers, transport, profile):
     for worker in range(1, workers + 1):
         rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
+        if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
+            verify_worker_admissions(
+                evidence, profile["scenario"], worker, workers, transport["issued_by_connection"]
+            )
         if profile["scenario"] == "download" and not download_worker_matches(
             profile["seed"],
             worker,
@@ -1277,6 +1288,8 @@ def native_http_responses(workload, prefix, workers, profile, transport, arm):
     for phase, key in (("measured", "correct"), ("drain", "late_correct")):
         row = totals[phase, 0]
         responses = transport[phase]["responses"]
+        if not deferred and document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6:
+            verify_response_bytes(transport, phase, row.response_bytes)
         expected = (0, responses) if deferred else (responses, 0)
         if row.incorrect or (row.correct, row.deferred) != expected or arm.get(key) != responses:
             return False
@@ -1361,6 +1374,11 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+    if document(workload, REMOTE_TARGET).get("contract_version", 2) >= 6 and (
+        not all(transport["issued_by_connection"])
+        or transport["admitted_request_bytes"] < minimum_http_request_bytes(0, transport["issued"])
+    ):
+        return None
     if not capacity_matches(prefix, profile, arm, transport, workers):
         return None
     if workers != profile.get("workers") or not native_generator_matches(

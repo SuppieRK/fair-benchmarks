@@ -369,7 +369,7 @@ class MessageWindows:
         report = (
             webhook_report(path, seconds, closed=True, require_headers=True)
             if config.scenario == "webhook"
-            else room_report(path, seconds, closed=True)
+            else room_report(path, seconds, closed=True, concurrency=config.concurrency)
         )
         record_native_phase_markers(path, report.get("window"))
         if report["peak_pending"] > config.concurrency:

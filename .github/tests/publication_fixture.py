@@ -249,6 +249,8 @@ RATES = {"upload": 0.2, "catalog": 2, "webhook": 2, "websocket": 2.4}
 
 
 def fixture_goodput(scenario, contract):
+    if scenario == "upload" and contract >= 6:
+        return 2
     if scenario == "webhook" and contract >= 5:
         # Even the eight-client probe must complete inside the driver's three-second timeout.
         return 4
@@ -403,13 +405,24 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
             (dest / "socket-events.tsv").touch()
             for _, id_, room, body in rows[: 8 * sec // 5]:
                 at = start + len(admissions) // sample["concurrency"] * 1000
+                acknowledged = at + 1000
+                write_end = at + 10
+                if contract >= 6:
+                    count = 8 * sec // 5
+                    slot = len(admissions)
+                    at = start + (cutoff - start) * slot // count
+                    write_end = start + (cutoff - start) * (slot + 1) // count - 2
+                    acknowledged = write_end + 1
                 admissions.append(f"{id_}\t{at}\n")
                 for peer in peers[room]:
                     raw = base64_json({**json.loads(body), "type": "message"})
-                    frames.append(f"{peer}\t{at + 1000}\t{raw}\n")
+                    frames.append(f"{peer}\t{acknowledged}\t{raw}\n")
                 raw = base64_json(dict(type="published", id=id_, recipients=len(peers[room])))
-                frames.append(f"publisher\t{at + 1000}\t{raw}\n")
-                sent.append(f"{id_}\t{at + 10}\tsent\n")
+                frames.append(f"publisher\t{acknowledged}\t{raw}\n")
+                writing = f"\t{at}" if contract >= 6 else ""
+                sent.append(f"{id_}\t{write_end}\tsent{writing}\n")
+            if contract >= 6:
+                (dest / "sender-loop.tsv").write_text(f"cutoff\t{cutoff - 1}\t{cutoff}\n")
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
             clients = sample["concurrency"]
@@ -433,7 +446,12 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
         (dest / "admitted.tsv").write_text("".join(admissions))
         (dest / "received.tsv").write_text("".join(frames))
         report = webhook_report if scenario == "webhook" else room_report
-        sample.update(report(path, sec, closed=True))
+        params = (
+            {"concurrency": sample["concurrency"]}
+            if scenario == "websocket" and contract >= 6
+            else {}
+        )
+        sample.update(report(path, sec, closed=True, **params))
         return {
             f.relative_to(path).as_posix(): f.read_bytes()
             for f in dest.glob("*.tsv")
@@ -484,6 +502,8 @@ def native_window(scenario, sample, at, name, seed, contract=2):
         conns = sample["concurrency"]
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
         sample["generator_resource_limits"] = {"cpu_capacity": 2}
+        if contract >= 6:
+            sample["http_message_bytes"] = {"upload": count * 115, "download": count * 180}
         if contract >= 4 and scenario in ("json", "upload"):
             sample["fixture_capacity"] = http_templates.capacity(issued, 0, http_recipe(contract))
             if scenario == "json":
@@ -555,6 +575,13 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 f"measured\t0\t{row[0]}\t0\t{row[1]}\t{payload_bytes}\t{payload_bytes}\t{histogram}\t\n"
                 "drain\t0\t0\t0\t0\t0\t0\t\t\n"
             ).encode()
+        if contract >= 6:
+            transport = files["zrk.json"]["closed_window"]
+            transport.update(
+                measured_response_body_bytes=count * 3,
+                drain_response_bytes=0,
+                drain_response_body_bytes=0,
+            )
         if scenario == "download":
             download_fixture(files, sample, seed, issued)
         if deferred:
@@ -565,6 +592,14 @@ def native_window(scenario, sample, at, name, seed, contract=2):
                 sum(len(file) for name, file in files.items() if name.endswith(".receipts"))
                 + count * 128
             )
+            if contract >= 6:
+                transport["measured_response_body_bytes"] = sum(
+                    len(row.split(b"\t", 4)[4])
+                    for name, file in files.items()
+                    if name.endswith(".receipts")
+                    for row in file.split(b"\0")
+                    if row
+                )
             transport.update(admitted_request_bytes=upload, measured_response_bytes=download)
             sample["http_message_bytes"] = {"upload": upload, "download": download}
     return files

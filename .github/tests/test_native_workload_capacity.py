@@ -125,3 +125,83 @@ def test_json_admitted_bytes_match_serialized_corpus_across_wraps(tmp_path):
         for i in range(count)
     )
     assert admitted_json_bytes(seed, issued) == expected
+
+
+@pytest.mark.parametrize(
+    "change", ["silent_lane", "worker_without_admissions", "request_bytes", "response_bytes"]
+)
+def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, monkeypatch, change):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        path = prefix + "windows/probe-1/"
+        transport = entries[path + "zrk.json"]["closed_window"]
+        arm = entries[path + "window.json"]
+        if change == "silent_lane":
+            counts = transport["issued_by_connection"]
+            counts[0] += counts[2]
+            counts[2] = 0
+        elif change == "worker_without_admissions":
+            counts = transport["issued_by_connection"]
+            counts[0] += counts[1] - 1
+            counts[1] = 1
+        elif change == "request_bytes":
+            arm["http_message_bytes"]["upload"] = transport["admitted_request_bytes"] = (
+                2 * transport["issued"]
+            )
+        else:
+            arm["http_message_bytes"]["download"] = transport["measured_response_bytes"] = (
+                3 * transport["issued"]
+            )
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
+    assert not snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]
+    assert snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
+
+
+def test_sender_requires_activity_until_cutoff(tmp_path):
+    from harness.peak_messages import websocket_sender_load
+
+    cutoff = 10_000_000_000
+    trace = tmp_path / "sender-loop.tsv"
+    trace.write_text(f"cutoff\t4000\t{cutoff}\n")
+    issued = {"a": 0}
+    outcomes = {"a": (4000, "sent")}
+    writes = {"a": 20}
+
+    def replay(ack, depth):
+        return websocket_sender_load(
+            tmp_path, issued, outcomes, writes, {"a": ack}, (0, cutoff, cutoff + 10**9), depth
+        )
+
+    assert not replay(4000, 1)["qualified"]
+    assert replay(cutoff + 1, 1)["qualified"]
+    assert not replay(cutoff + 1, 2)["qualified"]
+    trace.write_text("exhausted\t20\t4000\n")
+    assert not replay(cutoff + 1, 1)["qualified"]
+
+
+def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "websocket":
+            return
+        path = prefix + "windows/probe-1/"
+        start = entries[path + "window.json"]["window"]["start_ns"]
+        for file, indexes in (
+            ("admitted.tsv", (1,)),
+            ("send-outcomes.tsv", (1, 3)),
+            ("received.tsv", (1,)),
+        ):
+            rows = []
+            for line in entries[path + file].decode().splitlines():
+                fields = line.split("\t")
+                for index in indexes:
+                    fields[index] = str(start + (int(fields[index]) - start) // 1_000_000)
+                rows.append("\t".join(fields))
+            entries[path + file] = ("\n".join(rows) + "\n").encode()
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=6)
+    assert not snapshot["scenarios"]["websocket"]["adapters"][SERVER]["eligible_windows"]
+    assert snapshot["scenarios"]["health"]["adapters"][SERVER]["eligible_windows"]

@@ -50,7 +50,9 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     staged = scratch_bytes(path)
     driver.run(session, command, path, seconds)
     arm = read_json(path / "window.json")
-    if not replay_messages(path, path.name, profile, arm, require_webhook_headers=True):
+    if not replay_messages(
+        path, path.name, profile, arm, require_webhook_headers=True, strict=True
+    ):
         raise ValueError(f"{scenario}/{path.name}: native message replay failed")
     if path.name.startswith("warmup"):
         shutil.rmtree(path)
@@ -59,6 +61,8 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     with (directory / "admitted.tsv").open() as file:
         if not any(int(line.split("\t", 1)[0][-12:], 16) >= TEMPLATE_COUNT for line in file):
             raise ValueError(f"{scenario}/{path.name}: template wrap missing")
+    if not (arm.get("client_load") or {}).get("qualified"):
+        raise ValueError(f"{scenario}/{path.name}: sender did not sustain the declared load")
     if scenario == "webhook":
         print(f"Webhook client participation: {arm['client_load']}", flush=True)
     row = metrics_row(scenario, path, arm, capacity, staged, preparation)

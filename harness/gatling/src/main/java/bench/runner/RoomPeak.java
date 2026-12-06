@@ -247,12 +247,16 @@ final class RoomPeak {
                             window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
                     long sequence = 0;
                     boolean canPublish = true;
+                    String exitReason = "exhausted";
+                    long finalOperationStart = start;
                     while (canPublish && (templated || sequence < fixtures.size())) {
                         long waiting = System.nanoTime();
+                        finalOperationStart = waiting;
                         boolean available = slots.acquireBefore(cutoff);
                         long admittedAt = System.nanoTime();
                         ackWait += Math.max(0, Math.min(cutoff, admittedAt) - waiting);
                         if (!available || admittedAt >= cutoff) {
+                            exitReason = "cutoff";
                             break;
                         }
                         var fixture = fixtures.get((int) (sequence % fixtures.size()));
@@ -264,11 +268,15 @@ final class RoomPeak {
                         slots.admit(fixture.id(), fixture.recipients(), admittedAt);
                         admissions.write(fixture.id() + "\t" + admittedAt + "\n");
                         long writing = System.nanoTime();
+                        finalOperationStart = writing;
                         var outcome = send(publisher, fixture, window);
                         writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
-                        outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\n");
+                        outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\t" + writing + "\n");
                         canPublish = outcome.status().equals("sent");
                     }
+                    long loopEnd = System.nanoTime();
+                    Files.writeString(directory.resolve("sender-loop.tsv"),
+                            (canPublish ? exitReason : "send_failed") + "\t" + finalOperationStart + "\t" + loopEnd + "\n", UTF_8);
                     var reading = sample.get();
                     Files.writeString(directory.resolve("sender.tsv"), start + "\t" + cutoff + "\t"
                             + reading.sampledAt() + "\t" + reading.cpuNanos() + "\t"

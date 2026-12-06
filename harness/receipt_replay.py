@@ -31,7 +31,9 @@ from harness.http_window import (
     cyclic_slot,
     file_band,
     keyed_receipts,
+    minimum_http_request_bytes,
     read_transport,
+    verify_response_bytes,
     shard_slot,
 )
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
@@ -147,7 +149,7 @@ RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
     r"((?:measurement/)?(?:admitted|received|lanes|window)\.tsv|"
-    r"(?:subscriptions|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
+    r"(?:subscriptions|sender-loop|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
 )
 
 
@@ -193,12 +195,12 @@ def http_receipts(path, prefix, documents, workers, transport):
 
 def upload_receipt_record(recipe, seed, worker, workers, connections, receipt):
     if recipe in RECIPES:
-        return expected_upload(seed, receipt.connection, receipt.sequence, recipe)[:3]
+        return expected_upload(seed, receipt.connection, receipt.sequence, recipe)
     slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
-    return expected_file(seed, worker, slot)
+    return (*expected_file(seed, worker, slot), 0)
 
 
-def replay_http(path, name, profile, arm, documents, prefix):
+def replay_http(path, name, profile, arm, documents, prefix, *, strict=False):
     transport = read_transport(
         json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
     )
@@ -213,24 +215,30 @@ def replay_http(path, name, profile, arm, documents, prefix):
         phase = "warmup" if name.startswith("warmup") else "measurement"
         pages = catalog_pages(profile["seed"], phase)
     verified_pages = {}
-    received_bytes = 0
+    admitted_body = 0
     for worker, receipt in http_receipts(path, prefix, documents, workers, transport):
         if upload:
             record = upload_receipt_record(
                 profile.get("fixture_recipe"), seed, worker, workers, connections, receipt
             )
-            verify_saved_receipt(files, receipt, record)
+            admitted_body += record[3]
+            verify_saved_receipt(files, receipt, record[:3])
         else:
             slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
             if verified_pages.get(slot) != receipt.body:
                 assert_json(receipt.body, pages[slot])
                 verified_pages[slot] = receipt.body
         verified[receipt.phase].verify_receipt(receipt, 0)
-        if receipt.phase == "measured":
-            received_bytes += len(receipt.body)
+    if strict:
+        for phase in PHASES:
+            verify_response_bytes(transport, phase, verified[phase].response_bytes)
+        if transport["admitted_request_bytes"] < minimum_http_request_bytes(
+            admitted_body, transport["issued"]
+        ):
+            return False
     if upload and not matches_disk(files, path, transport["admitted_request_bytes"]):
         return False
-    return received_bytes <= transport["measured_response_bytes"] and all(
+    return verified["measured"].response_bytes <= transport["measured_response_bytes"] and all(
         latency_matches(verified[phase], arm, phase) for phase in PHASES
     )
 
@@ -265,7 +273,7 @@ def matches_disk(files, path, request_bytes):
     return not files
 
 
-def message_report(path, name, profile, arm, require_webhook_headers):
+def message_report(path, name, profile, arm, require_webhook_headers, strict):
     if profile.get("fixture_recipe") in MESSAGE_RECIPES:
         scenario = profile["scenario"]
         prepare_templates(
@@ -280,7 +288,12 @@ def message_report(path, name, profile, arm, require_webhook_headers):
             return webhook_report(
                 path, arm["measured_seconds"], closed=True, require_headers=require_webhook_headers
             )
-        return room_report(path, arm["measured_seconds"], closed=True)
+        return room_report(
+            path,
+            arm["measured_seconds"],
+            closed=True,
+            concurrency=arm["concurrency"] if strict else None,
+        )
     webhook = profile["scenario"] == "webhook"
     group = 5 if webhook else 8
     rate = profile["fixture_rate"]
@@ -331,8 +344,8 @@ def valid_admissions(observed, fixtures, clients, webhook):
     return len(ids) == len(observed) and ids <= set(reachable)
 
 
-def replay_messages(path, name, profile, arm, require_webhook_headers):
-    result = message_report(path, name, profile, arm, require_webhook_headers)
+def replay_messages(path, name, profile, arm, require_webhook_headers, *, strict=False):
+    result = message_report(path, name, profile, arm, require_webhook_headers, strict)
     count = result.get("goodput_count", result["correct"])
     pending = result["peak_pending"]
     if "peak_pending" not in arm:
@@ -364,7 +377,7 @@ def extract_native_records(archive_path, root):
                     shutil.copyfileobj(source, file)
 
 
-def native_replays(archive_path, documents, *, require_webhook_headers):
+def native_replays(archive_path, documents, *, require_webhook_headers, strict=False):
     checked = {}
     with TemporaryDirectory() as temp:
         root = Path(temp)
@@ -376,10 +389,12 @@ def native_replays(archive_path, documents, *, require_webhook_headers):
                 try:
                     arm = json.loads(documents[prefix + "window.json"])
                     if directory.name in ("upload", "catalog"):
-                        valid = replay_http(path, path.name, profile, arm, documents, prefix)
+                        valid = replay_http(
+                            path, path.name, profile, arm, documents, prefix, strict=strict
+                        )
                     else:
                         valid = replay_messages(
-                            path, path.name, profile, arm, require_webhook_headers
+                            path, path.name, profile, arm, require_webhook_headers, strict=strict
                         )
                 except (
                     AssertionError,

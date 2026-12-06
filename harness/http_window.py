@@ -284,18 +284,22 @@ def generator_utilization(transport, cpu_capacity):
     }
 
 
+def verify_worker_admissions(evidence, scenario, worker, workers, issued):
+    summaries = [evidence[(phase, 0)] for phase in PHASES]
+    if scenario in {"catalog", "upload"} and any(row.correct for row in evidence.values()):
+        raise ValueError("Deferred HTTP workload credited a response without a keyed receipt")
+    observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
+    observed += sum(sum(row.failures.values()) for row in evidence.values())
+    if observed > sum(issued[worker - 1 :: workers]):
+        raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
+    if scenario == "health" and any(row.payload_bytes != row.correct * 3 for row in summaries):
+        raise ValueError("Invalid verified health response size")
+
+
 def verified_worker_receipts(path, scenario, workers, issued, latency_limits, by_phase):
     for worker in range(1, workers + 1):
         evidence = worker_verification(path, worker, latency_limits)
-        summaries = [evidence[(phase, 0)] for phase in PHASES]
-        if scenario in {"catalog", "upload"} and any(row.correct for row in evidence.values()):
-            raise ValueError("Deferred HTTP workload credited a response without a keyed receipt")
-        observed = sum(row.correct + row.incorrect + row.deferred for row in summaries)
-        observed += sum(sum(row.failures.values()) for row in evidence.values())
-        if observed > sum(issued[worker - 1 :: workers]):
-            raise ValueError(f"HTTP verification exceeds admissions for worker {worker}")
-        if scenario == "health" and any(row.payload_bytes != row.correct * 3 for row in summaries):
-            raise ValueError("Invalid verified health response size")
+        verify_worker_admissions(evidence, scenario, worker, workers, issued)
         for key, metrics in evidence.items():
             by_phase.setdefault(key, Verification()).merge(metrics)
         expected = {phase: evidence[(phase, 0)].deferred for phase in PHASES}
@@ -329,18 +333,22 @@ def verified_file_bands(by_phase, phase, scenario, counts, terminal):
     return bands
 
 
+def verify_response_bytes(transport, phase, body_bytes):
+    count = transport[phase]["responses"]
+    if body_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
+        raise ValueError(f"HTTP {phase} response bytes do not reconcile")
+    wire = nonnegative(transport.get(f"{phase}_response_bytes"))
+    # Even HTTP/1.1 with an empty reason phrase and no header fields needs both CRLFs.
+    if wire < body_bytes + count * len(b"HTTP/1.1 200 \r\n\r\n") or bool(wire) != bool(count):
+        raise ValueError(f"Invalid zrk {phase} HTTP message bytes")
+
+
 def verified_phase_counts(by_phase, transport, scenario):
     groups = {}
     for phase in PHASES:
         counts = by_phase[(phase, 0)]
         terminal = transport[phase]
-        if counts.response_bytes != nonnegative(transport.get(f"{phase}_response_body_bytes")):
-            raise ValueError(f"HTTP {phase} response bytes do not reconcile")
-        wire_bytes = nonnegative(transport.get(f"{phase}_response_bytes"))
-        if wire_bytes < counts.response_bytes + terminal["responses"] or bool(wire_bytes) != bool(
-            terminal["responses"]
-        ):
-            raise ValueError(f"Invalid zrk {phase} HTTP message bytes")
+        verify_response_bytes(transport, phase, counts.response_bytes)
         if counts.correct + counts.incorrect != terminal["responses"]:
             raise ValueError(f"HTTP {phase} response verification does not reconcile")
         bands = verified_file_bands(by_phase, phase, scenario, counts, terminal)
@@ -439,7 +447,9 @@ def reconcile_http_window(
             "watchdogs_unavailable": worker_failures,
             "exhausted_connections": transport["input_exhausted_connections"],
         },
-        "generator_unavailable": launched != connections or bool(worker_failures),
+        "generator_unavailable": launched != connections
+        or not all(issued)
+        or bool(worker_failures),
         "corpus_exhausted": bool(transport["input_exhausted_connections"]),
     }
 
