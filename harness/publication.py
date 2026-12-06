@@ -644,7 +644,7 @@ def public_window(documents, name, window, cpu_context):
             cpu_context.get("target_timeline", []),
             cpu_context.get("target") or {},
             window.get("measured_seconds"),
-            strict=cpu_context.get("target_contract_version", 0) >= 6,
+            strict=(cpu_context.get("target_contract_version") or 0) >= 6,
         )
     for field in ("http_message_bytes", "estimated_transfer_bytes"):
         traffic = window.get(field)
