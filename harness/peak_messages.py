@@ -8,6 +8,7 @@ from collections import Counter
 from harness.corpus import CORPUS_FILE, read_rows, webhook_corpus, websocket_corpus
 from harness.http import assert_json, unique_object
 from harness.measure import latency
+from harness.window_quality import http_transfer_bytes
 
 
 def signing_key(seed):
@@ -70,14 +71,18 @@ WEBHOOK_CLASSES = {"200": "valid", "403": "invalid"}
 
 def webhook_result(status, body, ok, expected):
     if status == "-":
-        return "terminal_failures"
-    if ok != "true" or status != expected[0]:
-        return "incorrect"
+        return "terminal_failures", 0
     try:
-        assert_json(base64.b64decode(body, validate=True), expected[1])
+        raw = base64.b64decode(body, validate=True)
+    except ValueError:
+        return "incorrect", 0
+    if ok != "true" or status != expected[0]:
+        return "incorrect", len(raw)
+    try:
+        assert_json(raw, expected[1])
     except AssertionError, ValueError:
-        return "incorrect"
-    return "correct"
+        return "incorrect", len(raw)
+    return "correct", len(raw)
 
 
 def webhook_terminals(directory, expected, admitted, drained):
@@ -95,7 +100,8 @@ def webhook_terminals(directory, expected, admitted, drained):
             duplicate += 1
         else:
             seen_terminals.add(id_)
-            terminals[id_] = (completed, webhook_result(status, body, ok, expected[id_]))
+            result, size = webhook_result(status, body, ok, expected[id_])
+            terminals[id_] = (completed, result, size)
     return terminals, unexpected, duplicate
 
 
@@ -111,7 +117,7 @@ def webhook_counts(expected, admitted, terminals, cutoff):
             group["outstanding_at_cutoff"] += 1
             group["unresolved_after_drain"] += 1
             continue
-        completed, result = terminals[id_]
+        completed, result, _ = terminals[id_]
         if completed >= cutoff:
             group["outstanding_at_cutoff"] += 1
             group[f"late_{result}"] += 1
@@ -128,7 +134,7 @@ def webhook_counts(expected, admitted, terminals, cutoff):
     return totals, groups
 
 
-def closed_webhook_report(directory, seconds, expected):
+def closed_webhook_report(directory, seconds, expected, request_sizes):
     [boundary] = read_rows(directory / "window.tsv")
     start, cutoff, drained = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drained < cutoff:
@@ -142,9 +148,17 @@ def closed_webhook_report(directory, seconds, expected):
     terminals, unexpected, duplicate = webhook_terminals(directory, expected, admitted, drained)
 
     totals, groups = webhook_counts(expected, admitted, terminals, cutoff)
+    response_bytes = sum(size for completed, _, size in terminals.values() if completed < cutoff)
+    traffic = http_transfer_bytes(
+        len(admitted),
+        sum(request_sizes[id_] for id_ in admitted),
+        totals["correct"] + totals["incorrect"],
+        response_bytes,
+    )
     p95s = [group["latency_ms"].get("p95") for group in groups.values()]
     return {
         **totals,
+        "estimated_transfer_bytes": traffic,
         "groups": groups,
         "measured_seconds": (cutoff - start) / 1e9,
         "goodput_unit": "verified_webhooks/s",
@@ -180,7 +194,8 @@ def webhook_report(path, seconds, *, closed=False):
     ):
         raise ValueError("Invalid webhook fixture IDs or signature classes")
     if closed:
-        return closed_webhook_report(directory, seconds, expected)
+        request_sizes = {id_: len(raw.encode("utf-8")) for id_, _, _, _, raw in fixtures}
+        return closed_webhook_report(directory, seconds, expected, request_sizes)
     planned = Counter(status for status, _ in expected.values())
     verified = {"200": [], "403": []}
     seen = set()
@@ -194,7 +209,7 @@ def webhook_report(path, seconds, *, closed=False):
             continue
         seen.add(id_)
         starts.append(int(start))
-        result = webhook_result(status, body, ok, expected[id_])
+        result, _ = webhook_result(status, body, ok, expected[id_])
         if result == "terminal_failures":
             missing += 1
         elif result == "incorrect":
@@ -254,19 +269,22 @@ def room_send_outcomes(path, issued):
     return send_outcomes
 
 
+def websocket_frame_bytes(size, *, masked):
+    extended_length = 0 if size < 126 else 2 if size <= 65_535 else 8
+    return size + 2 + extended_length + (4 if masked else 0)
+
+
 def decode_room_frame(raw):
     try:
-        body = json.loads(
-            base64.b64decode(raw, validate=True).decode("utf-8"),
-            object_pairs_hook=unique_object,
-        )
+        payload = base64.b64decode(raw, validate=True)
+        body = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_object)
     except AssertionError, ValueError, RecursionError:
-        return None
+        return None, 0
     if not isinstance(body, dict) or any(
         isinstance(value, (dict, list)) for value in body.values()
     ):
-        return None
-    return body
+        return None, 0
+    return body, len(payload)
 
 
 def record_room_delivery(key, time, body, expected, wanted_deliveries, deliveries, discrepancies):
@@ -291,7 +309,9 @@ def record_room_ack(id_, time, body, recipients, acknowledgments, discrepancies)
     acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
 
 
-def receive_room_frames(path, drain_end, issued, rooms, expected, wanted_deliveries):
+def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveries):
+    start, cutoff, drain_end = boundary
+    download_bytes = 0
     acknowledgments = {}
     deliveries = {}
     discrepancies = Counter()
@@ -300,10 +320,12 @@ def receive_room_frames(path, drain_end, issued, rooms, expected, wanted_deliver
         if time >= drain_end:
             discrepancies["after_capture"] += 1
             continue
-        body = decode_room_frame(raw)
+        body, size = decode_room_frame(raw)
         if body is None:
             discrepancies["malformed_frame"] += 1
             continue
+        if start <= time < cutoff:
+            download_bytes += websocket_frame_bytes(size, masked=False)
         id_ = body.get("id")
         if not isinstance(id_, str) or id_ not in issued or time <= issued[id_]:
             discrepancies["frame_without_admission"] += 1
@@ -318,7 +340,7 @@ def receive_room_frames(path, drain_end, issued, rooms, expected, wanted_deliver
             )
         else:
             discrepancies["unexpected_frame"] += 1
-    return acknowledgments, deliveries, discrepancies
+    return acknowledgments, deliveries, discrepancies, download_bytes
 
 
 def completed_publishes(acknowledgments, deliveries, rooms, expected):
@@ -342,7 +364,7 @@ def room_socket_events(path, rooms, drain_end):
     return socket_events
 
 
-def closed_room_report(path, seconds, rooms, expected):
+def closed_room_report(path, seconds, rooms, expected, publish_sizes):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
@@ -359,8 +381,8 @@ def closed_room_report(path, seconds, rooms, expected):
     wanted_deliveries = {
         (id_, peer): time for id_, time in issued.items() for peer in rooms[expected[id_]["room"]]
     }
-    acknowledgments, deliveries, discrepancies = receive_room_frames(
-        path, drain_end, issued, rooms, expected, wanted_deliveries
+    acknowledgments, deliveries, discrepancies, download_bytes = receive_room_frames(
+        path, (start, cutoff, drain_end), issued, rooms, expected, wanted_deliveries
     )
     complete = completed_publishes(acknowledgments, deliveries, rooms, expected)
 
@@ -394,6 +416,14 @@ def closed_room_report(path, seconds, rooms, expected):
         "outstanding_at_cutoff": publishes["outstanding_at_cutoff"],
         "late_correct": publishes["late_correct"],
         "missing_after_drain": publishes["missing_after_drain"],
+        "estimated_transfer_bytes": {
+            "upload": sum(
+                websocket_frame_bytes(publish_sizes[id_], masked=True)
+                for id_, (when, status) in send_outcomes.items()
+                if status == "sent" and when < cutoff
+            ),
+            "download": download_bytes,
+        },
         "issued_by_room": dict(Counter(expected[id_]["room"] for id_ in issued)),
         "issued_payload_bytes": sum(len(expected[id_]["payload"]) for id_ in issued),
         "wrong": sum(discrepancies.values()),
@@ -467,7 +497,8 @@ def room_report(path, seconds, *, closed=False):
             for body in (expected[id_],)
         ):
             raise ValueError("Invalid WebSocket fixture IDs or rooms")
-        return closed_room_report(path, seconds, rooms, expected)
+        publish_sizes = {id_: len(raw.encode("utf-8")) for _, id_, _, raw in fixtures}
+        return closed_room_report(path, seconds, rooms, expected, publish_sizes)
     return paced_room_report(path, seconds, rooms, expected)
 
 

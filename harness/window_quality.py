@@ -14,6 +14,17 @@ DIRECTIONS = {
 }
 
 
+# Common HTTP/1.1 start-line, headers and delimiters allowance in each direction.
+HTTP_ENVELOPE_BYTES = 256
+
+
+def http_transfer_bytes(requests, request_bytes, responses, response_bytes):
+    return {
+        "upload": request_bytes + requests * HTTP_ENVELOPE_BYTES,
+        "download": response_bytes + responses * HTTP_ENVELOPE_BYTES,
+    }
+
+
 def transfer_rate(phase, direction):
     transfer = phase.get("transfer") if isinstance(phase, dict) else None
     reading = transfer.get(direction) if isinstance(transfer, dict) else None

@@ -380,7 +380,7 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
                 json.dumps(
                     rejection if id_ in expected_rejection else {"accepted": True, "eventId": id_}
                 ),
-                "{}",
+                '{"v":"é"}',
             )
             for id_ in ids
         ],
@@ -401,6 +401,12 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
     write_rows(directory / "received.tsv", list(reversed(responses)))
     report = webhook_report(tmp_path, 2, closed=True)
     assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drained}
+    # All seven admitted request bodies count. Only the two HTTP responses before cutoff count.
+    responses_bytes = sum(len(base64.b64decode(row[2])) for row in responses[:2])
+    assert report["estimated_transfer_bytes"] == {
+        "upload": 7 * (10 + 256),
+        "download": responses_bytes + 2 * 256,
+    }
     assert report["issued"] == 7
     assert (report["correct"], report["incorrect"], report["terminal_failures"]) == (1, 1, 1)
     assert report["outstanding_at_cutoff"] == 4
@@ -574,6 +580,14 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     assert (report["issued"], report["correct"], report["late_correct"]) == (5, 0, 3)
     assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (5, 2)
     assert report["correct_completion_share"] == 0
+    assert report["estimated_transfer_bytes"] == {
+        "upload": sum(
+            len(json.dumps(fixtures[key]).encode()) + 6 for key in ("boundary", "partial", "empty")
+        ),
+        "download": sum(
+            len(base64.b64decode(raw)) + 2 for _, when, raw in receipts if when < cutoff
+        ),
+    }
     assert report["target_overload"]
     assert report["groups"]["acknowledgments"]["correct"] == 2
     deliveries = report["groups"]["deliveries"]

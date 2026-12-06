@@ -40,7 +40,7 @@ from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
 from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
-from harness.window_quality import steal_shares, steal_verdict
+from harness.window_quality import http_transfer_bytes, steal_shares, steal_verdict
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
@@ -495,6 +495,17 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
             )
             self.record_offered_inputs(path, details)
+            request_bytes = (
+                details["input"]["request_body_bytes"]
+                if config.scenario in {"json", "upload"}
+                else 0
+            )
+            details["estimated_transfer_bytes"] = http_transfer_bytes(
+                details["issued"],
+                request_bytes,
+                details["reported_completions"],
+                details["groups"]["measured"]["response_body_bytes"],
+            )
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,

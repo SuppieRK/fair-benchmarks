@@ -204,6 +204,10 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         for group in result["file_admissions_by_size_band"].values()
     )
     assert result["verified_bytes"] == expected[0][1]
+    assert result["estimated_transfer_bytes"] == {
+        "upload": result["input"]["request_body_bytes"] + 2 * 256,
+        "download": verified_body_bytes["download"] + 256,
+    }
     assert result["verified_body_bytes"] == verified_body_bytes
     assert sum(group["issued"] for group in result["input"]["by_file_size_band"].values()) == 2
     assert not scratch.exists()
