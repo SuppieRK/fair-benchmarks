@@ -269,7 +269,33 @@ def test_core_budget_rejects_insufficient_guest_cores(runner, monkeypatch):
         benchmark_actions.cycle_profiles(json.dumps(profiles))
 
 
-def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp_path):
+def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp_path, monkeypatch):
+    import tarfile
+
+    from harness.runtime import sha256_file
+
+    source = tmp_path / "benchmark-input-bundles"
+    source.mkdir()
+    metadata = json.loads(runner["BENCHMARK_BUNDLE_METADATA"])
+    for role in ("control", "candidate"):
+        path = source / f"{role}.tar.gz"
+        with tarfile.open(path, "w:gz"):
+            pass
+        metadata[role] = {"sha256": sha256_file(path), "bytes": path.stat().st_size}
+    runner["BENCHMARK_BUNDLE_METADATA"] = json.dumps(metadata)
+    uploaded = []
+
+    def upload(cmd, *, env, check, timeout):
+        assert check and timeout > 0
+        assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
+        assert "BENCHMARK_SSH_PRIVATE_KEY" not in env
+        name, directory, *files = cmd[2:]
+        assert name == "benchmark-bundles-2"
+        assert directory == tmp_path / "benchmark-audited-bundles"
+        uploaded.extend(file.name for file in files if file.is_file())
+
+    monkeypatch.setattr(benchmark_hosting.subprocess, "run", upload)
+
     settings = {
         "BENCHMARK_ENDPOINT": "http://192.0.2.10:8080",
         "BENCHMARK_SSH_DESTINATION": "bench@192.0.2.10",
@@ -284,6 +310,7 @@ def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp
     )
 
     def controller(env, *, results, checkpoint, budget):
+        assert uploaded == ["candidate.tar.gz", "control.tar.gz"]
         assert callable(checkpoint)
         assert callable(budget)
         assert "ACTIONS_RUNTIME_TOKEN" not in env
@@ -478,3 +505,13 @@ def test_supervisor_accepts_only_named_workflow_phases():
     )
     assert result.returncode != 0
     assert "Expected prepare or measure" in result.stderr
+
+
+def test_launch_checkpoint_deadline_includes_slow_evidence_audit(tmp_path, monkeypatch):
+    monkeypatch.setattr(benchmark_hosting, "CHECKPOINT_TIMEOUT", 0.05)
+    monkeypatch.setattr(benchmark_hosting, "audit_evidence", lambda *_: sleep(0.2))
+    monkeypatch.setattr(
+        benchmark_hosting.subprocess, "run", lambda *a, **k: pytest.fail("uploaded after deadline")
+    )
+    with pytest.raises(TimeoutError, match="checkpoint"):
+        benchmark_hosting.checkpoint_launch(tmp_path, None, {"github_run_attempt": "1"}, (), {})

@@ -107,32 +107,47 @@ def stage_public_bundles(runner, expected, markers):
             ):
                 raise ValueError(f"{role} bundle differs from the build job output")
             audit_evidence(path, markers)
-        staging.rename(runner / "benchmark-audited-bundles")
+        return staging.rename(runner / "benchmark-audited-bundles")
+
+
+def upload_artifact(name, root, files, credentials, timeout):
+    subprocess.run(
+        ["node", ROOT / ".github/benchmark-artifacts/upload.mjs", name, root, *files],
+        check=True,
+        timeout=timeout,
+        env={**os.environ, **credentials},
+    )
+
+
+@contextmanager
+def execution_deadline(seconds, message):
+    def expired(*_):
+        raise TimeoutError(message)
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def checkpoint_launch(results, output, cohort, markers, credentials):
-    files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
-    if output is not None:
-        audit_evidence(output, markers)
-        files.extend(output / name for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"))
-    for path in files[:2]:
-        audit_evidence(path, markers)
-    part = output.name if output is not None else "manifest"
-    artifact = f"benchmark-cycle-{cohort['github_run_attempt']}-{part}"
-    subprocess.run(
-        [
-            "node",
-            ROOT / ".github/benchmark-artifacts/upload.mjs",
-            artifact,
-            results,
-            *files,
-        ],
-        check=True,
-        timeout=CHECKPOINT_TIMEOUT,
-        env={**os.environ, **credentials},
-    )
-    if output is not None:
-        shutil.rmtree(output)
+    with execution_deadline(
+        CHECKPOINT_TIMEOUT, "Evidence checkpoint exceeded its audit and upload budget"
+    ):
+        files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
+        if output is not None:
+            audit_evidence(output, markers)
+            files.extend(output / name for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"))
+        for path in files[:2]:
+            audit_evidence(path, markers)
+        part = output.name if output is not None else "manifest"
+        name = f"benchmark-cycle-{cohort['github_run_attempt']}-{part}"
+        upload_artifact(name, results, files, credentials, CHECKPOINT_TIMEOUT)
+        if output is not None:
+            shutil.rmtree(output)
 
 
 def run_reference_check(target_file, *, environment):
@@ -179,7 +194,6 @@ class LaunchBudget:
                 "Insufficient time for the remaining launches, uploads and reference"
             )
 
-    @contextmanager
     def measure(self, launch):
         # A slow launch can use spare time up to its lease or the deadline needed
         # to retain this checkpoint and finish the remaining planned work.
@@ -188,16 +202,7 @@ class LaunchBudget:
         if timeout <= 0:
             raise TimeoutError("Launch would consume its evidence checkpoint reserve")
 
-        def expired(*_):
-            raise TimeoutError("Launch exceeded its reserved execution time")
-
-        previous = signal.signal(signal.SIGALRM, expired)
-        try:
-            signal.setitimer(signal.ITIMER_REAL, timeout)
-            yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
+        return execution_deadline(timeout, "Launch exceeded its reserved execution time")
 
 
 def budget_launches(durations, profile, started):
@@ -216,11 +221,6 @@ def run_action(action, environment, controller):
     ):
         return 0
     settings = connection_settings(environment, runner)
-    if action == "audit-bundles":
-        stage_public_bundles(
-            runner, json.loads(environment["BENCHMARK_BUNDLE_METADATA"]), secret_markers(settings)
-        )
-        return 0
     if action == "audit":
         for name in (COHORT_FILE, GENERATOR_INVENTORY):
             audit_evidence(results / name, secret_markers(settings))
@@ -242,6 +242,21 @@ def run_action(action, environment, controller):
         settings.pop(name, None)
     if not credentials["ACTIONS_RUNTIME_TOKEN"] or not credentials["ACTIONS_RESULTS_URL"]:
         raise ValueError("Run the workload through the checkpointing Actions adapter")
+    # This operation requires the live target's redaction markers. Keep audit and
+    # transfer inside the same 40-minute supervisor as the measurement controller.
+    audited = stage_public_bundles(
+        runner, json.loads(environment["BENCHMARK_BUNDLE_METADATA"]), secret_markers(settings)
+    )
+    remaining = float(environment["BENCHMARK_STARTED"]) + COHORT_BUDGET - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Benchmark deadline expired during the public bundle audit")
+    upload_artifact(
+        f"benchmark-bundles-{environment['GITHUB_RUN_ATTEMPT']}",
+        audited,
+        [audited / "candidate.tar.gz", audited / "control.tar.gz"],
+        credentials,
+        remaining,
+    )
     return controller(
         settings,
         results=results,

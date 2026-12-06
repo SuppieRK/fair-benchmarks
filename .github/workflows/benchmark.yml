@@ -159,20 +159,6 @@ jobs:
           BENCHMARK_SSH_PRIVATE_KEY: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
           BENCHMARK_SSH_HOST_KEYS: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         run: python -B -m harness.benchmark_hosting prepare
-      - name: Audit the public bundles with this target's connection markers
-        env:
-          BENCHMARK_SSH_DESTINATION: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_SSH_DESTINATION || '' }}
-          BENCHMARK_ENDPOINT: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_ENDPOINT || '' }}
-          BENCHMARK_SSH_PRIVATE_KEY: ${{ inputs.target_mode == 'external' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
-        run: python -B -m harness.benchmark_actions audit-bundles
-      - name: Upload the audited server bundles
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: benchmark-bundles-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/benchmark-audited-bundles/
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
       - name: Measure and checkpoint all seven workloads
         id: cycle
         uses: ./.github/benchmark-artifacts
