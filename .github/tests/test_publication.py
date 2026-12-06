@@ -285,8 +285,18 @@ def test_release_retry_reuses_draft_or_completed_release(
             return snapshot
         if args[:2] == ("api", "repos/org/project/immutable-releases"):
             return b'{"enabled":true}'
-        if args[:2] == ("api", f"repos/org/project/commits/{tag}"):
-            return REVISION.encode()
+        if args[:2] == ("api", "graphql"):
+            query = args[args.index("-f") + 1]
+            if "release(tagName:" in query:
+                return json.dumps({"databaseId": 75} if release else None)
+            assert "ref(qualifiedName:" in query and f"value=refs/tags/{tag}" in args
+            return json.dumps(
+                {"target": {"__typename": "Commit", "oid": REVISION}}
+                if release and not release["draft"]
+                else None
+            )
+        if args[:2] == ("api", "repos/org/project/releases/75"):
+            return json.dumps(release)
         if args[:2] == ("api", "repos/org/project/git/matching-refs/heads/benchmark-release-index"):
             return b"[]" if draft is None else b'[{"ref":"refs/heads/benchmark-release-index"}]'
         if args[:3] == ("api", "--method", "POST"):
@@ -304,8 +314,6 @@ def test_release_retry_reuses_draft_or_completed_release(
                 "-f",
                 "sha=root",
             )
-        if args[:2] == ("api", f"repos/org/project/git/matching-refs/tags/{tag}"):
-            return b"[]"
         if args[:2] == (
             "api",
             "repos/org/project/contents/benchmark-releases.json?ref=benchmark-release-index",
@@ -1029,7 +1037,11 @@ def test_immutable_release_retry_rechecks_candidate_and_control_assets(monkeypat
     release = {"tag_name": "benchmark-128-2", "immutable": True, "assets": assets}
 
     def request(*args):
-        return manifest if "/releases/assets/" in args[1] else REVISION.encode()
+        return (
+            manifest
+            if "/releases/assets/" in args[1]
+            else json.dumps({"target": {"__typename": "Commit", "oid": REVISION}})
+        )
 
     monkeypatch.setattr(publish_results, "github", request)
     run = {**RUN, "target_contract_version": 3}
@@ -1062,3 +1074,19 @@ def test_cleanup_only_rerun_cannot_publish_an_earlier_attempts_evidence(monkeypa
     checkpoint["expired"] = True
     with pytest.raises(ValueError, match="expire"):
         publish_results.evidence_artifacts(REPO, "70", 2)
+
+
+def test_resolves_exact_release_tag_through_nested_annotated_tags(monkeypatch):
+    def gh(*args):
+        if args[:2] == ("api", "graphql"):
+            assert "value=refs/tags/benchmark-128-2" in args
+            return json.dumps({"target": {"__typename": "Tag", "oid": "a" * 40}})
+        if args[1].endswith("a" * 40):
+            return json.dumps({"object": {"type": "tag", "sha": "b" * 40}})
+        assert args[1] == f"repos/{REPO}/git/tags/{'b' * 40}"
+        return json.dumps({"object": {"type": "commit", "sha": REVISION}})
+
+    monkeypatch.setattr(publish_results, "github", gh)
+    publish_results.verify_tag_if_present(REPO, "benchmark-128-2", REVISION)
+    with pytest.raises(ValueError, match="another revision"):
+        publish_results.verify_tag_if_present(REPO, "benchmark-128-2", "0" * 40)

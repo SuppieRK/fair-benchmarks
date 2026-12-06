@@ -69,16 +69,39 @@ def attempt_outcomes(repository, run_id, attempt):
     return {"measurement": measurement, "cleanup": cleanup_outcome}
 
 
-def find_release(repository, tag):
-    lines = github(
-        "api",
-        "--paginate",
-        f"repos/{repository}/releases",
-        "--jq",
-        ".[] | {tag_name, draft, immutable, assets: [.assets[] | {name, id, digest, state}]} | @json",
+def repository_lookup(repository, selection, value):
+    owner, name = repository.split("/")
+    query = (
+        "query($owner:String!,$name:String!,$value:String!){"
+        "repository(owner:$owner,name:$name){result:" + selection + "}}"
     )
-    releases = map(json.loads, lines.splitlines())
-    return next((release for release in releases if release["tag_name"] == tag), None)
+    return json.loads(
+        github(
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"name={name}",
+            "-f",
+            f"value={value}",
+            "--jq",
+            ".data.repository.result | @json",
+        )
+    )
+
+
+def find_release(repository, tag):
+    # The authenticated GraphQL lookup also resolves unpublished drafts by their pending tag.
+    entry = repository_lookup(repository, "release(tagName:$value){databaseId}", tag)
+    if entry is None:
+        return None
+    release = json.loads(github("api", f"repos/{repository}/releases/{entry['databaseId']}"))
+    if release["tag_name"] != tag:
+        raise ValueError("Release lookup returned another tag")
+    return release
 
 
 def published_assets(release):
@@ -92,8 +115,7 @@ def published_assets(release):
 def verify_published(repository, release, run):
     if not release or release["immutable"] is not True:
         raise ValueError("The published benchmark release is not immutable")
-    revision = github("api", f"repos/{repository}/commits/{release['tag_name']}", "--jq", ".sha")
-    if revision.strip().decode("ascii") != run["head_sha"]:
+    if tag_commit(repository, release["tag_name"]) != run["head_sha"]:
         raise ValueError("The release tag does not point to the measured revision")
     manifest = next((asset for asset in release["assets"] if asset["name"] == SNAPSHOT), None)
     if manifest is None:
@@ -319,12 +341,26 @@ def record_release(repository, tag, run, release):
     )
 
 
+def tag_commit(repository, tag):
+    ref = repository_lookup(
+        repository, "ref(qualifiedName:$value){target{__typename oid}}", f"refs/tags/{tag}"
+    )
+    if ref is None:
+        return None
+    obj = ref["target"]
+    kind, sha = obj["__typename"].lower(), obj["oid"]
+    while kind == "tag":
+        obj = json.loads(github("api", f"repos/{repository}/git/tags/{sha}"))["object"]
+        kind, sha = obj["type"], obj["sha"]
+    if kind != "commit":
+        raise ValueError("Release tag does not resolve to a commit")
+    return sha
+
+
 def verify_tag_if_present(repository, tag, revision):
-    refs = json.loads(github("api", f"repos/{repository}/git/matching-refs/tags/{tag}"))
-    if any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
-        resolved = github("api", f"repos/{repository}/commits/{tag}", "--jq", ".sha")
-        if resolved.strip().decode("ascii") != revision:
-            raise ValueError("The existing release tag points to another revision")
+    resolved = tag_commit(repository, tag)
+    if resolved is not None and resolved != revision:
+        raise ValueError("The existing release tag points to another revision")
 
 
 def checkpoint_order(path):
