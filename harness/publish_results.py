@@ -53,9 +53,18 @@ def attempt_outcomes(repository, run_id, attempt):
     )
     measurement = steps.get("Measure and checkpoint all seven workloads", "unknown")
     if measurement == "success":
+        audit = steps.pop("Audit the manifest after an interrupted controller", "unknown")
         failures = [status for status in steps.values() if status not in {"success", "skipped"}]
-        if not failures and benchmark.get("conclusion") != "success" and cleanup[0] != "failure":
-            failures.append(benchmark.get("conclusion") or "unknown")
+        if audit != "success":
+            failures.append(audit)
+        benchmark_status = benchmark.get("conclusion") or "unknown"
+        cleanup_only_failure = benchmark_status == "failure" and cleanup[0] in {
+            "failure",
+            "cancelled",
+            "timed_out",
+        }
+        if benchmark_status != "success" and not cleanup_only_failure:
+            failures.append(benchmark_status)
         measurement = next(iter(failures), measurement)
     return {"measurement": measurement, "cleanup": cleanup_outcome}
 

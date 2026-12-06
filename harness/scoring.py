@@ -333,13 +333,10 @@ def runner_capability(host):
 
 
 def measurement_succeeded(snapshot):
-    conclusion = snapshot.get("conclusion")
     if snapshot.get("cycle", {}).get("target_contract_version") != 3:
-        return conclusion == "success"
+        return snapshot.get("conclusion") == "success"
     outcomes = snapshot.get("outcomes") or {}
-    return outcomes.get("measurement") == "success" and (
-        conclusion == "success" or conclusion == "failure" and outcomes.get("cleanup") == "failure"
-    )
+    return outcomes.get("measurement") == "success"
 
 
 def matches_measurement_policy(snapshot, qualification):

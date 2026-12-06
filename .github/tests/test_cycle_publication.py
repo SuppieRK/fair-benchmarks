@@ -457,7 +457,7 @@ def test_measured_launch_must_identify_the_exact_published_bundle(tmp_path, chan
         build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 3})
 
 
-def test_qualified_v3_measurement_survives_only_a_cleanup_failure(tmp_path):
+def test_qualified_v3_measurement_is_independent_of_cleanup(tmp_path):
     cycle_artifacts(tmp_path, bundles=True)
     publish_results.restore_checkpoints(tmp_path, 2)
     release = tmp_path / "release"
@@ -478,6 +478,10 @@ def test_qualified_v3_measurement_survives_only_a_cleanup_failure(tmp_path):
         "wheelhouse_sha256"
     ]
     assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
+    for cleanup in ("cancelled", "timed_out"):
+        snapshot["conclusion"] = cleanup
+        snapshot["outcomes"]["cleanup"] = cleanup
+        assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
     snapshot["outcomes"]["measurement"] = "failure"
     assert snapshot_scores(snapshot) == {}
 

@@ -402,13 +402,18 @@ test("renders the first server publication and picks up a second release on rebu
   }
 });
 
-test("ranks a complete measurement when only target cleanup failed", () => {
+test("ranks a complete measurement independently of target cleanup", () => {
   const run = serverSnapshot("java/javalin", "7.0.0", 5);
   Object.assign(run, {
     methodology_version: 7, conclusion: "failure", cycle: { target_contract_version: 3 },
     outcomes: { measurement: "success", cleanup: "failure" },
   });
   assert.equal(qualifiedBoards([run])[0]?.origins.get(run.server.id), run);
+  for (const cleanup of ["cancelled", "timed_out"]) {
+    run.conclusion = cleanup;
+    run.outcomes.cleanup = cleanup;
+    assert.equal(qualifiedBoards([run])[0]?.origins.get(run.server.id), run);
+  }
   run.outcomes.measurement = "failure";
   assert.deepEqual(qualifiedBoards([run]), []);
   delete run.outcomes;

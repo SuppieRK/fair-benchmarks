@@ -156,8 +156,7 @@ export function adaptersFor(run) {
 
 export function complete(run) {
   const succeeded = run.cycle?.target_contract_version === 3
-    ? run.outcomes?.measurement === "success" && (run.conclusion === "success" ||
-      (run.conclusion === "failure" && run.outcomes.cleanup === "failure"))
+    ? run.outcomes?.measurement === "success"
     : run.conclusion === "success";
   return succeeded && adaptersFor(run).every(
     (adapter) => Object.keys(scenarios).every(

@@ -956,22 +956,28 @@ def test_publisher_pairs_probe_evidence_and_only_credits_primary_rate(
 
 
 @pytest.mark.parametrize(
-    ("cycle", "teardown", "retry", "audit", "expected"),
+    ("benchmark", "cycle", "teardown", "retry", "audit", "expected"),
     [
-        ("success", "failure", "success", "success", ("success", "failure")),
-        ("success", "success", "failure", "success", ("success", "failure")),
-        ("failure", "success", "success", "success", ("failure", "success")),
-        ("success", "skipped", "skipped", "success", ("success", "skipped")),
-        ("success", "failure", "failure", "failure", ("failure", "failure")),
+        ("failure", "success", "failure", "success", "success", ("success", "failure")),
+        ("success", "success", "success", "failure", "success", ("success", "failure")),
+        ("success", "success", "success", "cancelled", "success", ("success", "cancelled")),
+        ("success", "success", "success", "timed_out", "success", ("success", "timed_out")),
+        ("failure", "success", "timed_out", "success", "success", ("success", "timed_out")),
+        ("failure", "failure", "success", "success", "success", ("failure", "success")),
+        ("success", "success", "skipped", "skipped", "success", ("success", "skipped")),
+        ("failure", "success", "failure", "failure", "failure", ("failure", "failure")),
+        ("cancelled", "success", "failure", "success", "success", ("cancelled", "failure")),
+        ("timed_out", "success", "failure", "success", "success", ("timed_out", "failure")),
+        ("failure", "success", "failure", "success", "skipped", ("skipped", "failure")),
     ],
 )
 def test_attempt_outcomes_distinguish_measurement_from_cleanup(
-    monkeypatch, cycle, teardown, retry, audit, expected
+    monkeypatch, benchmark, cycle, teardown, retry, audit, expected
 ):
     jobs = [
         {
             "name": "Benchmark one server",
-            "conclusion": "failure" if "failure" in (cycle, teardown, audit) else "success",
+            "conclusion": benchmark,
             "steps": [
                 {"name": "Measure and checkpoint all seven workloads", "conclusion": cycle},
                 {
