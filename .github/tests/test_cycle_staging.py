@@ -94,15 +94,16 @@ def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, mon
     )
     visits = []
 
-    def record(name, _profile, seconds, doubled):
-        visits.append((name, seconds, doubled))
+    def record(name, _profile, seconds):
+        visits.append((name, seconds))
         return 1
 
     monkeypatch.setattr(cycle_inputs, "staged_bytes", record)
     monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
     cycle_inputs.check_fixture_disk(tmp_path, profiles)
-    assert visits.count(("catalog", 10, False)) == 1
-    assert visits.count(("health", 10, False)) == 2
+    # Both also stage a ten-second probe.
+    assert visits.count(("catalog", 10)) == 2
+    assert visits.count(("health", 10)) == 3
 
 
 def test_v7_corpus_capacity_allows_explicit_profile_overrides():
