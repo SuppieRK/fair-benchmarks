@@ -3,7 +3,7 @@
 Use the [workload contract and submission rules](CONTRIBUTING.md) to review the implementation and its evidence. The tables explain how to check for common shortcuts. Review the work each request performs and the adapter's startup and runtime settings in source.
 
 
-Before warmup, the harness runs pytest-bdd against the process that will serve timed traffic. Inspect raw headers there for duplicates. Instrumented zrk also rejects duplicate protected response fields during timed HTTP validation. Timed validation checks each scenario's required status, body, headers, and counts. For JSON responses it compares decoded member names and rejects repetitions.
+In a methodology 7 dispatch the control and the first candidate launch undergo the full untimed suite, including restart checks. Each of the next five candidate processes must pass the all-routes check before warm-up. Check the target timestamps and process identifiers alongside each launch’s measurements. [Methodology 7](site/METHODOLOGY.md) Inspect raw headers there for duplicates. Instrumented zrk also rejects duplicate protected response fields during timed HTTP validation. Timed validation checks each scenario's required status, body, headers, and counts. For JSON responses it compares decoded member names and rejects repetitions.
 
 ## Review across scenarios
 
