@@ -169,7 +169,8 @@ def test_replacement_vm_preserves_capability_across_boots():
     }
     new_strict, new_capability = identity(replacement, "new-boot", deployment)
     assert strict != new_strict
-    assert capability and capability == new_capability
+    assert capability is not None
+    assert capability == new_capability
     assert identity({**replacement, "cpu_capacity": 4}, "new-boot", deployment)[1] != capability
     assert (
         identity(replacement, "new-boot", {**deployment, "traffic_path": "route-v2"})[1]

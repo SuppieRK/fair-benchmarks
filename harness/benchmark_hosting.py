@@ -126,12 +126,14 @@ class LaunchBudget:
                 else "another launch and audited checkpoint"
             )
             raise TimeoutError(f"Insufficient job time for {phase}")
-        yield
-        elapsed = monotonic() - started
-        if anchor:
-            self.anchor_seconds = max(self.anchor_seconds, elapsed)
-        else:
-            self.candidate_seconds = max(self.candidate_seconds, elapsed)
+        try:
+            yield
+        finally:
+            elapsed = monotonic() - started
+            if anchor:
+                self.anchor_seconds = max(self.anchor_seconds, elapsed)
+            else:
+                self.candidate_seconds = max(self.candidate_seconds, elapsed)
 
 
 def budget_launches(profile, target_profile, started):
