@@ -16,13 +16,7 @@ printf 'reviewed\n' > "$root/checkout-proof"
 cp harness/target_isolation.py "$root"
 chmod 755 "$root"
 sudo chown -R "$uid:$gid" "$root/state"
-sudo systemd-run --quiet --pipe --wait --collect --service-type=exec \
-  --property=ProtectSystem=strict --property=ReadWritePaths="$root/state" \
-  --property=PrivateTmp=yes --property=PrivateDevices=yes --property=TemporaryFileSystem=/dev/shm \
-  --property=NoNewPrivileges=yes --property=RestrictSUIDSGID=yes \
-  --setenv=BENCHMARK_ISOLATED_WORKSPACE="$root/state" \
-  setpriv --clear-groups unshare --map-users="0:$uid:2" --map-groups="0:$gid:2" \
-  --setuid=0 --setgid=0 --pid --fork --kill-child --mount-proc \
+sudo bash harness/managed-worker.sh "$root/state" "$root" "$uid" "$gid" \
   python3 -I -B - "$root" <<'PY'
 import os
 from pathlib import Path
@@ -34,6 +28,8 @@ policy = runpy.run_path(str(root / "target_isolation.py"))
 state = root / "state"
 proof = state / "harness-evidence"
 proof.write_text("original")
+metadata = proof.stat()
+assert metadata.st_uid == 0 and not metadata.st_mode & 0o022, (metadata, os.listxattr(proof))
 code = """
 import os, sys
 from pathlib import Path

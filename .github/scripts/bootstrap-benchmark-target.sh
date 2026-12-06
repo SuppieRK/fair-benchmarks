@@ -130,16 +130,8 @@ tools=/opt/fair-benchmarks-tools
 "$tools/prepare-target" --verify
 read -r uid gid < /etc/fair-benchmarks/subids
 workspace=/home/benchmark/.local/state/fair-benchmarks
-# systemd owns teardown of all descendants, including disconnected sessions.
-exec systemd-run --quiet --pipe --wait --collect --service-type=exec \
-  --property=ProtectSystem=strict --property=ReadWritePaths="$workspace" \
-  --property=PrivateTmp=yes --property=PrivateDevices=yes --property=TemporaryFileSystem=/dev/shm \
-  --property=NoNewPrivileges=yes --property=RestrictSUIDSGID=yes \
-  --property=WorkingDirectory=/opt/fair-benchmarks \
-  --setenv=BENCHMARK_ISOLATED_WORKSPACE="$workspace" \
-  /usr/bin/setpriv --clear-groups /usr/bin/unshare --map-users="0:$uid:2" \
-  --map-groups="0:$gid:2" --setuid=0 --setgid=0 --pid --fork --kill-child --mount-proc \
-  "$tools/benchmark-python" -B -m harness.target_worker
+exec /usr/bin/bash /opt/fair-benchmarks/harness/managed-worker.sh \
+  "$workspace" /opt/fair-benchmarks "$uid" "$gid" "$tools/benchmark-python" -B -m harness.target_worker
 SERVE
 chmod 755 /usr/local/sbin/fairbench-allow-client "$tools/serve-target"
 printf '%s\n' "benchmark ALL=(root) NOPASSWD: /usr/local/sbin/fairbench-allow-client, $tools/serve-target, $tools/prepare-target ^[0-9a-f]{40}$" > /etc/sudoers.d/fair-benchmarks
