@@ -48,7 +48,21 @@ for path in [root / "checkout-proof", root / "target_isolation.py", root / "stat
     raise AssertionError(path)
 """
 cmd = policy["workload_command"]([sys.executable, "-I", "-c", code, root], (state / "spool",))
-subprocess.run(cmd, check=True)
+# Exercise the same cross-UID procfs and tracing access used by conformance.
+with subprocess.Popen(policy["workload_command"](
+    [sys.executable, "-I", "-c", "print('ready', flush=True); input()"], (),
+), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
+    try:
+        assert worker.stdout.readline().strip() == "ready"
+        proc = Path("/proc") / str(worker.pid)
+        assert (proc / "maps").read_text()
+        assert "flags:" in (proc / "fdinfo/1").read_text()
+    finally:
+        worker.communicate("\n", timeout=5)
+
+trace = state / "trace.log"
+subprocess.run(["/usr/bin/strace", "-qq", "-e", "trace=execve", "-o", str(trace), *cmd], check=True)
+assert "execve(" in trace.read_text()
 assert proof.read_text() == "original"
 assert (state / "spool/upload").read_text() == "adapter"
 PY
