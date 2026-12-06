@@ -130,7 +130,10 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
         builds.append(directory)
         classes = directory / "build/gatling/classes"
         classes.mkdir(parents=True)
-        (classes / "Runner.class").write_bytes(b"compiled")
+        entries = classes / "bench/runner"
+        entries.mkdir(parents=True)
+        for name in ("WebhookSimulation", "RoomPeak"):
+            (entries / f"{name}.class").write_bytes(b"compiled")
         classpath = os.pathsep.join(map(str, jars))
         (directory / "build/gatling-classpath").write_text(classpath)
         return cycle_inputs.gatling_prefix("/tools/java", (classes, *jars))
@@ -151,12 +154,19 @@ def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, mo
     assert (provenance / "gatling-runtime-artifacts.txt").read_text().splitlines() == [
         f"{sha256_file(jar)}  {jar.name}" for jar in jars
     ]
-    assert "classes/Runner.class" in (provenance / "gatling-build.sha256").read_text()
+    assert "classes/bench/runner/RoomPeak.class" in (provenance / "gatling-build.sha256").read_text()
     assert "pom.xml" in read_json(provenance / "generator.json")["build"]["sources"]
     classes = gatling / "build/gatling/classes"
-    (classes / "Runner.class").write_bytes(b"changed")
+    (classes / "bench/runner/RoomPeak.class").write_bytes(b"changed")
     assert cycle_inputs.gatling_command_prefix(gatling, "/tools") == cold
     assert len(builds) == 2
+    record = read_json(metadata)
+    missing = "bench/runner/WebhookSimulation.class"
+    del record["build"]["classes"][missing]
+    (classes / missing).unlink()
+    write_json(metadata, record)
+    assert cycle_inputs.gatling_command_prefix(gatling, "/tools") == cold
+    assert len(builds) == 3
     jars[0].write_bytes(b"changed")
     with pytest.raises(ValueError, match="cached Gatling dependency"):
         cycle_inputs.gatling_command_prefix(gatling, "/tools")

@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import subprocess
+from functools import lru_cache
 
 from harness.runtime import ROOT
 
@@ -30,6 +31,36 @@ def measured_policy(revision, root):
     return ["harness", *values["SHARED_INPUTS"]], set(values["HOSTING_MODULES"]) | set(
         values["PUBLICATION_MODULES"]
     )
+
+
+@lru_cache(maxsize=8)
+def measured_gatling_sources(revision, *, root=ROOT):
+    prefix = "harness/gatling/"
+    paths = (
+        subprocess.check_output(
+            [
+                "git",
+                "ls-tree",
+                "-r",
+                "-z",
+                "--name-only",
+                revision,
+                "--",
+                prefix + "pom.xml",
+                prefix + "src",
+            ],
+            cwd=root,
+        )
+        .decode()
+        .split("\0")
+    )
+    return {
+        path.removeprefix(prefix): hashlib.sha256(
+            subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=root)
+        ).hexdigest()
+        for path in paths
+        if path
+    }
 
 
 def measured_zrk_pins(revision, *, root=ROOT):

@@ -12,8 +12,8 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness import http_templates
-from harness.benchmark_identity import measured_zrk_pins
-from harness.cycle_inputs import cycle_fixture_rate, cycle_order
+from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
+from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_fixture_rate, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
@@ -1694,13 +1694,24 @@ def cycle_workload_status(result, target, prepared, generator_boot, workload_hos
     return status
 
 
-def matching_cycle_generator(workload, scenario, generators, zrk_pins, jdk_build=None):
+def matches_jvm_build(workload, cohort):
+    build = document(workload, GENERATOR_DOCUMENT).get("build", {})
+    version = build.get("java")
+    if cohort.get("jdk_build") and (
+        not isinstance(version, str) or runtime_build(version) != cohort["jdk_build"]
+    ):
+        return False
+    return cohort.get("target_contract_version", 2) < 6 or (
+        GATLING_ENTRYPOINTS.issubset(build.get("classes", {}))
+        and build.get("sources") == measured_gatling_sources(cohort["revision"])
+    )
+
+
+def matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort):
     try:
         build = cycle_generator(workload, scenario, zrk_pins)
-        if jdk_build and scenario in ("webhook", "websocket"):
-            version = document(workload, GENERATOR_DOCUMENT).get("build", {}).get("java")
-            if not isinstance(version, str) or runtime_build(version) != jdk_build:
-                return False
+        if scenario in ("webhook", "websocket") and not matches_jvm_build(workload, cohort):
+            return False
     except AttributeError, TypeError, ValueError:
         return False
     generator_type = "java" if scenario in ("webhook", "websocket") else "zrk"
@@ -1872,9 +1883,9 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             workload_host,
             arm["load_profile"]["load_cpus"],
         )
-        same_generator = matching_cycle_generator(
-            workload, scenario, generators, zrk_pins, cohort.get("jdk_build")
-        )
+        same_generator = matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort)
+        if result["status"] == "measured" and not same_generator:
+            result["status"] = "generator_build_unverified"
         workload_phase = workload_phases[scenario]
         result["phases"] = {
             "session": session_phase,
@@ -1885,7 +1896,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             **({"probe": probe_phases.get(scenario)} if probe_phases is not None else {}),
             "target": target_phases,
         }
-        if result["status"] == "measured" and not all((same_generator, *result["phases"].values())):
+        if result["status"] == "measured" and not all(result["phases"].values()):
             result["status"] = "cycle_evidence_unverified"
         records[scenario] = {**result, "launch": number}
     return records, public_failure(metadata.get("failure"))

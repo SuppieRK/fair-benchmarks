@@ -27,6 +27,7 @@ from harness.zrk_build import build_zrk, checked_zrk
 
 STAGING_ORIGIN = "http://benchmark.invalid"  # NOSONAR(S5332) inert replay placeholder
 GENERATOR_METADATA = "generator.json"
+GATLING_ENTRYPOINTS = {"bench/runner/WebhookSimulation.class", "bench/runner/RoomPeak.class"}
 WINDOW_INPUT = "input.json"
 PROBE_LAUNCHES = (2, 5)
 CANDIDATE_LAUNCHES = 6
@@ -139,7 +140,11 @@ def gatling_command_prefix(directory, java_home):
             record = build_record()
         except FileNotFoundError:
             record = None
-        if record and record["classes"] and restored.get("build") == record:
+        if (
+            record
+            and GATLING_ENTRYPOINTS.issubset(record["classes"])
+            and restored.get("build") == record
+        ):
             jars = [repository / name for name, _ in record["jars"]]
             return list(gatling_prefix(java, (classes, *jars)))
         # Recompilation uses the same local Maven repository. Do not silently bless
@@ -151,6 +156,8 @@ def gatling_command_prefix(directory, java_home):
     shutil.rmtree(directory / "build", ignore_errors=True)
     command = list(map(str, build_gatling(environment, directory, directory)))
     record = build_record()
+    if not GATLING_ENTRYPOINTS.issubset(record["classes"]):
+        raise ValueError("Gatling build is missing executable generator classes")
     write_json(metadata, {"build": record})
     return command
 

@@ -4,13 +4,14 @@ import io
 import json
 import sys
 import tarfile
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from harness import http_templates
-from harness.benchmark_identity import measured_zrk_pins
+from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, plan, read_rows
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
@@ -65,13 +66,30 @@ ADAPTER = {"language": "java", "adapter": "javalin"}
 REPO = "org/project"
 
 
+GATLING_SOURCES = {
+    "pom.xml": "a" * 64,
+    "src/main/java/bench/runner/WebhookSimulation.java": "b" * 64,
+    "src/main/java/bench/runner/RoomPeak.java": "c" * 64,
+}
+
+
+@contextmanager
 def measured_fixture_tree():
-    return patch(
-        "harness.publication.measured_zrk_pins",
-        side_effect=lambda revision: (
-            ZRK_BUILD if revision == REVISION else measured_zrk_pins(revision)
+    with (
+        patch(
+            "harness.publication.measured_zrk_pins",
+            side_effect=lambda revision: (
+                ZRK_BUILD if revision == REVISION else measured_zrk_pins(revision)
+            ),
         ),
-    )
+        patch(
+            "harness.publication.measured_gatling_sources",
+            side_effect=lambda revision: (
+                GATLING_SOURCES if revision == REVISION else measured_gatling_sources(revision)
+            ),
+        ),
+    ):
+        yield
 
 
 def packed(entries, prefix="evidence/"):
@@ -865,8 +883,11 @@ def cycle_artifacts(
                 entries[prefix + "generator.json"] = {
                     "build": {
                         "java": JAVA_VERSION_OUTPUT if bundles else "fixture JDK",
-                        "sources": {"pom.xml": "a" * 64},
-                        "classes": {"bench/runner/RoomPeak.class": "b" * 64},
+                        "sources": dict(GATLING_SOURCES),
+                        "classes": {
+                            "bench/runner/RoomPeak.class": "b" * 64,
+                            "bench/runner/WebhookSimulation.class": "c" * 64,
+                        },
                         "jars": [["fixture.jar", "c" * 64]],
                     }
                 }
