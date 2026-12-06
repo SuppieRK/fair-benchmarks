@@ -17,13 +17,20 @@ from harness.peak import (
     record_window_input,
     timestamp,
 )
-from harness.runtime import read_json, sha256_file, write_hash_manifest, write_json
+from harness.runtime import ROOT, read_json, sha256_file, write_hash_manifest, write_json
 from harness.verify import SCENARIOS
 from harness.zrk_build import build_zrk, checked_zrk
 
 STAGING_ORIGIN = "http://benchmark.invalid"  # NOSONAR(S5332) inert replay placeholder
 PROBE_LAUNCHES = (2, 5)
 CANDIDATE_LAUNCHES = 6
+# 640 uploads/s at the shared 87,552-byte mean already exceeds 400 Mbit/s.
+# These are preparation capacities. The closed-loop drivers reject exhausted inputs.
+FIXTURE_RATES = {"upload": 640, "json": 9600, "webhook": 8000, "websocket": 8000}
+
+
+def cycle_fixture_rate(scenario, profile):
+    return profile.get("fixture_rate", FIXTURE_RATES.get(scenario, 1))
 
 
 def cycle_order(seed, launch):
@@ -48,44 +55,47 @@ def gatling_command_prefix(directory, java_home):
     directory.mkdir(parents=True, exist_ok=True)
     metadata = directory / "generator.json"
     classes = directory / "build/gatling/classes"
-    if metadata.is_file():
-        record = read_json(metadata)
-        repository = Path.home() / ".m2/repository"
-        jars = [repository / jar for jar in record["jars"]]
-        files = {
+    java, version = generator_java(environment)
+    repository = Path.home() / ".m2/repository"
+    project = ROOT / "harness/gatling"
+    inputs = {
+        f.relative_to(project).as_posix(): sha256_file(f)
+        for f in [project / "pom.xml", *sorted((project / "src").rglob("*"))]
+        if f.is_file()
+    }
+
+    def build_record():
+        # Maven owns runtime precedence. Preserve its classpath order explicitly in evidence.
+        classpath = (directory / "build/gatling-classpath").read_text().strip().split(os.pathsep)
+        jars = [
+            [str(Path(jar).relative_to(repository)), sha256_file(Path(jar))] for jar in classpath
+        ]
+        artifacts = {
             f.relative_to(classes).as_posix(): sha256_file(f)
-            for f in classes.rglob("*")
+            for f in sorted(classes.rglob("*"))
             if f.is_file()
         }
-        if (
-            files == record["classes"]
-            and files
-            and all(
-                path.is_file() and sha256_file(path) == digest
-                for path, digest in zip(jars, record["jars"].values(), strict=True)
-            )
-        ):
-            java, _ = generator_java(environment)
-            return [str(java), *record["flags"], os.pathsep.join(map(str, (classes, *jars)))]
-        # Recompile from source when the restored class tree or dependency cache is incomplete.
-        shutil.rmtree(directory / "build", ignore_errors=True)
+        return {"sources": inputs, "java": version, "classes": artifacts, "jars": jars}
+
+    if metadata.is_file():
+        restored = read_json(metadata)
+        try:
+            record = build_record()
+        except FileNotFoundError:
+            record = None
+        if record and record["classes"] and restored.get("build") == record:
+            jars = [repository / name for name, _ in record["jars"]]
+            return [str(java), *restored["flags"], os.pathsep.join(map(str, (classes, *jars)))]
+        # Recompilation uses the same local Maven repository. Do not silently bless
+        # changed JARs when the compiler can still read them.
+        for name, digest in restored.get("build", {}).get("jars", []):
+            path = repository / name
+            if path.is_file() and sha256_file(path) != digest:
+                raise ValueError(f"Checksum mismatch for cached Gatling dependency {name}")
+    shutil.rmtree(directory / "build", ignore_errors=True)
     command = list(map(str, build_gatling(environment, directory, directory)))
-    jars = list(map(Path, command[-1].split(os.pathsep)[1:]))
-    write_json(
-        metadata,
-        {
-            "flags": command[1:-1],
-            "classes": {
-                f.relative_to(classes).as_posix(): sha256_file(f)
-                for f in classes.rglob("*")
-                if f.is_file()
-            },
-            "jars": {
-                str(path.relative_to(Path.home() / ".m2/repository")): sha256_file(path)
-                for path in jars
-            },
-        },
-    )
+    record = build_record()
+    write_json(metadata, {"flags": command[1:-1], "build": record})
     return command
 
 
@@ -105,11 +115,8 @@ def stage_key(scenario, name, seconds):
 
 def driver_for(scenario, profile, seed, tools, workspace, *, staged, doubled):
     config = Namespace(
-        scenario=scenario,
-        fixture_rate=None,
-        **{k: v for k, v in profile.items() if k != "fixture_rate"},
+        **{**profile, "scenario": scenario, "fixture_rate": cycle_fixture_rate(scenario, profile)}
     )
-    config.fixture_rate = profile.get("fixture_rate")
     if scenario in ("webhook", "websocket"):
         driver = MessageWindows(config, workspace, seed=seed, gatling=tools["gatling"])
     else:
@@ -146,9 +153,22 @@ def stage_inputs(runner, profiles, identity):
         path = evidence / name
         prepared = prepare_window(driver, STAGING_ORIGIN, path, seconds)
         write_json(workspace / "command.json", list(map(str, prepared.command)))
-        write_hash_manifest(
-            path / "staged-inputs.sha256", path, (f for f in path.rglob("*") if f.is_file())
-        )
+        # Hash fixture bytes regardless of their location relative to the window evidence.
+        # Timestamps and absolute replay paths describe this invocation rather than its inputs.
+        fixtures = [
+            f
+            for directory in (
+                workspace / "upload-input",
+                workspace / "json-input",
+                evidence / "generator-fixtures",
+                path,
+            )
+            for f in directory.rglob("*")
+            if f.is_file() and f.name not in {"preparation.json", "input.json"}
+        ]
+        write_hash_manifest(path / "staged-inputs.sha256", workspace, fixtures)
+        for f in fixtures:
+            f.chmod(0o444)
     write_json(
         root / "stage.json",
         {
@@ -167,6 +187,24 @@ class StagedInputs:
         self.root = root
         self.record = record
         self.drivers = {}
+
+    def export_generator_evidence(self, scenario, directory):
+        tools = self.root.parent / "benchmark-tools"
+        if scenario not in {"webhook", "websocket"}:
+            shutil.copyfile(tools / "zrk/build.json", directory / "generator-build.json")
+            return
+        gatling = tools / "gatling"
+        metadata = gatling / "generator.json"
+        record = read_json(metadata)["build"]
+        shutil.copyfile(metadata, directory / "generator.json")
+        (directory / "gatling-java-version.txt").write_text(record["java"], encoding="utf-8")
+        (directory / "gatling-runtime-artifacts.txt").write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in record["jars"]), encoding="utf-8"
+        )
+        (directory / "gatling-build.sha256").write_text(
+            "".join(f"{digest}  classes/{name}\n" for name, digest in record["classes"].items()),
+            encoding="utf-8",
+        )
 
     def prepare(self, endpoint, destination, scenario, spec):
         name, seconds, doubled = spec

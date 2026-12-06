@@ -1,0 +1,136 @@
+"""Replay the real seven workload input builders independently of generator installation."""
+
+import os
+from pathlib import Path
+
+from harness import cycle_inputs, peak
+from harness.runtime import read_json, sha256_file
+
+
+def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path, monkeypatch):
+    tools = {"zrk": "/tools/zrk", "gatling": ["/tools/java", "-cp", "/tools/gatling"]}
+    monkeypatch.setattr(cycle_inputs, "cycle_tools", lambda _: tools)
+    monkeypatch.setattr(peak, "checked_zrk", lambda binary: (binary, {"zrk": "pinned"}))
+    monkeypatch.setattr(cycle_inputs, "fixed_seed", lambda _: "31" * 16)
+    cpu = min(os.sched_getaffinity(0))
+    profiles = {
+        scenario: {
+            "fixture_rate": 8,
+            "load_cpus": [cpu],
+            "concurrency": 2,
+            "warmup_seconds": 10,
+            "later_warmup_seconds": 5,
+        }
+        for scenario in cycle_inputs.SCENARIOS
+    }
+    cycle_inputs.stage_inputs(tmp_path, profiles, {})
+    root = tmp_path / "benchmark-stage"
+    inputs = cycle_inputs.StagedInputs(root, read_json(root / "stage.json"))
+    for scenario in profiles:
+        spec = ("measurement-1", 10, False)
+        workspace = root / cycle_inputs.stage_key(scenario, *spec[:2])
+        source = workspace / "evidence" / spec[0]
+        manifest = source / "staged-inputs.sha256"
+        checksums = {}
+        for line in manifest.read_text().splitlines():
+            digest, name = line.split("  ", 1)
+            assert name not in checksums
+            assert digest == sha256_file(workspace / name)
+            assert (workspace / name).stat().st_mode & 0o222 == 0
+            checksums[name] = digest
+        assert list(checksums) == sorted(checksums)
+        if scenario != "health":
+            assert checksums
+        assert all(Path(name).name not in {"preparation.json", "input.json"} for name in checksums)
+        if scenario == "upload":
+            assert any(name.endswith(".multipart") for name in checksums)
+        elif scenario == "json":
+            assert "json-input/measurement-1/1.tsv" in checksums
+        elif scenario in {"catalog", "download"}:
+            assert any("generator-fixtures/" in name for name in checksums)
+
+        for launch in (1, 2):
+            destination = tmp_path / f"launch-{launch}" / scenario
+            destination.mkdir(parents=True)
+            endpoint = f"http://target-{launch}.invalid:8080"
+            driver, replay = inputs.prepare(endpoint, destination, scenario, spec)
+            assert driver.config.fixture_rate == 8
+            assert str(replay.path) in " ".join(replay.command)
+            assert str(source) not in " ".join(replay.command)
+            target = endpoint.replace("http://", "ws://") if scenario == "websocket" else endpoint
+            assert target in " ".join(replay.command)
+            if scenario == "json":
+                assert (Path(replay.command[-2]) / "1.tsv").is_file()
+            if scenario == "upload":
+                assert (Path(replay.command[-3]) / "1/corpus.tsv").is_file()
+            if scenario in {"catalog", "download"}:
+                assert Path(replay.command[-3]).is_file()
+            if scenario == "webhook":
+                assert (replay.path / "measurement/corpus.tsv").is_file()
+            if scenario == "websocket":
+                assert (replay.path / "corpus.tsv").is_file()
+            assert (
+                read_json(replay.path / "input.json")["seed"]
+                == read_json(source / "input.json")["seed"]
+            )
+            assert target not in (replay.path / "input.json").read_text()
+            inputs.release(scenario, replay)
+            assert not list(replay.path.rglob("*.tsv"))
+            assert (replay.path / manifest.name).read_bytes() == manifest.read_bytes()
+        assert all(sha256_file(workspace / name) == digest for name, digest in checksums.items())
+
+
+def test_v7_corpus_capacity_allows_explicit_profile_overrides():
+    assert cycle_inputs.cycle_fixture_rate("upload", {}) == 640
+    assert cycle_inputs.cycle_fixture_rate("json", {}) > 640
+    assert cycle_inputs.cycle_fixture_rate("upload", {"fixture_rate": 732}) == 732
+
+
+def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, monkeypatch):
+    from pytest import raises
+
+    tools = tmp_path / "benchmark-tools"
+    gatling = tools / "gatling"
+    repository = tmp_path / ".m2/repository"
+    repository.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(
+        cycle_inputs, "generator_java", lambda env: (Path("/tools/java"), "pinned JDK\n")
+    )
+    jars = [repository / name for name in ("z.jar", "a.jar")]
+    for jar in jars:
+        jar.write_bytes(jar.name.encode())
+    builds = []
+
+    def build(env, directory, evidence):
+        builds.append(directory)
+        classes = directory / "build/gatling/classes"
+        classes.mkdir(parents=True)
+        (classes / "Runner.class").write_bytes(b"compiled")
+        classpath = os.pathsep.join(map(str, jars))
+        (directory / "build/gatling-classpath").write_text(classpath)
+        return ["/tools/java", "-cp", str(classes) + os.pathsep + classpath]
+
+    monkeypatch.setattr(cycle_inputs, "build_gatling", build)
+    cold = cycle_inputs.gatling_command_prefix(gatling, "/tools")
+    warm = cycle_inputs.gatling_command_prefix(gatling, "/tools")
+    assert cold == warm
+    assert cold[-1].split(os.pathsep)[1:] == list(map(str, jars))
+    assert len(builds) == 1
+    inputs = cycle_inputs.StagedInputs(tmp_path / "benchmark-stage", {})
+    provenance = tmp_path / "webhook"
+    provenance.mkdir()
+    inputs.export_generator_evidence("webhook", provenance)
+    assert (provenance / "gatling-java-version.txt").read_text() == "pinned JDK\n"
+    assert (provenance / "gatling-runtime-artifacts.txt").read_text().splitlines() == [
+        f"{sha256_file(jar)}  {jar.name}" for jar in jars
+    ]
+    assert "classes/Runner.class" in (provenance / "gatling-build.sha256").read_text()
+    assert "pom.xml" in read_json(provenance / "generator.json")["build"]["sources"]
+    classes = gatling / "build/gatling/classes"
+    (classes / "Runner.class").write_bytes(b"changed")
+    assert cycle_inputs.gatling_command_prefix(gatling, "/tools") == cold
+    assert len(builds) == 2
+    jars[0].write_bytes(b"changed")
+    with raises(ValueError, match="cached Gatling dependency"):
+        cycle_inputs.gatling_command_prefix(gatling, "/tools")
