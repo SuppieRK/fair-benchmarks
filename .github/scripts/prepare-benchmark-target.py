@@ -120,11 +120,19 @@ def verify_installation(tree):
         raise ValueError("Installed tools differ from reviewed checkout; re-bootstrap target")
 
 
+def verify_worker(checkout, revision):
+    verify_tree(checkout, revision)
+    # Inspect the host's /proc before the launcher mounts the worker's private procfs.
+    subprocess.run(
+        [TOOLS / "python", "-IB", checkout / "harness/target_updates.py", "check"], check=True
+    )
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--installation-manifest"]:
         sys.stdout.buffer.write(installation_manifest(CHECKOUT, TOOLS))
     elif sys.argv[1:] == ["--verify"]:
-        verify_tree(CHECKOUT, (CONFIG / "ready").read_text().strip())
+        verify_worker(CHECKOUT, (CONFIG / "ready").read_text().strip())
     elif len(sys.argv) == 2:
         head = prepare(
             sys.argv[1],

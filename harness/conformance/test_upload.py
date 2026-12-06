@@ -10,12 +10,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from secrets import token_hex
+from tempfile import TemporaryDirectory
 
 import pytest
 from pytest_bdd import parsers, scenarios, then, when
 
 from harness.http import assert_json
 from harness.multipart import BOUNDARY, multipart
+from harness.target_isolation import workload_command
 
 scenarios("features/upload.feature")
 MAX_FILE = 16 * 1024 * 1024
@@ -372,40 +374,48 @@ def recover_after_kill(target, records, measurement):
     files_survive_restart(target, records)
 
 
-def java_storage_check(target, spool, name, mode):
+def java_storage_check(target, name, mode):
     command = target.adapter.command
-    return subprocess.run(
-        [
+    with TemporaryDirectory(prefix="storage-check-", dir=target.context) as directory:
+        spool = Path(directory)
+        probe = [
             command[0],
+            f"-Duser.home={spool}",
+            f"-Djava.io.tmpdir={spool}",
             "-cp",
             command[command.index("-cp") + 1],
             Path(__file__).parent / "fixtures/VerifyUploadStorage.java",
             target.uploads,
             name,
             mode,
-        ],
-        env={**os.environ, "BENCH_SPOOL_DIR": str(spool)},
-        timeout=20,
-        check=False,
-    ).returncode
+        ]
+        return subprocess.run(
+            workload_command(probe, (spool,)),
+            env={
+                "PATH": os.defpath,
+                "HOME": directory,
+                "TMPDIR": directory,
+                "BENCH_SPOOL_DIR": directory,
+            },
+            timeout=20,
+            check=False,
+        ).returncode
 
 
-def test_interrupted_java_copy_can_retry_on_fresh_process(target, tmp_path, records, measurement):
+def test_interrupted_java_copy_can_retry_on_fresh_process(target, records, measurement):
     if target.adapter.adapter.language != "java" or measurement:
         pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
     name = document()
-    assert java_storage_check(target, tmp_path, name, "halt") == 42
+    assert java_storage_check(target, name, "halt") == 42
     assert not (target.uploads / f"{name}.bin").exists()
     receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
 
 
-def test_failed_java_input_close_and_spool_cleanup_leave_the_original_error(
-    target, tmp_path, measurement
-):
+def test_failed_java_input_close_and_spool_cleanup_leave_the_original_error(target, measurement):
     if target.adapter.adapter.language != "java" or measurement:
         pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
     name = document()
-    assert java_storage_check(target, tmp_path, name, "failed-close") == 0
+    assert java_storage_check(target, name, "failed-close") == 0
     assert not (target.uploads / f"{name}.bin").exists()
 
 

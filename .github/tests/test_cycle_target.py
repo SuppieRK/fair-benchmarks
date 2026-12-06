@@ -17,6 +17,36 @@ from harness.target_contract import check_target_ready, target_ready
 from harness.verify import SCENARIOS
 
 
+def test_java_storage_probe_uses_workload_identity_and_environment(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    from harness import target_isolation
+    from harness.conformance.test_upload import java_storage_check
+
+    target = SimpleNamespace(
+        adapter=SimpleNamespace(command=["java", "-cp", "app.jar", "Main"]),
+        context=tmp_path,
+        uploads=tmp_path / "uploads",
+    )
+    monkeypatch.setenv("SUPERVISOR_ONLY", "private")
+    monkeypatch.setattr(target_isolation, "isolated_workspace", lambda: tmp_path)
+    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: None)
+
+    def launch(argv, *, env, **kwargs):
+        assert "--reuid=1" in argv and "--regid=1" in argv
+        assert argv.index("--clear-groups") < argv.index("java")
+        assert argv.index("--no-new-privs") < argv.index("java")
+        assert "SUPERVISOR_ONLY" not in env
+        spool = Path(env["BENCH_SPOOL_DIR"])
+        assert spool.parent == target.context and spool.is_dir()
+        return subprocess.CompletedProcess(argv, 42)
+
+    monkeypatch.setattr(subprocess, "run", launch)
+    assert java_storage_check(target, "doc-001", "halt") == 42
+    assert list(target.context.iterdir()) == []
+
+
 @pytest.mark.parametrize("linked_jar", (False, True))
 def test_reused_build_verifies_the_files_the_process_will_execute(tmp_path, linked_jar):
     adapter = runtime.Adapter("java", "javalin")

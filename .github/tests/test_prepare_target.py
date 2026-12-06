@@ -160,3 +160,33 @@ def test_installation_mismatch_preserves_old_checkout_and_evidence(prepare):
         command(revision, "example/project", checkout, workspace, verify_installation=reject)
     assert (workspace / "evidence").read_text() == "pending"
     assert (checkout / "application").read_text() == "reviewed"
+
+
+def test_worker_admission_checks_host_updates_after_verifying_tree(prepare, monkeypatch):
+    import runpy
+
+    _, checkout, _, revision = prepare
+    verify = runpy.run_path(str(SCRIPT))["verify_worker"]
+    calls = []
+
+    actual_run = subprocess.run
+
+    def run(argv, **kwargs):
+        if argv[0] == "git":
+            return actual_run(argv, **kwargs)
+        assert kwargs["check"] is True
+        assert Path(argv[-2]) == checkout / "harness/target_updates.py"
+        assert argv[-1] == "check"
+        calls.append(argv)
+        raise subprocess.CalledProcessError(1, argv)
+
+    # Git's check_output also uses subprocess.run. Only replace the host
+    # updater invocation, leaving Git's measured-tree verification intact.
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        verify(checkout, revision)
+    assert len(calls) == 1
+    (checkout / "application").write_text("changed")
+    with pytest.raises(ValueError, match="differs from reviewed commit"):
+        verify(checkout, revision)
+    assert len(calls) == 1

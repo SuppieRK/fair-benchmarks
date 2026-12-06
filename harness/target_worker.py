@@ -175,7 +175,7 @@ def serve_prepared_builds(request, reader, output):
                 directory.chmod(0o711)
             with target_lock():
                 metadata = request.get("bundles")
-                if managed_ubuntu():
+                if managed_ubuntu() and not isolated_workspace():
                     check_updates()
                 if request.get("preflight"):
                     if not shutil.which("openssl"):
@@ -269,7 +269,7 @@ def main(reader, output):
         if request["command"] == "reference":
             signal.alarm(120)
             check_revision(request)
-            if managed_ubuntu():
+            if managed_ubuntu() and not isolated_workspace():
                 check_updates()
             with target_lock(), reference_server(check_port(request)):
                 send(
