@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: benchmark-results-pages
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:

@@ -217,12 +217,19 @@ def test_release_retry_reuses_draft_or_completed_release(monkeypatch, tmp_path, 
         if args[:2] == ("api", "repos/org/project/git/matching-refs/heads/benchmark-release-index"):
             return b"[]" if draft is None else b'[{"ref":"refs/heads/benchmark-release-index"}]'
         if args[:3] == ("api", "--method", "POST"):
+            if args[3].endswith("/trees"):
+                assert "tree[][path]=benchmark-releases.json" in args
+                assert not any(arg.startswith("base_tree") for arg in args)
+                return b"tree"
+            if args[3].endswith("/commits"):
+                assert "tree=tree" in args
+                return b"root"
             assert args[3:] == (
                 "repos/org/project/git/refs",
                 "-f",
                 "ref=refs/heads/benchmark-release-index",
                 "-f",
-                "sha=" + "b" * 40,
+                "sha=root",
             )
         if args[:2] == ("api", f"repos/org/project/git/matching-refs/tags/{tag}"):
             return b"[]"

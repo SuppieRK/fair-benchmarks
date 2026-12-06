@@ -85,8 +85,9 @@ def select_guest_cpus(count):
         raise ValueError("Set load_cores to a positive integer")
     topology = cpu_topology(sorted(os.sched_getaffinity(0)))
     per_core = {}
-    for cpu, core in topology.items():
-        per_core.setdefault(tuple(core.values()), cpu)
+    boot_core = topology.get(0)
+    for cpu in sorted(topology, key=lambda cpu: (topology[cpu] == boot_core, cpu == 0, cpu)):
+        per_core.setdefault(tuple(topology[cpu].values()), cpu)
     if len(per_core) < count:
         raise ValueError(
             f"The runner exposes only {len(per_core)} distinct guest cores; {count} required"

@@ -662,13 +662,30 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
         return exit_code
 
 
-def run_windows(config, windows, session, driver, warmup_seconds, measurements, warmups):
-    with session.running(config.scenario, seed=driver.seed) as endpoint:
+def run_windows(
+    config,
+    windows,
+    session,
+    driver,
+    warmup_seconds,
+    measurements,
+    warmups,
+    *,
+    external_endpoint=None,
+):
+    def pairs(endpoint):
         for attempt in range(1, config.repeat + 1):
-            path = windows / f"measurement-{attempt}"
-            warmup_path = windows / f"warmup-{attempt}"
-            measurement = prepare_window(driver, endpoint, path, config.seconds)
-            prepared_warmup = prepare_window(driver, endpoint, warmup_path, warmup_seconds)
+            measurement = prepare_window(
+                driver, endpoint, windows / f"measurement-{attempt}", config.seconds
+            )
+            warmup = prepare_window(driver, endpoint, windows / f"warmup-{attempt}", warmup_seconds)
+            yield measurement, warmup
+
+    # Remote origins are known before startup. Prepare all corpora outside the target lease.
+    staged = list(pairs(external_endpoint)) if external_endpoint else None
+    with session.running(config.scenario, seed=driver.seed) as endpoint:
+        for measurement, prepared_warmup in staged if staged is not None else pairs(endpoint):
+            path, warmup_path = measurement.path, prepared_warmup.path
             if config.scenario == "download":
                 record_download_cache(session, warmup_path)
             warmup = record_window(driver, session, prepared_warmup)
@@ -777,11 +794,25 @@ def run_peak(adapter, config, workspace, session_factory):
             session = RemoteTargetSession(
                 adapter, workspace, config.target_profile, load_cpus=config.load_cpus
             )
-        run_windows(config, windows, session, driver, warmup_seconds, measurements, warmups)
+        run_windows(
+            config,
+            windows,
+            session,
+            driver,
+            warmup_seconds,
+            measurements,
+            warmups,
+            external_endpoint=target.benchmark_endpoint if external else None,
+        )
     except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         interruption_status, failure = interruption_outcome(error)
     except RUN_FAILURES as error:
         failure = failure_details(error)
+    finally:
+        for name in ("json-input", "upload-input"):
+            scratch = workspace / name
+            if scratch.exists():
+                shutil.rmtree(scratch)
 
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):

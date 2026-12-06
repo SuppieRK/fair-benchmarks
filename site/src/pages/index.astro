@@ -7,7 +7,7 @@ const boards = qualifiedBoards(runs);
 const board = boards[0];
 const versioned = runs.some((run) => run.schema === 2);
 const latest = runs.filter((run) => run.schema === 1).find(complete) ?? runs.find((run) => run.schema === 1);
-const otherRuns = runs.filter((run) => run.schema === 1 && run !== latest);
+const otherRuns = versioned ? runs : runs.filter((run) => run !== latest);
 const previews = latestServerRuns(runs);
 ---
 <Site title="HTTP framework results">
@@ -53,18 +53,18 @@ const previews = latestServerRuns(runs);
       <summary>Earlier qualified leaderboards</summary>
       <ul class="disclosure-body">
         {boards.slice(1).map(({ id, run }) => (
-          <li><a href={route(`leaderboards/${id}/`)}>Harness {run.harness_revision.slice(0, 12)} · {formatDate(run.started_at)} UTC</a></li>
+          <li><a href={route(`leaderboards/${id}/`)}>Comparison {id.slice(0, 12)} · Harness {run.harness_revision.slice(0, 12)} · {formatDate(run.started_at)} UTC</a></li>
         ))}
       </ul>
     </details>
   )}
-  {!versioned && otherRuns.length > 0 && (
+  {otherRuns.length > 0 && (
     <details open data-collapsed class="disclosure">
-      <summary>{latest === runs[0] ? "Earlier runs" : "Other runs"} <small>{otherRuns.length}</small></summary>
+      <summary>{versioned ? "Published attempts" : latest === runs[0] ? "Earlier runs" : "Other runs"} <small>{otherRuns.length}</small></summary>
       <ul class="cards disclosure-body">
         {otherRuns.map((run) => (
           <li class="panel card">
-            <strong><a href={route(runPath(run))}>{formatDate(run.started_at)}</a></strong>
+            <strong><a href={route(runPath(run))}>{run.server && `${run.server.id} ${run.server.version ?? "version unavailable"} · `}{formatDate(run.started_at)}</a></strong>
             <span>Run {keyFor(run)} · {complete(run) ? "Complete" : run.conclusion.replaceAll("_", " ")} · UTC</span>
             {!complete(run) && <p class="status">{[...new Set(Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario?.adapters ?? {}).flatMap((result) => result.launches?.map((launch) => launch.failure?.type).filter(Boolean) ?? [])))].join(", ")}</p>}
           </li>

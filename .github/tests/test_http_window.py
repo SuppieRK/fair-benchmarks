@@ -85,6 +85,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             )
         return generator_observation()
 
+    monkeypatch.setattr(peak, "resource_limits", lambda cpus: {"cpu_capacity": len(cpus)})
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "checked_zrk", lambda _: ("zrk", {"zrk": "zrk 3.0.5"}))
     monkeypatch.setattr(peak, "run_generator", run)
@@ -158,6 +159,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         return {}
 
     expected = []
+    monkeypatch.setattr(peak, "resource_limits", lambda cpus: {"cpu_capacity": len(cpus)})
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "checked_zrk", lambda _: ("zrk", {"zrk": "zrk 3.0.5"}))
     monkeypatch.setattr(peak, "run_generator", run)

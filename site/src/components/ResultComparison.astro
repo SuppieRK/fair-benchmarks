@@ -107,7 +107,14 @@ const observation = (key) => {
           </div>
         </details>
 
-        {windows.length > 0 && (
+        {board && <details open data-collapsed class="disclosure">
+          <summary>Individual measurement windows</summary>
+          <ul>{ordered.map(({id}) => {
+            const source = board.origins.get(id);
+            return <li data-compare-adapter={id}><a href={route(`${runPath(source)}${id}/#${scenario}`)}>{id} · Run {keyFor(source)}</a></li>;
+          })}</ul>
+        </details>}
+        {!board && windows.length > 0 && (
           <details open class="disclosure" data-window-details>
             <summary>Individual measurement windows <small>{windows.length} observations</small></summary>
             <div class="selectors" data-compare-window hidden>

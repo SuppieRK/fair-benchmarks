@@ -53,7 +53,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apa
 printf '%s  %s\n' 57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119 "$temp/maven.tar.gz" | sha512sum --check
 tar --no-same-owner -xzf "$temp/maven.tar.gz" -C "$tools"
 cd "$checkout"
-"$tools/venv/bin/python" -m pip install --disable-pip-version-check -r requirements-test.txt
+"$tools/venv/bin/python" -m pip install --disable-pip-version-check --require-hashes -r requirements-test.txt
 "$tools/venv/bin/python" -B - <<'PY'
 from pathlib import Path
 from harness.automation import install_java, install_strace

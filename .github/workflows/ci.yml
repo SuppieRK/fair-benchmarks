@@ -201,6 +201,12 @@ jobs:
           node-version-file: site/.node-version
           cache: npm
           cache-dependency-path: site/package-lock.json
+      - name: Verify the benchmark artifact client
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --prefix .github/benchmark-artifacts
+          node --check .github/benchmark-artifacts/run.cjs
+          node --check .github/benchmark-artifacts/upload.mjs
       - name: Install pinned site dependencies
         shell: bash
         run: npm ci --ignore-scripts --prefix site

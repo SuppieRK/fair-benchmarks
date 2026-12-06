@@ -243,13 +243,13 @@ class Target:
                 )
                 stage = "resources"
                 sample_started_ns = time.monotonic_ns()
-                if not self.trace:
-                    check_session(self.pid)
                 startup.resources = {
                     **process_resources(self.pid),
                     "sample_started_ns": sample_started_ns,
                     "sample_finished_ns": time.monotonic_ns(),
                 }
+                if not self.trace:
+                    check_session(self.pid)
                 if self.resource_timeline:
                     self.resource_timeline.mark("readiness", pid=self.pid)
             except BaseException as error:

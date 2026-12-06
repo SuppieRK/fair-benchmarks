@@ -191,7 +191,15 @@ def prepare_java(adapter, workspace, dependencies_only):
             (file for file in classes.rglob("*") if file.is_file()),
         )
     flag = "-XX:+UseG1GC"
-    framework_version = read_json(graph_file)["version"]
+    # java_inventory has verified every resolved coordinate and version against this policy.
+    coordinate = {
+        "javalin": "io.javalin:javalin",
+        "jooby": "io.jooby:jooby",
+        "shoostr": "io.github.suppierk:shoostr-core",
+        "spring-web": "org.springframework:spring-web",
+        "spring-webflux": "org.springframework:spring-webflux",
+    }[adapter.name]
+    framework_version = policy[coordinate]
     classpath = os.pathsep.join((str(classes), classpath_file.read_text().strip()))
     write_json(
         evidence / "runtime-profile.json",

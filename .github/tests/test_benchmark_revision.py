@@ -1,9 +1,11 @@
 """Exercise the freeze boundaries and the failure cases that guard publication."""
 
+import gzip
 import hashlib
 import io
 import subprocess
 import tarfile
+import zipfile
 
 import pytest
 
@@ -30,10 +32,13 @@ def test_publication_reads_the_measured_commits_input_policy(tmp_path):
     git("add", ".")
     git("-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "measured")
     entries = git("ls-tree", "-r", "-z", "HEAD", "--", "harness", "old.lock")
-    expected = hashlib.sha256(b"".join(
-        entry + b"\0" for entry in entries.split(b"\0")
-        if entry and not entry.endswith(b"retired_host.py")
-    )).hexdigest()
+    expected = hashlib.sha256(
+        b"".join(
+            entry + b"\0"
+            for entry in entries.split(b"\0")
+            if entry and not entry.endswith(b"retired_host.py")
+        )
+    ).hexdigest()
     (module / "benchmark_identity.py").write_text("raise RuntimeError('publisher checkout')")
     assert benchmark_identity.measurement_revision("HEAD", root=tmp_path) == expected
 
@@ -50,6 +55,20 @@ def test_reference_endpoint_samples_the_public_http_contract():
         samples = sample_reference(f"http://127.0.0.1:{port}")
     assert set(samples) == {"small", "bulk"}
     assert all(len(values) == 5 and min(values) > 0 for values in samples.values())
+
+
+def test_audit_reads_gzip_inside_jar_inside_evidence(tmp_path):
+    path = tmp_path / "nested.tar.gz"
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as jar:
+        jar.writestr("payload.bin", gzip.compress(b"private marker"))
+    with tarfile.open(path, "w:gz") as archive:
+        member = tarfile.TarInfo("tool-output.bin")
+        member.size = packed.tell()
+        archive.addfile(member, io.BytesIO(packed.getvalue()))
+    audit_evidence(path, (b"unrelated",))
+    with pytest.raises(ValueError, match="private connection"):
+        audit_evidence(path, (b"private marker",))
 
 
 def test_audit_recurses_into_partial_nested_archives(tmp_path):

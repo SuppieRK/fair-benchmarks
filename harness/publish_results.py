@@ -78,10 +78,46 @@ def verify_published(repository, release, run):
         raise ValueError("The published release does not match its evidence digests")
 
 
-def ensure_release_index(repository, revision):
+def ensure_release_index(repository):
     ref = f"refs/heads/{INDEX_BRANCH}"
     refs = json.loads(github("api", f"repos/{repository}/git/matching-refs/heads/{INDEX_BRANCH}"))
     if not any(item["ref"] == ref for item in refs):
+        tree = (
+            github(
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repository}/git/trees",
+                "-f",
+                f"tree[][path]={INDEX_FILE}",
+                "-f",
+                "tree[][mode]=100644",
+                "-f",
+                "tree[][type]=blob",
+                "-f",
+                "tree[][content]=[]",
+                "--jq",
+                ".sha",
+            )
+            .strip()
+            .decode("ascii")
+        )
+        root = (
+            github(
+                "api",
+                "--method",
+                "POST",
+                f"repos/{repository}/git/commits",
+                "-f",
+                "message=Initialize benchmark release index",
+                "-f",
+                f"tree={tree}",
+                "--jq",
+                ".sha",
+            )
+            .strip()
+            .decode("ascii")
+        )
         github(
             "api",
             "--method",
@@ -90,11 +126,12 @@ def ensure_release_index(repository, revision):
             "-f",
             f"ref={ref}",
             "-f",
-            f"sha={revision}",
+            f"sha={root}",
         )
 
 
 def record_release(repository, tag, run, release):
+    ensure_release_index(repository)
     endpoint = f"repos/{repository}/contents/{INDEX_FILE}"
     current = json.loads(github("api", f"{endpoint}?ref={INDEX_BRANCH}"))
     tags = json.loads(base64.b64decode(current["content"]))
@@ -229,7 +266,6 @@ def publish(repository, run_id, attempt, policy_file, revision):
     run = run_attempt(repository, run_id, attempt)
     tag = f"benchmark-{run_id}-{attempt}"
     existing = find_release(repository, tag)
-    ensure_release_index(repository, revision)
     if existing is not None and not existing["draft"]:
         verify_published(repository, existing, run)
         record_release(repository, tag, run, existing)

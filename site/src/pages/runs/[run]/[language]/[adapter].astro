@@ -35,7 +35,7 @@ const workloads = Object.entries(scenarios);
     <div class="framework-score">
       {score ? <>
         <span class="sr-only">Overall score </span><strong class="number">{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small>
-        <p>{rank && `Rank ${rank} · `}95% CI {intervalText(score.bounds)}</p>
+        <p>{[rank && `Rank ${rank}`, score.bounds && `95% CI ${intervalText(score.bounds)}`].filter(Boolean).join(" · ")}</p>
       </> : <strong>Unranked</strong>}
     </div>
   </div>

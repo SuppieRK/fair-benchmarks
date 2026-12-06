@@ -96,12 +96,17 @@ export function validateSnapshot(run) {
   if (run.schema === 2) {
     const digest = /^[a-f0-9]{64}$/;
     const server = run.server;
+    const unknownBuild = server?.version === null && server.build_sha256 === null &&
+      server.dependencies_sha256 === null && !Object.keys(run.scores ?? {}).length &&
+      Object.values(run.scenarios).every((scenario) => Object.values(scenario?.adapters ?? {}).every(
+        (result) => result.status !== "measured" && !result.launches?.some((launch) => launch.status === "measured"),
+      ));
     if (
       !Number.isSafeInteger(run.main_sequence) || run.main_sequence < 1 ||
       !digest.test(run.harness_revision) ||
       (run.comparison_id !== null && !digest.test(run.comparison_id)) ||
-      !object(server) || typeof server.version !== "string" || !server.version.trim() ||
-      !digest.test(server.build_sha256) || !digest.test(server.dependencies_sha256) ||
+      !object(server) || (!unknownBuild && (typeof server.version !== "string" || !server.version.trim() ||
+      !digest.test(server.build_sha256) || !digest.test(server.dependencies_sha256))) ||
       !Array.isArray(run.server_roster) || !run.server_roster.includes(server.id) ||
       new Set(run.server_roster).size !== run.server_roster.length ||
       adaptersFor(run).length !== 1 || adaptersFor(run)[0] !== server.id

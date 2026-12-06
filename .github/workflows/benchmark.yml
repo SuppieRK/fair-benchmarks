@@ -18,7 +18,7 @@ permissions:
 
 concurrency:
   group: dedicated-benchmark-target
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   selection:
