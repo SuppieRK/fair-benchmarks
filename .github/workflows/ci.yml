@@ -297,7 +297,7 @@ jobs:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
           restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
-      - name: Install pinned Temurin
+      - name: Install verified Temurin 27
         run: |
           import subprocess
           import sys

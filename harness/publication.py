@@ -1187,7 +1187,7 @@ def cycle_target_phases(record, expected):
     return phases
 
 
-def cycle_window_phases(workload, process, probe, workload_phase):
+def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=None):
     if any(
         type(process.get(key)) is not int or process[key] <= 0
         for key in ("pid", "start_time_ticks")
@@ -1199,11 +1199,12 @@ def cycle_window_phases(workload, process, probe, workload_phase):
     raw_names = {name for name in workload if name.endswith("/window.json")}
     if raw_names != {f"windows/{name}/window.json" for name in names}:
         return None
-    phases = ordered_phases(
-        {name: document(workload, f"windows/{name}/phase.json") for name in names},
-        names,
-        parent=workload_phase,
-    )
+    intervals = {name: document(workload, f"windows/{name}/phase.json") for name in names}
+    if probe_phase is None:
+        phases = ordered_phases(intervals, names, parent=workload_phase)
+    else:
+        phases = ordered_phases(intervals, names[:2], parent=workload_phase)
+        phases.update(ordered_phases(intervals, names[2:], parent=probe_phase))
     for name, phase in phases.items():
         arm = document(workload, f"windows/{name}/window.json")
         seconds = arm.get("measured_seconds")
@@ -1349,6 +1350,13 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators)
     )
     records = {}
     probe = number in (2, 5)
+    split_probe = probe and cohort.get("target_contract_version") == 3
+    probe_phases = {}
+    if split_probe and session_phase and all(workload_phases.values()):
+        probe_parent = {**session_phase, "start": workload_phases[launch["order"][-1]]["end"]}
+        probe_phases = ordered_phases(
+            phases.get("probes") or {}, launch["order"], parent=probe_parent
+        )
     for position, scenario in enumerate(launch["order"]):
         workload = cycle_workload_documents(documents, scenario)
         if not workload:
@@ -1376,7 +1384,10 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators)
         result["phases"] = {
             "session": session_phase,
             "workload": workload_phase,
-            "windows": cycle_window_phases(workload, process, probe, workload_phase),
+            "windows": cycle_window_phases(
+                workload, process, probe, workload_phase, probe_phases.get(scenario)
+            ),
+            **({"probe": probe_phases.get(scenario)} if split_probe else {}),
             "target": target_phases,
         }
         if result["status"] == "measured" and not all((same_generator, *result["phases"].values())):

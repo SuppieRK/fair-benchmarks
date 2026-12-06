@@ -385,6 +385,9 @@ target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
     monkeypatch.setattr(remote_target, "sample_reference", sample_short_reference)
     data = remote_target.check_reference_path(profile, environment={})
     assert durations == [5]
+    snapshot = data.pop("target_environment")
+    assert snapshot["kernel"]
+    assert len(snapshot["packages_sha256"]) == 64
     target = data.pop("target_cpu")
     assert set(target) == {str(cpu) for cpu in sorted(os.sched_getaffinity(0))[:2]}
     assert all(len(samples) == 5 and min(samples) > 0 for samples in target.values())

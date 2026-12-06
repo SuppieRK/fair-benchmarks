@@ -13,7 +13,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from harness.host_inventory import external_deployment
+from harness.host_inventory import external_deployment, target_environment
 from harness.measure import bundle
 from harness.reference_path import reference_server, target_cpu_reference
 from harness.runtime import (
@@ -215,6 +215,7 @@ def main(reader, output):
                         "ready": True,
                         "contract_version": TARGET_CONTRACT_VERSION,
                         "target_cpu": target_cpu_reference(),
+                        "target_environment": target_environment(),
                     },
                 )
                 if json.loads(reader.readline()) != {"command": "stop"}:

@@ -252,7 +252,7 @@ def native_window(scenario, sample, at):
     return files
 
 
-def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
+def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=False):
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
     source = unpack(original.read_bytes())
     target = unpack(source["remote-target.tar.gz"])
@@ -281,6 +281,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             for key in ("upload", "download")
         },
     }
+    if bundles:
+        reference["target_environment"] = {"kernel": "fixture-kernel", "packages_sha256": "d" * 64}
     profile = {
         "concurrency": 4,
         "seconds": 10,
@@ -324,6 +326,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
+        probe_starts = {}
+        if bundles and i in (2, 5):
+            workload_starts = {key: start + 5 + pos * 25 for pos, key in enumerate(order)}
+            probe_starts = {key: start + 185 + pos * 23 for pos, key in enumerate(order)}
         run_id = f"{i:032x}"
         pid = 1500 + i
         adapter = CONTROL_ID if i == 0 else SERVER
@@ -363,7 +369,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 "phases": {
                     "session": phase_span(start + 1, start + 359),
                     "workloads": {
-                        key: phase_span(at, at + 45) for key, at in workload_starts.items()
+                        key: phase_span(at, at + (24 if probe_starts else 45))
+                        for key, at in workload_starts.items()
                     },
                 },
             },
@@ -371,6 +378,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
             "remote-target.json": {**json.loads(source["remote-target.json"]), "run_id": run_id},
             "remote-target.tar.gz": packed(target),
         }
+        if probe_starts:
+            entries["launch.json"]["phases"]["probes"] = {
+                key: phase_span(at, at + 20) for key, at in probe_starts.items()
+            }
         for scenario in order:
             prefix = f"workloads/{scenario}/"
             adapter = CONTROL_ID if i == 0 else SERVER
@@ -460,6 +471,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6):
                 }
             at = workload_starts[scenario]
             for name in ("warmup-1", "measurement-1", "warmup-probe-1", "probe-1"):
+                if name == "warmup-probe-1" and probe_starts:
+                    at = probe_starts[scenario]
                 directory_name = prefix + f"windows/{name}/"
                 if sample_window := entries.get(directory_name + "window.json"):
                     end = at + sample_window["measured_seconds"] + 1

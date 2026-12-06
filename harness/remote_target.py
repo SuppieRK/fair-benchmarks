@@ -232,7 +232,11 @@ def check_reference_path(profile, *, environment):
             samples = sample_reference(
                 profile.benchmark_endpoint, transfer_seconds=TRANSFER_SECONDS
             )
-            samples.update(target_cpu=reply["target_cpu"], generator_cpu=cpu_reference())
+            samples.update(
+                target_cpu=reply["target_cpu"],
+                generator_cpu=cpu_reference(),
+                target_environment=reply["target_environment"],
+            )
             channel.send("stop")
             if process.wait(timeout=15):
                 raise ValueError("External benchmark reference endpoint failed to stop")

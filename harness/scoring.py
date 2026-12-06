@@ -246,6 +246,20 @@ def bounded_reference_phase(phase, bounds, cpus, methodology_version):
     )
 
 
+def stable_target_environment(reference):
+    readings = [
+        (reference.get(phase) or {}).get("target_environment") for phase in ("before", "after")
+    ]
+    before, after = readings
+    return (
+        isinstance(before, dict)
+        and before == after
+        and bool(before.get("kernel"))
+        and isinstance(before.get("packages_sha256"), str)
+        and bool(re.fullmatch(r"[a-f0-9]{64}", before["packages_sha256"]))
+    )
+
+
 def bounded_reference(scenario, bounds, methodology_version):
     readings = scenario.get("reference_path")
     cpus = None
@@ -323,6 +337,11 @@ def matches_measurement_policy(snapshot, qualification):
     if (
         type(minimum) is not int
         or qualification.get("harness_revision") != snapshot["harness_revision"]
+    ):
+        return False
+    if snapshot.get("cycle", {}).get("target_contract_version") == 3 and not all(
+        stable_target_environment((scenario or {}).get("reference_path") or {})
+        for scenario in snapshot["scenarios"].values()
     ):
         return False
     if snapshot["methodology_version"] == 7:

@@ -123,6 +123,11 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         generator_host=host,
     )
     assert code == int(fail_probe)
+    baselines = [e[0] for e in events if len(e) == 4 and e[1] == "measurement-1"]
+    assert baselines == order
+    if not fail_probe:
+        arms = [e[-1] for e in events if len(e) == 4]
+        assert arms == sorted(arms)
     assert events[0] == ("open", tuple(order))
     assert events[-1] == ("close",)
     assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
@@ -136,7 +141,7 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
             outcome = read(f"workloads/{order[0]}/result.json")
             assert outcome["status"] == "execution_failed"
             assert outcome["median_goodput"] == outcome["windows"][0]["goodput"] == 5
-            assert read(f"workloads/{order[-1]}/result.json")["status"] == "not_run"
+            assert read(f"workloads/{order[-1]}/result.json")["median_goodput"] == 5
             return
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
         for position, scenario in enumerate(order):

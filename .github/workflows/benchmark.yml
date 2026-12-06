@@ -68,7 +68,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/benchmark-tools/gatling
-            ${{ runner.temp }}/benchmark-tools/temurin-27
+            ${{ runner.temp }}/benchmark-tools/temurin-27.tar.gz
             ~/.m2/repository
           key: benchmark-gatling-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/cycle_inputs.py', 'harness/gatling/**', 'java/pom.xml', 'java/runtime-policy.json', 'harness/automation.py', 'harness/runtime.py', 'harness/measure.py') }}
       - name: Record the target and attempt before any provider mutation

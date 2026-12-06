@@ -4,6 +4,7 @@ import hashlib
 import os
 import platform
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import monotonic_ns, time_ns
@@ -14,6 +15,18 @@ MACHINE_FIELDS = ("allocation", "plan", "provider", "zone")
 CPU_MAX = "cpu.max"
 MEMORY_MAX = "memory.max"
 CGROUP_LIMIT_FILES = (CPU_MAX, MEMORY_MAX, "memory.high", "memory.swap.max")
+
+
+def target_environment():
+    rows = subprocess.check_output(
+        ["dpkg-query", "-W", "-f", r"${db:Status-Status} ${Package} ${Architecture} ${Version}\n"],
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    installed = sorted(row for row in rows.splitlines() if row.startswith(b"installed "))
+    if not installed:
+        raise ValueError("Missing installed target package inventory")
+    digest = hashlib.sha256(b"\n".join(installed) + b"\n").hexdigest()
+    return {"kernel": platform.release(), "packages_sha256": digest}
 
 
 @dataclass(frozen=True)

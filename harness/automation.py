@@ -9,7 +9,6 @@ import secrets
 import shutil
 import subprocess
 import sys
-import tarfile
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -29,11 +28,6 @@ from harness.runtime import (
     sha256_file,
 )
 
-TEMURIN = "https://github.com/adoptium/temurin27-binaries/releases/download/jdk-27.0.1.1%2B4/"
-JDK = {
-    "x86_64": ("x64", "005e57ee860978acfeeff1be2b30f770664fe2b941e9b803c61c76992086d107"),
-    "aarch64": ("aarch64", "fc6986815165fc9506eb6a01ace00942f5c91c993102355ab01cea3e2de9736d"),
-}
 JACOCO = "https://github.com/jacoco/jacoco/releases/download/v0.8.16/jacoco-0.8.16.zip"
 JACOCO_SHA256 = "a7b90535b30a7159dab62d8db0b276ed1f7bc73b7c2354d314503cd34b9c00ba"
 JACOCO_REPORT = "jacoco.xml"
@@ -77,23 +71,14 @@ def release_asset(url, sha256, destination):
 
 
 def install_java(home):
-    home = home.resolve()
-    arch, digest = JDK[platform.machine()]
+    from harness.jdk import current_release, fetch_archive, install_archive
+
+    release = current_release()
+    home.parent.mkdir(parents=True, exist_ok=True)
     archive = home.with_suffix(".tar.gz")
-    filename = f"OpenJDK27U-jdk_{arch}_linux_hotspot_27.0.1.1_4.tar.gz"
-    if not (home / JAVA_EXECUTABLE).exists():
-        home.parent.mkdir(parents=True, exist_ok=True)
-        release_asset(TEMURIN + filename, digest, archive)
-        with tarfile.open(archive, "r:gz") as artifact:
-            artifact.extractall(home.parent, filter="data")
-        (home.parent / "jdk-27.0.1.1+4").rename(home)
-        archive.unlink()
-    found = subprocess.check_output(
-        [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
-    )
-    if JAVA_VERSION not in found:
-        raise ValueError(f"Expected JDK {JAVA_VERSION}. Got {found.strip()}")
-    return home
+    if not archive.exists():
+        fetch_archive(release, archive)
+    return install_archive(archive, home, release)
 
 
 def action_file(name, lines):
@@ -409,7 +394,10 @@ def docker_java():
     found = subprocess.check_output(
         [home / JAVA_EXECUTABLE, "-version"], stderr=subprocess.STDOUT, text=True
     )
-    if JAVA_VERSION in found:
+    if (
+        f"Runtime Environment Temurin-{JAVA_VERSION}." in found
+        or f"Runtime Environment Temurin-{JAVA_VERSION}+" in found
+    ):
         Path("/opt/bench-jdk").symlink_to(home)
     else:
         install_java(Path("/opt/bench-jdk"))

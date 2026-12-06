@@ -11,11 +11,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from harness.jdk import check_java_version
 from harness.submission import check_compiled_classes, check_submission
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_VERSION = (ROOT / ".python-version").read_text().strip()
-JAVA_VERSION = "27.0.1.1+4"
+JAVA_VERSION = "27"
 MANIFESTS = {"java": "pom.xml", "python": "requirements.txt"}
 SHARED_JAVA_MODULE = ("java", "common")
 PYTHON_ENTRY = "app.py"
@@ -151,8 +152,7 @@ def prepare_java(adapter, workspace, dependencies_only):
     version = subprocess.check_output(
         [java, "-version"], env=environment, stderr=subprocess.STDOUT, text=True
     )
-    if JAVA_VERSION not in version:
-        raise ValueError(f"Expected Temurin {JAVA_VERSION}. Got {version.strip()}")
+    check_java_version(version)
     maven = [
         "mvn",
         "-B",

@@ -15,7 +15,7 @@ from harness.peak import (
 from harness.process_control import CHILD_SIGNALS, process_transition
 from harness.remote_target import RemoteTargetSession
 from harness.resource_timeline import phase
-from harness.runtime import write_json
+from harness.runtime import read_json, write_json
 
 
 def cycle_window_verdict(window):
@@ -89,17 +89,13 @@ def measure_cycle_window(session, driver, prepared, directory, profile, spec):
 
 def measure_workload(session, endpoint, inputs, directory, profile, specs):
     scenario = profile["scenario"]
-    warmups, measurements, probes = [], [], []
+    outcome = read_json(directory / "result.json")
+    warmups, measurements = outcome["warmups"], outcome["windows"]
+    probes = []
     verdicts = {}
-    outcome = {
-        "status": "execution_failed",
-        "warmups": warmups,
-        "windows": measurements,
-        "median_goodput": None,
-        "failure": None,
-    }
+    outcome["status"] = "execution_failed"
     windows = directory / "windows"
-    windows.mkdir()
+    windows.mkdir(exist_ok=True)
     try:
         for spec in specs:
             name = spec[0]
@@ -199,12 +195,17 @@ def measure_launch(
             )
             with session.running_cycle(order, seeds, prepared_build, launch_number) as endpoint:
                 ok = True
-                for scenario, directory, workload, specs in workloads:
-                    with phase(phases["workloads"], scenario):
-                        passed = measure_workload(
-                            session, endpoint, inputs, directory, workload, specs
-                        )
-                        ok = ok and passed
+                passes = [("workloads", slice(0, 2))]
+                if workloads[0][3][2:]:
+                    phases["probes"] = {}
+                    passes.append(("probes", slice(2, 4)))
+                for group, arms in passes:
+                    for scenario, directory, workload, specs in workloads:
+                        with phase(phases[group], scenario):
+                            passed = measure_workload(
+                                session, endpoint, inputs, directory, workload, specs[arms]
+                            )
+                            ok = ok and passed
             exit_code = int(not ok)
     except (KeyboardInterrupt, BenchmarkInterrupted) as error:
         exit_code, _ = interruption_outcome(error)
