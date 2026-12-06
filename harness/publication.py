@@ -96,6 +96,8 @@ GENERATOR_HOST = "generator-host.json"
 PROFILE_DOCUMENT = "profile.json"
 REMOTE_TARGET = "remote-target.json"
 RESULT_DOCUMENT = "result.json"
+WINDOW_DOCUMENT = "window.json"
+INVOCATION_DOCUMENT = "generator-invocation.json"
 CONTROLLER_DOCUMENTS = {PROFILE_DOCUMENT, REMOTE_TARGET, RESULT_DOCUMENT, GENERATOR_HOST}
 EVIDENCE_PREFIX = "evidence/"
 TARGET_ARCHIVE = "remote-target.tar.gz"
@@ -641,9 +643,9 @@ def check_window_boundaries(workload, target):
     for path in tuple(workload):
         if not path.endswith("/window.json"):
             continue
-        prefix = path.removesuffix("window.json")
+        prefix = path.removesuffix(WINDOW_DOCUMENT)
         window = document(workload, path)
-        invocation = document(workload, prefix + "generator-invocation.json")
+        invocation = document(workload, prefix + INVOCATION_DOCUMENT)
         exchanges = invocation.get("target_roundtrips")
         phase = "warmup" if prefix.startswith("windows/warmup") else "measurement"
         for edge, key in (("start", "target_before"), ("end", "target_after")):
@@ -728,7 +730,7 @@ def native_generator_cpu(documents, prefix, profile, invocation, interval, *, cu
 
 
 def native_resource_shares(documents, name, window, context, invocation, summary):
-    prefix = name.removesuffix("window.json")
+    prefix = name.removesuffix(WINDOW_DOCUMENT)
     native = window.get("window") or {}
     seconds = window.get("measured_seconds")
     current = context.get("target_contract_version", 0) >= 6
@@ -756,7 +758,7 @@ def native_resource_shares(documents, name, window, context, invocation, summary
 
 
 def summarize_window_cpu(documents, name, window, cpu_context, summary):
-    if name.removesuffix("window.json") + "boundary-failure" in documents:
+    if name.removesuffix(WINDOW_DOCUMENT) + "boundary-failure" in documents:
         summary.update(
             measured_target_cpu=None,
             target_steal_bounds=None,
@@ -765,9 +767,7 @@ def summarize_window_cpu(documents, name, window, cpu_context, summary):
         )
         return
     if cpu_context is not None:
-        invocation = document(
-            documents, name.removesuffix("window.json") + "generator-invocation.json"
-        )
+        invocation = document(documents, name.removesuffix(WINDOW_DOCUMENT) + INVOCATION_DOCUMENT)
         current = (cpu_context.get("target_contract_version") or 0) >= 6
         summary["measured_target_cpu"] = measured_cpu_share(
             window.get("window") or {},
@@ -1490,6 +1490,7 @@ def native_http_totals(workload, prefix, workers, transport, profile):
         for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
     }
     contract = document(workload, REMOTE_TARGET).get("contract_version", 2)
+    missing_drain = None if contract < 4 else b""
     for worker in range(1, workers + 1):
         rows = workload[prefix + f"worker-{worker}.window.tsv"].decode().splitlines()
         evidence = worker_phase_rows((row.split("\t") for row in rows), worker, limits)
@@ -1504,7 +1505,7 @@ def native_http_totals(workload, prefix, workers, transport, profile):
                 worker,
                 workers,
                 transport["issued_by_connection"],
-                workload.get(prefix + f"worker-{worker}.drain.tsv", None if contract < 4 else b""),
+                workload.get(prefix + f"worker-{worker}.drain.tsv", missing_drain),
                 evidence,
             )
         if profile["scenario"] not in ("catalog", "upload"):
@@ -1666,7 +1667,7 @@ def native_message_window(workload, prefix, scenario):
 def native_window_verified(workload, name, arm, phase, profile):
     prefix = f"windows/{name}/"
     try:
-        invocation = phase_times(document(workload, prefix + "generator-invocation.json"))
+        invocation = phase_times(document(workload, prefix + INVOCATION_DOCUMENT))
         if not invocation:
             return False
         scenario = profile["scenario"]
