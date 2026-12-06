@@ -57,12 +57,12 @@ In Java, install the shared Jackson policy in the framework's HTTP codec and sen
 
 ### Multipart upload (`POST /uploads`)
 
-- Require `multipart/form-data`. Use the native parser and accept one `documentId` text field and one `file` part of type `application/octet-stream`, in either order.
+- Require `multipart/form-data`. Use the native parser and accept one `documentId` text field and one `file` part of type `application/octet-stream`, in either order. Both parts must declare the `form-data` disposition. The shared verifier sends `inline` on the text field and `attachment` on the file, and checks for `400 invalid_upload` with an unchanged directory. [RFC 7578 §4.2](https://www.rfc-editor.org/rfc/rfc7578#section-4.2)
 - Reject a missing or incorrect file-part media type with `400 invalid_upload` and leave the upload directory unchanged. The shared upload suite also rejects two incorrect file-part media types in one part. Measured files always carry one Content-Type field. Conflicting declarations that include a valid type depend on the native multipart parser and fall outside the workload.
 - Consume the complete HTTP body. Limit the file to 16 MiB and the body to 16 MiB + 16 KiB.
 - Hash and write the file in one pass with a 64 KiB buffer. Close and publish it before returning `201` with `id`, `bytes`, and `sha256`.
 - Reject duplicate IDs with `409 document_exists` and preserve the accepted file across restarts. Compare the original multipart names, including leading path separators. The shared upload verifier sends `/file`, `/documentId`, and `/sample.bin` and checks for a 400 response and an unchanged directory.
-- Stage uploads on the same filesystem and publish the closed file atomically without replacing an existing ID. The verifier sends concurrent submissions for one ID. It also interrupts the shared Java storage writer after its first 64 KiB and retries that ID through the HTTP server.
+- Stage uploads on the same filesystem and publish the closed file atomically without replacing an existing ID. The verifier sends concurrent submissions for one ID. It also interrupts the shared Java storage writer after its first 64 KiB and retries that ID through the HTTP server. The untimed verifier also kills each actual server with a partial upload in its spool. On the next launch the harness recreates the private spool and preserves acknowledged uploads.
 
 ### File download (`GET /files/{name}`)
 
@@ -96,7 +96,8 @@ See [REVIEW.md](REVIEW.md) for how maintainers check the workload rules, inspect
 
 ## Integration exceptions
 
-- **Jooby WebSockets.** Jooby 4.6.0 uses the same callback for text and binary data. The adapter registers Jetty's upgrade handler on the Jooby server so it can distinguish the two and close binary messages with code `1003`. This WebSocket result is unranked.
+- **Jooby WebSockets.** Jooby 4.6.0 uses the same callback for text and binary data. The adapter registers Jetty's upgrade handler on the Jooby server so it can distinguish the two and close binary messages with code `1003`. The current policy accepts this integration for ranking. Any adapter whose native callback loses the opcode may use its bundled connector for this purpose, subject to the same route, queue, fan-out and close checks. The verifier sends identical publish bytes as text and binary, expecting an acknowledgement and a `1003` close respectively. Each historical result retains its recorded exclusions.
+- **Jooby multipart headers.** Jooby's form API discards the original disposition headers. The upload route reads the same Jetty multipart parser with Jooby's buffer, spool and request-limit settings, then checks the disposition on both parts before storing the file.
 - **Linux native libraries.** The verifier resolves executable mappings to their canonical paths. The system-name allowlist applies under `/lib`, `/lib64`, `/usr/lib` and `/usr/lib64`, including multiarch directories. It covers the system loader and standard dependencies such as `libutil.so.1`. The runtime and approved coverage extension have their own checks.
 - **Jooby downloads.** For a zero-byte fixture, the adapter resolves the file and sends an explicit empty response because the native file sender uses chunked framing for that case. The nonempty measured files use Jooby's native file API. [Jooby adapter](java/jooby/src/main/java/bench/adapter/Main.java)
 

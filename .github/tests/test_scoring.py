@@ -102,10 +102,12 @@ def test_confidence_interval_treats_launches_as_independent_samples():
     }
 
 
-def test_excludes_a_documented_unranked_adapter_even_when_its_windows_pass():
+def test_reviewed_connector_is_rankable_under_the_current_policy_and_old_exclusions_stay_frozen():
     run = qualified_snapshot()
     for scenario in run["scenarios"].values():
         scenario["adapters"]["java/jooby"] = scenario["adapters"].pop("java/javalin")
+    assert "java/jooby" in snapshot_scores(run)
+    run["scoring"]["exclusions"] = {"websocket": ["java/jooby"]}
     assert snapshot_scores(run) == {}
 
 

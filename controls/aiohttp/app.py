@@ -258,7 +258,11 @@ async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int,
         disposition["Content-Disposition"] = part.headers.get("Content-Disposition", "")
         field = disposition.get_param("name", header="Content-Disposition")
         filename = disposition.get_param("filename", header="Content-Disposition")
-        if field != part.name or filename != part.filename:
+        if (
+            disposition.get_content_disposition() != "form-data"
+            or field != part.name
+            or filename != part.filename
+        ):
             raise ValueError("Unexpected multipart disposition")
         if field == "documentId" and document_id is None and part.filename is None:
             document_id = await read_document_id(request, part)

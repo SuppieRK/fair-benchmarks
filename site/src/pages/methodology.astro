@@ -43,6 +43,7 @@ const workloadDescriptions = {
     </ol>
     <p>Goodput counts correct completions before cutoff per second of measurement. A short drain accounts for late or missing work. Closed-loop clients issue more slowly when responses slow down, so latency describes service at the tested load. {websocketMetrics}</p>
     <h2>When a workload can count toward a rank</h2>
+    <p>Jooby 4.6.0 uses its bundled Jetty WebSocket connector to distinguish text and binary frames. Any framework with this limitation can use its bundled connector under the same checks. Jooby is eligible under the current policy. Earlier results keep the exclusions recorded at publication.</p>
     <p>The six baseline windows must have valid evidence. We compare their median network and round-trip shares to an 80% limit, median generator CPU share to 90%, and median target steal to 5%. An isolated capacity warning stays visible in the window details. The workload median determines whether it affects ranking.</p>
     <p>Both doubled-load windows must have generator CPU and network headroom, acceptable round-trip share and low target steal. We divide the mean goodput of the two doubled-load windows by the median baseline goodput. A ratio of 1.15 or higher means the shared concurrency left throughput on the table. Below 0.85, throughput fell under additional load. Either result leaves the run unranked. A run can still be published and inspected when it misses a gate or its environment has yet to qualify.</p>
     <h2>How scores work</h2>

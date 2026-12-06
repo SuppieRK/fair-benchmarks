@@ -48,6 +48,8 @@ Feature: Multipart upload
       | missing-file            | 400    | invalid_upload         |
       | duplicate-file          | 400    | invalid_upload         |
       | wrong-file-field        | 400    | invalid_upload         |
+      | inline-id               | 400    | invalid_upload         |
+      | attachment-file         | 400    | invalid_upload         |
       | slash-file-field        | 400    | invalid_upload         |
       | slash-id-field          | 400    | invalid_upload         |
       | slash-filename          | 400    | invalid_upload         |
@@ -92,3 +94,6 @@ Feature: Multipart upload
     When the application restarts after accepting a file
     Then all acknowledged files still contain their original bytes
     And replacing the pre-restart ID gets 409 and preserves the original
+
+  Scenario: Restart after an unexpected stop recovers the launch spool
+    Then after killing a process mid-upload, its replacement discards staged bytes and accepts a retry

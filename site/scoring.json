@@ -15,5 +15,5 @@
     "download": 0.10, "webhook": 0.15, "websocket": 0.15
   },
   "startup": { "readiness_elapsed_ns": 0.5, "cpu_seconds": 0.25, "peak_rss_kib": 0.25 },
-  "exclusions": { "websocket": ["java/jooby"] }
+  "exclusions": {}
 }

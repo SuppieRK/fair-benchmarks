@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -339,28 +340,73 @@ def reject_after_restart(target, restart_id):
     uploaded(target, restart_id, BINARY)
 
 
-def test_interrupted_java_copy_can_retry_on_fresh_process(target, tmp_path, records, measurement):
-    if target.adapter.adapter.language != "java" or measurement:
-        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
-    command = target.adapter.command
+@then(
+    "after killing a process mid-upload, its replacement discards staged bytes and accepts a retry"
+)
+def recover_after_kill(target, records, measurement):
+    if measurement:
+        pytest.skip("Only the untimed verifier restarts the serving process")
+    # Flush coverage and release existing writers before exercising an abrupt process death.
+    target.restart()
     name = document()
-    fixture = Path(__file__).parent / "fixtures/InterruptUpload.java"
-    crashed = subprocess.run(
+    marker = token_hex(32).encode("ascii")
+    payload = marker * 65536
+    body = multipart(name, payload, "binary-first")
+    with socket.create_connection(("127.0.0.1", target.port), timeout=10) as client:
+        client.sendall(
+            f"POST /uploads HTTP/1.1\r\nHost: localhost\r\nContent-Type: {MEDIA}\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        )
+        client.sendall(body[: len(payload) // 2])
+        deadline = time.monotonic() + 8
+        while not contains_marker(target.spool, marker):
+            assert time.monotonic() < deadline, "No incomplete part reached the launch spool"
+            time.sleep(0.02)
+        os.killpg(target.pid, signal.SIGKILL)
+        target.process.wait(timeout=10)
+        target.stop()
+    target.launch()
+    assert not contains_marker(target.spool, marker), "Dead writer left staged bytes"
+    assert not (target.uploads / f"{name}.bin").exists()
+    receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
+    files_survive_restart(target, records)
+
+
+def java_storage_check(target, spool, name, mode):
+    command = target.adapter.command
+    return subprocess.run(
         [
             command[0],
             "-cp",
             command[command.index("-cp") + 1],
-            fixture,
+            Path(__file__).parent / "fixtures/VerifyUploadStorage.java",
             target.uploads,
             name,
+            mode,
         ],
-        env={**os.environ, "BENCH_SPOOL_DIR": str(tmp_path)},
+        env={**os.environ, "BENCH_SPOOL_DIR": str(spool)},
         timeout=20,
         check=False,
-    )
-    assert crashed.returncode == 42
+    ).returncode
+
+
+def test_interrupted_java_copy_can_retry_on_fresh_process(target, tmp_path, records, measurement):
+    if target.adapter.adapter.language != "java" or measurement:
+        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
+    name = document()
+    assert java_storage_check(target, tmp_path, name, "halt") == 42
     assert not (target.uploads / f"{name}.bin").exists()
     receipt(target, send(target, multipart(name, BINARY)), name, BINARY, records)
+
+
+def test_failed_java_input_close_and_spool_cleanup_leave_the_original_error(
+    target, tmp_path, measurement
+):
+    if target.adapter.adapter.language != "java" or measurement:
+        pytest.skip("Exercises the shared Java storage implementation during untimed conformance")
+    name = document()
+    assert java_storage_check(target, tmp_path, name, "failed-close") == 0
+    assert not (target.uploads / f"{name}.bin").exists()
 
 
 def test_receipt_must_be_one_document():

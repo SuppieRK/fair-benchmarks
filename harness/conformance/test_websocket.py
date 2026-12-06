@@ -181,7 +181,10 @@ def publisher_ids(session):
 
 def binary_frame(session):
     peer = session.connect()
-    peer.send_frame(2, b"hello")
+    message = b'{"type":"publish","room":"opcode-test","id":"same-bytes","payload":"hello"}'
+    peer.send_frame(1, message)
+    expect_ack(peer.receive_json(), "same-bytes", 0)
+    peer.send_frame(2, message)
     with pytest.raises(WebSocketClosed) as error:
         peer.receive_json()
     assert error.value.code == 1003

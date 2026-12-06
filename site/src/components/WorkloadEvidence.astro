@@ -54,6 +54,8 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         </details>
       </div>
       {workload === "websocket" && <p class="status">{websocketMetrics}</p>}
+      {workload === "websocket" && id === "java/jooby" && (result.runtime?.framework_version ?? run.server?.version) === "4.6.0" &&
+        <p class="status">Jooby uses its bundled Jetty connector to distinguish text and binary WebSocket frames.</p>}
       <details open data-collapsed class="disclosure">
         <summary>Measurement windows <small>{passing} of {windows.length} passing</small></summary>
         <div class="disclosure-body">

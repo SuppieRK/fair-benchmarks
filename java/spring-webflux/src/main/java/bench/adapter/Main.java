@@ -203,6 +203,8 @@ public class Main {
                 file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
             return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
         }
+        Workloads.requireFormDisposition(field.headers().getFirst(HttpHeaders.CONTENT_DISPOSITION));
+        Workloads.requireFormDisposition(file.headers().getFirst(HttpHeaders.CONTENT_DISPOSITION));
         var id = Workloads.documentId(Map.of(DOCUMENT_ID, List.of(field.value())), file.filename());
         return Mono.fromCallable(() -> Workloads.store(uploads, id,
                         DataBufferUtils.subscriberInputStream(file.content(), 1)))

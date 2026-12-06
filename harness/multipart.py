@@ -54,6 +54,10 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
     file = part(file_field, payload, filenames.get(variant, filename), file_type)
     id_field = "/documentId" if variant == "slash-id-field" else "documentId"
     id_part = part(id_field, name.encode("ascii"))
+    if variant == "inline-id":
+        id_part = id_part.replace(b"form-data;", b"inline;", 1)
+    if variant == "attachment-file":
+        file = file.replace(b"form-data;", b"attachment;", 1)
     parts = ordered_parts(variant, file, id_part, name, payload, file_type)
     kickoff = b"--" + boundary.encode("ascii")
     return b"".join(kickoff + b"\r\n" + value + b"\r\n" for value in parts) + kickoff + b"--\r\n"
