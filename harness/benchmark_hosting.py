@@ -110,6 +110,7 @@ def checkpoint_launch(results, output, cohort, markers, credentials):
 class LaunchBudget:
     def __init__(self, deadline, estimate):
         self.deadline = deadline
+        self.estimate = estimate
         self.anchor_seconds = estimate
         self.candidate_seconds = estimate
 
@@ -117,10 +118,8 @@ class LaunchBudget:
     def launch(self, *, anchor):
         started = monotonic()
         # Every launch must leave room for the final path check. Candidates also owe a control.
-        required = self.anchor_seconds + 120
-        if not anchor:
-            required += self.candidate_seconds
-        if started + required >= self.deadline:
+        required = self.estimate if anchor else self.candidate_seconds + self.anchor_seconds
+        if started + required + 120 >= self.deadline:
             phase = (
                 "the anchor and final path check"
                 if anchor
@@ -171,5 +170,8 @@ def run_action(action, environment, run_cohort):
     if not credentials["ACTIONS_RUNTIME_TOKEN"] or not credentials["ACTIONS_RESULTS_URL"]:
         raise ValueError("Run the workload through the checkpointing Actions adapter")
     return run_cohort(
-        settings, results=results, checkpoint=partial(checkpoint_launch, credentials=credentials)
+        settings,
+        results=results,
+        budget=budget_launches,
+        checkpoint=partial(checkpoint_launch, credentials=credentials),
     )

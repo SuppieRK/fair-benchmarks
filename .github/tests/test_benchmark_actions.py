@@ -168,7 +168,8 @@ def test_scenario_audit_uses_the_disposable_connection_and_checks_only_its_cohor
     runner["ACTIONS_RUNTIME_TOKEN"] = "fixture-token"
     runner["ACTIONS_RESULTS_URL"] = "https://fixture"
 
-    def cohort(env, *, results, checkpoint):
+    def cohort(env, *, results, checkpoint, budget):
+        assert callable(budget)
         assert callable(checkpoint)
         assert "ACTIONS_RUNTIME_TOKEN" not in env
         assert "ACTIONS_RUNTIME_TOKEN" not in runner
@@ -335,3 +336,9 @@ def test_slow_control_is_reserved_before_starting_a_candidate(monkeypatch):
         now = benchmark_hosting.COHORT_BUDGET // 2
     with pytest.raises(TimeoutError, match="another launch"), budget.launch(anchor=False):
         pytest.fail("Started a candidate without reserving the observed control time")
+
+    # A slow opening control reserves time while scheduling candidates. Once the final
+    # control is due, try it if the original launch estimate and final path check still fit.
+    now = benchmark_hosting.COHORT_BUDGET - 600
+    with budget.launch(anchor=True):
+        pass

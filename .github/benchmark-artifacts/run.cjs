@@ -6,7 +6,12 @@ function command() {
     const root = join(process.env.RUNNER_TEMP, "checkpoint-source");
     return [
       process.execPath,
-      [join(__dirname, "upload.mjs"), `checkpoint-selftest-${process.env.GITHUB_RUN_ATTEMPT}`, root, join(root, "probe.bin")],
+      [
+        join(__dirname, "upload.mjs"),
+        `checkpoint-selftest-${process.env.GITHUB_RUN_ATTEMPT}`,
+        root,
+        join(root, "probe.bin"),
+      ],
     ];
   }
   const python = process.env.BENCHMARK_PYTHON;
