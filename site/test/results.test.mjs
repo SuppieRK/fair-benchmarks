@@ -476,10 +476,14 @@ test("uses the board for relative performance and the snapshot for points", () =
   const first = serverSnapshot("java/javalin", "7", 1);
   first.scenarios.health.adapters[first.server.id].median_goodput = 50;
   const second = serverSnapshot("python/aiohttp", "4", 2);
+  second.scores[second.server.id].startup[0].measurement = 75_000_000;
   const own = scoreBreakdown(first, first.server.id);
   assert.equal(own.workload[0].share, null);
+  assert.equal(own.startup[0].share, null);
   const [board] = qualifiedBoards([first, second]);
   const detail = scoreBreakdown(first, first.server.id, board.run);
   assert.equal(detail.workload[0].share, 0.5);
+  assert.equal(detail.startup[0].share, 0.5);
+  assert.equal(detail.startup[0].result, "150");
   assert.deepEqual(detail.score, own.score);
 });
