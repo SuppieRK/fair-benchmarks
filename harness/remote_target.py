@@ -23,6 +23,7 @@ from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     RemoteOperations,
     check_contract,
+    check_prepared_build,
     check_target_ready,
 )
 
@@ -229,6 +230,50 @@ def check_reference_path(profile, *, environment):
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+@contextmanager
+def worker_channel(command):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            yield ControlChannel(process)
+        finally:
+            # EOF releases the remote lease even if the caller was cancelled during startup.
+            with suppress(BrokenPipeError):
+                process.stdin.close()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+@contextmanager
+def prepared_target_builds(profile, adapters, ssh_config=None):
+    if not isinstance(profile, TargetProfile):
+        profile = TargetProfile.read(profile)
+    specs = [{"language": adapter.language, "adapter": adapter.name} for adapter in adapters]
+    with worker_channel(profile.command(ssh_config)) as channel:
+        channel.send(
+            "prepare",
+            contract_version=TARGET_CONTRACT_VERSION,
+            revision=profile.revision,
+            workspace_dir=profile.workspace_dir,
+            adapters=specs,
+        )
+        reply = channel.reply(profile.lease_seconds + CONTROL_SECONDS)
+        if "error" in reply:
+            raise ValueError(f"External build preparation failed: {reply['error']}")
+        check_contract(reply)
+        expected = {f"{spec['language']}/{spec['adapter']}" for spec in specs}
+        builds = reply.get("builds")
+        if not isinstance(builds, dict) or set(builds) != expected:
+            raise ValueError("External target did not prepare every requested adapter")
+        for build in builds.values():
+            check_prepared_build(build)
+        yield builds
+        channel.send("stop")
+        if channel.process.wait(timeout=15):
+            raise ValueError("External target failed to release prepared builds")
 
 
 class RemoteTargetSession(RemoteOperations):

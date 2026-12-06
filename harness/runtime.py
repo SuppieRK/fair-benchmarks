@@ -357,3 +357,64 @@ def prepare_python(adapter, workspace, dependencies_only):
         },
     )
     return PreparedAdapter(adapter, versions[framework], [interpreter, "-I", entry], environment)
+
+
+def prepared_files_digest(workspace, command, language):
+    """Cover additions and replacements in the build tree and external runtime artifacts."""
+    paths = [*workspace.joinpath("build").rglob("*"), *workspace.joinpath("evidence").rglob("*")]
+    paths.append(Path(command[0]).resolve(strict=True))
+    if language == "java":
+        classpath = command[command.index("-cp") + 1]
+        paths.extend(Path(path) for path in classpath.split(os.pathsep)[1:])
+    digest = hashlib.sha256()
+    for path in sorted(set(paths)):
+        if path.is_symlink():
+            value = ["link", os.readlink(path)]
+        elif path.is_file():
+            value = ["file", sha256_file(path)]
+        elif path.is_dir():
+            value = ["directory"]
+        else:
+            raise ValueError(f"Unexpected file in prepared build: {path.name}")
+        digest.update(json.dumps([os.fspath(path), *value]).encode() + b"\n")
+    return digest.hexdigest()
+
+
+def seal_prepared_build(prepared, workspace):
+    command = [os.fspath(arg) for arg in prepared.command]
+    launch = workspace / "launch.json"
+    write_json(
+        launch,
+        {
+            "language": prepared.adapter.language,
+            "adapter": prepared.adapter.name,
+            "version": prepared.version,
+            "command": command,
+            "files_sha256": prepared_files_digest(workspace, command, prepared.adapter.language),
+        },
+    )
+    return {
+        "build_sha256": sha256_file(workspace / "evidence/application-build.sha256"),
+        "dependencies_sha256": sha256_file(workspace / "evidence/runtime-artifacts.txt"),
+        "launch_sha256": sha256_file(launch),
+    }
+
+
+def reuse_prepared_build(adapter, workspace, descriptor):
+    launch_path = workspace / "launch.json"
+    if (
+        sha256_file(launch_path) != descriptor["launch_sha256"]
+        or sha256_file(workspace / "evidence/application-build.sha256")
+        != descriptor["build_sha256"]
+        or sha256_file(workspace / "evidence/runtime-artifacts.txt")
+        != descriptor["dependencies_sha256"]
+    ):
+        raise ValueError("The prepared build metadata has changed")
+    launch = read_json(launch_path)
+    if (launch["language"], launch["adapter"]) != (adapter.language, adapter.name):
+        raise ValueError("The prepared build belongs to another adapter")
+    if launch["files_sha256"] != prepared_files_digest(
+        workspace, launch["command"], adapter.language
+    ):
+        raise ValueError("The prepared build files have changed")
+    return PreparedAdapter(adapter, launch["version"], launch["command"], {})

@@ -36,6 +36,16 @@ def check_contract(record):
         raise ValueError("Incompatible benchmark target session contract")
 
 
+def check_prepared_build(build):
+    if not isinstance(build, dict) or not re.fullmatch(
+        r"prepared-[A-Za-z0-9_-]{1,64}", str(build.get("build_id", ""))
+    ):
+        raise ValueError("Invalid prepared build ID")
+    for key in ("build_sha256", "dependencies_sha256", "launch_sha256"):
+        if not isinstance(build.get(key), str) or not re.fullmatch("[0-9a-f]{64}", build[key]):
+            raise ValueError("Invalid prepared build checksum")
+
+
 def target_ready(identity):
     return {
         "ready": True,

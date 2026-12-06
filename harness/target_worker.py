@@ -16,7 +16,14 @@ from pathlib import Path
 from harness.host_inventory import external_deployment
 from harness.measure import bundle
 from harness.reference_path import reference_server, target_cpu_reference
-from harness.runtime import ROOT, require_python, sha256_file, write_json
+from harness.runtime import (
+    ROOT,
+    Adapter,
+    require_python,
+    seal_prepared_build,
+    sha256_file,
+    write_json,
+)
 from harness.target_contract import (
     TARGET_CONTRACT_VERSION,
     check_contract,
@@ -91,6 +98,43 @@ def check_port(request):
     return port
 
 
+def workspace_base(request):
+    base = Path(request["workspace_dir"])
+    if not base.is_absolute():
+        raise ValueError("The target workspace must be an absolute path")
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
+def serve_prepared_builds(request, reader, output):
+    check_revision(request)
+    base = workspace_base(request)
+    signal.alarm(40 * 60)
+    try:
+        with tempfile.TemporaryDirectory(dir=base, prefix="prepared-") as temporary:
+            directory = Path(temporary)
+            builds = {}
+            with target_lock():
+                for spec in request["adapters"]:
+                    adapter = Adapter(spec["language"], spec["adapter"])
+                    key = f"{adapter.language}/{adapter.name}"
+                    if key in builds:
+                        raise ValueError("Duplicate adapter in prepared build request")
+                    workspace = directory / key
+                    prepared = adapter.prepare(workspace)
+                    builds[key] = {
+                        **seal_prepared_build(prepared, workspace),
+                        "build_id": directory.name,
+                    }
+            send(output, {"contract_version": TARGET_CONTRACT_VERSION, "builds": builds})
+            # EOF also releases the private build workspaces on controller cancellation.
+            line = reader.readline()
+            if line and json.loads(line) != {"command": "stop"}:
+                raise ValueError("Expected the prepared build session to stop")
+    finally:
+        signal.alarm(0)
+
+
 def target_archive(request, reader, output):
     check_revision(request)
     scenario = request["scenario"]
@@ -103,10 +147,7 @@ def target_archive(request, reader, output):
     run_id = request["run_id"]
     if not isinstance(run_id, str) or not re.fullmatch(r"[0-9a-f]{32}", run_id):
         raise ValueError("Invalid target run ID")
-    base = Path(request["workspace_dir"])
-    if not base.is_absolute():
-        raise ValueError("The target workspace must be an absolute path")
-    base.mkdir(parents=True, exist_ok=True)
+    base = workspace_base(request)
     record = base / run_id
     error_message = None
     with target_lock():
@@ -176,6 +217,9 @@ def main(reader, output):
                 if json.loads(reader.readline()) != {"command": "stop"}:
                     raise ValueError("Expected the reference session to stop")
             signal.alarm(0)
+            return
+        if request["command"] == "prepare":
+            serve_prepared_builds(request, reader, output)
             return
         if request["command"] != "start":
             raise ValueError("The target worker requires a start request")
