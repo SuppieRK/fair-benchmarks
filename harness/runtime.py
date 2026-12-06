@@ -100,10 +100,16 @@ class Adapter:
             return ROOT / "controls/aiohttp"
         return ROOT / self.language / self.name
 
+    @property
+    def manifest(self):
+        if (self.language, self.name) == ("python", CONTROL_ADAPTER):
+            return self.directory / "requirements.lock"
+        return self.directory / MANIFESTS[self.language]
+
     def prepare(self, workspace, *, dependencies_only=False):
-        if not (self.directory / MANIFESTS[self.language]).is_file():
+        if not self.manifest.is_file():
             raise ValueError(f"Unknown adapter {self.language}/{self.name}")
-        check_submission(self.directory, self.language)
+        check_submission(self.directory, self.language, manifest=self.manifest.name)
         if self.language == "java":
             return prepare_java(self, workspace, dependencies_only)
         return prepare_python(self, workspace, dependencies_only)
@@ -135,11 +141,7 @@ class PreparedAdapter:
         return self.command
 
 
-def prepare_java(adapter, workspace, dependencies_only):
-    build = workspace / "build"
-    evidence = workspace / "evidence"
-    build.mkdir(parents=True, exist_ok=True)
-    evidence.mkdir(parents=True, exist_ok=True)
+def java_runtime():
     environment = os.environ.copy()
     for name in ("JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
         environment.pop(name, None)
@@ -153,6 +155,15 @@ def prepare_java(adapter, workspace, dependencies_only):
         [java, "-version"], env=environment, stderr=subprocess.STDOUT, text=True
     )
     check_java_version(version)
+    return java, version, environment
+
+
+def prepare_java(adapter, workspace, dependencies_only):
+    build = workspace / "build"
+    evidence = workspace / "evidence"
+    build.mkdir(parents=True, exist_ok=True)
+    evidence.mkdir(parents=True, exist_ok=True)
+    java, version, environment = java_runtime()
     maven = [
         "mvn",
         "-B",
@@ -277,6 +288,21 @@ def forbidden_java_dependency(group, name):
     } or (group == "com.fasterxml.jackson.core" and name in {"jackson-core", "jackson-databind"})
 
 
+def python_pins(requirements):
+    rows = requirements.read_text(encoding="utf-8").splitlines()
+    pattern = r"([a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+)(?: --hash=sha256:[0-9a-f]{64})+"
+    pins = {}
+    for row in rows:
+        if (pin := re.fullmatch(pattern, row)) is None:
+            raise ValueError(f"Expected package==version and wheel SHA-256 pins in {requirements}")
+        if pin[1] in pins:
+            raise ValueError(f"Duplicate pinned wheel requirement {pin[1]}")
+        pins[pin[1]] = set(row.split(" --hash=sha256:")[1:])
+    if not pins:
+        raise ValueError(f"Expected wheel pins in {requirements}")
+    return pins
+
+
 def prepare_python(adapter, workspace, dependencies_only):
     require_python()
     build = workspace / "build"
@@ -285,16 +311,8 @@ def prepare_python(adapter, workspace, dependencies_only):
     evidence.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment.pop("AIOHTTP_NOSENDFILE", None)
-    requirements = adapter.directory / "requirements.txt"
-    rows = requirements.read_text(encoding="utf-8").splitlines()
-    pattern = r"([a-z0-9]+(?:-[a-z0-9]+)*==\d+(?:\.\d+)+)(?: --hash=sha256:[0-9a-f]{64})+"
-    pins = []
-    for row in rows:
-        if (pin := re.fullmatch(pattern, row)) is None:
-            raise ValueError(f"Expected package==version and wheel SHA-256 pins in {requirements}")
-        pins.append(pin[1])
-    if not pins:
-        raise ValueError(f"Expected wheel pins in {requirements}")
+    requirements = adapter.manifest
+    pins = list(python_pins(requirements))
     venv = build / "venv"
     log = evidence / "dependency-resolution.log"
     logged_run([sys.executable, "-I", "-m", "venv", venv], log, env=environment)
