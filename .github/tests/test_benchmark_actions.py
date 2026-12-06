@@ -384,23 +384,28 @@ worker = subprocess.Popen([sys.executable, "-c", "from time import sleep; sleep(
 Path(sys.argv[1]).write_text(str(worker.pid))
 sleep(30)
 """
-    command = [
-        sys.executable,
-        "-B",
-        "-m",
-        "harness.benchmark_hosting",
-        sys.executable,
-        "-c",
-        script,
-    ]
-    env = {**os.environ, "BENCHMARK_STARTED": str(monotonic() - 2399)}
-    result = subprocess.run([*command, pid_file], env=env, capture_output=True, timeout=5)
+    # Substitute a slow staging driver. The supervisor still runs the production preparation script.
+    driver = tmp_path / "python"
+    driver.write_text(
+        f"#!{sys.executable}\n"
+        + script.replace("Path(sys.argv[1])", "Path(os.environ['TEST_WORKER_PID'])")
+    )
+    driver.chmod(0o700)
+    command = [sys.executable, "-B", "-m", "harness.benchmark_hosting", "prepare"]
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "BENCHMARK_TARGET_MODE": "external",
+        "TEST_WORKER_PID": str(pid_file),
+        "BENCHMARK_STARTED": str(monotonic() - 2399),
+    }
+    result = subprocess.run(command, env=env, capture_output=True, timeout=5)
     assert result.returncode == 124, result.stderr
     assert not Path(f"/proc/{pid_file.read_text()}").exists()
 
     # The next step inherits the original clock and cannot start another worker.
     pid_file.unlink()
-    result = subprocess.run([*command, pid_file], env=env, capture_output=True, timeout=5)
+    result = subprocess.run(command, env=env, capture_output=True, timeout=5)
     assert result.returncode == 124, result.stderr
     assert not pid_file.exists()
 
@@ -435,10 +440,23 @@ def test_interrupted_manifest_write_preserves_the_auditable_checkpoint(
         benchmark_actions, "prepared_target_builds", lambda *a, **k: nullcontext({})
     )
     monkeypatch.setattr(Path, "write_text", interrupt_update)
+    environment = runner.copy()
     with pytest.raises(KeyboardInterrupt):
-        benchmark_actions.run_cycle(runner.copy(), results=results, checkpoint=lambda *args: None)
+        benchmark_actions.run_cycle(environment, results=results, checkpoint=lambda *args: None)
 
     assert read_json(manifest)["reference_path"] == {}
     runner["GITHUB_OUTPUT"] = str(tmp_path / "outputs")
     benchmark_hosting.run_action("audit", runner, None)
     assert (tmp_path / "outputs").read_text() == "ready=true\n"
+
+
+def test_supervisor_accepts_only_named_workflow_phases():
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "harness.benchmark_hosting", "unexpected"],
+        env={**os.environ, "BENCHMARK_STARTED": str(monotonic())},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "Expected prepare or measure" in result.stderr

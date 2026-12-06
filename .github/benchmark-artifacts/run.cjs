@@ -16,10 +16,7 @@ function command() {
   }
   const python = process.env.BENCHMARK_PYTHON;
   if (!python || !isAbsolute(python)) throw new Error("Missing the pinned Python executable");
-  return [
-    python,
-    ["-B", "-m", "harness.benchmark_hosting", python, "-B", "-m", "harness.benchmark_actions", "run"],
-  ];
+  return [python, ["-B", "-m", "harness.benchmark_hosting", "measure"]];
 }
 
 const [executable, args] = command();

@@ -233,4 +233,10 @@ def supervise(command, started):
 
 
 if __name__ == "__main__":
-    sys.exit(supervise(sys.argv[1:], float(os.environ["BENCHMARK_STARTED"])))
+    if sys.argv[1:] == ["prepare"]:
+        command = ["/bin/bash", ROOT / ".github/scripts/prepare-benchmark-cycle.sh"]
+    elif sys.argv[1:] == ["measure"]:
+        command = [sys.executable, "-B", "-m", "harness.benchmark_actions", "run"]
+    else:
+        sys.exit("Expected prepare or measure")
+    sys.exit(supervise(command, float(os.environ["BENCHMARK_STARTED"])))
