@@ -4,6 +4,7 @@ import io
 import json
 import shlex
 import signal
+import socket
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -324,3 +325,29 @@ def test_worker_lease_preserves_process_ownership(tmp_path, monkeypatch, transit
         assert signal.getsignal(signal.SIGALRM) is interrupted
     finally:
         signal.signal(signal.SIGALRM, prior)
+
+
+def test_external_adapter_runs_reference_through_versioned_target_worker(tmp_path, monkeypatch):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    worker = """
+import sys
+from pathlib import Path
+from harness import target_worker
+
+target_worker.TARGET_LOCK = Path(sys.argv[1])
+target_worker.check_revision = lambda request: None
+target_worker.main(sys.stdin.buffer, sys.stdout.buffer)
+"""
+    monkeypatch.setattr(
+        TargetProfile,
+        "command",
+        lambda _profile, _ssh: [sys.executable, "-B", "-c", worker, str(tmp_path / "lock")],
+    )
+    profile = TargetProfile(
+        **{**PROFILE, "backend_port": port, "benchmark_endpoint": f"http://127.0.0.1:{port}"},
+    )
+    data = remote_target.check_reference_path(profile, environment={})
+    assert set(data) == {"small", "bulk"}
+    assert all(len(samples) == 5 and min(samples) > 0 for samples in data.values())

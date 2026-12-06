@@ -109,9 +109,16 @@ def evidence_tree(tmp_path, *, versioned=False):
                     "goodput": 12,
                     "issued": 25,
                     "correct": 24,
+                    "groups": {"measured": {"latency_histogram_us": [[50, 24]]}},
                     "target_before": {"rss_kib": 11},
                     "target_after": {"peak_rss_kib": 15},
                 },
+                "windows/measurement-1/generator-resources.ndjson": {
+                    "kind": "sample",
+                    "phase": "measurement",
+                    "values": {"workload_process": {"cpu_seconds": 0.1, "rss_kib": 7}},
+                },
+                "windows/measurement-1/corpus-replay.json": {"seed": "seed", "shard_sizes": [2]},
                 "remote-target.json": {
                     "revision": REVISION,
                     "declared_machine": {"plan": "fixture"},
@@ -126,6 +133,12 @@ def evidence_tree(tmp_path, *, versioned=False):
                         "application-build.sha256": b"synthetic build checksum",
                         "runtime-artifacts.txt": b"synthetic resolved artifacts",
                         "target/host.json": host,
+                        "target/target-resources.ndjson": {
+                            "kind": "sample",
+                            "phase": "measurement",
+                            "clock": {"monotonic_ns": 10, "utc_ns": 20},
+                            "values": {"workload_process": {"peak_rss_kib": 15}},
+                        },
                         "target/startup.ndjson": {
                             "status": "ready",
                             "readiness_elapsed_ns": 10,

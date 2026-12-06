@@ -1,4 +1,5 @@
 import json
+import shutil
 import tarfile
 from pathlib import Path
 
@@ -291,3 +292,50 @@ def test_replay_preserves_arguments_and_omits_the_network_origin(tmp_path):
             "${BENCHMARK_HTTP_ORIGIN}/health",
         ],
     }
+
+
+def test_publishes_versioned_checkpoint_and_keeps_raw_histogram_in_evidence(tmp_path, monkeypatch):
+    cohort, _, _ = evidence_tree(tmp_path, versioned=True)
+    checkpoint = tmp_path / "benchmark-health-2-launch-1"
+    cohort.rename(checkpoint)
+    monkeypatch.setattr(publish_results, "main_sequence", lambda _revision: 5)
+    monkeypatch.setattr(publish_results, "measurement_revision", lambda _revision: "b" * 64)
+    release = tmp_path / "release"
+    publish_results.prepare_release(tmp_path, release, RUN, None, REVISION, "2")
+
+    snapshot = read_json(release / "snapshot.json")
+    assert snapshot["schema"] == 2
+    assert snapshot["server"]["id"] == "java/javalin"
+    assert snapshot["server"]["version"] == "7.0.0"
+    assert snapshot["main_sequence"] == 5
+    window = snapshot["scenarios"]["health"]["adapters"]["java/javalin"]["windows"][0]
+    assert window["latency_ms"]["verified HTTP responses"]["p95"] == 0.05
+    assert "latency_histograms" not in window
+    with tarfile.open(release / "health--java--javalin.tar.gz") as archive:
+        assert json.load(archive.extractfile("windows.json"))[0]["latency_histograms"] == {
+            "measured": {"latency_histogram_us": [[50, 24]]}
+        }
+        telemetry = json.load(archive.extractfile("telemetry.json"))[0]
+        assert telemetry["target_timeline"][0]["process"]["peak_rss_kib"] == 15
+        assert (
+            telemetry["runner_timelines"]["windows/measurement-1/generator-resources.ndjson"][0][
+                "process"
+            ]["rss_kib"]
+            == 7
+        )
+
+    monkeypatch.setattr(publish_results, "measurement_revision", lambda _revision: "c" * 64)
+    with pytest.raises(ValueError, match="harness revision"):
+        # The previous restore moved the upload into the finalized evidence tree.
+        (checkpoint / "launch-1").mkdir()
+        publish_results.prepare_release(tmp_path, tmp_path / "mismatch", RUN, None, REVISION, "2")
+
+
+def test_recovered_checkpoint_requires_identical_fallback_evidence(tmp_path):
+    cohort, archive, _ = evidence_tree(tmp_path, versioned=True)
+    checkpoint = tmp_path / "benchmark-health-2-launch-1"
+    shutil.copytree(cohort, checkpoint)
+    publish_results.restore_checkpoints(tmp_path, "2")
+    archive.write_bytes(b"conflicting evidence")
+    with pytest.raises(ValueError, match="Conflicting evidence for benchmark-health-2/launch-1"):
+        publish_results.restore_checkpoints(tmp_path, "2")

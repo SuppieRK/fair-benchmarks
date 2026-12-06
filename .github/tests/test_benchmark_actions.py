@@ -274,3 +274,38 @@ def test_rejects_profiles_that_cannot_finish_before_target_lease(runner, monkeyp
     )
     with pytest.raises(ValueError, match="target lease"):
         benchmark_actions.run_cohort(runner)
+
+
+def test_checkpoint_only_releases_disk_after_audited_evidence_is_uploaded(tmp_path, monkeypatch):
+    output = tmp_path / "launch-1"
+    output.mkdir()
+    log = output / "java-javalin.log"
+    log.write_text("completed")
+    for name in ("cohort.json", "generator-host.json"):
+        (tmp_path / name).write_text("{}")
+    uploads = []
+
+    def upload(command, *, check, timeout, env):
+        assert check and timeout > 0
+        assert env["ACTIONS_RUNTIME_TOKEN"] == "fixture-token"
+        assert log.is_file()
+        uploads.append(command[2:])
+
+    monkeypatch.setattr(benchmark_actions.subprocess, "run", upload)
+    cohort = {"scenario": "health", "github_run_attempt": "1"}
+    credentials = {"ACTIONS_RUNTIME_TOKEN": "fixture-token"}
+    with pytest.raises(ValueError, match="private connection"):
+        benchmark_actions.checkpoint_launch(tmp_path, output, cohort, (b"completed",), credentials)
+    assert log.exists()
+    assert not uploads
+    benchmark_actions.checkpoint_launch(tmp_path, output, cohort, (b"secret",), credentials)
+    assert uploads == [
+        [
+            "benchmark-health-1-launch-1",
+            tmp_path,
+            tmp_path / "cohort.json",
+            tmp_path / "generator-host.json",
+            log,
+        ]
+    ]
+    assert not output.exists()
