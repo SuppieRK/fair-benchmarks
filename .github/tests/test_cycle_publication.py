@@ -3,7 +3,16 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from publication_fixture import REVISION, RUN, SERVER, WINDOW, cycle_artifacts, packed, unpack
+from publication_fixture import (
+    RATES,
+    REVISION,
+    RUN,
+    SERVER,
+    WINDOW,
+    cycle_artifacts,
+    packed,
+    unpack,
+)
 
 from harness import publish_results
 from harness.publication import build_snapshot
@@ -34,23 +43,32 @@ def test_complete_cycle_publishes_all_workloads_and_one_control_per_workload(tmp
         assert set(scenario["anchor"]) == {"before"}
         assert scenario["anchor"]["before"]["status"] == "measured"
         result = scenario["adapters"][SERVER]
-        assert result["median_goodput"] == 100
+        assert result["median_goodput"] == RATES.get(key, 100)
         assert result["eligible_windows"]
         assert [
             window["launch"] for window in result["windows"] if "concurrency_probe" in window
         ] == [2, 5]
         assert result["qualification"]["probe_ratio"] == 1
-        assert result["launch_interval"]["low"] == result["launch_interval"]["high"] == 100
+        assert (
+            result["launch_interval"]["low"]
+            == result["launch_interval"]["high"]
+            == RATES.get(key, 100)
+        )
 
 
 def qualify_snapshot(snapshot):
+    from harness.scoring import comparison_inputs
+
     policy = snapshot["scoring"]
     snapshot["conclusion"] = "success"
     qualification = {
         "harness_revision": snapshot["harness_revision"],
+        "comparison_inputs_sha256": comparison_inputs(snapshot),
         "minimum_launches": 6,
         "target_capability": snapshot["target_capability"],
-        "anchor_goodput": dict.fromkeys(SCENARIOS, [99, 101]),
+        "anchor_goodput": {
+            k: [RATES.get(k, 100) * 0.99, RATES.get(k, 100) * 1.01] for k in SCENARIOS
+        },
         "reference_duration_ns": {
             "small": [99_999, 100_001],
             "bulk": [999, 1001],
@@ -58,7 +76,7 @@ def qualify_snapshot(snapshot):
             "generator_cpu": [9, 11],
         },
         "references": {
-            "workloads": dict.fromkeys(SCENARIOS, 100),
+            "workloads": {k: RATES.get(k, 100) for k in SCENARIOS},
             "startup": {"readiness_elapsed_ns": 10, "cpu_seconds": 0.1, "peak_rss_kib": 9},
         },
         "runner_profiles": dict.fromkeys(
@@ -117,7 +135,13 @@ def test_median_gates_retain_window_flags_and_require_complete_support(
                 "admitted_request_bytes"
             ] = 900_000
             window["measurement_cpu_share_upper_bound"] = 0.95
-            window["target_after"]["host_cpu_ticks"]["cpu1"] = [91, 0, 0, 0, 0, 0, 0, 9]
+            window["target_after"] = {
+                **window["target_after"],
+                "host_cpu_ticks": {
+                    **window["target_after"]["host_cpu_ticks"],
+                    "cpu1": [91, 0, 0, 0, 0, 0, 0, 9],
+                },
+            }
             if missing:
                 del window["measurement_cpu_share_upper_bound"]
 
@@ -527,3 +551,68 @@ def test_v3_probe_warmup_cannot_overlap_primary_measurements(tmp_path):
         SERVER
     ]
     assert not result["eligible_windows"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "native"),
+    [
+        ("catalog", "worker-1.receipts"),
+        ("upload", "files-on-disk.tsv"),
+        ("webhook", "measurement/received.tsv"),
+        ("websocket", "received.tsv"),
+    ],
+)
+def test_native_receipt_contents_must_agree_with_score(tmp_path, monkeypatch, scenario, native):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != scenario:
+            return
+        path = prefix + "windows/probe-1/" + native
+        raw = entries[path]
+        if scenario == "catalog":
+            first, rest = raw.split(b"\0", 1)
+            entries[path] = first.rsplit(b"\t", 1)[0] + b"\t{}\0" + rest
+        else:
+            rows = raw.splitlines(keepends=True)
+            if scenario == "upload":
+                rows[1] = rows[0]
+            else:
+                fields = rows[0].rstrip(b"\n").split(b"\t")
+                fields[2] = b"e30="
+                rows[0] = b"\t".join(fields) + b"\n"
+            entries[path] = b"".join(rows)
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert not snapshot_scores(snapshot)
+
+
+def test_qualification_rejects_limited_doubled_probe(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i == 2 and key == "health":
+            entries[prefix + "windows/probe-1/window.json"]["measurement_cpu_share_upper_bound"] = (
+                0.99
+            )
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    decision = snapshot["scenarios"]["health"]["adapters"][SERVER]["qualification"]
+    assert decision["probe_ratio"] is None
+    assert "concurrency_probe_inconclusive" in decision["flags"]
+    assert snapshot_scores(snapshot) == {}
+
+
+def test_rank_requires_the_qualified_seeds_and_exclusions(tmp_path, monkeypatch):
+    from harness.scoring import comparison_identity
+
+    snapshot = publish_cycle(tmp_path, monkeypatch)
+    qualify_snapshot(snapshot)
+    policy = snapshot["scoring"]
+    original = comparison_identity(snapshot, policy)
+    assert original
+    policy["exclusions"]["health"] = ["java/one", "java/two"]
+    changed = comparison_identity(snapshot, policy)
+    assert changed != original
+    policy["exclusions"]["health"].reverse()
+    assert comparison_identity(snapshot, policy) == changed
+    snapshot["scenarios"]["catalog"]["seed"] = "e" * 32
+    assert comparison_identity(snapshot, policy) is None

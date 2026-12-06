@@ -7,6 +7,7 @@
     "harness/benchmark_run.py",
     "harness/evidence_audit.py",
     "harness/publication.py",
+    "harness/receipt_replay.py",
     "harness/publish_results.py",
     "harness/remote_target.py",
     "harness/scaleway_lifecycle.py",

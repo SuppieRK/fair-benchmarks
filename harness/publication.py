@@ -13,11 +13,12 @@ from tempfile import TemporaryFile
 from harness.cycle_inputs import cycle_order
 from harness.http_window import read_transport
 from harness.jdk import BUILD_PATTERN, runtime_build
+from harness.receipt_replay import native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
-from harness.window_cpu import measured_cpu_share
+from harness.window_cpu import measured_cpu_share, target_interval, traffic_cpu_share, traffic_edges
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
     PLATEAU_MINIMUM_SECONDS,
@@ -300,6 +301,41 @@ def sample_window(documents, sample, cpu_context):
     return public_window(documents, name, window, cpu_context)
 
 
+def native_resource_shares(documents, name, window, context, invocation, summary):
+    prefix = name.removesuffix("window.json")
+    native = window.get("window") or {}
+    seconds = window.get("measured_seconds")
+    interval = target_interval(native, invocation, seconds)
+    edges = traffic_edges(context["target_timeline"], interval)
+    shares = None
+    if edges:
+        cpus = context["target"].get("cpu_ids")
+        shares = steal_shares(
+            *(
+                {"allocated_cpus": cpus, "host_cpu_ticks": point["resources"].get("host_cpu_ticks")}
+                for point in edges[:2]
+            )
+        )
+    profile = document(documents, PROFILE_DOCUMENT)
+    # Retain invocation-wide warnings for diagnostics. Capacity gates below
+    # consume the native interval readings for these metrics.
+    diagnostics = set(summary.get("diagnostic_flags", ()))
+    invocation_flags = {"target_cpu_steal"}
+    if profile.get("scenario") in ("webhook", "websocket"):
+        invocation_flags.add("generator_limited")
+    summary["invocation_capacity_flags"] = sorted(diagnostics & invocation_flags)
+    summary["diagnostic_flags"] = sorted(diagnostics - invocation_flags)
+    if profile.get("scenario") in ("webhook", "websocket"):
+        summary["generator_invocation_busy"] = summary.get("generator_busy")
+        timeline = public_timeline(documents.get(prefix + "generator-resources.ndjson", b""))
+        summary["generator_busy"] = traffic_cpu_share(
+            timeline,
+            (native["start_ns"], native["cutoff_ns"]) if interval else None,
+            len(profile["load_cpus"]),
+        )
+    return shares
+
+
 def public_window(documents, name, window, cpu_context):
     summary = take(window, WINDOW_FIELDS)
     if cpu_context is not None:
@@ -322,6 +358,9 @@ def public_window(documents, name, window, cpu_context):
                 if type(value) is int and value >= 0
             }
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
+    if cpu_context and cpu_context.get("_cycle", {}).get("contract_version") == 3:
+        summary["target_invocation_steal_by_cpu"] = shares
+        shares = native_resource_shares(documents, name, window, cpu_context, invocation, summary)
     summary["target_steal_by_cpu"] = shares
     summary["target_steal_share"] = max(shares.values()) if shares else None
     groups = window.get("groups", {})
@@ -529,7 +568,7 @@ def verified_documents(path, selected, *, cycle=False):
         documents = evidence_documents(archive, selected, spool)
         details = target_details(spool, cycle=cycle)
     if cycle:
-        documents.update(native_record_counts(path, documents))
+        documents.update(native_replays(path, documents))
     return documents, details, checksum[0]
 
 
@@ -915,102 +954,6 @@ def cycle_document(name):
     )
 
 
-def native_message_files(documents):
-    # The archive may put timing files after the rows they describe.
-    expected = {}
-    for name, data in documents.items():
-        if not name.endswith("/window.tsv"):
-            continue
-        try:
-            start, cutoff, drain = map(int, data.split())
-        except ValueError:
-            continue
-        directory = name.removesuffix("window.tsv")
-        for file in ("admitted.tsv", "received.tsv"):
-            expected[EVIDENCE_PREFIX + directory + file] = (start, cutoff, drain)
-    return expected
-
-
-def native_record_counts(path, documents):
-    expected = native_message_files(documents)
-    counts = {}
-    with tarfile.open(path, "r|gz") as archive:
-        for member in archive:
-            name = member.name.removeprefix(EVIDENCE_PREFIX)
-            keyed = re.fullmatch(
-                r"workloads/(?:upload|catalog)/windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
-                r"(worker-[1-9]\d*\.receipts|files-on-disk\.tsv)",
-                name,
-            )
-            if member.name not in expected and not keyed:
-                continue
-            if name in counts or not member.isfile():
-                raise ValueError(f"Duplicate or invalid native evidence file {name}")
-            try:
-                with archive.extractfile(member) as file:
-                    counts[name] = native_file_count(file, name, expected.get(member.name))
-            except ValueError:
-                counts[name] = None
-    return counts
-
-
-def native_file_count(file, name, bounds):
-    if bounds is not None:
-        return count_message_rows(file, name, *bounds)
-    delimiter = b"\0" if name.endswith(".receipts") else b"\n"
-    return sum(chunk.count(delimiter) for chunk in iter(lambda: file.read(65536), b""))
-
-
-def admitted_credit(fields, start, cutoff, _drain):
-    if len(fields) != 2 or not start <= int(fields[1]) < cutoff:
-        return None
-    return 1, 0
-
-
-def webhook_credit(fields, start, cutoff, drain):
-    if (
-        len(fields) != 7
-        or fields[1] not in {b"200", b"403"}
-        or fields[-1] != b"true"
-        or not start <= int(fields[3]) < cutoff
-        or not int(fields[3]) <= int(fields[4]) <= drain
-    ):
-        return None
-    return int(fields[4]) < cutoff, 0
-
-
-def websocket_credit(fields, start, cutoff, drain):
-    if (
-        len(fields) != 3
-        or fields[0] not in {b"a", b"b", b"c", b"publisher"}
-        or not start <= int(fields[1]) < drain
-    ):
-        return None
-    if int(fields[1]) >= cutoff:
-        return 0, 0
-    return (0, 1) if fields[0] == b"publisher" else (1, 0)
-
-
-def count_message_rows(file, name, start, cutoff, drain):
-    if name.endswith("/admitted.tsv"):
-        credit = admitted_credit
-    elif name.startswith("workloads/webhook/"):
-        credit = webhook_credit
-    else:
-        credit = websocket_credit
-    on_time = acknowledgments = 0
-    # Both formats store at most one bounded response/frame per line.
-    for line in iter(lambda: file.readline(131072), b""):
-        if not line.endswith(b"\n"):
-            return None
-        counts = credit(line.rstrip(b"\r\n").split(b"\t"), start, cutoff, drain)
-        if counts is None:
-            return None
-        on_time += counts[0]
-        acknowledgments += counts[1]
-    return on_time, acknowledgments
-
-
 def cycle_generator(workload, scenario):
     if scenario in ("webhook", "websocket"):
         record = document(workload, GENERATOR_DOCUMENT)
@@ -1049,12 +992,6 @@ def native_http_responses(workload, prefix, workers, deferred):
         correct, incorrect, pending = map(int, fields[2:5])
         if min(correct, pending) < 0 or incorrect or (correct if deferred else pending):
             return None
-        if deferred:
-            [late] = [
-                row.split(b"\t") for row in data.splitlines() if row.startswith(b"drain\t0\t")
-            ]
-            if workload.get(prefix + f"worker-{worker}.receipts", 0) != pending + int(late[4]):
-                return None
         responses += correct + pending
     return responses
 
@@ -1079,10 +1016,6 @@ def native_http_window(workload, prefix, arm, profile):
     if workers != profile.get("workers"):
         return None
     deferred = profile["scenario"] in {"catalog", "upload"}
-    if profile["scenario"] == "upload" and workload.get(prefix + "files-on-disk.tsv") != (
-        arm["correct"] + arm["late_correct"]
-    ):
-        return None
     responses = native_http_responses(workload, prefix, workers, deferred)
     if responses is None or responses != arm["goodput_count"]:
         return None
@@ -1092,11 +1025,6 @@ def native_http_window(workload, prefix, arm, profile):
 def native_message_window(workload, prefix, arm, scenario):
     native = prefix + ("measurement/" if scenario == "webhook" else "")
     observed = tuple(map(int, workload[native + "window.tsv"].split()))
-    if workload.get(native + "admitted.tsv") != (arm["issued"], 0):
-        return None
-    acks = arm["groups"]["acknowledgments"]["correct"] if scenario == "websocket" else 0
-    if workload.get(native + "received.tsv") != (arm["goodput_count"], acks):
-        return None
     return observed
 
 
@@ -1107,6 +1035,10 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not invocation:
             return False
         scenario = profile["scenario"]
+        if scenario in {"catalog", "upload", "webhook", "websocket"} and not workload.get(
+            prefix + "native-verified"
+        ):
+            return False
         if scenario in ("webhook", "websocket"):
             observed = native_message_window(workload, prefix, arm, scenario)
         else:

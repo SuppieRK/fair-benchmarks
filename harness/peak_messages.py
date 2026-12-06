@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections import Counter
 
-from harness.corpus import CORPUS_FILE, read_rows, webhook_corpus, websocket_corpus
+from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
 from harness.http import assert_json, unique_object
 from harness.measure import latency
 from harness.window_quality import http_transfer_bytes
@@ -89,7 +89,7 @@ def webhook_terminals(directory, expected, admitted, drained):
     terminals = {}
     seen_terminals = set()
     unexpected = duplicate = 0
-    for id_, status, body, when, completed, _, ok in read_rows(directory / RECEIVED):
+    for id_, status, body, when, completed, _, ok in iter_rows(directory / RECEIVED):
         completed = int(completed)
         if id_ not in admitted:
             unexpected += 1
@@ -141,7 +141,7 @@ def closed_webhook_report(directory, seconds, expected, request_sizes):
     if cutoff - start != seconds * 1_000_000_000 or drained < cutoff:
         raise ValueError("Webhook driver did not retain the complete measurement interval")
     admitted = {}
-    for id_, raw_time in read_rows(directory / "admitted.tsv"):
+    for id_, raw_time in iter_rows(directory / "admitted.tsv"):
         time = int(raw_time)
         if id_ not in expected or id_ in admitted or not start <= time < cutoff:
             raise ValueError(f"Unreconciled webhook admission {id_}")
@@ -256,7 +256,7 @@ def room_window_counts(issued_at, received_at, cutoff, latency_scope):
 
 def room_send_outcomes(path, issued):
     send_outcomes = {}
-    for id_, raw_time, status in read_rows(path / "send-outcomes.tsv"):
+    for id_, raw_time, status in iter_rows(path / "send-outcomes.tsv"):
         time = int(raw_time)
         if (
             id_ not in issued
@@ -320,7 +320,7 @@ def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveri
     acknowledgments = {}
     deliveries = {}
     discrepancies = Counter()
-    for peer, raw_time, raw in read_rows(path / RECEIVED):
+    for peer, raw_time, raw in iter_rows(path / RECEIVED):
         time = int(raw_time)
         if time >= drain_end:
             discrepancies["after_capture"] += 1
@@ -361,7 +361,7 @@ def completed_publishes(acknowledgments, deliveries, rooms, expected):
 def room_socket_events(path, rooms, drain_end):
     peers = {"observer", "publisher"}.union(*rooms.values())
     socket_events = []
-    for peer, raw_time, kind, detail in read_rows(path / "socket-events.tsv"):
+    for peer, raw_time, kind, detail in iter_rows(path / "socket-events.tsv"):
         time = int(raw_time)
         if peer not in peers or kind not in {"close", "error"} or time >= drain_end:
             raise ValueError("Unreconciled WebSocket socket event")
@@ -376,7 +376,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes):
         raise ValueError("Invalid WebSocket cutoff or receive drain")
 
     issued = {}
-    for id_, raw_time in read_rows(path / "admitted.tsv"):
+    for id_, raw_time in iter_rows(path / "admitted.tsv"):
         time = int(raw_time)
         if id_ not in expected or id_ in issued or not start <= time < cutoff:
             raise ValueError(f"Unreconciled WebSocket admission {id_}")
@@ -511,7 +511,7 @@ def paced_room_frames(path, sent, rooms, expected):
     acknowledged = {}
     deliveries = {}
     wrong = 0
-    for socket, time, raw in read_rows(path / RECEIVED):
+    for socket, time, raw in iter_rows(path / RECEIVED):
         body = json.loads(base64.b64decode(raw))
         id_ = body.get("id")
         if id_ not in sent or id_ not in expected:

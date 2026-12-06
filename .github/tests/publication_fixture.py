@@ -1,13 +1,19 @@
+import base64
 import hashlib
 import io
 import json
 import sys
 import tarfile
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness.corpus import CORPUS_FILE, catalog_corpus, catalog_fixture, read_rows
 from harness.cycle_inputs import cycle_order
-from harness.http_window import TERMINALS
+from harness.http_window import TERMINALS, cyclic_slot, shard_slot
+from harness.peak import window_seed
+from harness.peak_http import HttpFixtures
+from harness.peak_messages import prepare_messages, room_report, webhook_report
 from harness.publication import build_snapshot
 from harness.publish_results import restore_checkpoints
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -186,7 +192,117 @@ def phase_span(start, end):
     }
 
 
-def native_window(scenario, sample, at):
+def resource_samples(start, end):
+    return b"".join(
+        json.dumps(
+            {
+                "clock": {"monotonic_ns": tick * 10**9},
+                "sample_finished_monotonic_ns": tick * 10**9,
+                "clock_ticks_per_second": 100,
+                "phase": "measurement-start",
+                "values": {
+                    "workload_process": {"cpu_seconds": tick / 10},
+                    "host_cpu_ticks": {
+                        cpu: [tick * 100, 0, 0, 0, 0, 0, 0, 0] for cpu in ("cpu0", "cpu1")
+                    },
+                },
+            }
+        ).encode()
+        + b"\n"
+        for tick in range(start, end + 1)
+    )
+
+
+# Small real seeded transcripts keep the publication integration tests affordable.
+RATES = {"upload": 0.2, "catalog": 2, "webhook": 2, "websocket": 2.4}
+
+
+@lru_cache(maxsize=32)
+def native_http_inputs(scenario, seed, name, worker):
+    with TemporaryDirectory() as temp:
+        path = Path(temp)
+        if scenario == "upload":
+            fixtures = HttpFixtures("upload", path, seed)
+            fixtures.upload_shard(path, window_seed(seed, Path(name)), worker, 8)
+            return [
+                (id_, int(size), digest)
+                for _, _, id_, size, digest in read_rows(path / CORPUS_FILE)
+            ]
+        catalog_corpus(path, seed, catalog_fixture(seed))
+        phase = "warmup" if name.startswith("warmup") else "measurement"
+        return [row[1].encode() for row in read_rows(path / phase / CORPUS_FILE)]
+
+
+def native_http_receipts(scenario, seed, name, worker, issued):
+    expected = native_http_inputs(scenario, seed, name, worker)
+    receipts = bytearray()
+    stored = bytearray()
+    for connection in range(worker - 1, len(issued), 2):
+        for sequence in range(issued[connection]):
+            if scenario == "upload":
+                id_, size, digest = expected[shard_slot(connection, sequence, len(issued), 2)]
+                raw = json.dumps({"id": id_, "bytes": size, "sha256": digest}).encode()
+                stored.extend(f"{id_}\t{size}\t{digest}\n".encode())
+            else:
+                raw = expected[cyclic_slot(connection, sequence, len(expected))]
+            receipts.extend(f"{connection}\t{sequence}\tmeasured\t123\t".encode() + raw + b"\0")
+    return bytes(receipts), bytes(stored)
+
+
+def base64_json(value):
+    return base64.b64encode(json.dumps(value).encode()).decode()
+
+
+def message_fixture(scenario, seed, name, sample, start, cutoff, drain):
+    sec = sample["measured_seconds"]
+    with TemporaryDirectory() as temp:
+        path = Path(temp)
+        rate = 10 if scenario == "webhook" else 8
+        prepare_messages(
+            scenario, path, window_seed(seed, Path(name)), run_seed=seed, rate=rate, seconds=sec
+        )
+        dest = path / "measurement" if scenario == "webhook" else path
+        rows = read_rows(dest / CORPUS_FILE)
+        ids, frames, sent = [], [], []
+        if scenario == "websocket":
+            alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
+            peers = {alpha: ["a", "b"], beta: ["c"], empty: []}
+            (dest / "subscriptions.tsv").write_text(
+                "".join(
+                    f"{peer}\t{base64_json(dict(type='subscribed', room=room))}\n"
+                    for room, names in peers.items()
+                    for peer in names
+                )
+            )
+            (dest / "socket-events.tsv").touch()
+            for _, id_, room, body in rows[: 8 * sec // 5]:
+                ids.append(id_)
+                for peer in peers[room]:
+                    raw = base64_json({**json.loads(body), "type": "message"})
+                    frames.append(f"{peer}\t{start + 1000}\t{raw}\n")
+                raw = base64_json(dict(type="published", id=id_, recipients=len(peers[room])))
+                frames.append(f"publisher\t{start + 1000}\t{raw}\n")
+                sent.append(f"{id_}\t{start + 10}\tsent\n")
+            (dest / "send-outcomes.tsv").write_text("".join(sent))
+        else:
+            for id_, status, _, body, _ in rows[: sec * 2]:
+                ids.append(id_)
+                frames.append(
+                    f"{id_}\t{status}\t{base64_json(json.loads(body))}\t{start}\t{start + 1000}\t0\ttrue\n"
+                )
+        (dest / "window.tsv").write_text(f"{start}\t{cutoff}\t{drain}\n")
+        (dest / "admitted.tsv").write_text("".join(f"{id_}\t{start}\n" for id_ in ids))
+        (dest / "received.tsv").write_text("".join(frames))
+        report = webhook_report if scenario == "webhook" else room_report
+        sample.update(report(path, sec, closed=True))
+        return {
+            f.relative_to(path).as_posix(): f.read_bytes()
+            for f in dest.glob("*.tsv")
+            if f.name not in (CORPUS_FILE, "rooms.tsv")
+        }
+
+
+def native_window(scenario, sample, at, name, seed):
     seconds = sample["measured_seconds"]
     end = at + seconds
     start, cutoff, drain = (t * 10**9 for t in (at, end, end + 1))
@@ -205,23 +321,17 @@ def native_window(scenario, sample, at):
             monotonic_ns=stamp + 1,
             monotonic_after_ns=stamp + 2,
         )
-    files = {"generator-invocation.json": phase_span(at, end + 1)}
+    invocation = phase_span(at, end + 1)
+    invocation["target_roundtrips"] = dict.fromkeys(
+        ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
+    )
+    files = {
+        "generator-invocation.json": invocation,
+        "generator-resources.ndjson": resource_samples(at, end),
+    }
+
     if scenario in ("webhook", "websocket"):
-        folder = "measurement/" if scenario == "webhook" else ""
-        files[folder + "window.tsv"] = f"{start}\t{cutoff}\t{drain}\n".encode()
-        files[folder + "admitted.tsv"] = b"".join(f"{i}\t{start}\n".encode() for i in range(count))
-        if scenario == "webhook":
-            files[folder + "received.tsv"] = b"".join(
-                f"{i}\t200\te30=\t{start}\t{start + 1}\t0\ttrue\n".encode() for i in range(count)
-            )
-        else:
-            sample["groups"] = {
-                "acknowledgments": {"correct": count},
-                "deliveries": {"correct": count},
-            }
-            files["received.tsv"] = (
-                f"a\t{start + 1}\te30=\npublisher\t{start + 1}\te30=\n".encode() * count
-            )
+        files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain))
     else:
         conns = sample["concurrency"]
         issued = [count // conns + int(n < count % conns) for n in range(conns)]
@@ -251,17 +361,29 @@ def native_window(scenario, sample, at):
         }
         deferred = scenario in ("upload", "catalog")
         if scenario == "upload":
-            files["files-on-disk.tsv"] = b"fixture\t3\t" + b"0" * 64 + b"\n"
-            files["files-on-disk.tsv"] *= count
+            files["files-on-disk.tsv"] = b""
         for worker in (1, 2):
             responses = sum(issued[worker - 1 :: 2])
             row = (0, responses) if deferred else (responses, 0)
             if deferred:
-                files[f"worker-{worker}.receipts"] = b"0\t0\tmeasured\t123\t{}\0" * responses
+                receipts, stored = native_http_receipts(scenario, seed, name, worker, issued)
+                files[f"worker-{worker}.receipts"] = receipts
+                if stored:
+                    files["files-on-disk.tsv"] += stored
             files[f"worker-{worker}.window.tsv"] = (
                 f"measured\t0\t{row[0]}\t0\t{row[1]}\t{responses * 3}\t{responses * 3}\t1={responses}\t\n"
                 "drain\t0\t0\t0\t0\t0\t0\t\t\n"
             ).encode()
+        if deferred:
+            transport = files["zrk.json"]["closed_window"]
+            saved = files.get("files-on-disk.tsv", b"").splitlines()
+            upload = sum(int(line.split(b"\t")[1]) for line in saved) + count * 512
+            download = (
+                sum(len(file) for name, file in files.items() if name.endswith(".receipts"))
+                + count * 128
+            )
+            transport.update(admitted_request_bytes=upload, measured_response_bytes=download)
+            sample["http_message_bytes"] = {"upload": upload, "download": download}
     return files
 
 
@@ -340,7 +462,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         "harness_revision": "b" * 64,
         "adapters": [ADAPTER],
         "server_roster": [SERVER],
-        "load_profiles": dict.fromkeys(SCENARIOS, profile),
+        "load_profiles": {k: {**profile, "fixture_rate": 8} for k in SCENARIOS},
         "seeds": {key: f"{i:032x}" for i, key in enumerate(SCENARIOS)},
         "order_seed": "c" * 32,
         "prepared_builds": {SERVER: builds, CONTROL_ID: builds},
@@ -441,6 +563,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 }
             if i == 0:
                 target["bundle.json"]["wheelhouse_sha256"] = manifests[adapter]["wheelhouse_sha256"]
+        if bundles:
+            target["target/target-resources.ndjson"] = resource_samples(start, start + 360)
         entries = {
             "launch.json": {
                 **launch,
@@ -485,6 +609,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
+                "fixture_rate": 8,
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(
@@ -498,11 +623,12 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "concurrency": 4,
                 "seed": cohort["seeds"][scenario],
             }
+            baseline_rate = RATES.get(scenario, 100)
             entries[prefix + "result.json"] = {
                 "status": "measured",
-                "median_goodput": 100,
+                "median_goodput": baseline_rate,
                 "warmups": [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
-                "windows": [{"verdict": "pass", "goodput": 100, "evidence": WINDOW}],
+                "windows": [{"verdict": "pass", "goodput": baseline_rate, "evidence": WINDOW}],
             }
             entries[prefix + "generator-host.json"] = host
             traffic = {"upload": 2_000, "download": 3_000}
@@ -511,8 +637,8 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 "generator_busy": 0.1,
                 "concurrency": 4,
                 "measured_seconds": seconds,
-                "goodput": 100,
-                "goodput_count": 100 * seconds,
+                "goodput": baseline_rate,
+                "goodput_count": int(baseline_rate * seconds),
                 "estimated_transfer_bytes": traffic,
                 "http_message_bytes": traffic,
                 "groups": {"acknowledgments": {"correct": 100 * seconds}},
@@ -532,10 +658,10 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
             entries[prefix + "windows/warmup-1/window.json"] = {
                 **sample,
                 "measured_seconds": warmup,
-                "goodput_count": 100 * warmup,
+                "goodput_count": int(baseline_rate * warmup),
             }
             if i in (2, 5):
-                rate = probes[0 if i == 2 else 1]
+                rate = probes[0 if i == 2 else 1] if scenario == "health" else baseline_rate
                 entries[prefix + "windows/probe-1/window.json"] = {
                     **sample,
                     "concurrency": 8,
@@ -546,7 +672,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                     **sample,
                     "concurrency": 8,
                     "measured_seconds": 5,
-                    "goodput_count": 500,
+                    "goodput_count": int(baseline_rate * 5),
                 }
             at = workload_starts[scenario]
             for name in ("warmup-1", "measurement-1", "warmup-probe-1", "probe-1"):
@@ -556,7 +682,9 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
                 if sample_window := entries.get(directory_name + "window.json"):
                     end = at + sample_window["measured_seconds"] + 1
                     entries[directory_name + "phase.json"] = phase_span(at, end)
-                    for file, value in native_window(scenario, sample_window, at).items():
+                    for file, value in native_window(
+                        scenario, sample_window, at, name, cohort["seeds"][scenario]
+                    ).items():
                         entries[directory_name + file] = value
                     at = end
             if edit:

@@ -1,0 +1,231 @@
+"""Reconcile private native records against the seeded workload before publication."""
+
+import hashlib
+import json
+import re
+import shutil
+import tarfile
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from harness.corpus import (
+    CORPUS_FILE,
+    FILES,
+    catalog_corpus,
+    catalog_fixture,
+    iter_rows,
+    plan,
+    read_rows,
+    webhook_corpus,
+    websocket_corpus,
+)
+from harness.http import assert_json
+from harness.http_window import cyclic_slot, keyed_receipts, read_transport, shard_slot
+from harness.peak import window_seed
+from harness.peak_http import upload_bytes
+from harness.peak_messages import room_report, signing_key, webhook_report
+
+RECORD = re.compile(
+    r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
+    r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
+    r"((?:measurement/)?(?:admitted|received|window)\.tsv|"
+    r"(?:subscriptions|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
+)
+
+
+@lru_cache(maxsize=4)
+def catalog_pages(seed, phase):
+    with TemporaryDirectory() as name:
+        root = Path(name)
+        catalog_corpus(root, seed, catalog_fixture(seed))
+        return [json.loads(body) for _, body, _ in read_rows(root / phase / CORPUS_FILE)]
+
+
+@lru_cache(maxsize=128)
+def upload_block(seed, worker, block):
+    block_seed = hashlib.sha256(f"{seed}:{worker}:{block}".encode()).hexdigest()[:32]
+    return block_seed, list(plan(block_seed, 128, 128, 0, FILES, 64))[:128]
+
+
+@lru_cache(maxsize=32768)
+def expected_file(seed, worker, slot):
+    block_seed, rows = upload_block(seed, worker, slot // 128)
+    row = rows[slot % 128]
+    identity = hashlib.sha256(f"{block_seed}:{row.slot}".encode()).hexdigest()
+    digest = hashlib.sha256(upload_bytes(block_seed, row.slot, row.size)).hexdigest()
+    return f"up-{identity[:20]}", row.size, digest
+
+
+def replay_http(path, name, profile, arm, documents, prefix):
+    transport = read_transport(
+        json.loads(documents[prefix + "zrk.json"]), arm["measured_seconds"], arm["concurrency"]
+    )
+    issued = transport["issued_by_connection"]
+    workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+    limits = {
+        phase: transport[key] - transport["start_ns"]
+        for phase, key in (("measured", "cutoff_ns"), ("drain", "drain_end_ns"))
+    }
+    seed = window_seed(profile["seed"], Path(name))
+    files = set()
+    phases = {"measured": 0, "drain": 0}
+    upload = profile["scenario"] == "upload"
+    pages = (
+        None
+        if upload
+        else catalog_pages(
+            profile["seed"], "warmup" if name.startswith("warmup") else "measurement"
+        )
+    )
+    verified_pages = {}
+    received_bytes = 0
+    for worker in range(1, workers + 1):
+        rows = documents[prefix + f"worker-{worker}.window.tsv"].splitlines()
+        expected = {
+            parts[0].decode(): int(parts[4])
+            for row in rows
+            if (parts := row.split(b"\t"))[1] == b"0"
+        }
+        for receipt in keyed_receipts(path, worker, workers, issued, expected, limits):
+            if upload:
+                slot = shard_slot(receipt.connection, receipt.sequence, len(issued), workers)
+                record = expected_file(seed, worker, slot)
+                verify_saved_receipt(files, receipt, record)
+            else:
+                slot = cyclic_slot(receipt.connection, receipt.sequence, len(pages))
+                if verified_pages.get(slot) != receipt.body:
+                    assert_json(receipt.body, pages[slot])
+                    verified_pages[slot] = receipt.body
+            phases[receipt.phase] += 1
+            if receipt.phase == "measured":
+                received_bytes += len(receipt.body)
+    if upload and not matches_disk(files, path, transport["admitted_request_bytes"]):
+        return False
+    return received_bytes <= transport["measured_response_bytes"] and phases == {
+        "measured": arm["correct"],
+        "drain": arm["late_correct"],
+    }
+
+
+def verify_saved_receipt(files, receipt, record):
+    id_, size, digest = record
+    if record in files:
+        raise ValueError("Repeated upload identity in native receipts")
+    files.add(record)
+    assert_json(receipt.body, {"id": id_, "bytes": size, "sha256": digest})
+
+
+def matches_disk(files, path, request_bytes):
+    if sum(record[1] for record in files) > request_bytes:
+        return False
+    with (path / "files-on-disk.tsv").open() as manifest:
+        for line in manifest:
+            id_, size, digest = line.rstrip("\n").split("\t")
+            files.remove((id_, int(size), digest))
+    return not files
+
+
+def message_report(path, name, profile, arm):
+    webhook = profile["scenario"] == "webhook"
+    group = 5 if webhook else 8
+    rate = profile["fixture_rate"]
+    seconds = arm["measured_seconds"]
+    if (
+        type(rate) is not int
+        or rate < 1
+        or type(seconds) not in (int, float)
+        or not seconds.is_integer()
+        or seconds <= 0
+    ):
+        raise ValueError("Invalid message replay profile")
+    planned = ((rate + group - 1) // group) * group * int(seconds)
+    directory = path / "measurement" if webhook else path
+    admitted = [id_ for id_, _ in iter_rows(directory / "admitted.tsv")]
+    # The drivers consume a prefix. At cutoff, in-flight webhook clients can
+    # already have taken fixture indices. Preserve the final complete 128-row
+    # seed block and the groups of five that select invalid signatures.
+    limit = len(admitted) + (arm["concurrency"] if webhook else 0)
+    count = min(planned, ((limit + 639) // 640) * 640)
+    seed = window_seed(profile["seed"], Path(name))
+    if webhook:
+        webhook_corpus(directory, seed, count, 0, signing_key(profile["seed"]), inline=True)
+    else:
+        websocket_corpus(path, seed, count, warmup=0, seconds=1)
+    column = 0 if webhook else 1
+    generated = [row[column] for row in iter_rows(directory / CORPUS_FILE)]
+    if not valid_admissions(admitted, generated, arm["concurrency"], webhook):
+        raise ValueError("Native admissions differ from the seeded request sequence")
+    report = webhook_report if webhook else room_report
+    result = report(path, seconds, closed=True)
+    if webhook:
+        result["groups"]["invalid"]["planned"] = planned // 5
+        result["groups"]["valid"]["planned"] = planned - planned // 5
+    result["corpus_exhausted"] = len(admitted) == planned
+    return result
+
+
+def valid_admissions(observed, fixtures, clients, webhook):
+    if not webhook:
+        return observed == fixtures[: len(observed)]
+    ids = set(observed)
+    return (
+        len(ids) == len(observed)
+        and ids <= set(fixtures[: len(observed) + clients])
+        and set(fixtures[: max(0, len(observed) - clients)]) <= ids
+    )
+
+
+def replay_messages(path, name, profile, arm):
+    result = message_report(path, name, profile, arm)
+    count = result.get("goodput_count", result["correct"])
+    # These are the native counters, distributions and traffic estimates consumed
+    # by the window verdict, scoring gates and report. Also reject a claimed pass
+    # when the native records contain a bad response or recipient.
+    return (
+        count == arm.get("goodput_count")
+        and not result["wrong"]
+        and not result["corpus_exhausted"]
+        and not result.get("incomplete_workload_mix")
+        and not any(result["errors"].values())
+        and all(arm.get(key) == value for key, value in json.loads(json.dumps(result)).items())
+    )
+
+
+def native_replays(archive_path, documents):
+    checked = {}
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        with tarfile.open(archive_path, "r|gz") as archive:
+            for member in archive:
+                if match := RECORD.fullmatch(member.name):
+                    scenario, name, filename = match.groups()
+                    destination = root / scenario / name / filename
+                    if destination.exists() or not member.isfile():
+                        raise ValueError("Duplicate or invalid native receipt file")
+                    destination.parent.mkdir(exist_ok=True, parents=True)
+                    with archive.extractfile(member) as source, destination.open("xb") as file:
+                        shutil.copyfileobj(source, file)
+        for directory in root.iterdir():
+            profile = json.loads(documents.get(f"workloads/{directory.name}/profile.json", b"{}"))
+            for path in directory.iterdir():
+                prefix = f"workloads/{directory.name}/windows/{path.name}/"
+                try:
+                    arm = json.loads(documents[prefix + "window.json"])
+                    if directory.name in ("upload", "catalog"):
+                        valid = replay_http(path, path.name, profile, arm, documents, prefix)
+                    else:
+                        valid = replay_messages(path, path.name, profile, arm)
+                except (
+                    AssertionError,
+                    KeyError,
+                    ValueError,
+                    IndexError,
+                    FileNotFoundError,
+                    TypeError,
+                    RecursionError,
+                ):
+                    valid = False
+                checked[prefix + "native-verified"] = valid
+                shutil.rmtree(path)
+    return checked
