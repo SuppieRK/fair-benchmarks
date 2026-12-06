@@ -2,8 +2,10 @@
 
 import base64
 import hashlib
+import select
 import socket
 import struct
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -68,6 +70,51 @@ def test_control_frames_preserve_quiet_and_echo_ping(connection):
     server.sendall(b"\x81\x02{}")
     with pytest.raises(AssertionError, match="quiet"):
         quiet(1, peer)
+
+
+def test_quiet_finishes_started_ping_and_leaves_later_application_frame(connection):
+    peer, server = connection
+    server.sendall(b"\x89")
+    with ThreadPoolExecutor(1) as pool:
+
+        def finish():
+            deadline = time.monotonic() + 2
+            while select.select([peer.socket], [], [], 0)[0]:
+                assert time.monotonic() < deadline, "Client never read the start of the Ping"
+                time.sleep(0.001)
+            time.sleep(0.06)
+            server.sendall(b"\x02ok\x81\x02{}")
+
+        future = pool.submit(finish)
+        quiet(0.02, peer)
+        future.result()
+    assert server.recv(2) == b"\x8a\x82"
+    assert peer.receive_json() == {}
+
+
+def test_partial_ping_does_not_hide_another_peers_application_frame(connection):
+    peer, server = connection
+    server.sendall(b"\x89")
+    second_client, second_server = socket.socketpair()
+    with second_client, second_server:
+        other = WireSocket.__new__(WireSocket)
+        other.socket = second_client
+        second_server.sendall(b"\x81\x02{}")
+        with pytest.raises(AssertionError, match="Unexpected server frame"):
+            quiet(0.1, peer, other)
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_unfinished_quiet_control_fails_on_eof_or_deadline(connection, close, monkeypatch):
+    from harness.conformance import websocket_transport
+
+    peer, server = connection
+    monkeypatch.setattr(websocket_transport, "CONTROL_COMPLETION_SECONDS", 0.05, raising=False)
+    server.sendall(b"\x89\x04a")
+    if close:
+        server.shutdown(socket.SHUT_WR)
+    with pytest.raises(AssertionError, match="ended|Incomplete"):
+        quiet(0.01, peer)
 
 
 @pytest.mark.parametrize("fragmented", [False, True])

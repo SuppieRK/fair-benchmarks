@@ -13,6 +13,7 @@ from contextlib import ExitStack, closing
 
 # A legal 16 KiB printable-ASCII payload can use six JSON wire bytes per character.
 MAX_SERVER_MESSAGE = 128 * 1024
+CONTROL_COMPLETION_SECONDS = 1.0
 
 
 class WebSocketClosed(Exception):
@@ -101,20 +102,16 @@ class WireSocket:
     def send_json(self, value):
         self.send_frame(1, json.dumps(value, separators=(",", ":")).encode("utf-8"))
 
-    def read_exact(self, size, deadline=None):
+    def read_exact(self, size):
         result = bytearray()
         while len(result) < size:
-            if deadline is not None:
-                remaining = max(0, deadline - time.monotonic())
-                readable, _, _ = select.select([self.socket], [], [], remaining)
-                require(readable, "Incomplete WebSocket frame at the quiet-window deadline")
             part = self.socket.recv(size - len(result))
             require(bool(part), "Connection ended without a complete frame")
             result.extend(part)
         return bytes(result)
 
-    def receive_frame(self, remaining, *, deadline=None):
-        first, second = self.read_exact(2, deadline)
+    def receive_frame(self, remaining):
+        first, second = self.read_exact(2)
         opcode = first & 15
         final = bool(first & 128)
         size = second & 127
@@ -122,17 +119,30 @@ class WireSocket:
         if opcode >= 8:
             require(final and size <= 125, "Invalid WebSocket control frame")
         if size == 126:
-            (size,) = struct.unpack("!H", self.read_exact(2, deadline))
+            (size,) = struct.unpack("!H", self.read_exact(2))
         elif size == 127:
-            (size,) = struct.unpack("!Q", self.read_exact(8, deadline))
+            (size,) = struct.unpack("!Q", self.read_exact(8))
         if opcode < 8:
             require(size <= remaining, "Oversized response message")
-        return opcode, final, self.read_exact(size, deadline)
+        return opcode, final, self.read_exact(size)
 
     def heartbeat(self, opcode, payload):
         if opcode == 9:
             self.send_frame(10, payload)
         return opcode in (9, 10)
+
+    def read_quiet_control(self, frame):
+        # Consume only available bytes of this frame. Keep every other socket observable.
+        size = 2 if len(frame) < 2 else 2 + frame[1]
+        chunk = self.socket.recv(size - len(frame))
+        require(chunk, "Connection ended during the quiet window")
+        frame.extend(chunk)
+        require(frame[0] in (0x89, 0x8A), "Unexpected server frame during the quiet window")
+        if len(frame) >= 2:
+            require(frame[1] <= 125, "Invalid WebSocket control frame")
+            if len(frame) == 2 + frame[1]:
+                self.heartbeat(frame[0] & 15, bytes(frame[2:]))
+                frame.clear()
 
     def receive_json(self, *, reply_to_close=True):
         message = bytearray()
@@ -180,15 +190,21 @@ class WireSocket:
 
 def quiet(seconds, *connections):
     peers = {peer.socket: peer for peer in connections}
+    frames = {sock: bytearray() for sock in peers}
     deadline = time.monotonic() + seconds
-    while (remaining := deadline - time.monotonic()) > 0:
-        readable, _, _ = select.select(list(peers), [], [], remaining)
+    while peers:
+        remaining = deadline - time.monotonic()
+        watching = peers
+        if remaining <= 0:
+            # After the observation window only finish controls already in progress.
+            watching = [sock for sock, frame in frames.items() if frame]
+            if not watching:
+                return
+            remaining += CONTROL_COMPLETION_SECONDS
+            require(remaining > 0, "Incomplete WebSocket control frame after quiet window")
+        readable, _, _ = select.select(list(watching), [], [], remaining)
         for sock in readable:
-            peer = peers[sock]
-            opcode, _, payload = peer.receive_frame(MAX_SERVER_MESSAGE, deadline=deadline)
-            require(
-                peer.heartbeat(opcode, payload), "Unexpected server frame during the quiet window"
-            )
+            peers[sock].read_quiet_control(frames[sock])
 
 
 def text_limits(port, mode):
