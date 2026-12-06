@@ -35,6 +35,9 @@ Feature: Multipart upload
   Scenario: A document ID can span two HTTP chunks
     Then the complete fragmented ID names the uploaded file
 
+  Scenario: A multipart boundary accepts transport padding
+    Then a padded multipart boundary split across HTTP chunks preserves the file
+
   Scenario Outline: Invalid multipart input never publishes a file
     When I send the "<variant>" multipart request
     Then it is rejected with <status> "<error>" and leaves the directory unchanged
@@ -50,6 +53,11 @@ Feature: Multipart upload
       | wrong-file-field        | 400    | invalid_upload         |
       | inline-id               | 400    | invalid_upload         |
       | attachment-file         | 400    | invalid_upload         |
+      | id-valid-first          | 400    | invalid_upload         |
+      | id-valid-last           | 400    | invalid_upload         |
+      | file-valid-first        | 400    | invalid_upload         |
+      | file-valid-last         | 400    | invalid_upload         |
+      | file-repeated-valid     | 400    | invalid_upload         |
       | slash-file-field        | 400    | invalid_upload         |
       | slash-id-field          | 400    | invalid_upload         |
       | slash-filename          | 400    | invalid_upload         |

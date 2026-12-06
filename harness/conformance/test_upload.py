@@ -183,6 +183,15 @@ def fragmented_document(target, records):
     receipt(target, send(target, chunks(), chunked=True), name, BINARY, records)
 
 
+@then("a padded multipart boundary split across HTTP chunks preserves the file")
+def padded_boundary(target, records):
+    name = document()
+    delimiter = b"\r\n--" + BOUNDARY.encode()
+    body = multipart(name, BINARY).replace(delimiter + b"\r\n", delimiter + b" \t\r\n")
+    split = body.index(delimiter + b" \t") + len(delimiter) + 1
+    receipt(target, send(target, (body[:split], body[split:]), chunked=True), name, BINARY, records)
+
+
 @when(parsers.parse('I send the "{variant}" multipart request'), target_fixture="rejected")
 def invalid_multipart(target, variant):
     name = {"invalid-id": "Bad ID", "id-suffix": "doc_ID"}.get(variant, document())

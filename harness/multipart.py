@@ -33,6 +33,17 @@ def ordered_parts(variant, file, id_part, name, payload, media):
     return parts
 
 
+def duplicate_disposition(value, order):
+    header, rest = value.split(b"\r\n", 1)
+    other = header.replace(b"form-data;", b"attachment;", 1)
+    headers = {
+        "valid-first": (header, other),
+        "valid-last": (other, header),
+        "repeated-valid": (header, header),
+    }
+    return b"\r\n".join((*headers[order], rest))
+
+
 def multipart(name, payload, variant="regular", *, filename="sample.bin", boundary=BOUNDARY):
     filenames = {
         "slash-filename": "/sample.bin",
@@ -58,6 +69,10 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
         id_part = id_part.replace(b"form-data;", b"inline;", 1)
     if variant == "attachment-file":
         file = file.replace(b"form-data;", b"attachment;", 1)
+    if variant in ("id-valid-first", "id-valid-last"):
+        id_part = duplicate_disposition(id_part, variant.removeprefix("id-"))
+    if variant in ("file-valid-first", "file-valid-last", "file-repeated-valid"):
+        file = duplicate_disposition(file, variant.removeprefix("file-"))
     parts = ordered_parts(variant, file, id_part, name, payload, file_type)
     kickoff = b"--" + boundary.encode("ascii")
     return b"".join(kickoff + b"\r\n" + value + b"\r\n" for value in parts) + kickoff + b"--\r\n"
