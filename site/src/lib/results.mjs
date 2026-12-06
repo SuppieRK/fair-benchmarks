@@ -234,7 +234,7 @@ export function passingStats(result) {
     correct_completion_share: median(passing.map((window) => window.correct_completion_share).filter(nonnegative)),
     p95_ms: median(passing.map((window) => window.p95_ms).filter(nonnegative)),
     verdict: result?.status ?? "missing",
-    generator_limited: windows.filter((window) => window.verdict === "generator_limited").length,
+    generator_limited: windows.filter((window) => window.verdict === "generator_limited" || window.capacity_flags?.includes("generator_limited")).length,
     rtt_limited: windows.filter((window) => window.capacity_flags?.includes("rtt_limited")).length,
     target_not_saturated: windows.filter((window) => window.capacity_flags?.includes("target_not_saturated")).length,
     low_target_cpu: windows.filter((window) => window.target_busy != null && window.target_busy < 0.5).length,

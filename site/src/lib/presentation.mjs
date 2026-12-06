@@ -67,13 +67,15 @@ function scoreMaximum(policy) {
   return Number.isFinite(floor) && Number.isFinite(span) ? floor + span : null;
 }
 
-function scorePart(policy, group, id, part) {
+function scorePart(policy, group, id, part, show = format) {
   const ceiling = scoreMaximum(policy);
   const weight = policy?.shares?.[group] * policy?.[group]?.[id];
   return {
     points: part?.contribution,
     maximum: ceiling !== null && Number.isFinite(weight) ? ceiling * weight : null,
     bounds: part?.bounds,
+    inputs: part?.scored_inputs?.map(({ launch, measurement, points }) =>
+      ({ launch, measurement: show(measurement), points: format(points) })),
   };
 }
 
@@ -115,7 +117,7 @@ export function scoreBreakdown(run, id, comparison = run) {
       unit: metric.unit,
       result: Number.isFinite(value) ? metric.show(value) : null,
       share,
-      ...scorePart(policy, "startup", key, score?.startup.find((part) => part.id === key)),
+      ...scorePart(policy, "startup", key, score?.startup.find((part) => part.id === key), metric.show),
     };
   });
   return { score, maximum: scoreMaximum(policy), workload, startup };

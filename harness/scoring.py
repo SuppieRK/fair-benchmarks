@@ -119,7 +119,9 @@ def cycle_score(results, startup, policy):
                 "id": key,
                 "reference": reference,
                 "measurement": median(values.values()),
-                "points_by_launch": points,
+                "inputs_by_launch": {
+                    i: {"launch": i, "measurement": values[i], "points": points[i]} for i in numbers
+                },
             }
         )
 
@@ -127,8 +129,9 @@ def cycle_score(results, startup, policy):
     middle = ordered[2:4]
     for group in parts.values():
         for part in group:
-            points = part.pop("points_by_launch")
-            part["contribution"] = median(points[i] for i in middle)
+            inputs = part.pop("inputs_by_launch")
+            part["scored_inputs"] = [inputs[i] for i in middle]
+            part["contribution"] = median(inputs[i]["points"] for i in middle)
     total = median(totals.values())
     return {
         "total": total,
@@ -137,6 +140,7 @@ def cycle_score(results, startup, policy):
         "workload": parts["workloads"],
         "startup": parts["startup"],
         "bounds": [totals[ordered[0]], totals[ordered[-1]]],
+        "middle_launches": middle,
         "launch_scores": [{"launch": i, "total": totals[i]} for i in numbers],
     }
 

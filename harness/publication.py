@@ -1311,6 +1311,7 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
         target.pop("_cycle", {}),
         {
             "contract_version": cohort.get("target_contract_version", 2),
+            **({"isolation": "separate-uid-v1"} if cohort.get("target_contract_version") == 4 else {}),
             "launch": launch["launch"],
             "order": launch["order"],
             "seeds": cohort["seeds"],

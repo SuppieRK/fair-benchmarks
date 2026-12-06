@@ -228,5 +228,13 @@ def test_cycle_score_pairs_startup_with_workloads_before_taking_the_median():
     assert [entry["total"] for entry in score["launch_scores"]] == pytest.approx(
         [20.8, 20.8, 26.74, 74.26, 80.2, 80.2]
     )
+    assert score["middle_launches"] == [3, 4]
+    for part in score["workload"]:
+        assert [row["measurement"] for row in part["scored_inputs"]] == [25, 400]
+        assert [row["launch"] for row in part["scored_inputs"]] == [3, 4]
+        assert sum(row["points"] for row in part["scored_inputs"]) / 2 == part["contribution"]
+    for part in score["startup"]:
+        reference = refs[part["id"]]
+        assert [row["measurement"] for row in part["scored_inputs"]] == [reference / 4, reference * 4]
     results["health"]["startup"][0]["launch"] = 5
     assert qualified_score(results, policy) is None

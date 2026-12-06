@@ -487,3 +487,24 @@ test("uses the board for relative performance and the snapshot for points", () =
   assert.equal(detail.startup[0].result, "150");
   assert.deepEqual(detail.score, own.score);
 });
+
+
+test("displays the two recorded score inputs and counts flagged generator windows once", () => {
+  const run = snapshot();
+  const id = "java/javalin";
+  const part = run.scores[id].workload.find(item => item.id === "json");
+  part.scored_inputs = [
+    {launch: 3, measurement: 25, points: 2},
+    {launch: 4, measurement: 400, points: 8},
+  ];
+  const json = scoreBreakdown(run, id).workload.find(row => row.label === "JSON ingestion");
+  assert.deepEqual(json.inputs, [
+    {launch: 3, measurement: "25", points: "2"},
+    {launch: 4, measurement: "400", points: "8"},
+  ]);
+  assert.equal(passingStats({windows: [
+    {verdict: "pass", capacity_flags: ["generator_limited"]},
+    {verdict: "generator_limited", capacity_flags: ["generator_limited"]},
+    {verdict: "pass"},
+  ]}).generator_limited, 2);
+});

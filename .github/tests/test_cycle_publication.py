@@ -765,3 +765,44 @@ def test_v4_audit_failure_remains_inspectable_and_unranked(tmp_path, launch, sta
         assert not measured["adapters"][SERVER]["eligible_windows"]
     else:
         assert measured["anchor"]["before"]["status"] != "measured"
+
+
+def test_v4_ranking_requires_target_isolation_on_each_launch(tmp_path):
+    def edit(i, key, entries, prefix):
+        if i == 2 and key == "health":
+            target = unpack(entries["remote-target.tar.gz"])
+            record = json.loads(target["target/cycle.json"])
+            record.pop("isolation", None)
+            target["target/cycle.json"] = record
+            entries["remote-target.tar.gz"] = packed(target)
+
+    cycle_artifacts(tmp_path, contract=4, edit=edit)
+    publish_results.restore_checkpoints(tmp_path, 2)
+    build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 4})
+    run = read_json(tmp_path / "release/snapshot.json")
+    launch = run["scenarios"]["health"]["adapters"][SERVER]["launches"][1]
+    assert launch["phases"]["target"] is None
+
+
+def test_verified_drain_response_does_not_change_scored_http_goodput_or_p95(tmp_path, monkeypatch):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != "health":
+            return
+        window = prefix + "windows/probe-1/"
+        report = entries[window + "zrk.json"]["closed_window"]
+        arm = entries[window + "window.json"]
+        report["issued"] += 1
+        report["issued_by_connection"][0] += 1
+        report["outstanding_at_cutoff"] = 1
+        report["drain"]["responses"] = 1
+        arm["issued"] = report["issued"]
+        arm["late_correct"] = 1
+        arm["groups"]["drain"] = {"latency_samples": 1, "latency_histogram_us": [[20,1]], "p95_ms": 0.02}
+        worker = window + "worker-1.window.tsv"
+        entries[worker] = entries[worker].replace(b"drain\t0\t0\t0\t0\t0\t0\t\t", b"drain\t0\t1\t0\t0\t3\t3\t2=1\t")
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit)
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot)[SERVER]["displayed"] == 50.5
+    probe = snapshot["scenarios"]["health"]["adapters"][SERVER]["windows"][1]["concurrency_probe"]
+    assert (probe["correct"], probe["late_correct"], probe["p95_ms"]) == (1000,1,0.01)

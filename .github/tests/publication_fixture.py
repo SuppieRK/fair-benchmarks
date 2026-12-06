@@ -537,6 +537,7 @@ def cycle_artifacts(root, *, probes=(100, 100), edit=None, through=6, bundles=Fa
         target["target/startup.ndjson"]["resources"].update(pid=pid, start_time_ticks=1000 + i)
         target["target/cycle.json"] = {
             "contract_version": 2,
+            **({"isolation": "separate-uid-v1"} if contract == 4 else {}),
             "run_id": run_id,
             "revision": REVISION,
             "language": adapter.split("/")[0],
