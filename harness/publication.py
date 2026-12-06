@@ -11,8 +11,15 @@ from statistics import median
 from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_fixture_rate, cycle_order
-from harness.http_window import PHASES, Verification, generator_utilization, read_transport, worker_phase_rows
+from harness.http_window import (
+    PHASES,
+    Verification,
+    generator_utilization,
+    read_transport,
+    worker_phase_rows,
+)
 from harness.jdk import BUILD_PATTERN, runtime_build
+from harness.peak_http import fixture_capacity
 from harness.receipt_replay import latency_matches, native_replays
 from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -22,6 +29,7 @@ from harness.window_cpu import measured_cpu_share, target_interval, traffic_cpu_
 from harness.window_quality import (
     MINIMUM_WARMUP_SECONDS,
     PLATEAU_MINIMUM_SECONDS,
+    bounded_steal,
     cycle_qualification,
     qualify_window,
     steal_shares,
@@ -84,6 +92,7 @@ WINDOW_FIELDS = (
     "target_sample_seconds",
     "verified_body_bytes",
     "generator_limit_reasons",
+    "fixture_capacity",
     "measurement_cpu_share_upper_bound",
     "verification_thread_share",
     "diagnostic_flags",
@@ -120,6 +129,10 @@ def evidence_documents(archive, selected, target_spool=None):
         with archive.extractfile(member) as file:
             if nested_target:
                 shutil.copyfileobj(file, target_spool)
+            elif name == TARGET_TIMELINE or name.endswith("/generator-resources.ndjson"):
+                if member.size > 64 * 1024**2:
+                    raise ValueError(f"Oversized resource journal {name}")
+                documents[name] = read_resource_journal(file)
             elif member.size <= 10 * 1024**2:
                 documents[name] = file.read()
             else:
@@ -131,8 +144,21 @@ def document(documents, name):
     return json.loads(documents[name]) if name in documents else {}
 
 
+def cpu_membership(cpus):
+    if (
+        isinstance(cpus, list)
+        and cpus
+        and all(type(cpu) is int and cpu >= 0 for cpu in cpus)
+        and len(set(cpus)) == len(cpus)
+    ):
+        return sorted(cpus)
+    return []
+
+
 def public_host(host):
     details = take(host, ("architecture", "kernel", "os", "cpu_ids", "cpu_models"))
+    if "cpu_ids" in details:
+        details["cpu_ids"] = cpu_membership(details["cpu_ids"])
     details.update(
         take(
             host.get("resource_limits", {}),
@@ -173,36 +199,45 @@ def startup_attempts(documents):
     ]
 
 
-def public_timeline(data):
-    fields = ("cpu_seconds", "rss_kib", "peak_rss_kib")
+def read_resource_journal(file):
     points = []
-    for line in data.splitlines():
-        record = json.loads(line)
-        values = record.get("values", {})
-        process = take(values.get("workload_process", {}), fields)
-        points.append(
-            {
-                **take(
-                    record,
-                    ("kind", "phase", "sample_finished_monotonic_ns", "clock_ticks_per_second"),
-                ),
-                "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
-                "process": process,
-                "resources": take(
-                    values,
-                    (
-                        "host_cpu_ticks",
-                        "host_memory_bytes",
-                        "guest_oom_kill_count",
-                        "cgroup_memory.current",
-                        "cgroup_memory.peak",
-                        "tcp_counters",
-                        "tcp_extended_counters",
-                    ),
-                ),
-            }
-        )
+    while line := file.readline(512 * 1024 + 1):
+        if len(points) >= 8192 or len(line) > 512 * 1024:
+            raise ValueError("Resource journal exceeds the sample or row limit")
+        points.append(public_sample(json.loads(line)))
     return points
+
+
+def public_timeline(data):
+    if isinstance(data, list):
+        return data
+    return [public_sample(json.loads(line)) for line in data.splitlines()]
+
+
+def public_sample(record):
+    fields = ("cpu_seconds", "rss_kib", "peak_rss_kib")
+    values = record.get("values", {})
+    process = take(values.get("workload_process", {}), fields)
+    return {
+        **take(
+            record,
+            ("kind", "phase", "sample_finished_monotonic_ns", "clock_ticks_per_second"),
+        ),
+        "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
+        "process": process,
+        "resources": take(
+            values,
+            (
+                "host_cpu_ticks",
+                "host_memory_bytes",
+                "guest_oom_kill_count",
+                "cgroup_memory.current",
+                "cgroup_memory.peak",
+                "tcp_counters",
+                "tcp_extended_counters",
+            ),
+        ),
+    }
 
 
 def target_details(spool, *, cycle=False):
@@ -310,6 +345,29 @@ def sample_window(documents, sample, cpu_context):
     return public_window(documents, name, window, cpu_context)
 
 
+def sender_telemetry(data, native):
+    try:
+        start, cutoff, at, cpu, write, ack = map(int, data.split())
+    except AttributeError, ValueError:
+        return None
+    if (
+        start != native.get("start_ns")
+        or cutoff != native.get("cutoff_ns")
+        or not start < cutoff <= at <= native.get("drain_end_ns", -1)
+        or not 0 <= cpu <= at - start + 1_000_000
+        or min(write, ack) < 0
+        or write + ack > cutoff - start
+    ):
+        return None
+    return {
+        "cpu_seconds": cpu / 1e9,
+        "sample_after_cutoff_ns": at - cutoff,
+        "write_wait_seconds": write / 1e9,
+        "ack_wait_seconds": ack / 1e9,
+        "one_core_share_upper": min(1.0, cpu / (cutoff - start)),
+    }
+
+
 def native_resource_shares(documents, name, window, context, invocation, summary):
     prefix = name.removesuffix("window.json")
     native = window.get("window") or {}
@@ -325,7 +383,19 @@ def native_resource_shares(documents, name, window, context, invocation, summary
                 for point in edges[:2]
             )
         )
+    if context.get("target_contract_version", 0) >= 4:
+        summary["target_steal_bounds"] = bounded_steal(
+            context.get("target", {}).get("cpu_ids"),
+            window.get("target_before", {}).get("host_cpu_ticks"),
+            edges[0]["resources"].get("host_cpu_ticks") if edges else None,
+            edges[1]["resources"].get("host_cpu_ticks") if edges else None,
+            window.get("target_after", {}).get("host_cpu_ticks"),
+        )
     profile = document(documents, PROFILE_DOCUMENT)
+    if context.get("target_contract_version", 0) >= 4 and profile.get("scenario") == "websocket":
+        sender = sender_telemetry(documents.get(prefix + "sender.tsv"), native)
+        summary["sender"] = sender
+        summary["sender_cpu_share"] = sender["one_core_share_upper"] if sender else None
     # Retain invocation-wide warnings for diagnostics. Capacity gates below
     # consume the native interval readings for these metrics.
     diagnostics = set(summary.get("diagnostic_flags", ()))
@@ -548,20 +618,31 @@ def validate_evidence_profile(cohort, profile, deployment, result):
         raise ValueError(f"Evidence does not match the cohort for {scenario}")
     load_profile = cohort["load_profile"]
     expected = {
-        **take(load_profile, (*LOAD_FIELDS, "fixture_rate")),
+        **take(load_profile, (*LOAD_FIELDS, "fixture_rate", "fixture_rows_per_connection")),
         "repetitions": load_profile["repeat"],
     }
+    if cohort.get("target_contract_version", 0) >= 4 and scenario in {"json", "upload"}:
+        floor = load_profile.get("fixture_rows_per_connection")
+        if type(floor) is not int or floor < 1:
+            raise ValueError(f"Missing qualified fixture row capacity for {scenario}")
     if cohort["methodology_version"] == 7:
         rate = cycle_fixture_rate(scenario, load_profile)
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
         expected["fixture_rate"] = rate
-    if any(profile.get(key) != value for key, value in expected.items()) or (
-        (
-            result["status"] == "measured"
-            or (cohort["methodology_version"] >= 6 and result["windows"])
+    recorded_cpus = expected.pop("load_cpus", None)
+    selected_cpus = cpu_membership(recorded_cpus)
+    if (
+        recorded_cpus is not None
+        and (not selected_cpus or selected_cpus != cpu_membership(profile.get("load_cpus")))
+        or any(profile.get(key) != value for key, value in expected.items())
+        or (
+            (
+                result["status"] == "measured"
+                or (cohort["methodology_version"] >= 6 and result["windows"])
+            )
+            and profile.get("seed") != cohort["seed"]
         )
-        and profile.get("seed") != cohort["seed"]
     ):
         raise ValueError(f"Evidence load or seed does not match the cohort for {scenario}")
 
@@ -934,7 +1015,7 @@ def check_cycle(cohort, identity):
             or profile["later_warmup_seconds"] < 5
             or type(profile.get("concurrency")) is not int
             or profile["concurrency"] < 1
-            or not profile.get("load_cpus")
+            or not cpu_membership(profile.get("load_cpus"))
         ):
             raise ValueError("Invalid benchmark cycle load profile")
     numbers = [launch["launch"] for launch in cohort["launches"]]
@@ -962,7 +1043,7 @@ def cycle_document(name):
             or parts[2] in {"generator-build.json", GENERATOR_DOCUMENT}
             or re.fullmatch(
                 r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
-                r"(?:generator-invocation\.json|zrk\.json|worker-[1-9]\d*\.window\.tsv|(?:measurement/)?window\.tsv)",
+                r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.window\.tsv|(?:measurement/)?window\.tsv)",
                 parts[2],
             )
             or re.fullmatch(
@@ -1070,6 +1151,17 @@ def native_http_window(workload, prefix, arm, profile):
     ):
         return None
     workers = min(profile["concurrency"], len(profile["load_cpus"]), 64)
+    if "fixture_rows_per_connection" in profile and profile["scenario"] in ("json", "upload"):
+        expected_capacity = fixture_capacity(
+            profile["scenario"],
+            int(arm["measured_seconds"]) * profile["fixture_rate"],
+            transport["issued_by_connection"],
+            workers,
+            profile["fixture_rows_per_connection"],
+            transport["input_exhausted_connections"],
+        )
+        if arm.get("fixture_capacity") != expected_capacity:
+            return None
     if workers != profile.get("workers") or not native_generator_matches(
         workload, report, transport, arm, workers
     ):
@@ -1363,7 +1455,12 @@ def cycle_workload_status(result, target, prepared, generator_boot, workload_hos
         or not target.get("runtime", {}).get("framework_version")
     ):
         status = "target_identity_missing"
-    if not generator_boot or workload_host.get("cpu_ids") != load_cpus:
+    selected_cpus = cpu_membership(load_cpus)
+    if (
+        not generator_boot
+        or not selected_cpus
+        or cpu_membership(workload_host.get("cpu_ids")) != selected_cpus
+    ):
         return "generator_identity_missing"
     return status
 
