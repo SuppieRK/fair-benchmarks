@@ -237,12 +237,19 @@ def late_duplicate(target):
     spool_clean(target, marker)
 
 
-@then("an unnamed part after a spooled file rejects the upload and removes its staging data")
-def late_unnamed_part(target):
+@then(
+    parsers.parse(
+        "a {disposition} part after a spooled file rejects the upload and removes its staging data"
+    )
+)
+def late_invalid_part(target, disposition):
     marker = token_hex(32).encode("ascii")
     before = names(target.uploads)
     data = marker + pattern(512 * 1024)
-    body = multipart(document(), data, "binary-first").replace(b'; name="documentId"', b"", 1)
+    replacement = {"nameless": b"", "malformed": b"; name"}[disposition]
+    body = multipart(document(), data, "binary-first").replace(
+        b'; name="documentId"', replacement, 1
+    )
     send(target, body).expect_json(400, INVALID)
     assert names(target.uploads) == before
     spool_clean(target, marker)

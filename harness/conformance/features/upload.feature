@@ -12,6 +12,7 @@ Feature: Multipart upload
     Examples:
       | fixture   | variant          |
       | text      | regular          |
+      | binary    | ascii-text-field |
       | binary    | binary-first     |
       | empty     | regular          |
       | binary    | longest-filename |
@@ -52,6 +53,7 @@ Feature: Multipart upload
       | duplicate-file          | 400    | invalid_upload         |
       | wrong-file-field        | 400    | invalid_upload         |
       | unnamed-id              | 400    | invalid_upload         |
+      | malformed-field         | 400    | invalid_upload         |
       | unnamed-file            | 400    | invalid_upload         |
       | inline-id               | 400    | invalid_upload         |
       | attachment-file         | 400    | invalid_upload         |
@@ -80,8 +82,13 @@ Feature: Multipart upload
   Scenario: A part rejected after the file arrived does not leave staged bytes
     Then a late duplicate document ID rejects the request and removes its staging data
 
-  Scenario: Rejecting an unnamed field cleans up an earlier file
-    Then an unnamed part after a spooled file rejects the upload and removes its staging data
+  Scenario Outline: Rejecting an invalid field cleans up an earlier file
+    Then a <disposition> part after a spooled file rejects the upload and removes its staging data
+
+    Examples:
+      | disposition |
+      | nameless    |
+      | malformed   |
 
   Scenario Outline: The complete body counts toward the limit
     When I send a <size>-byte multipart request using <framing>

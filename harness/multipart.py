@@ -65,7 +65,10 @@ def multipart(name, payload, variant="regular", *, filename="sample.bin", bounda
     )
     file = part(file_field, payload, filenames.get(variant, filename), file_type)
     id_field = "/documentId" if variant == "slash-id-field" else "documentId"
-    id_part = part(id_field, name.encode("ascii"))
+    id_media = "text/plain; charset=US-ASCII" if variant == "ascii-text-field" else None
+    id_part = part(id_field, name.encode("ascii"), media=id_media)
+    if variant == "malformed-field":
+        id_part = id_part.replace(b'; name="documentId"', b"; name", 1)
     if variant == "unnamed-id":
         id_part = id_part.replace(b'; name="documentId"', b"", 1)
     if variant == "unnamed-file":

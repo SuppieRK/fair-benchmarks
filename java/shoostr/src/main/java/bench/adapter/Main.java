@@ -16,6 +16,8 @@ import io.github.suppierk.shoostr.Routes;
 import io.github.suppierk.shoostr.Shoostr;
 import io.github.suppierk.shoostr.http.exceptions.BadRequestException;
 import io.github.suppierk.shoostr.http.exceptions.ContentTooLargeException;
+import io.github.suppierk.shoostr.http.exceptions.UnsupportedMediaTypeException;
+import org.eclipse.jetty.http.HttpField;
 import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http.MultiPartFormData;
 import org.eclipse.jetty.server.Handler;
@@ -23,12 +25,15 @@ import org.eclipse.jetty.util.Callback;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 
 public final class Main {
     private static final String ERROR_FIELD = "error";
@@ -174,14 +179,14 @@ public final class Main {
     }
 
     private static Workloads.UploadAnswer storeUpload(Request request, Path uploads) throws Exception {
-        var fields = request.formParamMap();
         if (!UPLOAD_REQUEST.isBound()) {
             throw new IllegalStateException("Shoostr upload route requires its Jetty request binding");
         }
-        for (var part : MultiPartFormData.getParts(UPLOAD_REQUEST.get())) {
+        var files = request.files();
+        var parts = MultiPartFormData.getParts(UPLOAD_REQUEST.get());
+        for (var part : parts) {
             Workloads.requireFormDisposition(part.getHeaders().getValuesList(HttpHeader.CONTENT_DISPOSITION));
         }
-        var files = request.files();
         var matching = files.getOrDefault("file", List.of());
         if (files.size() != 1 || matching.size() != 1) {
             throw new Rejection(400, "invalid_upload");
@@ -190,8 +195,27 @@ public final class Main {
         if (file.header(CONTENT_TYPE).filter("application/octet-stream"::equalsIgnoreCase).isEmpty()) {
             throw new Rejection(400, "invalid_upload");
         }
-        var id = Workloads.documentId(fields, file.fileName());
+        var id = Workloads.documentId(uploadFields(request, parts), file.fileName());
         return Workloads.store(uploads, id, file.content());
+    }
+
+    private static Map<String, List<String>> uploadFields(Request request, MultiPartFormData.Parts parts)
+            throws IOException {
+        try {
+            return request.formParamMap();
+        } catch (UnsupportedMediaTypeException rejected) {
+            // Shoostr's field decoder accepts only UTF-8. The document ID is also valid US-ASCII.
+            var field = parts.getFirst("documentId");
+            if (parts.size() != 2 || field == null || field.getFileName() != null) {
+                throw rejected;
+            }
+            var parameters = new TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER);
+            var type = HttpField.getValueParameters(field.getHeaders().get(HttpHeader.CONTENT_TYPE), parameters);
+            if ("text/plain".equalsIgnoreCase(type) && "US-ASCII".equalsIgnoreCase(parameters.get("charset"))) {
+                return Map.of(field.getName(), List.of(field.getContentAsString(StandardCharsets.US_ASCII)));
+            }
+            throw rejected;
+        }
     }
 
     private static void json(Response.Typed response, int status, Object value) throws Exception {

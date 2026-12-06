@@ -239,6 +239,7 @@ public class Main {
         // Spring finishes parsing at the MIME delimiter. Consume the epilogue before storing the file.
         return Mono.usingWhen(Mono.fromSupplier(ArrayList<Part>::new),
                 parts -> multipart.getPartReader().read(PART_TYPE, bounded, Map.of())
+                        .onErrorMap(IllegalArgumentException.class, ignored -> new Workloads.Rejection(400, INVALID_UPLOAD))
                         .doOnNext(parts::add).thenMany(body.doOnNext(DataBuffers::release))
                         .then(Mono.defer(() -> storeUpload(parts))),
                 parts -> Flux.fromIterable(parts).flatMap(Part::delete).then());
