@@ -1,16 +1,14 @@
 """Measure one fresh external process across the seven staged workloads."""
 
 from contextlib import contextmanager
-from types import SimpleNamespace
 
-from harness.cycle_inputs import window_plan
+from harness.cycle_inputs import cycle_fixture_rate, window_plan
 from harness.host_inventory import host_inventory, workload_protocol
 from harness.measure import bundle
 from harness.peak import (
     RUN_FAILURES,
     BenchmarkInterrupted,
     classify_capacity,
-    fixture_rate,
     interruption_outcome,
     record_download_cache,
     record_window,
@@ -67,9 +65,7 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "target_cpus": None,
         "load_cpus": load["load_cpus"],
         "concurrency": load["concurrency"],
-        "fixture_rate": fixture_rate(
-            SimpleNamespace(scenario=scenario, fixture_rate=load.get("fixture_rate"))
-        ),
+        "fixture_rate": cycle_fixture_rate(scenario, load),
         "seconds": specs[1][1],
         "warmup_seconds": specs[0][1],
         "repetitions": 1,
@@ -179,6 +175,7 @@ def measure_launch(
         for position, scenario in enumerate(order):
             directory = evidence / "workloads" / scenario
             directory.mkdir(parents=True)
+            inputs.export_generator_evidence(scenario, directory)
             specs = window_plan(profiles[scenario], launch_number, position)
             workload = workload_profile(
                 adapter, scenario, profiles[scenario], seeds[scenario], specs

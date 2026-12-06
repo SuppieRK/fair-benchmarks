@@ -90,6 +90,9 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
             "order_seed": "a" * 32,
         }
 
+        def export_generator_evidence(self, scenario, directory):
+            (directory / "build-test.txt").write_text(f"pinned {scenario}")
+
         def prepare(self, endpoint, destination, scenario, spec):
             name, seconds, doubled = spec
             if fail_probe and doubled:
@@ -137,6 +140,12 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
         for position, scenario in enumerate(order):
             prefix = f"workloads/{scenario}/"
+            assert (
+                archive.extractfile("evidence/" + prefix + "build-test.txt").read()
+                == f"pinned {scenario}".encode()
+            )
+            if scenario == "upload":
+                assert read(prefix + "profile.json")["fixture_rate"] == 640
             assert read(prefix + "profile.json")["warmup_seconds"] == (5 if position else 10)
             assert read(prefix + "result.json")["windows"] == [
                 {"evidence": "windows/measurement-1/window.json", "verdict": "pass", "goodput": 5}
