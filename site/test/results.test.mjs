@@ -292,7 +292,12 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       const cyclePage = html("runs","127-2","java","javalin");
       assert.match(cyclePage, /Not run/);
       assert.match(cyclePage, /Double-concurrency probe ratio/);
-      assert.match(cyclePage, /Unranked/);
+      assert.equal(cycle.cycle.target_contract_version, 4);
+      assert.equal(cycle.scores["java/javalin"].displayed, 50.5);
+      assert.match(cyclePage, /Six-launch median/);
+      assert.match(cyclePage, /Launch 3 ·/);
+      assert.match(cyclePage, /Launch 4 ·/);
+      assert.match(html(), /<span class="sr-only">Rank <\/span>1/);
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

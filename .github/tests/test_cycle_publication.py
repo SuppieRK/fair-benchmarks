@@ -11,6 +11,7 @@ from publication_fixture import (
     WINDOW,
     cycle_artifacts,
     packed,
+    qualify_snapshot,
     unpack,
 )
 
@@ -54,45 +55,6 @@ def test_complete_cycle_publishes_all_workloads_and_one_control_per_workload(tmp
             == result["launch_interval"]["high"]
             == RATES.get(key, 100)
         )
-
-
-def qualify_snapshot(snapshot):
-    from harness.scoring import comparison_inputs
-
-    policy = snapshot["scoring"]
-    snapshot["conclusion"] = "success"
-    qualification = {
-        "harness_revision": snapshot["harness_revision"],
-        "comparison_inputs_sha256": comparison_inputs(snapshot),
-        "minimum_launches": 6,
-        "target_capability": snapshot["target_capability"],
-        "anchor_goodput": {
-            k: [RATES.get(k, 100) * 0.99, RATES.get(k, 100) * 1.01] for k in SCENARIOS
-        },
-        "reference_duration_ns": {
-            "small": [99_999, 100_001],
-            "bulk": [999, 1001],
-            "target_cpu": [9, 11],
-            "generator_cpu": [9, 11],
-        },
-        "references": {
-            "workloads": {k: RATES.get(k, 100) for k in SCENARIOS},
-            "startup": {"readiness_elapsed_ns": 10, "cpu_seconds": 0.1, "peak_rss_kib": 9},
-        },
-        "runner_profiles": dict.fromkeys(
-            SCENARIOS, {"architecture": "x86_64", "cpu_capacity": 2, "label": "ubuntu-24.04"}
-        ),
-    }
-    control = snapshot["scenarios"]["health"]["anchor"]["before"]
-    qualification["anchor_build"] = {
-        key: control[key] for key in ("id", "build_sha256", "dependencies_sha256")
-    }
-    qualification["load_profiles"] = {}
-    for key, scenario in snapshot["scenarios"].items():
-        profile = scenario["load_profile"].copy()
-        profile["load_cores"] = len(profile.pop("load_cpus"))
-        qualification["load_profiles"][key] = profile
-    policy["qualification"] = qualification
 
 
 def test_cycle_qualification_uses_before_control_and_six_launch_scores(tmp_path, monkeypatch):
