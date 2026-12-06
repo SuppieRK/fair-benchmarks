@@ -304,7 +304,18 @@ test("renders the first server publication and picks up a second release on rebu
   try {
     const first = serverSnapshot("java/javalin", "7.0.0", 3);
     const second = serverSnapshot("python/aiohttp", "4.0", 4);
+    first.methodology_version = 7;
+    first.scenarios.health.anchor = { before: { status: "measured", goodput: 100 } };
+    first.scenarios.health.adapters["java/javalin"].qualification = {
+      probe_ratio: 1.15, flags: ["target_not_saturated"],
+      median_network_share: {upload: 0.1, download: 0.2},
+      median_rtt_share: 0.02, median_target_steal_share: 0, median_generator_share: 0.5,
+    };
     let page = build([first]);
+    const evidence = readFileSync(join(out, "runs","131-2","java","javalin","index.html"), "utf8");
+    assert.match(evidence, /Not run/);
+    assert.match(evidence, /Double-concurrency probe ratio/);
+    assert.match(evidence, /target not saturated/i);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /<span class="sr-only">Rank <\/span>1/);
     assert.doesNotMatch(page, /python · 4\.0/);

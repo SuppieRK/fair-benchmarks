@@ -33,6 +33,11 @@ const headings = [{ title: "Workloads", rows: workload }, { title: "Startup", ro
       </dl>
     </section>
   ))}
+  {intervals && score?.launch_scores && <details class="disclosure">
+    <summary>Six launch scores <small>95% median interval {intervalText(score.bounds)}</small></summary>
+    <p>Each launch combines its seven workloads and startup. The two middle launch scores determine the overall score and the points shown above.</p>
+    <ol>{score.launch_scores.map((entry) => <li>Launch {entry.launch} · {format(entry.total)} points</li>)}</ol>
+  </details>}
   <p class="breakdown-total">
     <strong>Overall score</strong>
     {score ? <span class="number">{score.displayed.toFixed(score.precision)}{maximum != null && <small> of {format(maximum)}</small>}</span> : <span class="status">Unranked</span>}

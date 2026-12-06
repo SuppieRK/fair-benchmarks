@@ -1,4 +1,5 @@
 ---
+import { warmupText } from "../lib/presentation.mjs";
 import Hardware from "./Hardware.astro";
 import {
   assetURL, duration, methodologyURL, releaseURL, repository, runURL, scenarios,
@@ -34,7 +35,7 @@ const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?
           <thead><tr><th scope="col">Workload</th><th scope="col">Concurrency</th><th scope="col">Warm-up</th><th scope="col">Measurement</th><th scope="col">Launches</th><th scope="col">Windows per launch</th></tr></thead>
           <tbody>
             {cohorts.map(([id, { load_profile: profile }]) => (
-              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency}</td><td>{profile.warmup_seconds} s</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
+              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency}</td><td>{warmupText(profile)}</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
             ))}
           </tbody>
         </table>

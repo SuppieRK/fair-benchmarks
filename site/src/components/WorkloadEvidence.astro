@@ -1,7 +1,7 @@
 ---
 import Hardware from "./Hardware.astro";
 import { assetURL, format, mib, passingStats, percentage, scaled, scenarios, websocketMetrics } from "../lib/results.mjs";
-import { intervalText, workloadStatus } from "../lib/presentation.mjs";
+import { intervalText, warmupText, workloadStatus } from "../lib/presentation.mjs";
 
 const { run, id, workload } = Astro.props;
 const info = scenarios[workload];
@@ -9,6 +9,7 @@ const cohort = run.scenarios[workload];
 const result = cohort?.adapters[id];
 const status = workloadStatus(run, workload, id, result);
 const stats = passingStats(result);
+const qualification = result?.qualification;
 const windows = result?.windows ?? [];
 const starts = result?.startup ?? [];
 const passing = windows.filter((window) => window.verdict === "pass").length;
@@ -28,10 +29,22 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
         <div><dt>Median observed p95</dt><dd>{stats.p95_ms == null ? "—" : `${format(stats.p95_ms)} ms`}</dd></div>
         <div><dt>Completed correctly</dt><dd>{percentage(stats.correct_completion_share)}</dd></div>
         <div><dt>Concurrency</dt><dd>{cohort.load_profile.concurrency}</dd></div>
-        <div><dt>Warm-up</dt><dd>{cohort.load_profile.warmup_seconds} s</dd></div>
+        <div><dt>Warm-up</dt><dd>{warmupText(cohort.load_profile)}</dd></div>
         <div><dt>Measurement window</dt><dd>{cohort.load_profile.seconds} s</dd></div>
         <div><dt>Load generator</dt><dd>{result.generator ?? "Unavailable"}</dd></div>
       </dl>
+      {qualification && <>
+        <h3>Workload qualification</h3>
+        <dl class="fact-grid brief-facts">
+          <div><dt>Median upload share</dt><dd>{percentage(qualification.median_network_share?.upload)}</dd></div>
+          <div><dt>Median download share</dt><dd>{percentage(qualification.median_network_share?.download)}</dd></div>
+          <div><dt>Median round-trip share</dt><dd>{percentage(qualification.median_rtt_share)}</dd></div>
+          <div><dt>Median vCPU steal share</dt><dd>{percentage(qualification.median_target_steal_share)}</dd></div>
+          <div><dt>Median generator CPU share</dt><dd>{percentage(qualification.median_generator_share)}</dd></div>
+          <div><dt>Double-concurrency probe ratio</dt><dd>{percentage(qualification.probe_ratio)}</dd></div>
+        </dl>
+        {qualification.flags.length > 0 && <p class="status">{qualification.flags.join(" · ").replaceAll("_", " ")}</p>}
+      </>}
       <div class="evidence-link">
         <a href={assetURL(run, result.asset)}>Download scenario evidence</a>
         <details open data-collapsed class="evidence-checksum">
@@ -51,7 +64,7 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   {windows.map((window, index) => (
                     <tr>
                       <th scope="row">{window.repetition ?? index + 1}{window.launch && <small class="metric-note">Launch {window.launch}</small>}</th>
-                      <td>{(window.capacity_flags?.length ? window.capacity_flags.join(" · ") : window.verdict).replaceAll("_", " ")}{run.methodology_version < 5 && window.target_busy != null && window.target_busy < 0.5 && <small class="metric-note">Target CPU below 50%</small>}</td>
+                      <td>{run.methodology_version === 7 ? <>{window.verdict.replaceAll("_", " ")}{window.capacity_flags?.length > 0 && <small class="metric-note">{window.capacity_flags.join(" · ").replaceAll("_", " ")}</small>}</> : (window.capacity_flags?.length ? window.capacity_flags.join(" · ") : window.verdict).replaceAll("_", " ")}{run.methodology_version < 5 && window.target_busy != null && window.target_busy < 0.5 && <small class="metric-note">Target CPU below 50%</small>}</td>
                       <td class="number">{format(window.issued)}</td><td class="number">{format(window.correct)}</td>
                       <td class="number">{percentage(window.correct_completion_share)}</td>
                       <td class="number">{format(window.goodput)}</td><td class="number">{format(window.p95_ms)}</td>
@@ -137,12 +150,12 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
 
   {Object.keys(cohort?.anchor ?? {}).length > 0 && (
     <details open data-collapsed class="disclosure">
-      <summary>Workload control <small>Before and after the candidate launches</small></summary>
+      <summary>Workload control <small>{run.methodology_version === 7 ? "Before the candidate launches" : "Before and after the candidate launches"}</small></summary>
       <dl class="fact-grid disclosure-body">
         {["before", "after"].map((phase) => {
           const control = cohort.anchor[phase];
           return <div><dt>{phase === "before" ? "Before" : "After"}</dt><dd>
-            {control?.status === "measured" ? `${format(control.goodput)} ${info.unit}` :
+            {phase === "after" && run.methodology_version === 7 ? "Not run" : control?.status === "measured" ? `${format(control.goodput)} ${info.unit}` :
               (control?.status ?? "missing").replaceAll("_", " ")}
             {control?.asset && <>
               <p><a href={assetURL(run, control.asset)}>Download {phase} control evidence</a></p>
