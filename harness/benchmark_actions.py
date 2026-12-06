@@ -202,8 +202,21 @@ def write_manifest(path, cohort):
     pending.replace(path)
 
 
+def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers):
+    if (work / "evidence.tar.gz.sha256").is_file():
+        out = results / name
+        out.mkdir()
+        for filename in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
+            (work / filename).rename(out / filename)
+        with (
+            record_launch_failure(row, "checkpoint"),
+            phase(cohort["phases"], f"checkpoint-{name}"),
+        ):
+            checkpoint(results, out, cohort, markers)
+
+
 def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
-    from harness.cycle_measure import measure_launch
+    from harness.cycle_measure import measure_launch, retain_recorded_failure
 
     check_dispatch(environment)
     profiles = validate_selection(environment)
@@ -298,22 +311,13 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                     ssh_config=ssh_path,
                                     generator_host=inventory,
                                 )
-                            if row["exit_code"] and (work / "evidence/launch.json").is_file():
-                                failure = read_json(work / "evidence/launch.json").get("failure")
-                                if failure:
-                                    row["failure"] = failure
+                            if row["exit_code"]:
+                                retain_recorded_failure(row, work / "evidence/launch.json")
                         finally:
                             write_manifest(manifest, cohort)
-                            if (work / "evidence.tar.gz.sha256").is_file():
-                                out = results / name
-                                out.mkdir()
-                                for filename in ("evidence.tar.gz", "evidence.tar.gz.sha256"):
-                                    (work / filename).rename(out / filename)
-                                with (
-                                    record_launch_failure(row, "checkpoint"),
-                                    phase(phases, f"checkpoint-{name}"),
-                                ):
-                                    checkpoint(results, out, cohort, markers)
+                            checkpoint_if_retained(
+                                work, results, name, cohort, row, checkpoint, markers
+                            )
                     if row["exit_code"]:
                         break
                 with phase(phases, "reference_after"):

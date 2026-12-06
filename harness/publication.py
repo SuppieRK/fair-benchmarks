@@ -1909,20 +1909,12 @@ def publish_run_bundles(directory, release, server, builds):
     return bundles
 
 
-def collect_cycle(directory, identity, release, *, complete=False):
-    cohort = read_json(directory / "cohort.json")
-    server = check_cycle(cohort, identity)
-    bundles = {}
-    if cohort.get("target_contract_version") in (3, 4, 5):
-        bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
-        bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
-    host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
+def read_cycle_records(directory, cohort, server, host, bundles):
     records = {}
     processes = set()
     generators = {}
-    zrk_pins = measured_zrk_pins(identity["revision"])
+    zrk_pins = measured_zrk_pins(cohort["revision"])
     schedule = cohort["launches"]
-    codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
     public_schedule = []
     for launch in schedule:
         number = launch["launch"]
@@ -1937,13 +1929,31 @@ def collect_cycle(directory, identity, release, *, complete=False):
         if failure:
             entry["failure"] = failure
         public_schedule.append(entry)
-    if complete and (
-        set(records) != set(range(7))
-        or any(set(workloads) != set(SCENARIOS) for workloads in records.values())
-        or cohort.get("target_contract_version", 2) >= 3
-        and set(bundles) != {"candidate", "control"}
+    return records, public_schedule
+
+
+def require_complete_cycle(records, bundles, contract):
+    if set(records) != set(range(7)) or any(
+        set(workloads) != set(SCENARIOS) for workloads in records.values()
     ):
         raise ValueError("Successful measurement has incomplete cycle evidence")
+    if contract >= 3 and set(bundles) != {"candidate", "control"}:
+        raise ValueError("Successful measurement has incomplete cycle evidence")
+
+
+def collect_cycle(directory, identity, release, *, complete=False):
+    cohort = read_json(directory / "cohort.json")
+    server = check_cycle(cohort, identity)
+    bundles = {}
+    if cohort.get("target_contract_version") in (3, 4, 5):
+        bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
+        bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
+    host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
+    schedule = cohort["launches"]
+    codes = {entry["launch"]: entry["exit_code"] for entry in schedule}
+    records, public_schedule = read_cycle_records(directory, cohort, server, host, bundles)
+    if complete:
+        require_complete_cycle(records, bundles, cohort.get("target_contract_version", 2))
     scenarios = {}
     for scenario in SCENARIOS:
         profile = cohort["load_profiles"][scenario]

@@ -14,23 +14,24 @@ export const excludedFromScoring = (run, workload, id) => run.scoring?.exclusion
 
 function describeLaunchFailure(number, failure) {
   const name = number === 0 ? "Control" : `Launch ${number}`;
+  const stage = failure.stage ? ` during ${failure.stage}` : "";
   if (["TimeoutError", "TimeoutExpired"].includes(failure.type)) {
-    return `${name} timed out${failure.stage ? ` during ${failure.stage}` : ""}.`;
+    return `${name} timed out${stage}.`;
   }
-  return `${name} failed${failure.stage ? ` during ${failure.stage}` : ""} (${failure.type}).`;
+  return `${name} failed${stage} (${failure.type}).`;
 }
 
 export function launchFailureMessages(run, adapter) {
   const messages = new Set();
-  for (const row of run.cycle?.schedule ?? []) {
-    if (row.failure?.type) messages.add(describeLaunchFailure(row.launch, row.failure));
+  function collect(rows) {
+    for (const row of rows ?? []) {
+      if (row.failure?.type) messages.add(describeLaunchFailure(row.launch, row.failure));
+    }
   }
+  collect(run.cycle?.schedule);
   for (const scenario of Object.values(run.scenarios)) {
     for (const [id, result] of Object.entries(scenario?.adapters ?? {})) {
-      if (adapter && id !== adapter) continue;
-      for (const row of result.launches ?? []) {
-        if (row.failure?.type) messages.add(describeLaunchFailure(row.launch, row.failure));
-      }
+      if (!adapter || id === adapter) collect(result.launches);
     }
   }
   return [...messages];

@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from harness.benchmark_hosting import COHORT_FILE, GENERATOR_INVENTORY
 from harness.benchmark_identity import measured_target_contract, measurement_revision
 from harness.benchmark_run import completed_attempt, github
 from harness.publication import (
@@ -389,7 +390,7 @@ def restore_cycle_checkpoints(artifacts, attempt):
     if checkpoints:
         destination = artifacts / "cycle"
         destination.mkdir(exist_ok=True)
-        for file in ("cohort.json", "generator-host.json"):
+        for file in (COHORT_FILE, GENERATOR_INVENTORY):
             source = checkpoints[-1][1] / file
             if source.is_file():
                 shutil.copyfile(source, destination / file)
@@ -414,7 +415,7 @@ def restore_checkpoints(artifacts, attempt):
         if not checkpoints:
             continue
         destination.mkdir(exist_ok=True)
-        for file in ("cohort.json", "generator-host.json"):
+        for file in (COHORT_FILE, GENERATOR_INVENTORY):
             if not (destination / file).exists():
                 shutil.copyfile(checkpoints[-1] / file, destination / file)
         for checkpoint in checkpoints:
@@ -478,7 +479,7 @@ def require_complete_checkpoints(artifacts, run, attempt):
         return
     for stage in ("control", *(f"launch-{i}" for i in range(1, 7)), "manifest"):
         checkpoint = artifacts / (prefix + stage)
-        required = ["cohort.json", "generator-host.json"]
+        required = [COHORT_FILE, GENERATOR_INVENTORY]
         if stage != "manifest":
             required.extend([f"{stage}/evidence.tar.gz", f"{stage}/evidence.tar.gz.sha256"])
         if any(not (checkpoint / file).is_file() for file in required):
@@ -493,20 +494,20 @@ def require_complete_checkpoints(artifacts, run, attempt):
 
 
 def validate_checkpoint_manifests(artifacts, prefix):
-    cohort = read_json(artifacts / (prefix + "manifest") / "cohort.json")
+    cohort = read_json(artifacts / (prefix + "manifest") / COHORT_FILE)
     if [row["launch"] for row in cohort["launches"]] != list(range(7)):
         raise ValueError("Successful measurement has an incomplete launch manifest")
     manifest = artifacts / (prefix + "manifest")
-    inventory = sha256_file(manifest / "generator-host.json")
+    inventory = sha256_file(manifest / GENERATOR_INVENTORY)
     for row in cohort["launches"]:
         stage = cycle_stage(row["launch"])
         checkpoint = artifacts / (prefix + stage)
-        recorded = read_json(checkpoint / "cohort.json")
+        recorded = read_json(checkpoint / COHORT_FILE)
         identity = ("revision", "github_run_id", "github_run_attempt", "harness_revision")
         if (
             any(recorded.get(key) != cohort[key] for key in identity)
             or row not in recorded["launches"]
-            or sha256_file(checkpoint / "generator-host.json") != inventory
+            or sha256_file(checkpoint / GENERATOR_INVENTORY) != inventory
         ):
             raise ValueError(f"{stage} checkpoint disagrees with the final manifest")
     return cohort

@@ -196,6 +196,11 @@ class TargetLease:
         self.record_boot_volume(server["id"], server["volumes"]["0"])
         return self.client.instance(server["id"]), str(IPv4Address(ip["address"]))
 
+    def verify_only_boot_attached(self, path, boot):
+        attachments = self.client.request("GET", path)["server"]["volumes"]
+        if not boot or {slot: volume["id"] for slot, volume in attachments.items()} != {"0": boot}:
+            raise RuntimeError("Unexpected attached volumes remain after detachment")
+
     def delete(self, root, kind, identity, *, boot=None):
         path = f"{root}/{kind}/{UUID(identity)}"
         deadline = monotonic() + API_TIMEOUT
@@ -205,11 +210,7 @@ class TargetLease:
                     sleep(3)
                     continue
                 if kind == "servers":
-                    attachments = self.client.request("GET", path)["server"]["volumes"]
-                    if not boot or {slot: v["id"] for slot, v in attachments.items()} != {
-                        "0": boot
-                    }:
-                        raise RuntimeError("Unexpected attached volumes remain after detachment")
+                    self.verify_only_boot_attached(path, boot)
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:

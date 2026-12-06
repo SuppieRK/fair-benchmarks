@@ -60,6 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @RestController
 public class Main {
     private static final String BODY_TOO_LARGE = "body_too_large";
+    private static final String INVALID_UPLOAD = "invalid_upload";
     private static final String DOCUMENT_ID = "documentId";
 
     private static final String CACHE_DIRECTORY = System.getenv("BENCH_SPOOL_DIR");
@@ -223,7 +224,7 @@ public class Main {
                 .doOnDiscard(DataBuffer.class, DataBuffers::release)
                 .single()
                 .onErrorMap(DataBufferLimitException.class, ignored -> new Workloads.Rejection(413, BODY_TOO_LARGE))
-                .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, "invalid_upload"))
+                .onErrorMap(DecodingException.class, ignored -> new Workloads.Rejection(400, INVALID_UPLOAD))
                 .map(answer -> ResponseEntity.status(201).cacheControl(CacheControl.noStore())
                         .contentType(MediaType.APPLICATION_JSON).body(answer));
     }
@@ -245,7 +246,7 @@ public class Main {
 
     private Mono<Workloads.UploadAnswer> storeUpload(List<Part> parts) {
         if (parts.size() != 2) {
-            return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
+            return Mono.error(new Workloads.Rejection(400, INVALID_UPLOAD));
         }
         var first = parts.getFirst();
         var last = parts.getLast();
@@ -256,7 +257,7 @@ public class Main {
                 || !"file".equals(file.headers().getContentDisposition().getName())
                 || !MediaType.APPLICATION_OCTET_STREAM_VALUE.equalsIgnoreCase(
                 file.headers().getFirst(HttpHeaders.CONTENT_TYPE))) {
-            return Mono.error(new Workloads.Rejection(400, "invalid_upload"));
+            return Mono.error(new Workloads.Rejection(400, INVALID_UPLOAD));
         }
         Workloads.requireFormDisposition(field.headers().get(HttpHeaders.CONTENT_DISPOSITION));
         Workloads.requireFormDisposition(file.headers().get(HttpHeaders.CONTENT_DISPOSITION));

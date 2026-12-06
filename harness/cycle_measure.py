@@ -145,6 +145,14 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
         write_json(directory / RESULT_DOCUMENT, outcome)
 
 
+def retain_recorded_failure(record, document):
+    """Keep the first recorded cause when a child operation failed."""
+    if "failure" not in record and document.is_file():
+        failure = read_json(document).get("failure")
+        if failure:
+            record["failure"] = failure
+
+
 def measure_launch(
     adapter,
     workspace,
@@ -222,10 +230,8 @@ def measure_launch(
                             passed = measure_workload(
                                 session, endpoint, inputs, directory, workload, specs[arms]
                             )
-                            if not passed and "failure" not in launch:
-                                failure = read_json(directory / RESULT_DOCUMENT).get("failure")
-                                if failure:
-                                    launch["failure"] = failure
+                            if not passed:
+                                retain_recorded_failure(launch, directory / RESULT_DOCUMENT)
                             ok = ok and passed
                         stage = "session"
             exit_code = int(not ok)

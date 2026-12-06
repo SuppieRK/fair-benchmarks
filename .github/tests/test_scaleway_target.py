@@ -171,8 +171,9 @@ def test_server_delete_retry_rechecks_attached_volumes(monkeypatch):
 def test_recovery_reports_legacy_orphan_without_deleting_it():
     provider = Provider()
     disk = provider.add("volumes", project_id=PROJECT, name=LABEL, status="available")
+    lease = target.TargetLease(provider, PROJECT, LABEL)
     with pytest.raises(RuntimeError, match="unrecognized block volume"):
-        target.TargetLease(provider, PROJECT, LABEL).teardown()
+        lease.teardown()
     assert provider.items["volumes"] == {disk["id"]: disk}
 
 
