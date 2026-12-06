@@ -194,7 +194,17 @@ def test_recovery_reports_legacy_orphan_without_deleting_it():
     assert provider.items["volumes"] == {disk["id"]: disk}
 
 
-def test_create_waits_for_its_returned_volume(monkeypatch):
+def test_cleanup_reports_ambiguous_ip_by_id():
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    ip = provider.add("ips", tags=[LABEL, "fair-benchmarks-11-222-1"])
+    with pytest.raises(RuntimeError, match=ip["id"]):
+        lease.teardown()
+    assert ip["id"] in provider.items["ips"]
+
+
+@pytest.mark.parametrize("kind", ["ips", "volumes"])
+def test_create_waits_for_its_returned_resource(monkeypatch, kind):
     provider = Provider()
     lease = target.TargetLease(provider, PROJECT, LABEL)
     monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
@@ -203,7 +213,9 @@ def test_create_waits_for_its_returned_volume(monkeypatch):
     replies = iter((False, True))
 
     def delayed(method, path, payload=None):
-        if method == "GET" and "/volumes/" in path and not next(replies):
+        if method == "GET" and f"/{kind}/" in path and not next(replies, True):
+            if kind == "ips":
+                raise OSError("Temporary Scaleway HTTP 503")
             raise ScalewayError(method, 404)
         return request(method, path, payload)
 

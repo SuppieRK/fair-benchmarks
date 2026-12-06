@@ -19,7 +19,14 @@ def secret_markers(environment):
     destination = environment["BENCHMARK_SSH_DESTINATION"].strip()
     key_lines = environment["BENCHMARK_SSH_PRIVATE_KEY"].splitlines()
     ssh_host = destination.rsplit("@", 1)[-1]
-    values = {endpoint.hostname}
+    host = endpoint.hostname
+    if not host:
+        raise ValueError("Invalid benchmark endpoint for the evidence audit")
+    values = {host}
+    if "." not in host and ":" not in host:
+        values = {f"://{host}", f"@{host}", f"hostname {host}"}
+        for field in ("host", "hostname", "endpoint", "benchmark_endpoint"):
+            values.update((f'{field}:{host}', f'"{field}":"{host}"', f"{field}={host}"))
     # A single-label SSH alias can also be an ordinary word in public libraries.
     # The full SSH destination and the actual benchmark endpoint remain private.
     if "@" in destination:
@@ -41,21 +48,28 @@ def secret_markers(environment):
 
 
 def check_bytes(contents, markers):
-    if any(marker in contents.lower() for marker in markers):
+    lower = contents.lower()
+    if any(marker in lower for marker in markers):
         raise ValueError("Benchmark evidence contains private connection information")
 
 
 def audit_bytes(stream, markers, *, prefix=b"", copy=None):
     overlap = max(map(len, markers)) - 1
-    tail = prefix
-    check_bytes(prefix, markers)
+    tail = prefix.lower()
+    compact_tail = b""
+    check_bytes(tail, markers)
     if copy is not None:
         copy.write(prefix)
     while chunk := stream.read(1024 * 1024):
         if copy is not None:
             copy.write(chunk)
-        contents = tail + chunk
+        lower = chunk.lower()
+        contents = tail + lower
         check_bytes(contents, markers)
+        compact = compact_tail + (prefix + lower).translate(None, b" \t\r\n")
+        prefix = b""
+        check_bytes(compact, markers)
+        compact_tail = compact[-overlap:] if overlap else b""
         tail = contents[-overlap:] if overlap else b""
 
 

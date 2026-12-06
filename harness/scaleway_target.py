@@ -187,8 +187,8 @@ class TargetLease:
                 "tags": [self.label],
             },
         )["ip"]
-        self.owned_resource("ips", f"{root}/ips/{UUID(ip['id'])}")
-        self.owned_resource("security_groups", f"{root}/security_groups/{UUID(group)}")
+        retry(self.owned_resource, "ips", f"{root}/ips/{UUID(ip['id'])}")
+        retry(self.owned_resource, "security_groups", f"{root}/security_groups/{UUID(group)}")
         server = self.client.request(
             "POST",
             f"{root}/servers",
@@ -360,6 +360,11 @@ class TargetLease:
             for item in self.inventory(kind, owned_only=False)
         ):
             raise RuntimeError("Resource ownership unverified; inspect same-named resources")
+        for address in self.inventory("ips", owned_only=False):
+            if self.label in address.get("tags", ()) or not any(
+                ATTEMPT_TAG.fullmatch(tag) for tag in address.get("tags", ())
+            ):
+                raise RuntimeError(f"Reserved IPv4 ownership unverified; inspect {address['id']}")
         for volume in self.inventory("volumes", owned_only=False):
             if volume["name"] == self.label or not re.fullmatch(
                 r"fair-benchmarks-\d+-\d+-\d+", volume["name"], flags=re.ASCII
