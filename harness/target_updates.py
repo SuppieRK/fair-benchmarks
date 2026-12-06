@@ -37,16 +37,11 @@ def check_updates(proc=Path("/proc")):
             capture_output=True,
             check=False,
         )
-        fields = {
-            key: value for key, value in (line.split("=", 1) for line in state.stdout.splitlines())
-        }
-        if fields.get("LoadState") == "not-found" and fields.get("ActiveState") == "inactive":
+        fields = set(state.stdout.splitlines())
+        if {"LoadState=not-found", "ActiveState=inactive"} <= fields:
             continue
-        if state.returncode or (
-            fields.get("LoadState"),
-            fields.get("ActiveState"),
-            fields.get("UnitFileState"),
-        ) != ("masked", "inactive", "masked"):
+        required = {"LoadState=masked", "ActiveState=inactive", "UnitFileState=masked"}
+        if state.returncode or fields != required:
             raise ValueError(f"Ubuntu update unit must be masked and inactive: {unit}")
     for path in proc.glob("[0-9]*/cmdline"):
         try:

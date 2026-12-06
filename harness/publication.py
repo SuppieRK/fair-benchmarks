@@ -1405,12 +1405,19 @@ def verify_measured_package(cohort, documents, bundles, control, prepared, deplo
         verify_launch_jdk(cohort, target, bundle)
 
 
-def cycle_probe_phases(split_probe, session_phase, workload_phases, phases, launch):
-    if not split_probe or not session_phase or not all(workload_phases.values()):
-        return {}
+def cycle_generator_phases(metadata, cohort, launch, probe):
+    phases = metadata.get("phases") or {}
     order = launch["order"]
-    probe_parent = {**session_phase, "start": workload_phases[order[-1]]["end"]}
-    return ordered_phases(phases.get("probes") or {}, order, parent=probe_parent)
+    launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(launch["launch"])))
+    session = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
+    workloads = ordered_phases(phases.get("workloads") or {}, order, parent=session)
+    if not probe or cohort.get("target_contract_version") != 3:
+        return session, workloads, None
+    probes = {}
+    if session and all(workloads.values()):
+        parent = {**session, "start": workloads[order[-1]]["end"]}
+        probes = ordered_phases(phases.get("probes") or {}, order, parent=parent)
+    return session, workloads, probes
 
 
 def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
@@ -1426,16 +1433,11 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     target_phases = recorded_target_phases(
         target, deployment, cohort, launch, expected, prepared, process
     )
-    phases = metadata.get("phases") or {}
-    launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(number)))
-    session_phase = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
-    workload_phases = ordered_phases(
-        phases.get("workloads") or {}, launch["order"], parent=session_phase
+    probe = number in (2, 5)
+    session_phase, workload_phases, probe_phases = cycle_generator_phases(
+        metadata, cohort, launch, probe
     )
     records = {}
-    probe = number in (2, 5)
-    split_probe = probe and cohort.get("target_contract_version") == 3
-    probe_phases = cycle_probe_phases(split_probe, session_phase, workload_phases, phases, launch)
     for position, scenario in enumerate(launch["order"]):
         workload = cycle_workload_documents(documents, scenario)
         if not workload:
@@ -1466,9 +1468,9 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             "session": session_phase,
             "workload": workload_phase,
             "windows": cycle_window_phases(
-                workload, process, probe, workload_phase, probe_phases.get(scenario)
+                workload, process, probe, workload_phase, (probe_phases or {}).get(scenario)
             ),
-            **({"probe": probe_phases.get(scenario)} if split_probe else {}),
+            **({"probe": probe_phases.get(scenario)} if probe_phases is not None else {}),
             "target": target_phases,
         }
         if result["status"] == "measured" and not all((same_generator, *result["phases"].values())):
