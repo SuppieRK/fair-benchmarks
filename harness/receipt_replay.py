@@ -32,7 +32,8 @@ from harness.http_window import (
     read_transport,
     shard_slot,
 )
-from harness.message_templates import RECIPE as MESSAGE_RECIPE, prepare_templates
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import prepare_templates
 from harness.peak import window_seed
 from harness.peak_http import upload_bytes
 from harness.peak_messages import room_report, signing_key, webhook_report
@@ -331,7 +332,9 @@ def native_replays(archive_path, documents, *, require_webhook_headers):
                     if directory.name in ("upload", "catalog"):
                         valid = replay_http(path, path.name, profile, arm, documents, prefix)
                     else:
-                        valid = replay_messages(path, path.name, profile, arm, require_webhook_headers)
+                        valid = replay_messages(
+                            path, path.name, profile, arm, require_webhook_headers
+                        )
                 except (
                     AssertionError,
                     KeyError,
