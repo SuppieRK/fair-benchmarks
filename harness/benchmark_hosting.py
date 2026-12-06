@@ -1,19 +1,19 @@
 """External target configuration, Actions job budgets and evidence checkpoints."""
 
+import ctypes
 import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from time import monotonic
 
 from harness.evidence_audit import audit_evidence, secret_markers
 from harness.remote_target import TargetProfile
-from harness.resource_timeline import clock_anchor
 from harness.runtime import ROOT, read_json, write_json
 
 REFERENCE_BUDGET = 120
@@ -135,41 +135,10 @@ def run_reference_check(target_file, *, environment):
         return json.loads(stdout)
 
 
-@contextmanager
-def phase(phases, name):
-    record = {"start": clock_anchor()}
-    phases[name] = record
-    try:
-        yield
-    finally:
-        record["end"] = clock_anchor()
-
-
-class CycleDeadline(BaseException):
-    """Stop the complete dispatch even during a blocking build or measurement."""
-
-
 class LaunchBudget:
     def __init__(self, durations, started):
         self.durations = durations
         self.deadline = started + COHORT_BUDGET
-
-    @contextmanager
-    def enforce_deadline(self):
-        def expired(signum, frame):
-            # Propagate through window code which converts ordinary execution failures to evidence.
-            raise CycleDeadline("Benchmark controller exceeded the 40-minute budget")
-
-        remaining = self.deadline - monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Benchmark controller budget exhausted")
-        previous = signal.signal(signal.SIGALRM, expired)
-        signal.setitimer(signal.ITIMER_REAL, remaining)
-        try:
-            yield
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
 
     def check(self, launch):
         remaining = self.durations[launch:]
@@ -224,3 +193,44 @@ def run_action(action, environment, controller):
         budget=budget_launches,
         checkpoint=partial(checkpoint_launch, credentials=credentials),
     )
+
+
+def stop_descendants():
+    # The Linux subreaper adopts even workers that created their own session.
+    # Killing and reaping each generation exposes its surviving children here.
+    children = Path("/proc/thread-self/children")
+    while pids := children.read_text().split():
+        for pid_text in pids:
+            pid = int(pid_text)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def supervise(command, started):
+    remaining = started + COHORT_BUDGET - monotonic()
+    if remaining <= 0:
+        print("Benchmark exceeded its 40-minute budget", file=sys.stderr)
+        return 124
+    libc = ctypes.CDLL(None, use_errno=True)
+    pr_set_child_subreaper = 36
+    if libc.prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "Cannot supervise benchmark descendants")
+
+    def cancelled(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, cancelled)
+    try:
+        return subprocess.run(command, timeout=remaining).returncode
+    except subprocess.TimeoutExpired:
+        print("Benchmark exceeded its 40-minute budget", file=sys.stderr)
+        return 124
+    finally:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(signum, signal.SIG_IGN)
+        stop_descendants()
+
+
+if __name__ == "__main__":
+    sys.exit(supervise(sys.argv[1:], float(os.environ["BENCHMARK_STARTED"])))

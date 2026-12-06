@@ -40,6 +40,8 @@ jobs:
       BENCHMARK_MANAGED_TARGET: ${{ inputs.target_mode != 'external' }}
       BENCHMARK_RUNNER_LABEL: ubuntu-24.04
     steps:
+      - name: Start the shared benchmark clock
+        run: python3 -c 'from time import monotonic; print(f"BENCHMARK_STARTED={monotonic()}")' >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -87,6 +89,7 @@ jobs:
           retention-days: 90
       - name: Prepare runner inputs and start the target
         id: prepare
+        shell: python -B -m harness.benchmark_hosting bash -e -o pipefail {0}
         env:
           BENCHMARK_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           BENCHMARK_SCALEWAY_INSTANCE_TYPE: ${{ vars.BENCHMARK_SCALEWAY_INSTANCE_TYPE }}
