@@ -12,6 +12,8 @@ from tempfile import TemporaryFile
 
 from harness.cycle_inputs import cycle_order
 from harness.http_window import read_transport
+from harness.jdk import BUILD_PATTERN, runtime_build
+from harness.run_bundle import inspect_bundle
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import comparison_identity, median_interval, nonnegative, snapshot_scores
 from harness.verify import SCENARIOS
@@ -197,7 +199,11 @@ def target_details(spool, *, cycle=False):
         return {}
     spool.seek(0)
     with tarfile.open(fileobj=spool, mode="r|gz") as target:
-        selected = TARGET_DOCUMENTS | {"target/cycle.json"} if cycle else TARGET_DOCUMENTS
+        selected = (
+            TARGET_DOCUMENTS | {"target/cycle.json", "bundle.json", "runtime-jdk.json"}
+            if cycle
+            else TARGET_DOCUMENTS
+        )
         documents = evidence_documents(target, selected.__contains__)
     host = document(documents, TARGET_HOST)
     build = documents.get("application-build.sha256")
@@ -213,6 +219,14 @@ def target_details(spool, *, cycle=False):
             and startup.get("pid") == resource.get("pid")
         ):
             details["_process"] = take(resource, ("pid", "start_time_ticks"))
+        package = document(documents, "bundle.json")
+        if package:
+            details["bundle_sha256"] = package.get("package_sha256")
+            details.update(take(package, ("wheelhouse_sha256",)))
+        if "runtime-jdk.json" in documents:
+            details["jdk"] = take(
+                document(documents, "runtime-jdk.json"), ("build", "architecture", "archive_sha256")
+            )
         details["_cycle"] = document(documents, "target/cycle.json")
     return {
         **details,
@@ -621,6 +635,9 @@ def combine_launches(launches, codes, expected_launches):
                     "deployment",
                     "build_sha256",
                     "dependencies_sha256",
+                    "bundle_sha256",
+                    "wheelhouse_sha256",
+                    "jdk",
                     "runtime",
                 ),
             )
@@ -1261,7 +1278,7 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
     return cycle_target_phases(
         target.pop("_cycle", {}),
         {
-            "contract_version": 2,
+            "contract_version": cohort.get("target_contract_version", 2),
             "launch": launch["launch"],
             "order": launch["order"],
             "seeds": cohort["seeds"],
@@ -1318,9 +1335,13 @@ def cycle_workload_status(result, target, prepared, generator_boot, workload_hos
     return status
 
 
-def matching_cycle_generator(workload, scenario, generators):
+def matching_cycle_generator(workload, scenario, generators, jdk_build=None):
     try:
         build = cycle_generator(workload, scenario)
+        if jdk_build and scenario in ("webhook", "websocket"):
+            version = document(workload, GENERATOR_DOCUMENT).get("build", {}).get("java")
+            if not isinstance(version, str) or runtime_build(version) != jdk_build:
+                return False
     except AttributeError, TypeError, ValueError:
         return False
     generator_type = "java" if scenario in ("webhook", "websocket") else "zrk"
@@ -1331,16 +1352,64 @@ def cycle_stage(number):
     return "control" if number == 0 else f"launch-{number}"
 
 
-def read_cycle_launch(path, cohort, launch, server, host, processes, generators):
+def verify_launch_jdk(cohort, target, bundle):
+    build = cohort.get("jdk_build")
+    release = cohort.get("jdk_release") or {}
+    arch = target.get("target", {}).get("architecture")
+    archive_hash = release.get("packages", {}).get(arch, {}).get("sha256")
+    if (
+        not isinstance(build, str)
+        or not re.fullmatch(BUILD_PATTERN, build)
+        or release.get("build") != build
+        or release.get("major") != 27
+        or not SHA256.fullmatch(archive_hash or "")
+        or target.get("jdk")
+        != {"build": build, "architecture": arch, "archive_sha256": archive_hash}
+    ):
+        raise ValueError("Measured target JDK differs from the selected release archive")
+    if bundle["server"].startswith("java/") and (
+        bundle.get("java_runtime_version") != build
+        or runtime_build(target["runtime"]["version"]) != build
+    ):
+        raise ValueError("Measured Java runtime differs from the selected JDK archive")
+
+
+def verify_launch_package(bundle, prepared, deployment, target):
+    expected = {"bundle_sha256": bundle["sha256"], "bundle_bytes": bundle["bytes"]}
+    if (
+        any(
+            take(record, expected) != expected
+            for record in (prepared, deployment, target.get("_cycle", {}))
+        )
+        or deployment.get("contract_version") != 3
+        or target.get("_cycle", {}).get("contract_version") != 3
+        or target.get("bundle_sha256") != bundle["sha256"]
+        or target.get("wheelhouse_sha256") != bundle.get("wheelhouse_sha256")
+        or target.get("runtime", {}).get("framework_version") != bundle["version"]
+    ):
+        raise ValueError("Measured launch does not match the audited bundle")
+
+
+def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles):
     documents, target, digest = verified_documents(path, cycle_document, cycle=True)
     metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
     number = launch["launch"]
     control = number == 0
     expected = CONTROL_ID if control else server
     prepared = cohort.get("prepared_builds", {}).get(expected, {})
+    deployment = document(documents, REMOTE_TARGET)
+    if cohort.get("target_contract_version") == 3 and any(
+        name.endswith("/result.json") and json.loads(data).get("status") == "measured"
+        for name, data in documents.items()
+    ):
+        if set(bundles) != {"candidate", "control"}:
+            raise ValueError("Measured launches require both audited run bundles")
+        bundle = bundles["control" if control else "candidate"]
+        verify_launch_package(bundle, prepared, deployment, target)
+        verify_launch_jdk(cohort, target, bundle)
     process = cycle_serving_process(target, processes)
     target_phases = recorded_target_phases(
-        target, document(documents, REMOTE_TARGET), cohort, launch, expected, prepared, process
+        target, deployment, cohort, launch, expected, prepared, process
     )
     phases = metadata.get("phases") or {}
     launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(number)))
@@ -1379,7 +1448,9 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators)
             workload_host,
             arm["load_profile"]["load_cpus"],
         )
-        same_generator = matching_cycle_generator(workload, scenario, generators)
+        same_generator = matching_cycle_generator(
+            workload, scenario, generators, cohort.get("jdk_build")
+        )
         workload_phase = workload_phases[scenario]
         result["phases"] = {
             "session": session_phase,
@@ -1406,9 +1477,39 @@ def checked_workload_host(workload, host, generator, scenario):
     return workload_host
 
 
+def publish_run_bundles(directory, release, server, builds):
+    bundles = {}
+    for role, adapter in (("candidate", server), ("control", CONTROL_ID)):
+        path = directory / f"{role}.tar.gz"
+        if not path.is_file():
+            continue
+        manifest = inspect_bundle(path, adapter)
+        archive = {
+            "asset": path.name,
+            "server": adapter,
+            "version": manifest["version"],
+            "sha256": sha256_file(path),
+            "bytes": path.stat().st_size,
+            **take(manifest, ("wheelhouse_sha256", "java_runtime_version")),
+        }
+        prepared = builds.get(adapter)
+        if prepared and (prepared.get("bundle_sha256"), prepared.get("bundle_bytes")) != (
+            archive["sha256"],
+            archive["bytes"],
+        ):
+            raise ValueError(f"{role} bundle does not match the prepared build")
+        shutil.copyfile(path, release / path.name)
+        bundles[role] = archive
+    return bundles
+
+
 def collect_cycle(directory, identity, release):
     cohort = read_json(directory / "cohort.json")
     server = check_cycle(cohort, identity)
+    bundles = {}
+    if cohort.get("target_contract_version") == 3:
+        bundle_dir = directory.parent / f"benchmark-bundles-{identity['github_run_attempt']}"
+        bundles = publish_run_bundles(bundle_dir, release, server, cohort["prepared_builds"])
     host = read_json(directory / GENERATOR_HOST) if (directory / GENERATOR_HOST).is_file() else {}
     records = {}
     processes = set()
@@ -1420,7 +1521,7 @@ def collect_cycle(directory, identity, release):
         path = directory / cycle_stage(number) / "evidence.tar.gz"
         if path.is_file():
             records[number] = read_cycle_launch(
-                path, cohort, launch, server, host, processes, generators
+                path, cohort, launch, server, host, processes, generators, bundles
             )
     scenarios = {}
     for scenario in SCENARIOS:
@@ -1463,7 +1564,16 @@ def collect_cycle(directory, identity, release):
                 "id": CONTROL_ID,
                 "exit_code": code,
                 "goodput": control["median_goodput"],
-                **take(control, ("build_sha256", "dependencies_sha256", "source_sha256")),
+                **take(
+                    control,
+                    (
+                        "build_sha256",
+                        "dependencies_sha256",
+                        "source_sha256",
+                        "bundle_sha256",
+                        "wheelhouse_sha256",
+                    ),
+                ),
             }
             document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
             control_arm = {**arm, "load_profile": {**profile, "seconds": 5, "warmup_seconds": 5}}
@@ -1508,6 +1618,8 @@ def collect_cycle(directory, identity, release):
         "reference_after",
     )
     return scenarios, {
+        **take(cohort, ("target_contract_version", "jdk_build")),
+        **({"bundles": bundles} if cohort.get("target_contract_version") == 3 else {}),
         "schedule": [take(entry, ("launch", "order", "exit_code")) for entry in schedule],
         "phases": ordered_phases(cohort.get("phases", {}), phase_names),
     }
@@ -1675,6 +1787,10 @@ def build_snapshot(
     scenarios, cycle_record = collect_snapshot_evidence(
         artifacts, release, identity, run["run_attempt"]
     )
+    if (run.get("target_contract_version") == 3) != (
+        (cycle_record or {}).get("target_contract_version") == 3
+    ):
+        raise ValueError("Evidence target contract differs from the measured Git tree")
     if not any(scenario and scenario["adapters"] for scenario in scenarios.values()):
         raise ValueError("This attempt has no cohort evidence to publish")
     rosters = {frozenset(scenario["adapters"]) for scenario in scenarios.values() if scenario}
@@ -1698,6 +1814,7 @@ def build_snapshot(
         "started_at": run["run_started_at"],
         "finished_at": run.get("updated_at"),
         "conclusion": run["conclusion"],
+        **take(run, ("outcomes",)),
         "scoring": scoring,
         "target_fingerprint": target,
         "methodology_version": methodology_version,
@@ -1705,6 +1822,8 @@ def build_snapshot(
         "scenarios": scenarios,
     }
     if cycle_record is not None:
+        if "bundles" in cycle_record:
+            snapshot["bundles"] = cycle_record.pop("bundles")
         snapshot["cycle"] = cycle_record
     add_server_version(snapshot, scenarios, rosters, main_sequence)
     if snapshot["schema"] == 2:

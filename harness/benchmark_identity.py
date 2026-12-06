@@ -32,6 +32,25 @@ def measured_policy(revision, root):
     )
 
 
+def measured_target_contract(revision, *, root=ROOT):
+    path = "harness/target_contract.py"
+    if not subprocess.check_output(["git", "ls-tree", revision, "--", path], cwd=root):
+        return None
+    source = subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=root)
+    versions = [
+        ast.literal_eval(node.value)
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(name, ast.Name) and name.id == "TARGET_CONTRACT_VERSION"
+            for name in node.targets
+        )
+    ]
+    if len(versions) != 1 or type(versions[0]) is not int or versions[0] not in {1, 2, 3}:
+        raise ValueError("Unrecognized target contract in the measured Git tree")
+    return versions[0]
+
+
 def measurement_revision(revision, *, root=ROOT):
     inputs, excluded = measured_policy(revision, root)
     entries = subprocess.check_output(

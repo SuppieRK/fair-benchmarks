@@ -332,6 +332,16 @@ def runner_capability(host):
     return None
 
 
+def measurement_succeeded(snapshot):
+    conclusion = snapshot.get("conclusion")
+    if snapshot.get("cycle", {}).get("target_contract_version") != 3:
+        return conclusion == "success"
+    outcomes = snapshot.get("outcomes") or {}
+    return outcomes.get("measurement") == "success" and (
+        conclusion == "success" or conclusion == "failure" and outcomes.get("cleanup") == "failure"
+    )
+
+
 def matches_measurement_policy(snapshot, qualification):
     minimum = qualification.get("minimum_launches")
     if (
@@ -347,7 +357,7 @@ def matches_measurement_policy(snapshot, qualification):
     if snapshot["methodology_version"] == 7:
         if (
             minimum != 6
-            or snapshot.get("conclusion") != "success"
+            or not measurement_succeeded(snapshot)
             or not all(snapshot["cycle"]["phases"].values())
         ):
             return False
@@ -370,6 +380,13 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
+    if snapshot.get("cycle", {}).get("target_contract_version") == 3:
+        wheelhouse = (qualification.get("anchor_build") or {}).get("wheelhouse_sha256")
+        control = snapshot.get("bundles", {}).get("control", {})
+        if not isinstance(wheelhouse, str) or not re.fullmatch(r"[a-f0-9]{64}", wheelhouse):
+            return False
+        if wheelhouse != control.get("wheelhouse_sha256"):
+            return False
     if not matches_measurement_policy(snapshot, qualification):
         return False
     bounds = qualification["reference_duration_ns"]

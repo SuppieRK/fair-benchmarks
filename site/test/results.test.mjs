@@ -365,7 +365,14 @@ test("renders the first server publication and picks up a second release on rebu
   try {
     const first = serverSnapshot("java/javalin", "7.0.0", 3);
     const second = serverSnapshot("python/aiohttp", "4.0", 4);
-    first.methodology_version = 7;
+    Object.assign(first, {
+      methodology_version: 7, conclusion: "failure", cycle: { target_contract_version: 3, jdk_build: "27+1" },
+      outcomes: { measurement: "success", cleanup: "failure" },
+      bundles: {
+        candidate: { asset: "candidate.tar.gz", sha256: digest, bytes: 42, server: first.server.id, version: "7.0.0" },
+        control: { asset: "control.tar.gz", sha256: digest, bytes: 55, server: "python/aiohttp-control", version: "3.14.0", wheelhouse_sha256: digest },
+      },
+    });
     first.scenarios.health.anchor = { before: { status: "measured", goodput: 100 } };
     first.scenarios.health.adapters["java/javalin"].qualification = {
       probe_ratio: 1.15, flags: ["target_not_saturated"],
@@ -375,6 +382,10 @@ test("renders the first server publication and picks up a second release on rebu
     let page = build([first]);
     const evidence = readFileSync(join(out, "runs","131-2","java","javalin","index.html"), "utf8");
     const setup = readFileSync(join(out, "runs","131-2","index.html"), "utf8");
+    for (const asset of ["candidate.tar.gz", "control.tar.gz"]) {
+      assert.ok(setup.includes(`/releases/download/benchmark-131-2/${asset}"`));
+    }
+    assert.match(setup, /<dt>Target cleanup<\/dt><dd>failure<\/dd>/);
     assert.match(setup, /href="https:\/\/api.github.com\/repos\/SuppieRK\/fair-benchmarks\/actions\/runs\/131\/attempts\/2\/jobs"/);
     assert.match(evidence, /Not run/);
     assert.match(evidence, /Double-concurrency probe ratio/);
@@ -389,4 +400,45 @@ test("renders the first server publication and picks up a second release on rebu
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("ranks a complete measurement when only target cleanup failed", () => {
+  const run = serverSnapshot("java/javalin", "7.0.0", 5);
+  Object.assign(run, {
+    methodology_version: 7, conclusion: "failure", cycle: { target_contract_version: 3 },
+    outcomes: { measurement: "success", cleanup: "failure" },
+  });
+  assert.equal(qualifiedBoards([run])[0]?.origins.get(run.server.id), run);
+  run.outcomes.measurement = "failure";
+  assert.deepEqual(qualifiedBoards([run]), []);
+  delete run.outcomes;
+  assert.equal(complete(run), false);
+});
+
+test("a measured bundled release requires both named archives with immutable digests", async () => {
+  const run = serverSnapshot("java/javalin", "7.0.0", 5);
+  Object.assign(run, {
+    methodology_version: 7, cycle: { target_contract_version: 3, jdk_build: "27+1" },
+    outcomes: { measurement: "success", cleanup: "success" },
+  });
+  assert.throws(() => validateSnapshot(run), /bundle/);
+  run.bundles = {
+    candidate: { asset: "candidate.tar.gz", sha256: digest, bytes: 42, server: run.server.id, version: "7.0.0" },
+    control: { asset: "control.tar.gz", sha256: digest, bytes: 55, server: "python/aiohttp-control", version: "3.14.0", wheelhouse_sha256: digest },
+  };
+  assert.equal(validateSnapshot(run), run);
+  const bytes = Buffer.from(JSON.stringify(run));
+  const assets = Object.values(run.scenarios).flatMap((scenario) => Object.values(scenario.adapters)
+    .map((result) => ({ name: result.asset, digest: `sha256:${result.sha256}` })));
+  const release = {
+    tag_name: `benchmark-${keyFor(run)}`, draft: false, immutable: true,
+    assets: [
+      { id: 1, name: "snapshot.json", digest: "sha256:" + createHash("sha256").update(bytes).digest("hex") },
+      ...assets, { name: "candidate.tar.gz", digest: `sha256:${digest}`, size: 42 },
+      { name: "control.tar.gz", digest: `sha256:${"0".repeat(64)}`, size: 55 },
+    ],
+  };
+  await assert.rejects(collectReleases([release], () => bytes), /changed.*control.tar.gz/);
+  run.bundles.candidate.asset = "../candidate.tar.gz";
+  assert.throws(() => validateSnapshot(run), /bundle/);
 });

@@ -78,6 +78,12 @@ export async function collectReleases(releases, download, requiredTag, index) {
         }
       }
     }
+    for (const bundle of Object.values(run.bundles ?? {})) {
+      const file = release.assets.find((asset) => asset.name === bundle.asset);
+      if (file?.digest !== `sha256:${bundle.sha256}` || file.size !== bundle.bytes) {
+        throw new Error(`Missing or changed bundle ${bundle.asset} on ${release.tag_name}`);
+      }
+    }
     return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
   }));
 }
