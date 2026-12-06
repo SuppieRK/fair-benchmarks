@@ -248,7 +248,7 @@ def test_cleanup_preserves_boot_disk_ownership_before_deleting_server(monkeypatc
     lease.teardown()
 
     requests = [method for method, path, _ in provider.requests if path.endswith(disk["id"])]
-    assert requests == ["GET", "DELETE", "GET"]
+    assert requests == ["GET", "GET", "DELETE", "GET"]
     assert not provider.items["volumes"]
 
 
@@ -659,3 +659,72 @@ def test_cleanup_rechecks_an_ip_after_transient_delete(monkeypatch):
         lease.teardown()
     assert len(deletes) == 1
     assert ip["id"] in provider.items["ips"]
+
+
+@pytest.mark.parametrize(
+    "operation", ["claim", "allow", "poweron", "poweroff", "revoke", "release"]
+)
+def test_persistent_retry_preserves_reassigned_lease(persistent_target, monkeypatch, operation):
+    env, server, _, powers, _ = persistent_target
+    provider = target.Scaleway(None, None)
+    if operation in ("poweroff", "revoke", "release"):
+        target.run("power-on", env)
+    request = provider.request
+    attempts = []
+    successor = "fair-benchmarks-11-221-1"
+
+    def transition(method, path, payload=None):
+        if method == "PATCH":
+            action = "claim" if LABEL in payload["tags"] else "release"
+        elif method == "PUT":
+            action = "allow" if payload["rules"] else "revoke"
+        elif method == "POST":
+            action = payload["action"]
+        else:
+            return request(method, path, payload)
+        if action == operation:
+            attempts.append(action)
+            assert len(attempts) == 1
+            server["tags"] = ["retained", "fair-benchmarks-11", successor]
+            raise OSError("Temporary provider failure")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    monkeypatch.setattr(provider, "request", transition)
+    with pytest.raises(ValueError, match="lease changed"):
+        target.run("power-off" if powers else "power-on", env)
+    assert attempts == [operation]
+    assert successor in server["tags"]
+
+
+@pytest.mark.parametrize("operation", ["claim", "delete server"])
+def test_disposable_retry_preserves_reassigned_boot_volume(monkeypatch, operation):
+    provider = Provider()
+    lease = target.TargetLease(provider, PROJECT, LABEL)
+    monkeypatch.setattr(target, "runner_ipv4", lambda: "1.1.1.1")
+    monkeypatch.setattr(target, "set_power", lambda *args, **kwargs: None)
+    monkeypatch.setattr(target, "sleep", lambda _: None)
+    if operation == "delete server":
+        lease.create("STANDARD2-A2C-8G")
+    request = provider.request
+    attempts = []
+
+    def transition(method, path, payload=None):
+        if (operation == "claim" and method == "PATCH" and "/volumes/" in path) or (
+            operation == "delete server" and method == "DELETE" and "/servers/" in path
+        ):
+            attempts.append(path)
+            assert len(attempts) == 1
+            (disk,) = provider.items["volumes"].values()
+            disk["tags"] = ["fair-benchmarks-11-221-1"]
+            raise OSError("Temporary provider failure")
+        return request(method, path, payload)
+
+    monkeypatch.setattr(provider, "request", transition)
+    with pytest.raises(ValueError, match="ownership"):
+        if operation == "claim":
+            lease.create("STANDARD2-A2C-8G")
+        else:
+            lease.teardown()
+    assert len(attempts) == 1
+    assert not provider.deleted

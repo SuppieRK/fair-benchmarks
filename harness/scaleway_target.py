@@ -32,6 +32,7 @@ BOOT_DISK_BYTES = 20_000_000_000
 API_TIMEOUT = 180
 BOOTSTRAP_TIMEOUT = 900
 RECEIPT = "benchmark-lease/lease.json"
+ATTEMPT_TAG = re.compile(r"fair-benchmarks-[0-9]+-[0-9]+-[0-9]+")
 
 
 def retry(operation, *args, **kwargs):
@@ -82,7 +83,9 @@ class TargetLease:
 
     def owns(self, kind, item):
         tags = item.get("tags", ())
-        return self.label in tags and (kind != "volumes" or f"boot-volume={item['id']}" in tags)
+        return {tag for tag in tags if ATTEMPT_TAG.fullmatch(tag)} == {self.label} and (
+            kind != "volumes" or f"boot-volume={item['id']}" in tags
+        )
 
     def owned_resource(self, kind, path):
         response = self.client.request("GET", path)
@@ -184,6 +187,8 @@ class TargetLease:
                 "tags": [self.label],
             },
         )["ip"]
+        self.owned_resource("ips", f"{root}/ips/{UUID(ip['id'])}")
+        self.owned_resource("security_groups", f"{root}/security_groups/{UUID(group)}")
         server = self.client.request(
             "POST",
             f"{root}/servers",
@@ -226,6 +231,16 @@ class TargetLease:
                     continue
                 if kind == "servers":
                     self.verify_only_boot_attached(item, boot)
+                    try:
+                        disk = self.owned_resource(
+                            "volumes", f"{self.client.block}/volumes/{UUID(boot)}"
+                        )
+                    except ScalewayError as error:
+                        if error.status == 404:
+                            raise ValueError("Attached boot volume ownership unverified") from error
+                        raise
+                    if f"boot-server={identity}" not in disk["tags"]:
+                        raise ValueError("Attached boot volume ownership unverified")
                 self.client.request("DELETE", path)
                 self.client.request("GET", path)
             except ScalewayError as error:
@@ -242,19 +257,35 @@ class TargetLease:
             raise ValueError("Unexpected storage attached to the disposable target")
         path = f"{self.client.block}/volumes/{UUID(volume['id'])}"
 
-        def created_volume():
+        tags = [self.label, f"boot-volume={volume['id']}", f"boot-server={UUID(server_id)}"]
+
+        def claim_boot_volume():
+            server = self.owned_resource(
+                "servers", f"{self.client.instances}/servers/{UUID(server_id)}"
+            )
+            if server["volumes"].get("0", {}).get("id") != volume["id"]:
+                raise ValueError("Created server boot volume changed")
             try:
-                return self.client.request("GET", path)
+                info = self.client.request("GET", path)
             except ScalewayError as error:
                 if error.status == 404:
                     raise OSError("Boot volume is not visible yet") from error
                 raise
 
-        info = retry(created_volume)
-        if info["id"] != volume["id"] or info["project_id"] != self.project:
-            raise ValueError("The boot volume does not match the created ID and project")
-        tags = [self.label, f"boot-volume={volume['id']}", f"boot-server={UUID(server_id)}"]
-        retry(self.client.request, "PATCH", path, {"name": self.label, "tags": tags})
+            if info["id"] != volume["id"] or info["project_id"] != self.project:
+                raise ValueError("The boot volume does not match the created ID and project")
+            current = info.get("tags", [])
+            if any(
+                tag not in tags
+                and (ATTEMPT_TAG.fullmatch(tag) or tag.startswith(("boot-volume=", "boot-server=")))
+                for tag in current
+            ):
+                raise ValueError("Conflicting ownership of the created boot volume")
+            self.client.request(
+                "PATCH", path, {"name": self.label, "tags": list(dict.fromkeys([*current, *tags]))}
+            )
+
+        retry(claim_boot_volume)
 
     def delete_servers(self):
         owned = {v["id"]: v for v in self.inventory("volumes")}
@@ -577,11 +608,30 @@ class PersistentTarget:
         return group_id
 
     def verify_group(self, expected):
-        if self.group(self.server()) != expected:
+        if self.group(self.owned_server()) != expected:
             raise ValueError("Persistent target security group changed")
 
-    def tags(self, tags):
-        retry(self.client.request, "PATCH", self.instance.path, {"tags": tags})
+    def owned_server(self):
+        server = self.server()
+        if self.owners(server) != [self.lease.label]:
+            raise ValueError("Persistent target attempt lease changed")
+        return server
+
+    def update_lease(self, *, claim):
+        server = self.server()
+        owners = self.owners(server)
+        if server["state"] != "stopped" or owners not in ([], [self.lease.label]):
+            raise ValueError("Persistent target state or attempt lease changed")
+        if not claim:
+            self.verify_off(server)
+        if bool(owners) == claim:
+            return
+        tags = (
+            [*server["tags"], self.lease.label]
+            if claim
+            else [tag for tag in server["tags"] if tag != self.lease.label]
+        )
+        self.client.request("PATCH", self.instance.path, {"tags": tags})
 
     @staticmethod
     def credentials(environment):
@@ -601,7 +651,7 @@ class PersistentTarget:
         return str(IPv4Address(addresses[0]["address"]))
 
     def owners(self, server):
-        return [tag for tag in server["tags"] if re.fullmatch(r"fair-benchmarks-\d+-\d+-\d+", tag)]
+        return [tag for tag in server["tags"] if ATTEMPT_TAG.fullmatch(tag)]
 
     def power_on(self, environment):
         reviewed_revision(environment)
@@ -613,9 +663,9 @@ class PersistentTarget:
             )
         group = self.group(server)
         self.address(server)
-        self.tags([*server["tags"], self.lease.label])
+        retry(self.update_lease, claim=True)
         self.lease.allow_runner(group, verify=lambda: self.verify_group(group))
-        set_power(self.instance, running=True)
+        set_power(self.instance, running=True, before_action=self.owned_server)
 
     def prepare(self, environment, runner):
         revision, _ = reviewed_revision(environment)
@@ -673,16 +723,17 @@ class PersistentTarget:
             return
         if owners != [self.lease.label]:
             raise ValueError("The persistent target has conflicting attempt leases")
-        set_power(self.instance, running=False)
+        set_power(self.instance, running=False, before_action=self.owned_server)
         group = self.group(server)
-        retry(
-            self.client.request,
-            "PUT",
-            f"{self.client.instances}/security_groups/{group}/rules",
-            {"rules": []},
-        )
-        self.verify_off(self.server())
-        self.tags([tag for tag in server["tags"] if tag != self.lease.label])
+
+        def revoke_ingress():
+            self.verify_group(group)
+            self.client.request(
+                "PUT", f"{self.client.instances}/security_groups/{group}/rules", {"rules": []}
+            )
+
+        retry(revoke_ingress)
+        retry(self.update_lease, claim=False)
         print("Verified the persistent instance is stopped and revoked runner ingress.")
 
     def run(self, action, settings, runner):
