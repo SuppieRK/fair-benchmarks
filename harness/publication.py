@@ -1,5 +1,6 @@
 """Build a public snapshot from the evidence of one Actions run attempt."""
 
+import gzip
 import hashlib
 import io
 import json
@@ -165,6 +166,8 @@ def evidence_documents(archive, selected, target_spool=None):
         seen.add(name)
         with archive.extractfile(member) as file:
             if nested_target:
+                if member.size == 0:
+                    raise ValueError("Empty target evidence archive")
                 shutil.copyfileobj(file, target_spool)
             else:
                 documents[name] = read_evidence_document(name, member.size, file)
@@ -439,7 +442,7 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
     if spool.tell() == 0:
         return {}
     spool.seek(0)
-    with tarfile.open(fileobj=spool, mode="r|gz") as target:
+    with gzip.open(spool, "rb") as decoded, tarfile.open(fileobj=decoded, mode="r|") as target:
         selected = (
             TARGET_DOCUMENTS | {"target/cycle.json", "bundle.json", RUNTIME_JDK}
             if cycle_contract is not None
@@ -448,6 +451,10 @@ def target_details(spool, *, cycle_contract=None, startup_seed=None):
         if cycle_contract == 6:
             selected = selected | conformance_evidence.DOCUMENTS
         documents = evidence_documents(target, selected.__contains__)
+        if not target.members:
+            raise ValueError("Empty target evidence archive")
+        # tar stops at its end marker. Read through the gzip trailer to validate the CRC and length.
+        decoded.seek(0, io.SEEK_END)
     host = document(documents, TARGET_HOST)
     build = documents.get("application-build.sha256")
     dependencies = documents.get("runtime-artifacts.txt")
@@ -687,7 +694,7 @@ def steal_sample_times(window, edges):
 def native_target_steal(context, window, interval, summary):
     timeline = context.get("target_timeline", [])
     edges = traffic_edges(timeline, interval)
-    cpus = context["target"].get("cpu_ids")
+    cpus = context.get("target", {}).get("cpu_ids")
     first = last = None
     shares = None
     if edges:
@@ -2079,16 +2086,19 @@ def verify_launch_jdk(cohort, target, bundle):
 def verify_launch_package(bundle, prepared, deployment, target, contract):
     expected = {"bundle_sha256": bundle["sha256"], "bundle_bytes": bundle["bytes"]}
     if contract >= 6:
-        inner = take(bundle, BUILD_DIGESTS)
-        if take(target, BUILD_DIGESTS) != inner:
-            raise ValueError("Measured file manifests differ from the audited bundle")
-        expected.update(inner)
+        expected.update(take(bundle, BUILD_DIGESTS))
     if (
-        any(
-            take(record, expected) != expected
-            for record in (prepared, deployment, target.get("_cycle", {}))
-        )
+        take(prepared, expected) != expected
+        or take(deployment, expected) != expected
         or deployment.get("contract_version") != contract
+    ):
+        raise ValueError("Measured launch does not match the audited bundle")
+    if target is None:
+        return  # Failed launch without a target archive. Only runner identities are available.
+    if contract >= 6 and take(target, BUILD_DIGESTS) != take(bundle, BUILD_DIGESTS):
+        raise ValueError("Measured file manifests differ from the audited bundle")
+    if (
+        take(target.get("_cycle", {}), expected) != expected
         or target.get("_cycle", {}).get("contract_version") != contract
         or target.get("bundle_sha256") != bundle["sha256"]
         or target.get("wheelhouse_sha256") != bundle.get("wheelhouse_sha256")
@@ -2100,7 +2110,7 @@ def verify_launch_package(bundle, prepared, deployment, target, contract):
 def verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target):
     if cohort.get("target_contract_version") not in (3, 4, 5, 6):
         return
-    if any(
+    if (target is None and deployment) or any(
         name.endswith("/result.json") and json.loads(data).get("status") == "measured"
         for name, data in documents.items()
     ):
@@ -2110,7 +2120,8 @@ def verify_measured_package(cohort, documents, bundles, control, prepared, deplo
         verify_launch_package(
             bundle, prepared, deployment, target, cohort["target_contract_version"]
         )
-        verify_launch_jdk(cohort, target, bundle)
+        if target is not None:
+            verify_launch_jdk(cohort, target, bundle)
 
 
 def cycle_generator_phases(metadata, cohort, launch, probe):
@@ -2145,7 +2156,16 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     expected = CONTROL_ID if control else server
     prepared = cohort.get("prepared_builds", {}).get(expected, {})
     deployment = document(documents, REMOTE_TARGET)
-    verify_measured_package(cohort, documents, bundles, control, prepared, deployment, target)
+    missing_target = not target and launch["exit_code"] != 0
+    verify_measured_package(
+        cohort,
+        documents,
+        bundles,
+        control,
+        prepared,
+        deployment,
+        None if missing_target else target,
+    )
     process = cycle_serving_process(target, processes)
     target_phases = recorded_target_phases(
         target, deployment, cohort, launch, expected, prepared, process
@@ -2197,7 +2217,22 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             phases["probe"] = probe_phases.get(scenario)
         verify_workload_phases(result, workload, process, probe, phases)
         records[scenario] = {**result, "launch": number}
-    return records, public_failure(metadata.get("failure"))
+    failure = public_failure(metadata.get("failure")) or public_failure(launch.get("failure"))
+    if missing_target:
+        discard_unverified_measurements(records, failure)
+    return records, failure
+
+
+def discard_unverified_measurements(records, failure):
+    for result in records.values():
+        result.update(
+            status="target_evidence_missing",
+            windows=[],
+            median_goodput=None,
+            goodput_range=None,
+            warmups=[],
+            failure=failure or result["failure"],
+        )
 
 
 def verified_generator_status(status, target, generator_boot, cohort, same_generator):
@@ -2324,12 +2359,15 @@ def require_complete_cycle(records, bundles, contract):
 def publish_cycle_control(directory, release, scenario, control, code, launches, arm):
     asset = f"anchor-before--{scenario}.tar.gz"
     if control:
+        comparable = [
+            launch for launch in launches if launch["status"] != "target_evidence_missing"
+        ]
         status = control_status(
             CONTROL_ID,
             control,
             code,
-            {launch.get("target_boot_sha256") for launch in launches},
-            {target_fingerprint(launch) for launch in launches},
+            {launch.get("target_boot_sha256") for launch in comparable},
+            {target_fingerprint(launch) for launch in comparable},
         )
         before = {
             "status": status,

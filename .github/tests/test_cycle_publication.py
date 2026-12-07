@@ -221,42 +221,102 @@ def test_cycle_keeps_failed_or_missing_evidence_publishable(tmp_path, monkeypatc
     assert snapshot["scores"] == {}
 
 
-def test_disconnect_after_warmup_preserves_earlier_checkpoints(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("contract", "finished"), [(6, n) for n in range(8)] + [(5, 1)])
+def test_disconnect_preserves_only_earlier_verified_launches(
+    tmp_path, monkeypatch, contract, finished
+):
     def disconnect(i, scenario, entries, prefix):
         if i != 2:
             return
         launch = entries["launch.json"]
-        first = launch["order"][0]
-        failure = {"type": "OSError", "stage": first}
+        order = launch["order"]
+        stage = order[finished] if finished < len(order) else "session"
+        failure = {"type": "OSError", "stage": stage}
         launch.update(exit_code=1, failure=failure)
-        launch["phases"]["probes"] = {}
-        launch["phases"]["workloads"] = {first: launch["phases"]["workloads"][first]}
         entries.pop("remote-target.tar.gz", None)
-        started = scenario == first
+        if finished == len(order):
+            return  # All baselines and probes finished before the final archive transfer.
+        launch["phases"]["probes"] = {}
+        launch["phases"]["workloads"] = {
+            k: v for k, v in launch["phases"]["workloads"].items() if k in order[: finished + 1]
+        }
         windows = prefix + "windows/"
+        completed = scenario in order[:finished]
         for path in list(entries):
-            if path.startswith(windows) and not (
-                started and path.startswith(windows + "warmup-1/")
-            ):
-                del entries[path]
-        result = entries[prefix + "result.json"]
-        result.update(
-            status="execution_failed" if started else "not_run",
-            windows=[],
-            median_goodput=None,
-            warmups=result["warmups"] if started else [],
-            failure=failure if started else None,
-        )
+            if path.startswith(windows):
+                phase = path.removeprefix(windows).split("/")[0]
+                keep = (
+                    phase in ("warmup-1", "measurement-1")
+                    if completed
+                    else (scenario == stage and phase == "warmup-1")
+                )
+                if not keep:
+                    del entries[path]
+        if not completed:
+            result = entries[prefix + "result.json"]
+            result.update(
+                status="execution_failed" if scenario == stage else "not_run",
+                windows=[],
+                median_goodput=None,
+                warmups=result["warmups"] if scenario == stage else [],
+                failure=failure if scenario == stage else None,
+            )
 
-    monkeypatch.setitem(RUN, "target_contract_version", 6)
-    snapshot = publish_cycle(tmp_path, monkeypatch, through=2, contract=6, edit=disconnect)
+    monkeypatch.setitem(RUN, "target_contract_version", contract)
+    snapshot = publish_cycle(tmp_path, monkeypatch, through=2, contract=contract, edit=disconnect)
     assert set(snapshot["scenarios"]) == set(SCENARIOS)
+    failed = snapshot["cycle"]["schedule"][2]
+    stage = failed["order"][finished] if finished < len(SCENARIOS) else "session"
+    assert failed["failure"] == {"type": "OSError", "stage": stage}
+    assert failed["exit_code"] == 1
     for scenario in snapshot["scenarios"].values():
         result = scenario["adapters"][SERVER]
         assert [(w["launch"], w["verdict"]) for w in result["windows"]] == [(1, "pass")]
+        assert scenario["anchor"]["before"]["status"] == "measured"
+        assert result["launches"][1]["status"] == "target_evidence_missing"
         assert result["launches"][1]["median_goodput"] is None
+        assert {sample["launch"] for sample in result["startup"]} == {1}
+        assert result["launches"][1]["failure"] == failed["failure"]
         assert not result["eligible_windows"]
     assert snapshot["scores"] == {}
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "reason"),
+    [
+        ("empty_member", ValueError, "Empty target evidence archive"),
+        ("empty_tar", ValueError, "Empty target evidence archive"),
+        ("truncated_footer", EOFError, "end-of-stream"),
+        ("corrupt_tar", OSError, "gzip"),
+        ("bad_deployment", ValueError, "audited bundle"),
+        ("successful_launch", ValueError, "audited bundle"),
+    ],
+)
+def test_missing_target_recovery_rejects_invalid_checkpoint(
+    tmp_path, monkeypatch, case, error, reason
+):
+    def edit(i, key, entries, _prefix):
+        if i != 2 or key != "health":
+            return
+        if case != "successful_launch":
+            entries["launch.json"].update(
+                exit_code=1, failure={"type": "OSError", "stage": "session"}
+            )
+        archive = entries.pop("remote-target.tar.gz")
+        if case == "truncated_footer":
+            entries["remote-target.tar.gz"] = archive[:-8]
+        elif case == "bad_deployment":
+            entries["remote-target.json"]["bundle_sha256"] = "0" * 64
+        elif case == "empty_member":
+            entries["remote-target.tar.gz"] = b""
+        elif case == "empty_tar":
+            entries["remote-target.tar.gz"] = packed({})
+        elif case == "corrupt_tar":
+            entries["remote-target.tar.gz"] = b"unreadable"
+
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
+    with pytest.raises(error, match=reason):
+        publish_cycle(tmp_path, monkeypatch, through=2, contract=6, edit=edit)
 
 
 @pytest.mark.parametrize(
