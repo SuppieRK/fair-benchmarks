@@ -177,6 +177,42 @@ def expected_evidence_assets(snapshot, run):
     return expected
 
 
+def require_immutable_releases(repository):
+    settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
+    if settings.get("enabled") is not True:
+        raise ValueError("Enable immutable releases before publishing benchmark results")
+
+
+def check_publication_access(repository):
+    require_immutable_releases(repository)
+    endpoint = f"repos/{repository}/rules/branches/{INDEX_BRANCH}"
+    lines = github("api", "--paginate", endpoint, "--jq", ".[] | @json")
+    expected = {
+        "creation": "always",
+        "update": "always",
+        "deletion": "never",
+        "non_fast_forward": "never",
+    }
+    rulesets = {}
+    found = set()
+    for rule in map(json.loads, lines.splitlines()):
+        kind = rule["type"]
+        ruleset_id = rule["ruleset_id"]
+        if ruleset_id not in rulesets:
+            settings = json.loads(github("api", f"repos/{repository}/rulesets/{ruleset_id}"))
+            rulesets[ruleset_id] = settings.get("current_user_can_bypass")
+        mode = rulesets[ruleset_id]
+        if kind not in expected and mode != "always":
+            raise ValueError(f"Cannot verify direct publication under additional index rule {kind}")
+        if kind in expected and mode != expected[kind]:
+            raise ValueError(
+                f"Publisher requires bypass mode {expected[kind]} for index rule {kind}"
+            )
+        found.add(kind)
+    if missing := expected.keys() - found:
+        raise ValueError(f"Missing release index protections: {', '.join(sorted(missing))}")
+
+
 def ensure_release_index(repository):
     ref = f"refs/heads/{INDEX_BRANCH}"
     refs = json.loads(github("api", f"repos/{repository}/git/matching-refs/heads/{INDEX_BRANCH}"))
@@ -555,9 +591,7 @@ def publish(repository, run_id, attempt, policy_file, revision):
         record_release(repository, tag, run, existing)
         print(f"Already published {tag}")
         return
-    settings = json.loads(github("api", f"repos/{repository}/immutable-releases"))
-    if settings.get("enabled") is not True:
-        raise ValueError("Enable immutable releases before publishing benchmark results")
+    require_immutable_releases(repository)
     verify_tag_if_present(repository, tag, run["head_sha"])
     if run["target_contract_version"] in (3, 4, 5, 6):
         run["outcomes"] = attempt_outcomes(repository, run_id, attempt)
@@ -629,6 +663,9 @@ def main(environment, operation="publish"):
         "refs/heads/develop",
     ):
         raise ValueError(f"Dispatch {operation} manually from develop")
+    if operation == "check-access":
+        check_publication_access(environment["GITHUB_REPOSITORY"])
+        return
     if operation == "withdraw":
         withdraw_release(
             environment["GITHUB_REPOSITORY"],
@@ -648,5 +685,7 @@ def main(environment, operation="publish"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("publish", "withdraw"), default="publish", nargs="?")
+    parser.add_argument(
+        "operation", choices=("publish", "withdraw", "check-access"), default="publish", nargs="?"
+    )
     main(os.environ, parser.parse_args().operation)
