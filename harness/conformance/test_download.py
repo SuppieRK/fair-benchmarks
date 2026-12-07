@@ -1,5 +1,6 @@
 """Downloads compare file contents and verify the source is looked up on every request."""
 
+import hashlib
 import os
 import time
 from secrets import token_hex
@@ -12,6 +13,16 @@ from harness.trace import expect_file_reads, trace_position
 
 scenarios("features/download.feature")
 MISSING = {"error": "file_not_found"}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def retain_read_ledger(target, record_testsuite_property):
+    yield
+    ledger = target.context / "file-reads.tsv"
+    if target.trace and ledger.exists():
+        record_testsuite_property(
+            "file_reads_sha256", hashlib.sha256(ledger.read_bytes()).hexdigest()
+        )
 
 
 def file_path(target, name=None):

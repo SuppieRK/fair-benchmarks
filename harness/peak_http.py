@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 from collections import Counter
+from dataclasses import replace
 from math import ceil
 from urllib.parse import parse_qs, urlsplit
 
@@ -17,37 +18,58 @@ from harness.corpus import (
     write_rows,
 )
 from harness.http import assert_json
-from harness.http_window import cyclic_slot, file_band, shard_slot
-from harness.runtime import write_json
+from harness.http_templates import (
+    RECIPE,
+    expected_upload,
+    json_body_sizes,
+    upload_templates,
+    write_upload_templates,
+)
+from harness.http_window import TrafficEvidenceError, cyclic_slot, file_band
+from harness.runtime import read_json, write_json
 
 
-def shard_sizes(planned, connections, workers):
-    per_connection = ceil(planned * 1.15 / connections) + 32
+def rows_per_connection(planned, connections):
+    return ceil(planned * 1.15 / connections) + 32
+
+
+def shard_sizes(planned, connections, workers, minimum_rows=0):
+    per_connection = max(rows_per_connection(planned, connections), minimum_rows)
     return tuple(
         per_connection * ((connections - worker) // workers + 1) for worker in range(1, workers + 1)
     )
+
+
+def fixture_capacity(scenario, nominal, issued, workers, minimum_rows, exhausted):
+    sizes = shard_sizes(nominal, len(issued), workers, minimum_rows)
+    shards = []
+    for worker, count in enumerate(sizes):
+        capacity = ceil(count / 128) * 128 if scenario == "upload" else count
+        lanes = issued[worker::workers]
+        if any(n > (capacity - 1 - index) // len(lanes) + 1 for index, n in enumerate(lanes)):
+            raise ValueError("Generator admissions exceed the prepared fixture shard")
+        shards.append({"capacity": capacity, "consumed": sum(lanes)})
+    return {
+        "nominal_rows": nominal,
+        "busiest_connection_rows": max(issued),
+        "minimum_rows_per_connection": minimum_rows,
+        "shards": shards,
+        "exhausted_connections": exhausted,
+    }
 
 
 def upload_bytes(seed, slot, size):
     return hashlib.shake_128(f"{seed}:{slot}".encode()).digest(size)
 
 
-def shard_admissions(issued, workers, worker):
-    lanes = issued[worker - 1 :: workers]
-    return (sequence < count for sequence in range(max(lanes)) for count in lanes)
-
-
-def offered_json(directory, issued, workers):
+def offered_json(manifest, issued):
     boundaries = tuple((lower + upper) // 2 for lower, upper in zip(EVENTS, EVENTS[1:]))
+    with manifest.open("rb") as file:
+        body_sizes = [len(row.split(b"\t", 1)[0]) for row in file]
     sizes = Counter()
-    for worker in range(1, workers + 1):
-        wanted = shard_admissions(issued, workers, worker)
-        with (directory / f"{worker}.tsv").open("rb") as file:
-            for row, admitted in zip(file, wanted):
-                if admitted:
-                    sizes[len(row.split(b"\t", 1)[0])] += 1
-            if any(wanted):
-                raise ValueError(f"JSON admissions exceed the fixtures for worker {worker}")
+    for size, count in zip(body_sizes, cyclic_admissions(issued, len(body_sizes))):
+        if count:
+            sizes[size] += count
     bands = Counter()
     for size, count in sizes.items():
         bands[1 + sum(size >= limit for limit in boundaries)] += count
@@ -70,47 +92,67 @@ def cyclic_admissions(issued, slots):
     return (full_cycles + extras[slot] for slot in range(slots))
 
 
-def offered_upload(path, issued, workers, counts):
-    request_bytes = 0
-    for worker in range(1, workers + 1):
-        wanted = shard_admissions(issued, workers, worker)
-        rows = read_rows(path / f"{worker}.tsv")
-        for _, _, _, size, _, body_size in (row for row, admitted in zip(rows, wanted) if admitted):
-            counts[int(size)] += 1
-            request_bytes += int(body_size)
-        if any(wanted):
-            raise ValueError(f"Upload admissions exceed the fixtures for worker {worker}")
-    return request_bytes
+def verify_request_bytes(scenario, issued, wire, *, seed=None, queries=(), recipe=RECIPE):
+    # zrk's HTTP/1.1 serializer emits these fields for both fixed and scripted requests.
+    # Published receipts redact the origin, so charge a single byte for its host name.
+    common = len(
+        " HTTP/1.1\r\nHost: x\r\nAccept-Encoding: identity\r\n"
+        "User-Agent: zrk\r\nConnection: keep-alive\r\n\r\n"
+    )
+    if scenario == "health":
+        shapes = [len("GET /health")]
+    elif scenario == "download":
+        shapes = [len("GET /files/dl-") + 20 + len(".bin")]
+    elif scenario == "catalog":
+        shapes = [len("GET ") + len(query) for query in queries]
+    else:
+        if scenario == "json":
+            path = "/events"
+            bodies = ((size, "application/json") for size in json_body_sizes(seed))
+        else:
+            path = "/uploads"
+            bodies = (
+                (len(template.body), template.media) for template in upload_templates(seed, recipe)
+            )
+        shapes = [
+            len(f"POST {path}") + len(f"Content-Length: {size}\r\nContent-Type: {media}\r\n") + size
+            for size, media in bodies
+        ]
+    minimum = common * sum(issued) + sum(
+        size * count
+        for size, count in zip(shapes, cyclic_admissions(issued, len(shapes)), strict=True)
+    )
+    if wire < minimum:
+        raise TrafficEvidenceError(
+            "request_framing_missing",
+            "Invalid zrk admitted HTTP request bytes for the offered fixtures",
+        )
 
 
 class HttpFixtures:
-    def __init__(self, scenario, workspace, seed):
+    def __init__(self, scenario, workspace, seed, *, staged=False):
         self.scenario = scenario
         self.workspace = workspace
         self.base = workspace / "evidence/generator-fixtures"
+        if staged:
+            return
         if scenario == "download":
             file_corpus(self.base, seed, 128, 128, 0, served=self.base / "files")
         elif scenario == "catalog":
             self.base.mkdir()
             catalog_corpus(self.base, seed, catalog_fixture(seed))
 
-    def arguments(self, path, seed, planned, connections, workers):
+    def catalog_inputs(self, path):
+        return self.base / ("warmup" if path.name.startswith("warmup") else "measurement")
+
+    def arguments(self, path, seed):
         if self.scenario == "upload":
             scratch = self.workspace / "upload-input" / path.name
-            for worker, count in enumerate(shard_sizes(planned, connections, workers), 1):
-                directory = scratch / str(worker)
-                self.upload_shard(directory, seed, worker, count)
-                write_rows(
-                    path / f"{worker}.tsv",
-                    (
-                        (*row, (directory / row[0]).stat().st_size)
-                        for row in read_rows(directory / CORPUS_FILE)
-                    ),
-                )
-            return scratch, path, "sharded"
+            write_upload_templates(scratch, seed)
+            return scratch / CORPUS_FILE, path, RECIPE
         if self.scenario == "download":
             return self.base / CORPUS_FILE, path, "sharded"
-        return self.base / "measurement/requests.txt", path, "sharded"
+        return self.catalog_inputs(path) / "requests.txt", path, "sharded"
 
     def upload_shard(self, directory, seed, worker, count):
         records = []
@@ -124,8 +166,8 @@ class HttpFixtures:
             )
         write_rows(directory / CORPUS_FILE, records)
 
-    def offered_catalog(self, issued):
-        rows = read_rows(self.base / "measurement" / CORPUS_FILE)
+    def offered_catalog(self, path, issued):
+        rows = read_rows(self.catalog_inputs(path) / CORPUS_FILE)
         categories, page_sizes, page_kinds = Counter(), Counter(), Counter()
         for (query, _, kind), count in zip(rows, cyclic_admissions(issued, len(rows))):
             if count:
@@ -142,11 +184,14 @@ class HttpFixtures:
 
     def offered(self, path, issued, workers):
         if self.scenario == "catalog":
-            return self.offered_catalog(issued)
+            return self.offered_catalog(path, issued)
         counts = Counter()
         request_bytes = 0
         if self.scenario == "upload":
-            request_bytes = offered_upload(path, issued, workers, counts)
+            templates = upload_templates(read_json(path / "corpus-replay.json")["seed"])
+            for template, count in zip(templates, cyclic_admissions(issued, len(templates))):
+                counts[template.size] += count
+                request_bytes += len(template.body) * count
         else:
             sizes = [int(size) for _, size, _ in read_rows(self.base / CORPUS_FILE)[:-1]]
             for size, count in zip(sizes, cyclic_admissions(issued, len(sizes))):
@@ -185,7 +230,7 @@ class HttpFixtures:
 
     def verify_catalog(self, path, receipts):
         expected = [
-            json.loads(row[1]) for row in read_rows(self.base / "measurement" / CORPUS_FILE)
+            json.loads(row[1]) for row in read_rows(self.catalog_inputs(path) / CORPUS_FILE)
         ]
         verified = {}
         records = Counter({"measured": 0, "drain": 0})
@@ -203,17 +248,13 @@ class HttpFixtures:
         write_json(path / "catalog-records.json", dict(records))
 
     def verify_upload(self, path, session, receipts, connections, workers):
-        shards = {worker: read_rows(path / f"{worker}.tsv") for worker in range(1, workers + 1)}
+        seed = read_json(path / "corpus-replay.json")["seed"]
         pending = []
         for receipt in receipts:
-            worker = receipt.connection % workers + 1
-            slot = shard_slot(receipt.connection, receipt.sequence, connections, workers)
-            if slot >= len(shards[worker]):
-                raise ValueError(
-                    f"No upload fixture for connection {receipt.connection}, sequence {receipt.sequence}"
-                )
-            _, _, name, size, digest, _ = shards[worker][slot]
-            size = int(size)
+            name, size, digest, body_size = expected_upload(
+                seed, receipt.connection, receipt.sequence
+            )
+            receipt = replace(receipt, request_body_bytes=body_size)
             try:
                 assert_json(receipt.body, {"id": name, "bytes": size, "sha256": digest})
             except (AssertionError, ValueError, RecursionError) as error:

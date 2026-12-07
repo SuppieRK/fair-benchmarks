@@ -1,0 +1,6 @@
+---
+import { launchFailureMessages } from "../lib/presentation.mjs";
+const { run, adapter } = Astro.props;
+const messages = launchFailureMessages(run, adapter);
+---
+{messages.length > 0 && <ul class="status">{messages.map((message) => <li>{message}</li>)}</ul>}

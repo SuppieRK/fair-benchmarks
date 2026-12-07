@@ -1,0 +1,8 @@
+name: Run and checkpoint measured launches
+description: Run the benchmark controller with access to GitHub's artifact service.
+outputs:
+  artifact-id:
+    description: Immutable artifact ID from the checkpoint self-test.
+runs:
+  using: node24
+  main: run.cjs

@@ -11,11 +11,11 @@ import java.io.InputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.security.DigestOutputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -321,10 +321,24 @@ public final class Workloads {
         return ids.getFirst();
     }
 
+    /** Require exactly one RFC 7578 form-data disposition on a part from the native parser. */
+    public static void requireFormDisposition(Collection<String> headers) {
+        if (headers != null && headers.size() == 1) {
+            var header = headers.iterator().next();
+            var end = header.indexOf(';');
+            var type = end < 0 ? header : header.substring(0, end);
+            if ("form-data".equalsIgnoreCase(type.trim())) {
+                return;
+            }
+        }
+        throw new Rejection(400, "invalid_upload");
+    }
+
     /**
-     * Streams an upload into a new {@code <id>.bin} file while counting bytes and computing its
-     * SHA-256 digest. A successful return follows closure of both streams. If a write fails or
-     * exceeds the limit, this method attempts to delete the partial file it created.
+     * Hashes and stages the upload in the launch spool. Once both streams are closed, links the
+     * complete file atomically at {@code <id>.bin} without replacing an earlier submission.
+     * Unlinks the staging name after each attempt. The harness clears any abandoned spool
+     * entries before the next process starts.
      *
      * @param uploads existing upload storage directory
      * @param id      storage key validated by {@link #documentId}
@@ -340,20 +354,54 @@ public final class Workloads {
         var stored = uploads.resolve(id + ".bin");
         var digest = MessageDigest.getInstance("SHA-256");
         long count;
-        boolean created = false;
-        try (input; var output = new DigestOutputStream(
-                Files.newOutputStream(stored, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), digest)) {
-            created = true;
-            count = copyUpload(input, output);
-        } catch (FileAlreadyExistsException _) {
-            throw new Rejection(409, "document_exists");
-        } catch (IOException | Rejection failure) {
-            if (created) {
-                deletePartialUpload(stored, failure);
-            }
-            throw failure;
+        var spool = Path.of(System.getenv("BENCH_SPOOL_DIR"));
+        try (var stage = new UploadStage()) {
+            count = stage.write(spool, input, digest);
+            stage.publish(stored);
         }
         return new UploadAnswer(id, count, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    /** Owns the staging name even if writing the file or closing either stream fails. */
+    private static final class UploadStage implements AutoCloseable {
+        private Path path;
+        private boolean published;
+
+        long write(Path spool, InputStream input, MessageDigest digest) throws IOException {
+            try (input; var output = openOutput(spool, digest)) {
+                return copyUpload(input, output);
+            }
+        }
+
+        private DigestOutputStream openOutput(Path spool, MessageDigest digest) throws IOException {
+            path = Files.createTempFile(spool, "bench-upload-", ".part");
+            return new DigestOutputStream(Files.newOutputStream(path), digest);
+        }
+
+        void publish(Path stored) throws IOException {
+            try {
+                Files.createLink(stored, path);
+                published = true;
+            } catch (FileAlreadyExistsException _) {
+                throw new Rejection(409, "document_exists");
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (path == null) {
+                return;
+            }
+            try {
+                Files.deleteIfExists(path);
+            } catch (IOException failure) {
+                if (!published) {
+                    throw failure;
+                }
+                System.getLogger(Workloads.class.getName()).log(System.Logger.Level.WARNING,
+                        "Could not remove the staging name after publishing an upload", failure);
+            }
+        }
     }
 
     private static long copyUpload(InputStream input, DigestOutputStream output) throws IOException {
@@ -368,14 +416,6 @@ public final class Workloads {
             output.write(buffer, 0, read);
         }
         return count;
-    }
-
-    private static void deletePartialUpload(Path stored, Exception failure) {
-        try {
-            Files.deleteIfExists(stored);
-        } catch (IOException cleanup) {
-            failure.addSuppressed(cleanup);
-        }
     }
 
     /**

@@ -1,6 +1,10 @@
 name: Publish benchmark results
 
 on:
+  workflow_run:
+    workflows: [Benchmark]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       run_id:
@@ -16,13 +20,46 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: benchmark-publication
-  cancel-in-progress: false
-
 jobs:
+  request-publication:
+    name: Request reviewed publication
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.path == '.github/workflows/benchmark.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Check for retained evidence from this attempt
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.expired == false) | .name')
+          if grep -Eq "^benchmark-cycle-${SOURCE_ATTEMPT}-(control|launch-[1-6]|manifest)$" <<< "$names"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Dispatch protected publication on develop
+        if: steps.evidence.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: >-
+          gh workflow run publish-benchmark.yml --repo "$GITHUB_REPOSITORY" --ref develop
+          -f "run_id=$SOURCE_RUN_ID" -f "attempt=$SOURCE_ATTEMPT"
+
   publish:
-    if: github.ref == 'refs/heads/develop'
+    concurrency:
+      group: benchmark-publication
+      queue: max
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
     environment: benchmark-publication
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -32,12 +69,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+      - name: Create the publisher installation token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BENCHMARK_PUBLISHER_CLIENT_ID }}
+          private-key: ${{ secrets.BENCHMARK_PUBLISHER_PRIVATE_KEY }}
+          permission-actions: read
+          permission-administration: read
+          permission-contents: write
+          permission-workflows: write
       - name: Publish reviewed result snapshot
         env:
-          GH_TOKEN: ${{ secrets.BENCHMARK_RELEASE_TOKEN }}
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
           BENCHMARK_RUN_ID: ${{ inputs.run_id }}
           BENCHMARK_RUN_ATTEMPT: ${{ inputs.attempt }}
         run: python -B -m harness.publish_results

@@ -2,7 +2,7 @@ local M = {}
 M.__index = M
 
 local function totals()
-    return {correct = 0, incorrect = 0, deferred = 0, response_bytes = 0, payload_bytes = 0, latency = {}, failures = {}}
+    return {correct = 0, incorrect = 0, deferred = 0, response_bytes = 0, request_bytes = 0, payload_bytes = 0, latency = {}, failures = {}}
 end
 
 function M.open(args, worker)
@@ -94,9 +94,12 @@ function M:file_group(groups, file_bytes)
     return group
 end
 
-function M:record(phase, correct, ns, response_bytes, file_bytes)
+function M:record(phase, correct, ns, response_bytes, file_bytes, request_bytes)
     local groups = assert(self[phase])
     record(groups[0], correct, ns, response_bytes, file_bytes or response_bytes)
+    if correct and request_bytes then
+        groups[0].request_bytes = groups[0].request_bytes + request_bytes
+    end
     if file_bytes then
         record(self:file_group(groups, file_bytes), correct, ns, response_bytes, file_bytes)
     end
@@ -137,7 +140,7 @@ function M:finish()
         for band, group in pairs(self[phase]) do
             assert(file:write(phase, "\t", band, "\t", group.correct, "\t", group.incorrect, "\t",
                 group.deferred, "\t", group.response_bytes, "\t", group.payload_bytes, "\t",
-                pairs_text(group.latency), "\t", pairs_text(group.failures), "\n"))
+                pairs_text(group.latency), "\t", pairs_text(group.failures), "\t", group.request_bytes, "\n"))
         end
     end
     assert(file:close())

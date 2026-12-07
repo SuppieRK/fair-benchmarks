@@ -154,6 +154,13 @@ def payload_limits(session):
     session.quiet()
 
 
+def escaped_delivery(session):
+    subscriber, publisher = session.connect(session.alpha), session.connect()
+    # Servers can choose a six-byte Unicode escape for every one of these printable characters.
+    publish(publisher, session.alpha, "escaped", "<>&/" * 4096, subscriber)
+    session.quiet()
+
+
 def empty_room(session):
     publisher = session.connect()
     session.connect()
@@ -181,7 +188,10 @@ def publisher_ids(session):
 
 def binary_frame(session):
     peer = session.connect()
-    peer.send_frame(2, b"hello")
+    message = b'{"type":"publish","room":"opcode-test","id":"same-bytes","payload":"hello"}'
+    peer.send_frame(1, message)
+    expect_ack(peer.receive_json(), "same-bytes", 0)
+    peer.send_frame(2, message)
     with pytest.raises(WebSocketClosed) as error:
         peer.receive_json()
     assert error.value.code == 1003
@@ -201,6 +211,7 @@ def sessions(target):
         "TCP disconnect": partial(disconnect, graceful=False),
         "invalid JSON": invalid_json,
         "payload limits": payload_limits,
+        "escaped delivery": escaped_delivery,
         "empty room": empty_room,
         "publisher IDs": publisher_ids,
         "binary": binary_frame,

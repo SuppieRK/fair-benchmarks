@@ -1,0 +1,10 @@
+---
+import WithdrawalNotice from "./WithdrawalNotice.astro";
+import { adaptersFor, route, runPath } from "../lib/results.mjs";
+const { run } = Astro.props;
+---
+<section class="panel notice" aria-label="Withdrawn result">
+  <WithdrawalNotice withdrawal={run.withdrawal} />
+  <p>This run is excluded from rankings and comparisons. Its recorded measurements remain available.</p>
+  <ul>{adaptersFor(run).map((id) => <li><a href={route(`${runPath(run)}${id}/`)}>{id} measurements and evidence</a></li>)}</ul>
+</section>

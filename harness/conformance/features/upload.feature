@@ -12,6 +12,8 @@ Feature: Multipart upload
     Examples:
       | fixture   | variant          |
       | text      | regular          |
+      | binary    | ascii-text-field |
+      | binary    | ascii-alias      |
       | binary    | binary-first     |
       | empty     | regular          |
       | binary    | longest-filename |
@@ -35,6 +37,9 @@ Feature: Multipart upload
   Scenario: A document ID can span two HTTP chunks
     Then the complete fragmented ID names the uploaded file
 
+  Scenario: A multipart boundary accepts transport padding
+    Then a padded multipart boundary split across HTTP chunks preserves the file
+
   Scenario Outline: Invalid multipart input never publishes a file
     When I send the "<variant>" multipart request
     Then it is rejected with <status> "<error>" and leaves the directory unchanged
@@ -48,6 +53,19 @@ Feature: Multipart upload
       | missing-file            | 400    | invalid_upload         |
       | duplicate-file          | 400    | invalid_upload         |
       | wrong-file-field        | 400    | invalid_upload         |
+      | unnamed-id              | 400    | invalid_upload         |
+      | malformed-field         | 400    | invalid_upload         |
+      | unnamed-file            | 400    | invalid_upload         |
+      | inline-id               | 400    | invalid_upload         |
+      | attachment-file         | 400    | invalid_upload         |
+      | id-valid-first          | 400    | invalid_upload         |
+      | id-valid-last           | 400    | invalid_upload         |
+      | file-valid-first        | 400    | invalid_upload         |
+      | file-valid-last         | 400    | invalid_upload         |
+      | file-repeated-valid     | 400    | invalid_upload         |
+      | slash-file-field        | 400    | invalid_upload         |
+      | slash-id-field          | 400    | invalid_upload         |
+      | slash-filename          | 400    | invalid_upload         |
       | invalid-id              | 400    | invalid_upload         |
       | id-suffix               | 400    | invalid_upload         |
       | invalid-filename        | 400    | invalid_upload         |
@@ -56,13 +74,25 @@ Feature: Multipart upload
       | empty-filename          | 400    | invalid_upload         |
       | wrong-type              | 400    | invalid_upload         |
       | missing-type            | 400    | invalid_upload         |
+      | duplicate-wrong-type    | 400    | invalid_upload         |
       | wrong-boundary          | 400    | invalid_upload         |
       | missing-boundary        | 400    | invalid_upload         |
+      | empty-parameter         | 400    | invalid_upload         |
+      | empty-boundary          | 400    | invalid_upload         |
+      | unclosed-boundary       | 400    | invalid_upload         |
       | unsupported-media       | 415    | unsupported_media_type |
       | overlong-file           | 413    | body_too_large         |
 
   Scenario: A part rejected after the file arrived does not leave staged bytes
     Then a late duplicate document ID rejects the request and removes its staging data
+
+  Scenario Outline: Rejecting an invalid field cleans up an earlier file
+    Then a <disposition> part after a spooled file rejects the upload and removes its staging data
+
+    Examples:
+      | disposition |
+      | nameless    |
+      | malformed   |
 
   Scenario Outline: The complete body counts toward the limit
     When I send a <size>-byte multipart request using <framing>
@@ -78,6 +108,9 @@ Feature: Multipart upload
   Scenario: A duplicate leaves the original intact
     Then a replacement is rejected without modifying the saved file or retaining staged bytes
 
+  Scenario: Alternate spellings that the router accepts use the regular upload handler
+    Then routing an alternate spelling of the upload path preserves the receipt and stored bytes
+
   Scenario: Concurrent uploads for one ID publish exactly one file
     Then the winning request's receipt and bytes agree and the other request gets 409
 
@@ -88,3 +121,6 @@ Feature: Multipart upload
     When the application restarts after accepting a file
     Then all acknowledged files still contain their original bytes
     And replacing the pre-restart ID gets 409 and preserves the original
+
+  Scenario: Restart after an unexpected stop recovers the launch spool
+    Then after killing a process mid-upload, its replacement discards staged bytes and accepts a retry

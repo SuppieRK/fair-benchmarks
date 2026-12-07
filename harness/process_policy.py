@@ -10,8 +10,19 @@ from pathlib import Path
 
 SYSTEM_LIBRARIES = re.compile(
     r"(?:ld-linux-[a-z0-9_-]+|lib(?:c|m|dl|pthread|rt|gcc_s|stdc\+\+|z|zstd|bz2|lzma|ffi|"
-    r"crypto|ssl|expat|resolv|sqlite3|nss_[a-z]+|uuid))(?:\.so(?:\.\d+)*)"
+    r"crypto|ssl|expat|resolv|sqlite3|nss_[a-z]+|util|uuid))(?:\.so(?:\.\d+)*)"
 )
+
+
+SYSTEM_LIBRARY_ROOTS = frozenset(
+    Path(root).resolve() for root in ("/lib", "/lib64", "/usr/lib", "/usr/lib64")
+)
+
+
+def allowed_system_library(library):
+    return bool(SYSTEM_LIBRARIES.fullmatch(library.name)) and any(
+        library.is_relative_to(root) for root in SYSTEM_LIBRARY_ROOTS
+    )
 
 
 def scheduling(thread):
@@ -75,7 +86,7 @@ def check_native_mappings(process, target):
     for library in native_mappings(process):
         if library in approved_files or any(library.is_relative_to(path) for path in runtime):
             continue
-        if library.is_relative_to(Path("/usr/lib")) and SYSTEM_LIBRARIES.fullmatch(library.name):
+        if allowed_system_library(library):
             continue
         unexpected.add(str(library))
     if unexpected:

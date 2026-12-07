@@ -68,6 +68,7 @@ def execute(config):
 
 
 def main(argv=None):
+    config = None
     try:
         if sys.platform != "linux":
             raise ValueError(
@@ -75,12 +76,15 @@ def main(argv=None):
                 "For verification from Windows or macOS, use Docker Compose in Linux container mode."
             )
         require_python()
-        return execute(arguments(argv))
+        config = arguments(argv)
+        return execute(config)
     except (AssertionError, OSError, RuntimeError, ValueError) as error:
         if str(error):
             print(str(error), file=sys.stderr)
         else:
             traceback.print_exc()
+        if config and config.mode == "run":
+            print(f"Benchmark controller exception: {type(error).__name__}", file=sys.stderr)
         return 1
 
 

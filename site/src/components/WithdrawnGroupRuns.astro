@@ -1,0 +1,15 @@
+---
+import WithdrawalNotice from "./WithdrawalNotice.astro";
+import { keyFor, route, runPath } from "../lib/results.mjs";
+const { runs } = Astro.props;
+---
+{runs.length > 0 && (
+  <section class="section" aria-labelledby="withdrawn-results">
+    <h2 id="withdrawn-results">Withdrawn results</h2>
+    <ul>{runs.map((run) => (
+      <li><a href={route(runPath(run))}>{run.server.id} {run.server.version} · Run {keyFor(run)}</a>
+        <WithdrawalNotice withdrawal={run.withdrawal} />
+      </li>
+    ))}</ul>
+  </section>
+)}

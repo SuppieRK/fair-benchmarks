@@ -1,0 +1,164 @@
+"""Whole-server launch timing, replay and resource diagnostics."""
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("updates", "expected"),
+    [
+        ({}, "pass"),
+        ({"wrong": 1}, "verification_failed"),
+        ({"errors": {"capture_errors": 1}}, "failed"),
+        ({"corpus_exhausted": True}, "fixture_exhausted"),
+        ({"target_steal_share": None}, "target_steal_unavailable"),
+        ({"generator_limit_reasons": ["cpu_limits_unavailable"]}, "generator_limited"),
+        ({"exit_code": 1}, "execution_failed"),
+        ({"errors": {"http_5xx": 1}, "corpus_exhausted": True}, "failed"),
+        ({"target_overload": True, "corpus_exhausted": True}, "failed"),
+        ({"exit_code": 1, "corpus_exhausted": True}, "execution_failed"),
+        ({"wrong": 1, "corpus_exhausted": True}, "verification_failed"),
+    ],
+)
+def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates, expected):
+    from harness.cycle_measure import cycle_window_verdict
+
+    window = {
+        "verdict": "generator_limited",
+        "correct": 5,
+        "reported_completions": 5,
+        "wrong": 0,
+        "goodput_count": 5,
+        "generator_busy": 0.96,
+        "verification_thread_share": 0.94,
+        "measurement_cpu_share_upper_bound": 0.95,
+        "target_steal_share": 0.1,
+        "generator_limit_reasons": ["lua_worker_saturation"],
+        **updates,
+    }
+    assert cycle_window_verdict(window) == expected
+    assert "generator_limited" in window["diagnostic_flags"]
+
+
+@pytest.mark.parametrize("fail_probe", (False, True))
+def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate(
+    tmp_path, monkeypatch, fail_probe
+):
+    import json
+    import tarfile
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from harness import cycle_measure
+    from harness.peak import PreparedWindow
+    from harness.runtime import Adapter
+    from harness.verify import SCENARIOS
+
+    events = []
+    order = list(reversed(SCENARIOS))
+    profiles = {
+        name: {
+            "concurrency": 4,
+            "load_cpus": [0],
+            "seconds": 10,
+            "warmup_seconds": 10,
+            "later_warmup_seconds": 5,
+            "repeat": 1,
+            "launches": 6,
+        }
+        for name in order
+    }
+
+    class Session:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        @contextmanager
+        def running_cycle(self, selected, seeds, prepared_build, launch):
+            events.append(("open", tuple(selected)))
+            try:
+                yield "http://benchmark.invalid"
+            finally:
+                events.append(("close",))
+
+        def warm_download_cache(self):
+            return {"files": 129, "bytes": 100}
+
+        def reset_uploads(self):
+            events.append(("upload-reset",))
+            return {"files_removed": 0}
+
+    class Inputs:
+        record = {
+            "profiles": profiles,
+            "seeds": dict.fromkeys(order, "b" * 32),
+            "order_seed": "a" * 32,
+        }
+
+        def export_generator_evidence(self, scenario, directory):
+            (directory / "build-test.txt").write_text(f"pinned {scenario}")
+
+        def prepare(self, endpoint, destination, scenario, spec):
+            name, seconds, doubled = spec
+            if fail_probe and doubled:
+                raise OSError("probe fixture unavailable")
+            path = destination / name
+            path.mkdir()
+
+            def run(session, command, path, seconds):
+                events.append((scenario, name, seconds, doubled))
+                return {"verdict": "pass", "goodput": 5, "goodput_count": seconds * 5}
+
+            driver = SimpleNamespace(run=run, connections=4, threads=1, version="test")
+            return driver, PreparedWindow(path, seconds, [])
+
+        def release(self, *args):
+            pass
+
+    monkeypatch.setattr(cycle_measure, "RemoteTargetSession", Session)
+    host = {"by_workload": {name: {"role": "generator", "cpu_ids": [0]} for name in order}}
+    code = cycle_measure.measure_launch(
+        Adapter("python", "aiohttp"),
+        tmp_path,
+        object(),
+        Inputs(),
+        {},
+        2,
+        order,
+        generator_host=host,
+    )
+    assert code == int(fail_probe)
+    baselines = [e[0] for e in events if len(e) == 4 and e[1] == "measurement-1"]
+    assert baselines == order
+    if not fail_probe:
+        arms = [e[-1] for e in events if len(e) == 4]
+        assert arms == sorted(arms)
+    assert events[0] == ("open", tuple(order))
+    assert events[-1] == ("close",)
+    assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
+    with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
+
+        def read(name):
+            return json.load(archive.extractfile("evidence/" + name))
+
+        assert read("launch.json")["order"] == order
+        if fail_probe:
+            outcome = read(f"workloads/{order[0]}/result.json")
+            assert outcome["status"] == "execution_failed"
+            assert outcome["median_goodput"] == outcome["windows"][0]["goodput"] == 5
+            assert read(f"workloads/{order[-1]}/result.json")["median_goodput"] == 5
+            return
+        assert set(read("launch.json")["phases"]["workloads"]) == set(order)
+        for position, scenario in enumerate(order):
+            prefix = f"workloads/{scenario}/"
+            assert (
+                archive.extractfile("evidence/" + prefix + "build-test.txt").read()
+                == f"pinned {scenario}".encode()
+            )
+            if scenario == "upload":
+                assert read(prefix + "profile.json")["fixture_rate"] == 640
+            assert read(prefix + "profile.json")["warmup_seconds"] == (5 if position else 10)
+            assert read(prefix + "result.json")["windows"] == [
+                {"evidence": "windows/measurement-1/window.json", "verdict": "pass", "goodput": 5}
+            ]
+            assert read(prefix + "windows/probe-1/window.json")["goodput"] == 5
+            assert read(prefix + "generator-host.json")["cpu_ids"] == [0]

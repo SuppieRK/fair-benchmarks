@@ -35,6 +35,7 @@ from harness.corpus import (
 from harness.events import event, event_receipt, wire
 from harness.host_inventory import system_memory
 from harness.http import assert_json
+from harness.jdk import check_java_version
 from harness.lifecycle import Target, prepare_fixtures, process_fields, process_status, uptime
 from harness.probes import complete_routes
 from harness.runtime import (
@@ -453,8 +454,7 @@ def generator_java(environment):
         raise ValueError(f"Set JAVA_HOME to Linux Temurin {JAVA_VERSION}")
     java = Path(java_home) / "bin/java"
     found = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
-    if JAVA_VERSION not in found:
-        raise ValueError(f"The generator requires Temurin {JAVA_VERSION}. Got {found.strip()}")
+    check_java_version(found)
     return java, found
 
 
@@ -490,12 +490,16 @@ def build_gatling(environment, workspace, window):
         runner,
         (file for file in classes.rglob("*") if file.is_file()),
     )
+    return gatling_prefix(java, (classes, *jars))
+
+
+def gatling_prefix(java, classpath):
     return (
-        java,
+        str(java),
         "--add-opens=java.base/java.lang=ALL-UNNAMED",
         "--enable-native-access=ALL-UNNAMED",
         "-cp",
-        os.pathsep.join((str(classes), *jars)),
+        os.pathsep.join(map(str, classpath)),
     )
 
 

@@ -194,3 +194,14 @@ def test_git_diff_selects_changes_against_the_first_parent(tmp_path):
     subprocess.run([*git, "add", "README.md"], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "head"], check=True)
     assert changed_paths(tmp_path) == ["README.md"]
+
+
+def test_download_audit_reports_denied_tracing_before_launch(tmp_path, monkeypatch):
+    from harness.trace import download_trace
+
+    tracer = tmp_path / "strace"
+    tracer.write_text("#!/bin/sh\necho 'ptrace: Operation not permitted' >&2\nexit 1\n")
+    tracer.chmod(0o755)
+    monkeypatch.setenv("PILOT_DOWNLOAD_TRACE", str(tracer))
+    with pytest.raises(ValueError, match="download audit.*ptrace: Operation not permitted"):
+        download_trace(tmp_path, [], required=True)

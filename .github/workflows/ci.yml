@@ -25,14 +25,22 @@ jobs:
   harness:
     name: Harness checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify supervisor and workload permissions on Linux
+        shell: bash
+        run: bash .github/scripts/check-target-identities.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
+      - name: Install LuaJIT for workload hook replay
+        shell: bash
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends luajit
       - name: Check Python source and adapter selection
         run: |
           import subprocess
@@ -54,6 +62,7 @@ jobs:
     outputs:
       matrix: ${{ steps.selection.outputs.matrix }}
       maven_month: ${{ steps.selection.outputs.maven_month }}
+      native: ${{ steps.selection.outputs.native }}
       sonar: ${{ steps.selection.outputs.sonar }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -116,6 +125,10 @@ jobs:
           import sys
 
           subprocess.run([sys.executable, "-m", "harness.automation", "verify-ci"], check=True)
+      - name: Verify the frozen workload control
+        if: matrix.language == 'python' && matrix.adapter == 'aiohttp'
+        shell: bash
+        run: python -B -m harness verify --all --language python --adapter aiohttp-control --out "$RUNNER_TEMP/control-conformance"
       - name: Export coverage
         if: env.REPORT_COVERAGE == 'true'
         run: |
@@ -138,6 +151,36 @@ jobs:
           path: ${{ runner.temp }}/conformance/**/*.log
           if-no-files-found: ignore
           retention-days: 7
+
+  bundle-smoke:
+    name: Verify installed bundle for ${{ matrix.language }}/${{ matrix.adapter }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.matrix).include[0] != null
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    env:
+      SERVER: ${{ matrix.language }}/${{ matrix.adapter }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Install Temurin 27 for Java
+        if: matrix.language == 'java'
+        run: python -B -m harness.automation setup-java
+      - name: Build the selected server, control and conformance bundles
+        run: python -B -m harness.run_bundle --server "$SERVER" --out "$RUNNER_TEMP/bundles"
+      - name: Install offline and run conformance on the packaged servers
+        run: python -B -m harness.run_bundle --smoke --server "$SERVER" --out "$RUNNER_TEMP/bundles"
 
   docker-verify:
     name: Docker verifier ${{ matrix.language }}
@@ -180,6 +223,57 @@ jobs:
           fi
           docker compose run --build --rm -T "${options[@]}" "$LANGUAGE" --adapter "$ADAPTER" --all
 
+  artifact-checkpoint:
+    name: Verify checkpoint upload and download
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: site/.node-version
+          cache: npm
+          cache-dependency-path: .github/benchmark-artifacts/package-lock.json
+      - name: Install the checkpoint client and create a binary fixture
+        shell: bash
+        run: |
+          npm ci --ignore-scripts --prefix .github/benchmark-artifacts
+          node --test .github/tests/artifact-manifest.test.mjs
+          mkdir "$RUNNER_TEMP/checkpoint-source"
+          cd "$RUNNER_TEMP/checkpoint-source"
+          head -c 128 /dev/urandom > probe.bin
+          sha256sum probe.bin > "$RUNNER_TEMP/probe.sha256"
+      - name: Upload through the benchmark checkpoint client
+        id: checkpoint
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_ARTIFACT_SELFTEST: '1'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.checkpoint.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/checkpoint-received
+      - name: Prepare the manifest retention check
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/benchmark-evidence/cycle"
+          echo '{}' > "$RUNNER_TEMP/benchmark-evidence/cycle/cohort.json"
+          echo '{}' > "$RUNNER_TEMP/benchmark-evidence/cycle/generator-host.json"
+      - name: Retain a manifest
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_RETAIN_MANIFEST: '1'
+      - name: Reconcile a previously retained manifest
+        uses: ./.github/benchmark-artifacts
+        env:
+          BENCHMARK_RETAIN_MANIFEST: '1'
+      - name: Verify downloaded bytes
+        shell: bash
+        working-directory: ${{ runner.temp }}/checkpoint-received
+        run: sha256sum --check "$RUNNER_TEMP/probe.sha256"
+
   site:
     name: Verify results site
     runs-on: ubuntu-24.04
@@ -206,7 +300,27 @@ jobs:
           PYTHONPATH: .
         run: |
           python -B .github/tests/publication_fixture.py "$BENCHMARK_SCHEMA_FIXTURE"
-          node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
+          node --test --test-concurrency=1 --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination="${RUNNER_TEMP}/site.lcov" site/test/*.test.mjs
+      - uses: ./.github/actions/cache-published-snapshots
+        if: github.event_name == 'pull_request'
+      - name: Verify the published release catalog
+        if: github.event_name == 'pull_request'
+        shell: bash
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/published-snapshots.json
+          BENCHMARK_SNAPSHOT_CACHE: ${{ runner.temp }}/benchmark-snapshot-cache
+        run: node scripts/fetch-results.mjs
+      - name: Render every published snapshot
+        if: github.event_name == 'pull_request'
+        shell: bash
+        working-directory: site
+        env:
+          BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/published-snapshots.json
+        run: npm run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.REPORT_COVERAGE == 'true'
         with:
@@ -215,14 +329,78 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  native:
+    name: Verify native load generator
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Compile the patched source, run native tests and verify the release binary
+        shell: bash
+        run: python -B -m harness.zrk_build --test --out "$RUNNER_TEMP/native-zrk"
+      - name: Exercise the HTTP generator at 16 and 32 connections
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements-test.txt
+          python .github/scripts/check-http-generator.py "$RUNNER_TEMP/native-zrk/zrk" "$RUNNER_TEMP/http-generator.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: http-generator-capacity
+          path: ${{ runner.temp }}/http-generator.json
+          if-no-files-found: warn
+
+  messages:
+    name: Verify message generators and native receipts
+    needs: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Restore pinned Maven artifacts
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
+          # Verification can borrow an older cache during rollover because it never saves it.
+          restore-keys: |
+            maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
+            maven-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install verified Temurin 27
+        shell: bash
+        run: python -B -m harness.automation setup-java
+      - name: Warm up and replay real webhook and WebSocket traffic
+        shell: bash
+        env:
+          PYTHONPATH: .
+        run: python -B .github/scripts/check-message-generators.py "$RUNNER_TEMP/message-generator-check"
+
   sonar:
     name: SonarQube Cloud
     needs: [changes, harness, verify, site]
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.user.login != 'dependabot[bot]')
+      !cancelled() && needs.changes.result == 'success' &&
+      needs.harness.result == 'success' && needs.site.result == 'success' &&
+      (needs.verify.result == 'success' ||
+       (needs.verify.result == 'skipped' && fromJSON(needs.changes.outputs.matrix).include[0] == null)) &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/develop') ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -239,7 +417,7 @@ jobs:
           path: ~/.m2/repository
           key: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-${{ hashFiles('java/**/pom.xml', 'harness/gatling/pom.xml', 'java/runtime-policy.json') }}
           restore-keys: maven-${{ runner.os }}-${{ runner.arch }}-${{ needs.changes.outputs.maven_month }}-
-      - name: Install pinned Temurin
+      - name: Install verified Temurin 27
         run: |
           import subprocess
           import sys

@@ -3,6 +3,7 @@
 import os
 import re
 import shutil
+import subprocess
 import time
 
 READ = re.compile(r" (read|readv|pread64|preadv|preadv2|sendfile|splice|copy_file_range)\(")
@@ -17,6 +18,14 @@ def download_trace(context, paths, *, required=False):
         if required or "PILOT_DOWNLOAD_TRACE" in os.environ:
             raise ValueError(f"Could not find requested strace binary: {requested}")
         return ()
+    probe = subprocess.run(
+        [tool, "--seccomp-bpf", "-f", "-qq", "-e", "trace=none", "-o", os.devnull, "/bin/true"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if probe.returncode:
+        raise ValueError(f"Cannot trace the download audit with {tool}: {probe.stderr.strip()}")
     command = [
         tool,
         "--seccomp-bpf",

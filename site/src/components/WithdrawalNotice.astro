@@ -1,0 +1,4 @@
+---
+const { withdrawal } = Astro.props;
+---
+<p class="status"><strong>Withdrawn</strong> · <time datetime={withdrawal.date}>{withdrawal.date}</time> · {withdrawal.reason}</p>

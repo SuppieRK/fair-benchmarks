@@ -125,6 +125,9 @@ public class Main implements WebSocketConfigurer {
     }
 
     private Workloads.UploadAnswer storeUpload(Collection<Part> parts) throws IOException, NoSuchAlgorithmException {
+        for (var part : parts) {
+            Workloads.requireFormDisposition(part.getHeaders("Content-Disposition"));
+        }
         var ids = parts.stream().filter(part -> part.getName().equals("documentId")
                 && part.getSubmittedFileName() == null).toList();
         var files = parts.stream().filter(part -> part.getName().equals("file")
