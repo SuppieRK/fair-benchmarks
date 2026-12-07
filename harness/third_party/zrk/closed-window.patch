@@ -133,7 +133,7 @@ index 832ffea..7601a49 100644
 +    try testing.expect(!stock.closed_window);
 +}
 diff --git a/src/connection.zig b/src/connection.zig
-index 15d34d8..66d617a 100644
+index 15d34d8..c951b98 100644
 --- a/src/connection.zig
 +++ b/src/connection.zig
 @@ -20,6 +20,7 @@ const h2conn = @import("h2conn.zig");
@@ -153,7 +153,17 @@ index 15d34d8..66d617a 100644
      io: Io,
      address: net.IpAddress,
      host: []const u8,
-@@ -444,10 +447,16 @@ pub fn run(p: *Params) void {
+@@ -232,6 +235,9 @@ const write_buffer_size = 8 * 1024;
+ /// failures are folded into `counters` and recovered from by reconnecting.
+ pub fn run(p: *Params) void {
+     const io = p.io;
++    defer if (p.closed_window) |accounting| {
++        accounting.occupancy.through_cutoff = now(io).nanoseconds >= accounting.bounds.cutoff_ns;
++    };
+ 
+     // HTTP/3 is not a codec swap. Everything below — the TCP connect, the
+     // reader/writer pair, the watchdog that enforces a bound by shutting a
+@@ -444,10 +450,16 @@ pub fn run(p: *Params) void {
          var wd_group: Io.Group = .init;
          defer wd_group.cancel(io);
          if (wd_active)
@@ -171,7 +181,7 @@ index 15d34d8..66d617a 100644
              // Generated before the clock is read, so the generator's cost is
              // never part of a latency: an open-loop send pays it before the
              // pacing wait, which `t` below then measures from, and a
-@@ -455,6 +464,13 @@ pub fn run(p: *Params) void {
+@@ -455,6 +467,13 @@ pub fn run(p: *Params) void {
              // held for this index — generated before a reconnect, or declined
              // and being resent — costs nothing.
              const wire = if (generator) |g| g.at(send_index) catch |err| {
@@ -185,7 +195,7 @@ index 15d34d8..66d617a 100644
                  failWorkload(p, err);
                  return;
              } else fixed;
-@@ -509,6 +525,13 @@ pub fn run(p: *Params) void {
+@@ -509,6 +528,14 @@ pub fn run(p: *Params) void {
                  io.sleep(wait, .awake) catch return;
                  send_ts = now(io);
              }
@@ -194,12 +204,13 @@ index 15d34d8..66d617a 100644
 +                if (p.stop.load(.monotonic)) return;
 +                send_ts = now(io);
 +                if (!accounting.admit(send_ts.nanoseconds)) return;
++                accounting.admitted_request_bytes += wire.http1.len;
 +            }
 +            const latency_start = if (p.closed_window != null) send_ts else scheduled;
              send_index += 1;
  
              // Publish this request's bound to the connection's watcher. Both
-@@ -530,20 +553,41 @@ pub fn run(p: *Params) void {
+@@ -530,20 +557,41 @@ pub fn run(p: *Params) void {
                  co_binds,
              );
  
@@ -247,7 +258,7 @@ index 15d34d8..66d617a 100644
                      conn_open = false;
                  },
                  // The peer declined the request without processing it, so it
-@@ -553,7 +597,7 @@ pub fn run(p: *Params) void {
+@@ -553,7 +601,7 @@ pub fn run(p: *Params) void {
                      if (deadline_hit) {
                          noteDeadline(p);
                      } else if (timed_out) {
@@ -256,7 +267,7 @@ index 15d34d8..66d617a 100644
                      } else if (!resending) {
                          send_index -= 1;
                          resending = true;
-@@ -570,17 +614,26 @@ pub fn run(p: *Params) void {
+@@ -570,17 +618,26 @@ pub fn run(p: *Params) void {
                      // Coordinated-omission-corrected latency: measured from the
                      // time the request *should* have been sent, not when it
                      // actually went out.
@@ -289,7 +300,7 @@ index 15d34d8..66d617a 100644
  
                      // A timer may have fired in the same event batch as the
                      // response; the response still counts, but the socket is
-@@ -593,7 +646,7 @@ pub fn run(p: *Params) void {
+@@ -593,7 +650,7 @@ pub fn run(p: *Params) void {
                      // compliant one paid for a connection per request, which
                      // would make the two incomparable in the one mode whose
                      // entire purpose is comparing them.
@@ -298,7 +309,7 @@ index 15d34d8..66d617a 100644
                          conn_open = false;
                      }
                  },
-@@ -656,6 +709,32 @@ const WorkResult = union(enum) {
+@@ -656,6 +713,35 @@ const WorkResult = union(enum) {
      refused,
  };
  
@@ -324,14 +335,17 @@ index 15d34d8..66d617a 100644
 +        .refused => unreachable, // HTTP/2 only.
 +    };
 +    const phase = accounting.record(observed_ns, outcome) orelse return null;
-+    if (work == .ok) accounting.response_body_bytes[@backingInt(phase)] += work.ok.body_bytes;
++    if (work == .ok) {
++        accounting.response_body_bytes[@backingInt(phase)] += work.ok.body_bytes;
++        accounting.response_bytes[@backingInt(phase)] += work.ok.bytes;
++    }
 +    return .{ .phase = phase, .outcome = outcome };
 +}
 +
  /// One connection's wire-timeout/CO-abort state, enforced by a single
  /// long-lived `watchConnection` task instead of a task spawned per request.
  ///
-@@ -670,30 +749,47 @@ const Watchdog = struct {
+@@ -670,30 +756,47 @@ const Watchdog = struct {
      /// Whether `deadline_ns` came from the CO abort bound rather than the wire
      /// timeout, so a fire lands in the right error class.
      co_bound: std.atomic.Value(bool) = .init(false),
@@ -396,7 +410,7 @@ index 15d34d8..66d617a 100644
      }
  };
  
-@@ -721,17 +817,13 @@ fn watchConnection(
+@@ -721,17 +824,13 @@ fn watchConnection(
      const idle_slice_ns: u64 = @max(timeout_ns / 4, std.time.ns_per_ms);
  
      while (true) {
@@ -418,7 +432,7 @@ index 15d34d8..66d617a 100644
  
          const remaining: i128 = @as(i128, deadline) - now(io).nanoseconds;
          if (remaining > 0) {
-@@ -741,12 +833,9 @@ fn watchConnection(
+@@ -741,12 +840,9 @@ fn watchConnection(
              if (@as(i128, deadline) > now(io).nanoseconds) continue;
          }
  
@@ -434,7 +448,7 @@ index 15d34d8..66d617a 100644
          stream.shutdown(io, .both) catch {};
          return;
      }
-@@ -1719,6 +1808,7 @@ fn performWork(
+@@ -1719,6 +1815,7 @@ fn performWork(
      app_writer: *Io.Writer,
      session: ?*h2conn.Session,
      collector: ?*Collector,
@@ -442,7 +456,7 @@ index 15d34d8..66d617a 100644
  ) WorkResult {
      if (session) |active| {
          const c = collector orelse return performWorkHttp2(wire, active);
-@@ -1735,11 +1825,20 @@ fn performWork(
+@@ -1735,11 +1832,20 @@ fn performWork(
      // encrypted into the socket writer's buffer and needed a second flush
      // behind it.
      app_writer.flush() catch return .write_failed;
@@ -468,7 +482,7 @@ index 15d34d8..66d617a 100644
  }
  
  /// The HTTP/2 half of `performWork`.
-@@ -3650,3 +3749,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
+@@ -3650,3 +3756,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
          try testing.expectEqual(@as(u64, 0), responses.repeated);
      }
  }
@@ -665,7 +679,7 @@ index 0478f03..e248c6e 100644
 +    try testing.expectEqual(@as(i64, 0), metrics.get("unresolved_after_drain").?.integer);
 +}
 diff --git a/src/runner.zig b/src/runner.zig
-index 15e4a8e..1b4b329 100644
+index 15e4a8e..e88fe8e 100644
 --- a/src/runner.zig
 +++ b/src/runner.zig
 @@ -16,6 +16,7 @@ const pace = @import("pace.zig");
@@ -761,17 +775,20 @@ index 15e4a8e..1b4b329 100644
      // Signal stop, then cancel: connections idling between paced sends
      // observe `stop`, while any blocked on a stalled server read are
      // interrupted by the cancellation so shutdown never hangs.
-@@ -352,6 +394,18 @@ pub fn run(
+@@ -352,6 +394,21 @@ pub fn run(
      const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s;
      fleet.readFinal(&snap);
  
 +    const closed_report = if (window_connections) |connections| blk: {
 +        var summary = window.Report.merge(bounds, connections, drain_complete);
 +        const issued_by_connection = try arena.alloc(u64, connections.len);
-+        for (connections, issued_by_connection) |accounting, *issued| {
++        const occupancy = try arena.alloc(window.Occupancy, connections.len);
++        for (connections, issued_by_connection, occupancy) |accounting, *issued, *load| {
 +            issued.* = accounting.issued;
++            load.* = accounting.occupancyAtCutoff();
 +        }
 +        summary.issued_by_connection = issued_by_connection;
++        summary.occupancy_by_connection = occupancy;
 +        summary.cpu_start = cpu_start;
 +        summary.cpu_cutoff = cpu_cutoff;
 +        if (workload_timing) |timing_result| summary.measured_max_lua_worker_ns = timing_result.measured_max_worker_ns;
@@ -780,7 +797,7 @@ index 15e4a8e..1b4b329 100644
      const tail = tailWindow(rows[0..], row_count, cfg.interval_ns);
      return .{
          .snapshot = snap,
-@@ -366,6 +420,7 @@ pub fn run(
+@@ -366,6 +423,7 @@ pub fn run(
          else
              elapsed_s,
          .workload = workload_timing,
@@ -788,7 +805,7 @@ index 15e4a8e..1b4b329 100644
      };
  }
  
-@@ -822,3 +877,190 @@ test "a self-timed workload's report covers only the run it ends" {
+@@ -822,3 +880,199 @@ test "a self-timed workload's report covers only the run it ends" {
      try testing.expectEqual(@as(u32, 2), stale.reports);
      try testing.expectEqual(@as(u64, 1), result.workload.?.next.calls);
  }
@@ -798,6 +815,7 @@ index 15e4a8e..1b4b329 100644
 +    cutoff: Io.Event = .unset,
 +    first: ?u64 = null,
 +    second: ?u64 = null,
++    request_bytes: u64 = 0,
 +    extra_request: bool = false,
 +    failure: ?anyerror = null,
 +
@@ -813,14 +831,19 @@ index 15e4a8e..1b4b329 100644
 +        if (tick.row) fixture.cutoff.set(fixture.io);
 +    }
 +
-+    fn requestSequence(r: *Io.Reader) !u64 {
++    fn requestSequence(fixture: *ClosedFixture, r: *Io.Reader) !u64 {
 +        const line = try r.takeDelimiterInclusive('\n');
 +        var parts = std.mem.splitScalar(u8, line, ' ');
 +        _ = parts.next();
 +        const path = parts.next() orelse return error.MissingPath;
 +        if (!std.mem.startsWith(u8, path, "/n/")) return error.InvalidPath;
 +        const seq = try std.fmt.parseInt(u64, path[3..], 10);
-+        try discardRequestHead(r);
++        fixture.request_bytes += line.len;
++        while (true) {
++            const field = try r.takeDelimiterInclusive('\n');
++            fixture.request_bytes += field.len;
++            if (std.mem.eql(u8, field, "\r\n")) break;
++        }
 +        return seq;
 +    }
 +
@@ -837,13 +860,13 @@ index 15e4a8e..1b4b329 100644
 +            var stream = try server.accept(io);
 +            defer stream.close(io);
 +            var reader = stream.reader(io, &rbuf);
-+            fixture.first = try requestSequence(&reader.interface);
++            fixture.first = try fixture.requestSequence(&reader.interface);
 +            // Close without replying so the worker must reconnect.
 +        }
 +        var stream = try server.accept(io);
 +        defer stream.close(io);
 +        var reader = stream.reader(io, &rbuf);
-+        fixture.second = try requestSequence(&reader.interface);
++        fixture.second = try fixture.requestSequence(&reader.interface);
 +        try fixture.cutoff.wait(io);
 +        var wbuf: [4096]u8 = undefined;
 +        var writer = stream.writer(io, &wbuf);
@@ -933,6 +956,9 @@ index 15e4a8e..1b4b329 100644
 +    try testing.expectEqual(@as(?u64, 0), fixture.first);
 +    try testing.expectEqual(@as(?u64, 1), fixture.second);
 +    try testing.expect(!fixture.extra_request);
++    try testing.expectEqual(fixture.request_bytes, report.admitted_request_bytes);
++    try testing.expectEqual(@as(u64, 0), report.measured_response_bytes);
++    try testing.expectEqual(@as(u64, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".len), report.drain_response_bytes);
 +}
 +
 +fn holdClosedRequest(io: Io, server: *net.Server) void {
@@ -1238,10 +1264,10 @@ index 5d10b67..5255411 100644
 +}
 diff --git a/src/window.zig b/src/window.zig
 new file mode 100644
-index 0000000..66cf591
+index 0000000..cb0d922
 --- /dev/null
 +++ b/src/window.zig
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,243 @@
 +//! Transport accounting for serial plaintext HTTP/1.1 closed-loop runs.
 +const std = @import("std");
 +
@@ -1316,6 +1342,17 @@ index 0000000..66cf591
 +    }
 +};
 +
++pub const Occupancy = struct {
++    idle_ns: u64 = 0,
++    longest_gap_ns: u64 = 0,
++    through_cutoff: bool = false,
++
++    fn gap(self: *Occupancy, ns: u64) void {
++        self.idle_ns += ns;
++        self.longest_gap_ns = @max(self.longest_gap_ns, ns);
++    }
++};
++
 +/// One owner until the runner joins the connection group. An unresolved
 +/// admission stays in the denominator even if group cancellation returns
 +/// an I/O failure to its worker.
@@ -1328,10 +1365,26 @@ index 0000000..66cf591
 +    after_drain: u64 = 0,
 +    watchdog_unavailable: u64 = 0,
 +    input_exhausted: bool = false,
++    admitted_request_bytes: u64 = 0,
++    response_bytes: [2]u64 = .{ 0, 0 },
 +    response_body_bytes: [2]u64 = .{ 0, 0 },
++
++    occupancy: Occupancy = .{},
++    last_terminal_ns: ?i128 = null,
++    outstanding: bool = false,
++
++    pub fn occupancyAtCutoff(connection: Connection) Occupancy {
++        var summary = connection.occupancy;
++        if (!connection.outstanding) {
++            summary.gap(connection.bounds.measuredOverlap(connection.last_terminal_ns orelse connection.bounds.start_ns, connection.bounds.cutoff_ns));
++        }
++        return summary;
++    }
 +
 +    pub fn admit(connection: *Connection, at_ns: i128) bool {
 +        if (connection.bounds.phase(at_ns) != .measured) return false;
++        connection.occupancy.gap(connection.bounds.measuredOverlap(connection.last_terminal_ns orelse connection.bounds.start_ns, at_ns));
++        connection.outstanding = true;
 +        connection.issued += 1;
 +        return true;
 +    }
@@ -1341,6 +1394,8 @@ index 0000000..66cf591
 +            connection.after_drain += 1;
 +            return null;
 +        };
++        connection.last_terminal_ns = at_ns;
++        connection.outstanding = false;
 +        switch (phase) {
 +            .measured => connection.measured.increment(outcome),
 +            .drain => connection.drain.increment(outcome),
@@ -1350,7 +1405,7 @@ index 0000000..66cf591
 +};
 +
 +pub const Report = struct {
-+    schema: u8 = 2,
++    schema: u8 = 4,
 +    start_ns: i128,
 +    cutoff_ns: i128,
 +    drain_end_ns: i128,
@@ -1365,9 +1420,13 @@ index 0000000..66cf591
 +    watchdog_unavailable: u64 = 0,
 +    input_exhausted_connections: u64 = 0,
 +    issued_by_connection: []const u64 = &.{},
++    occupancy_by_connection: []const Occupancy = &.{},
 +    cpu_start: ?CpuSample = null,
 +    cpu_cutoff: ?CpuSample = null,
 +    measured_max_lua_worker_ns: u64 = 0,
++    admitted_request_bytes: u64 = 0,
++    measured_response_bytes: u64 = 0,
++    drain_response_bytes: u64 = 0,
 +    measured_response_body_bytes: u64 = 0,
 +    drain_response_body_bytes: u64 = 0,
 +
@@ -1380,6 +1439,9 @@ index 0000000..66cf591
 +        };
 +        for (connections) |connection| {
 +            report.issued += connection.issued;
++            report.admitted_request_bytes += connection.admitted_request_bytes;
++            report.measured_response_bytes += connection.response_bytes[@backingInt(Phase.measured)];
++            report.drain_response_bytes += connection.response_bytes[@backingInt(Phase.drain)];
 +            report.measured.add(connection.measured);
 +            report.drain.add(connection.drain);
 +            report.measured_response_body_bytes += connection.response_body_bytes[@backingInt(Phase.measured)];
@@ -1424,6 +1486,22 @@ index 0000000..66cf591
 +    try std.testing.expectEqual(@as(u64, 2), report.unresolved_after_drain);
 +    try std.testing.expectEqual(@as(u64, 1), report.cancellations);
 +    try std.testing.expectEqual(@as(u64, 1), report.after_drain);
++}
++
++test "closed window connection idle includes prefix, refill, reconnect and empty tail" {
++    const bounds = Bounds.init(10, 100);
++    var lane: Connection = .{ .bounds = bounds };
++    try std.testing.expectEqual(@as(u64, 100), lane.occupancyAtCutoff().idle_ns);
++    try std.testing.expect(lane.admit(20));
++    _ = lane.record(35, .read_errors);
++    try std.testing.expect(lane.admit(50));
++    _ = lane.record(70, .responses);
++    try std.testing.expectEqual(@as(u64, 65), lane.occupancyAtCutoff().idle_ns);
++    try std.testing.expectEqual(@as(u64, 40), lane.occupancyAtCutoff().longest_gap_ns);
++    try std.testing.expect(lane.admit(75));
++    try std.testing.expectEqual(@as(u64, 30), lane.occupancyAtCutoff().idle_ns);
++    _ = lane.record(110, .responses);
++    try std.testing.expectEqual(@as(u64, 30), lane.occupancyAtCutoff().idle_ns);
 +}
 +
 +test "closed window callback time is clipped to the measurement interval" {

@@ -1,0 +1,16 @@
+---
+import Site from "../../../layouts/Site.astro";
+import RunOverview from "../../../components/RunOverview.astro";
+import WithdrawnGroupRuns from "../../../components/WithdrawnGroupRuns.astro";
+import { comparisonGroups, readSnapshots } from "../../../lib/results.mjs";
+
+export function getStaticPaths() {
+  return comparisonGroups(readSnapshots()).map((group) => ({ params: { group: group.id }, props: group }));
+}
+const { board, withdrawn } = Astro.props;
+---
+<Site title={board ? "Qualified framework results" : "Withdrawn framework results"}>
+  <h1>{board ? "Qualified framework results" : "Withdrawn framework results"}</h1>
+  {board && <RunOverview run={board.run} board={board} showRunId={false} />}
+  <WithdrawnGroupRuns runs={withdrawn} />
+</Site>

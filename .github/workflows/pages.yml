@@ -4,6 +4,8 @@ on:
   push:
     branches: [develop]
     paths: ['site/**', '.github/workflows/pages.yml']
+  schedule:
+    - cron: "23 3 * * *"
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -17,7 +19,7 @@ permissions:
 
 concurrency:
   group: benchmark-results-pages
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
@@ -37,11 +39,13 @@ jobs:
           cache: npm
           cache-dependency-path: site/package-lock.json
       - run: npm ci --ignore-scripts
+      - uses: ./.github/actions/cache-published-snapshots
       - name: Load published snapshots
         env:
           GH_TOKEN: ${{ github.token }}
           BENCHMARK_SNAPSHOTS: ${{ runner.temp }}/benchmark-snapshots.json
           BENCHMARK_RELEASE_TAG: ${{ inputs.release_tag }}
+          BENCHMARK_SNAPSHOT_CACHE: ${{ runner.temp }}/benchmark-snapshot-cache
         run: node scripts/fetch-results.mjs
       - name: Build static site
         env:

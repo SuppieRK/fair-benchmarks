@@ -34,6 +34,7 @@ def webhook(target):
         "duplicate-key": CANONICAL.replace(b'"eventId":', b'"eventId":"wh-001","eventId":'),
         "nonadjacent-key": CANONICAL.replace(b'"detail":', rb'"\u0065ventId":"wh-001","detail":'),
         "trailing-value": CANONICAL + b" {}",
+        "utf8-bom": b"\xef\xbb\xbf" + CANONICAL,
         "utf16": utf16,
         "utf16-bom": b"\xff\xfe" + utf16,
         "wrong-kind": wire({**base, "kind": "document.updated"}),

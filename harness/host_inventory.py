@@ -4,6 +4,7 @@ import hashlib
 import os
 import platform
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import monotonic_ns, time_ns
@@ -14,6 +15,23 @@ MACHINE_FIELDS = ("allocation", "plan", "provider", "zone")
 CPU_MAX = "cpu.max"
 MEMORY_MAX = "memory.max"
 CGROUP_LIMIT_FILES = (CPU_MAX, MEMORY_MAX, "memory.high", "memory.swap.max")
+
+
+def boot_digest():
+    boot = optional_text(PROC / "sys/kernel/random/boot_id")
+    return hashlib.sha256(boot.encode()).hexdigest() if boot else None
+
+
+def target_environment():
+    rows = subprocess.check_output(
+        ["dpkg-query", "-W", "-f", r"${db:Status-Status} ${Package} ${Architecture} ${Version}\n"],
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    installed = sorted(row for row in rows.splitlines() if row.startswith(b"installed "))
+    if not installed:
+        raise ValueError("Missing installed target package inventory")
+    digest = hashlib.sha256(b"\n".join(installed) + b"\n").hexdigest()
+    return {"kernel": platform.release(), "packages_sha256": digest}
 
 
 @dataclass(frozen=True)
@@ -72,6 +90,50 @@ def scoped_siblings(cpu, name, cpus):
     return sorted(ids.intersection(cpus))
 
 
+def sibling_groups(cpus, observe):
+    groups = []
+    indices = {}
+    siblings = {}
+    for cpu in cpus:
+        siblings[cpu] = {}
+        for level in ("core", "package"):
+            members = observe(cpu, level)
+            index = None
+            if members is not None:
+                key = tuple(members)
+                index = indices.setdefault(key, len(groups))
+                if index == len(groups):
+                    groups.append(members)
+            siblings[cpu][level] = index
+    return siblings, groups
+
+
+def workload_inventory(host, workload):
+    if "allocations" not in host:
+        return host.get("by_workload", {}).get(workload, {})
+    key = host["allocations"][workload]
+    if key == "health":
+        return {k: v for k, v in host.items() if k not in {"allocations", "other_allocations"}}
+    return host["other_allocations"][key]
+
+
+def allocated_inventories(profiles, collect):
+    names = {}
+    inventories = {}
+    allocations = {}
+    for workload in ("health", *(name for name in profiles if name != "health")):
+        cpus = tuple(sorted(profiles[workload]["load_cpus"]))
+        if cpus not in names:
+            names[cpus] = workload
+            inventories[workload] = collect(list(cpus))
+        allocations[workload] = names[cpus]
+    return {
+        **inventories.pop("health"),
+        "allocations": allocations,
+        "other_allocations": inventories,
+    }
+
+
 def check_cpu_cores(cpus):
     cores = cpu_topology(cpus)
     locations = {tuple(core.values()) for core in cores.values()}
@@ -85,8 +147,9 @@ def select_guest_cpus(count):
         raise ValueError("Set load_cores to a positive integer")
     topology = cpu_topology(sorted(os.sched_getaffinity(0)))
     per_core = {}
-    for cpu, core in topology.items():
-        per_core.setdefault(tuple(core.values()), cpu)
+    boot_core = topology.get(0)
+    for cpu in sorted(topology, key=lambda cpu: (topology[cpu] == boot_core, cpu == 0, cpu)):
+        per_core.setdefault(tuple(topology[cpu].values()), cpu)
     if len(per_core) < count:
         raise ValueError(
             f"The runner exposes only {len(per_core)} distinct guest cores; {count} required"
@@ -351,6 +414,8 @@ def machine_labels(values):
 
 
 def workload_protocol(scenario):
+    if scenario == "cycle":
+        return "HTTP/1.1 and WebSocket via HTTP/1.1 upgrade"
     return "WebSocket via HTTP/1.1 upgrade" if scenario == "websocket" else "HTTP/1.1"
 
 
@@ -418,32 +483,27 @@ def host_inventory(workspace, cpus, *, role, environment=None):
     filesystem = observe("workspace_filesystem", lambda: workspace_filesystem(workspace, mounts))
     if filesystem and filesystem["type"] is None:
         unavailable["workspace_filesystem.type"] = "No matching mount visible for the workspace"
-    boot_id = observe("boot_id_sha256", lambda: optional_text(PROC / "sys/kernel/random/boot_id"))
+    boot = observe("boot_id_sha256", boot_digest)
     online_cpus = observe(
         "online_cpu_list", lambda: optional_text(SYS / "devices/system/cpu/online")
     )
     cores = observe("guest_cores", lambda: cpu_topology(cpus))
-    siblings = {
-        cpu: {
-            name: observe(
-                f"cpu_siblings.{cpu}.{name}",
-                lambda cpu=cpu, name=name: scoped_siblings(cpu, name, cpus),
-            )
-            for name in ("core", "package")
-        }
-        for cpu in cpus
-    }
+
+    def read_siblings(cpu, name):
+        return observe(f"cpu_siblings.{cpu}.{name}", lambda: scoped_siblings(cpu, name, cpus))
+
+    siblings, groups = sibling_groups(cpus, read_siblings)
     interfaces = observe("interfaces", lambda: network_interfaces(observe))
     runner = reported_runner(role, environment, unavailable)
     return {
-        "schema": 1,
+        "schema": 2,
         "role": role,
         "location": "wsl2" if "microsoft" in info.release.lower() else "linux",
         "kernel": info.release,
         "architecture": info.machine,
         "os": os_fields,
         "harness_python": platform.python_version(),
-        "boot_id_sha256": hashlib.sha256(boot_id.encode()).hexdigest() if boot_id else None,
+        "boot_id_sha256": boot,
         "clock_anchor": {
             "monotonic_before_ns": clock_start,
             "utc_ns": wall,
@@ -455,6 +515,7 @@ def host_inventory(workspace, cpus, *, role, environment=None):
         "cpu_models": models,
         "guest_cores": cores,
         "cpu_siblings": siblings,
+        "sibling_groups": groups,
         "resource_limits": resource_limits(cpus, mounts=mounts),
         "workspace_filesystem": filesystem,
         "interfaces": interfaces,

@@ -119,8 +119,14 @@ def write_rows(path, rows):
             file.write("\t".join(str(value) for value in row) + "\n")
 
 
+def iter_rows(path):
+    with path.open(encoding="utf-8") as file:
+        for line in file:
+            yield line.rstrip("\r\n").split("\t")
+
+
 def read_rows(path):
-    return [line.split("\t") for line in path.read_text(encoding="utf-8").splitlines()]
+    return list(iter_rows(path))
 
 
 def file_corpus(directory, seed, count, planned, offset, *, served=None, payload_bytes=aes_bytes):
@@ -234,7 +240,25 @@ def rejected_webhook_indices(rows, count, inline):
     return set(sorted(range(count), key=lambda index: rows[index].random[29])[: count // 5])
 
 
-def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
+def webhook_body(row, event_id_first):
+    r = row.random
+    event_id = f"wh-{r[0]}-{r[1]}-{r[2]}"
+    event = {
+        "eventId": event_id,
+        "documentId": f"doc-{r[3]}",
+        "kind": "document.uploaded" if r[4] % 2 == 0 else "document.deleted",
+        "detail": "",
+    }
+    detail = repeat(f"note-{r[6]}-{r[7]} ", row.size - len(wire(event)) - 3 - r[5] % 32)
+    event["detail"] = '"' + detail[1:] if r[8] % 2 == 0 else detail
+    if r[9] % 2 == 0:
+        event = dict(reversed(list(event.items())))
+        if event_id_first:
+            event = {"eventId": event_id, **event}
+    return event_id, wire(event).ljust(row.size, b" ")
+
+
+def webhook_corpus(directory, seed, count, offset, key, *, inline=False, event_id_first=False):
     requests = directory / "requests"
     directory.mkdir(parents=True, exist_ok=True)
     if not inline:
@@ -248,18 +272,7 @@ def webhook_corpus(directory, seed, count, offset, key, *, inline=False):
     records = []
     for index, row in enumerate(rows):
         r = row.random
-        event_id = f"wh-{r[0]}-{r[1]}-{r[2]}"
-        event = {
-            "eventId": event_id,
-            "documentId": f"doc-{r[3]}",
-            "kind": "document.uploaded" if r[4] % 2 == 0 else "document.deleted",
-            "detail": "",
-        }
-        detail = repeat(f"note-{r[6]}-{r[7]} ", row.size - len(wire(event)) - 3 - r[5] % 32)
-        event["detail"] = '"' + detail[1:] if r[8] % 2 == 0 else detail
-        if r[9] % 2 == 0:
-            event = dict(reversed(list(event.items())))
-        body = wire(event).ljust(row.size, b" ")
+        event_id, body = webhook_body(row, event_id_first)
         if not inline:
             (requests / f"{event_id}.json").write_bytes(body)
         digest = signature(key, body)

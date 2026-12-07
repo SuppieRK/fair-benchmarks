@@ -16,6 +16,7 @@ from harness.runtime import ROOT, read_json, require_python, sha256_file, write_
 ZRK_SOURCE = "https://github.com/zoxy-io/zrk.git"
 ZRK_REVISION = "e4c529665a58c340f5020a02730ff66e0ed81e0f"
 DEPENDENCY_MANIFEST_SHA256 = "8b226c405d05879791cdc09b6d0bc08c43cc1c8245f38d0d28e4c0f0cfd1d7bb"
+BINARY_SHA256 = "511baf5407b7adb48a6645d2ac6ec0b9e7b54866acfdf8db130da9f9a9409d1c"
 ZRK_PATCH = ROOT / "harness/third_party/zrk/closed-window.patch"
 ZIG_VERSION = "0.17.1"
 ZIG_DISTRIBUTION = f"zig-x86_64-linux-{ZIG_VERSION}"
@@ -38,7 +39,7 @@ def build_identity(binary):
         "target": TARGET,
         "optimization": OPTIMIZATION,
         "binary_sha256": sha256_file(binary),
-        "window_schema": 2,
+        "window_schema": 4,
     }
 
 
@@ -52,6 +53,8 @@ def checked_zrk(executable):
     except FileNotFoundError as error:
         raise ValueError("Missing build.json for the pinned instrumented zrk") from error
     expected = build_identity(binary)
+    if expected["binary_sha256"] != BINARY_SHA256:
+        raise ValueError("Unexpected zrk binary checksum")
     if not isinstance(provenance, dict) or any(
         provenance.get(key) != value for key, value in expected.items()
     ):
@@ -142,6 +145,8 @@ def build_zrk(destination, *, run_tests=False):
         result.mkdir()
         executable = result / "zrk"
         shutil.copy2(prefix / "bin/zrk", executable)
+        if sha256_file(executable) != BINARY_SHA256:
+            raise ValueError("Unexpected zrk binary checksum")
         version = subprocess.check_output([executable, "--version"], text=True).strip()
         help_text = subprocess.check_output([executable, "--help"], text=True)
         if version != f"zrk {ZRK_VERSION}" or "--closed-window" not in help_text:

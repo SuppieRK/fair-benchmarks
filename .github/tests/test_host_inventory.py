@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harness import host_inventory, peak, target_worker
+from harness import host_inventory, peak, target_session, target_worker
 from harness.host_inventory import (
     mount_inventory,
     resource_limits,
@@ -132,6 +132,18 @@ def test_missing_meminfo_records_unavailability_without_losing_cpu_limits(tmp_pa
     assert "Cannot read /proc/meminfo" in limits["memory_unavailable"]["machine_memory_bytes"]
 
 
+def test_large_topology_fits_inventory_document_and_preserves_every_sibling():
+    cpus = list(range(1536))
+    siblings, groups = host_inventory.sibling_groups(
+        cpus, lambda cpu, level: [cpu] if level == "core" else cpus
+    )
+    document = json.dumps({"cpu_siblings": siblings, "sibling_groups": groups}, indent=2)
+    assert len(document.encode()) < 10 * 1024**2
+    for cpu in cpus:
+        assert groups[siblings[cpu]["core"]] == [cpu]
+        assert groups[siblings[cpu]["package"]] == cpus
+
+
 def test_github_inventory_uses_only_allowlisted_job_fields():
     environment = {
         "GITHUB_ACTIONS": "true",
@@ -199,7 +211,9 @@ def test_archive_keeps_generator_inventory_when_tool_setup_stops(tmp_path, monke
         inventory = json.loads(archive.extractfile("evidence/generator-host.json").read())
         assert inventory["role"] == "generator"
         assert inventory["interfaces"]["lo"]["loopback"]
-        assert inventory["cpu_siblings"][str(cpus[0])]["core"] == list(cpus)
+        assert inventory["sibling_groups"][inventory["cpu_siblings"][str(cpus[0])]["core"]] == list(
+            cpus
+        )
         if interrupt in {"setup", "before_archive"}:
             assert (
                 json.loads(archive.extractfile("evidence/result.json").read())["status"]
@@ -220,16 +234,25 @@ def test_worker_archives_inventory_when_adapter_setup_stops(tmp_path, monkeypatc
             raise KeyboardInterrupt
         raise ValueError("fixture target build failure")
 
-    monkeypatch.setattr(target_worker, "Adapter", lambda *args: SimpleNamespace(prepare=fail))
+    descriptor = {
+        "build_id": "prepared-fixture",
+        "build_sha256": "1" * 64,
+        "dependencies_sha256": "2" * 64,
+        "launch_sha256": "3" * 64,
+        "bundle_sha256": "4" * 64,
+        "bundle_bytes": 4,
+    }
+    installed = tmp_path / "prepared-fixture/python/aiohttp"
+    (installed / "evidence").mkdir(parents=True)
+    (installed / "bundle-transfer.json").write_text(json.dumps({"bytes": 4, "sha256": "4" * 64}))
+    monkeypatch.setattr(target_session, "reuse_prepared_build", lambda *args: object())
+    monkeypatch.setattr(target_session, "prepare_fixtures", fail)
     monkeypatch.setattr(target_worker, "TARGET_LOCK", tmp_path / "target.lock")
     monkeypatch.setattr(target_worker, "protect_cleanup", lambda: None)
     monkeypatch.setattr(target_worker.signal, "alarm", lambda seconds: None)
-    monkeypatch.setattr(
-        target_worker.subprocess,
-        "check_output",
-        lambda command, **kwargs: "a" * 40 if "rev-parse" in command else b"",
-    )
+    monkeypatch.setenv("BENCHMARK_VERIFIED_REVISION", "a" * 40)
     request = {
+        "prepared_build": descriptor,
         "revision": "a" * 40,
         "scenario": "health",
         "backend_port": 8080,

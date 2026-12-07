@@ -43,7 +43,10 @@ jobs:
           -f "run_id=$SOURCE_RUN_ID" -f "attempt=$SOURCE_ATTEMPT"
 
   teardown:
-    name: Verify the completed attempt owns no Scaleway resources
+    name: Release the completed attempt’s target
+    concurrency:
+      group: dedicated-benchmark-target
+      queue: max
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: benchmark-lifecycle

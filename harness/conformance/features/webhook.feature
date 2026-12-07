@@ -96,6 +96,7 @@ Feature: Signed webhook
       | the final hex digit differs | canonical | wrong-last |
       | a fresh large event has a one-digit mismatch | detail-3072 | wrong-last |
       | the same bytes were signed with an unrelated key | canonical | other-key |
+      | an unsigned UTF-8 byte order mark changes the bytes | utf8-bom | signed-canonical |
       | an unsigned trailing newline changes the bytes | newline | signed-canonical |
       | reordered fields and escapes change the signed bytes | reformatted | signed-canonical |
       | the signature is missing | canonical | missing |
@@ -120,6 +121,7 @@ Feature: Signed webhook
       | a duplicate JSON field | duplicate-key |
       | a nonadjacent escaped duplicate of eventId | nonadjacent-key |
       | a second JSON value | trailing-value |
+      | UTF-8 JSON with a leading byte order mark | utf8-bom |
       | UTF-16LE JSON | utf16 |
       | UTF-16LE JSON with a byte order mark | utf16-bom |
       | an unsupported event kind | wrong-kind |
