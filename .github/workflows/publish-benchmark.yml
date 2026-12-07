@@ -23,9 +23,7 @@ permissions:
 jobs:
   request-setup-check:
     name: Request reviewed pilot setup check
-    if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' &&
-      inputs.run_id == '' && github.actor != 'github-actions[bot]'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' && inputs.run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
@@ -34,7 +32,7 @@ jobs:
       - name: Request a read-only check for environment approval
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run publish-benchmark.yml --repo "$GITHUB_REPOSITORY" --ref develop -f attempt=1
+        run: gh workflow run publish-benchmark.yml --repo "$GITHUB_REPOSITORY" --ref develop -f run_id=check-setup
 
   request-publication:
     name: Request reviewed publication
@@ -74,9 +72,7 @@ jobs:
     concurrency:
       group: benchmark-publication
       queue: max
-    if: >-
-      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' &&
-      (inputs.run_id != '' || github.actor == 'github-actions[bot]')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' && inputs.run_id != ''
     environment: benchmark-publication
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -90,22 +86,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
-      - name: Create the publisher installation token
-        id: publisher
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.BENCHMARK_PUBLISHER_CLIENT_ID }}
-          private-key: ${{ secrets.BENCHMARK_PUBLISHER_PRIVATE_KEY }}
-          permission-actions: read
-          permission-administration: read
-          permission-contents: write
-          permission-workflows: write
       - name: Check publication access before writing a release
         env:
-          GH_TOKEN: ${{ steps.publisher.outputs.token }}
-        run: python -B -m harness.publish_results check-access
+          GH_TOKEN: ${{ secrets.BENCHMARK_PUBLISHER_TOKEN }}
+        run: |
+          : "${GH_TOKEN:?Set BENCHMARK_PUBLISHER_TOKEN in the benchmark-publication environment}"
+          python -B -m harness.publish_results check-access
       - name: Check the pilot load profiles and comparison seed
-        if: inputs.run_id == ''
+        if: inputs.run_id == 'check-setup'
         env:
           BENCHMARK_SERVER: java/javalin
           BENCHMARK_COMPARISON_SEED: ${{ vars.BENCHMARK_COMPARISON_SEED }}
@@ -117,16 +105,16 @@ jobs:
           fi
           python -B -m harness.benchmark_actions preflight
       - name: Publish reviewed result snapshot
-        if: inputs.run_id != ''
+        if: inputs.run_id != 'check-setup'
         env:
-          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+          GH_TOKEN: ${{ secrets.BENCHMARK_PUBLISHER_TOKEN }}
           BENCHMARK_RUN_ID: ${{ inputs.run_id }}
           BENCHMARK_RUN_ATTEMPT: ${{ inputs.attempt }}
         run: python -B -m harness.publish_results
 
   site:
     needs: publish
-    if: inputs.run_id != ''
+    if: inputs.run_id != '' && inputs.run_id != 'check-setup'
     permissions:
       contents: read
       pages: write

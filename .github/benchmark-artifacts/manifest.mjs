@@ -4,14 +4,13 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
-async function findRetainedManifest(client, name) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await client.getArtifact(name);
-    } catch (error) {
-      if (error.name !== "ArtifactNotFoundError" || attempt >= 4) throw error;
-      await delay(500 * 2 ** attempt);
-    }
+async function findRetainedManifest(client, name, attempt = 0) {
+  try {
+    return await client.getArtifact(name);
+  } catch (error) {
+    if (error.name !== "ArtifactNotFoundError" || attempt >= 4) throw error;
+    await delay(500 * 2 ** attempt);
+    return findRetainedManifest(client, name, attempt + 1);
   }
 }
 
