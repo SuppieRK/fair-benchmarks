@@ -31,7 +31,7 @@ gh variable set BENCHMARK_PUBLISHER_CLIENT_ID --env benchmark-publication --body
 gh secret set BENCHMARK_PUBLISHER_PRIVATE_KEY --env benchmark-publication < "$PUBLISHER_PRIVATE_KEY_FILE"
 ```
 
-Dispatch **Publish benchmark results** on `develop` with the run ID blank and approve the environment. The workflow requests the same installation token used for publication. It checks release immutability and the App's effective access to the release-index branch, including before the first release creates the branch. It also checks the configured comparison seed and runs the benchmark's load-profile and disk preflight. This mode ends before release creation and Pages deployment. Provide the measured run ID and attempt for actual publication.
+Dispatch **Publish benchmark results** on `develop` with the run ID blank. The request job dispatches a second run as the Actions bot, so the designated reviewer can approve the protected check even when they started the request. The workflow requests the same installation token used for publication. It checks release immutability and the App's effective access to the release-index branch, including before the first release creates the branch. A maintainer must separately verify the complete bypass actor lists in the two rulesets. The App can check its own permissions with Administration read. It also checks the configured comparison seed and runs the benchmark's load-profile and disk preflight. This mode ends before release creation and Pages deployment. Provide the measured run ID and attempt for actual publication.
 
 ## Withdraw or recover a result
 

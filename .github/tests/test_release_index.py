@@ -31,6 +31,7 @@ ENDPOINT = "repos/org/project/contents/benchmark-releases.json"
         (True, "pull_requests_only", "never", True, "creation"),
         (True, "always", "always", True, "non_fast_forward"),
         (True, "always", "never", False, "deletion"),
+        (True, "always", "never", True, "pull_request"),
     ],
 )
 def test_publisher_setup_checks_access_without_writing(
@@ -41,19 +42,25 @@ def test_publisher_setup_checks_access_without_writing(
         protections.append({"type": "deletion", "ruleset_id": 2})
     responses = {
         ("api", "repos/org/project/immutable-releases"): {"enabled": immutable},
-        (
-            "api",
-            "--paginate",
-            "--slurp",
-            "repos/org/project/rules/branches/benchmark-release-index",
-        ): [
-            [{"type": "creation", "ruleset_id": 1}, {"type": "update", "ruleset_id": 1}],
-            protections,
-        ],
         ("api", "repos/org/project/rulesets/1"): {"current_user_can_bypass": writer},
         ("api", "repos/org/project/rulesets/2"): {"current_user_can_bypass": history},
     }
-    monkeypatch.setattr(publish_results, "github", lambda *args: json.dumps(responses[args]))
+
+    def github(*args):
+        if args == (
+            "api",
+            "--paginate",
+            "repos/org/project/rules/branches/benchmark-release-index",
+            "--jq",
+            ".[] | @json",
+        ):
+            rules = [{"type": kind, "ruleset_id": 1} for kind in ("creation", "update")]
+            if error == "pull_request":
+                rules.append({"type": "pull_request", "ruleset_id": 2})
+            return "\n".join(map(json.dumps, rules + protections))
+        return json.dumps(responses[args])
+
+    monkeypatch.setattr(publish_results, "github", github)
     if error:
         with pytest.raises(ValueError, match=error):
             publish_results.main(DISPATCH, "check-access")

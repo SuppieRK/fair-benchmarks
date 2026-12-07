@@ -9,7 +9,6 @@ import re
 import shutil
 import subprocess
 from datetime import date
-from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -187,7 +186,7 @@ def require_immutable_releases(repository):
 def check_publication_access(repository):
     require_immutable_releases(repository)
     endpoint = f"repos/{repository}/rules/branches/{INDEX_BRANCH}"
-    pages = json.loads(github("api", "--paginate", "--slurp", endpoint))
+    lines = github("api", "--paginate", endpoint, "--jq", ".[] | @json")
     expected = {
         "creation": "always",
         "update": "always",
@@ -196,15 +195,16 @@ def check_publication_access(repository):
     }
     rulesets = {}
     found = set()
-    for rule in chain.from_iterable(pages):
+    for rule in map(json.loads, lines.splitlines()):
         kind = rule["type"]
-        if kind not in expected:
-            continue
         ruleset_id = rule["ruleset_id"]
         if ruleset_id not in rulesets:
             settings = json.loads(github("api", f"repos/{repository}/rulesets/{ruleset_id}"))
             rulesets[ruleset_id] = settings.get("current_user_can_bypass")
-        if rulesets[ruleset_id] != expected[kind]:
+        mode = rulesets[ruleset_id]
+        if kind not in expected and mode != "always":
+            raise ValueError(f"Cannot verify direct publication under additional index rule {kind}")
+        if kind in expected and mode != expected[kind]:
             raise ValueError(
                 f"Publisher requires bypass mode {expected[kind]} for index rule {kind}"
             )
