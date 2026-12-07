@@ -161,13 +161,11 @@ def evidence_documents(archive, selected, target_spool=None):
         nested_target = target_spool is not None and name == TARGET_ARCHIVE
         if not nested_target and not selected(name):
             continue
-        if name in seen or not member.isfile():
+        if name in seen or not member.isfile() or (nested_target and member.size == 0):
             raise ValueError(f"Duplicate or invalid evidence file {name}")
         seen.add(name)
         with archive.extractfile(member) as file:
             if nested_target:
-                if member.size == 0:
-                    raise ValueError("Empty target evidence archive")
                 shutil.copyfileobj(file, target_spool)
             else:
                 documents[name] = read_evidence_document(name, member.size, file)
@@ -1886,7 +1884,11 @@ def checked_cycle_inventory(documents, cohort, launch, host):
     generator = document(documents, GENERATOR_HOST)
     if generator.get("boot_id_sha256") != host.get("boot_id_sha256"):
         raise ValueError("Benchmark cycle used different load generator hosts")
-    return metadata, generator
+    if cohort.get("target_contract_version", 0) >= 6:
+        generator_boot = boot_digest(generator)
+    else:
+        generator_boot = generator.get("boot_id_sha256")
+    return metadata, generator, generator_boot
 
 
 def cycle_serving_process(target, processes):
@@ -1939,7 +1941,7 @@ def recorded_target_phases(target, deployment, cohort, launch, adapter, prepared
     return phases
 
 
-def cycle_workload_documents(documents, scenario):
+def cycle_workload_documents(documents, scenario, target, contract):
     prefix = f"workloads/{scenario}/"
     workload = {
         key[len(prefix) :]: data for key, data in documents.items() if key.startswith(prefix)
@@ -1948,6 +1950,8 @@ def cycle_workload_documents(documents, scenario):
         return {}
     if REMOTE_TARGET in documents:
         workload[REMOTE_TARGET] = documents[REMOTE_TARGET]
+    if contract >= 6:
+        check_window_boundaries(workload, target)
     return workload
 
 
@@ -2146,11 +2150,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         cycle_contract=cohort.get("target_contract_version", 2),
         startup_seed=cohort["seeds"]["json"],
     )
-    metadata, generator = checked_cycle_inventory(documents, cohort, launch, host)
-    if cohort.get("target_contract_version", 0) >= 6:
-        generator_boot = boot_digest(generator)
-    else:
-        generator_boot = generator.get("boot_id_sha256")
+    metadata, generator, generator_boot = checked_cycle_inventory(documents, cohort, launch, host)
     number = launch["launch"]
     control = number == 0
     expected = CONTROL_ID if control else server
@@ -2180,11 +2180,11 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         target_phases = None
     records = {}
     for position, scenario in enumerate(launch["order"]):
-        workload = cycle_workload_documents(documents, scenario)
+        workload = cycle_workload_documents(
+            documents, scenario, target, cohort.get("target_contract_version", 2)
+        )
         if not workload:
             continue
-        if cohort.get("target_contract_version", 0) >= 6:
-            check_window_boundaries(workload, target)
         workload_host = checked_workload_host(workload, host, generator, scenario)
         arm = cycle_workload_profile(cohort, scenario, position, control)
         adapter, result = workload_result(

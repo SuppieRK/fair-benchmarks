@@ -284,7 +284,7 @@ def test_disconnect_preserves_only_earlier_verified_launches(
 @pytest.mark.parametrize(
     ("case", "error", "reason"),
     [
-        ("empty_member", ValueError, "Empty target evidence archive"),
+        ("empty_member", ValueError, "invalid evidence file"),
         ("empty_tar", ValueError, "Empty target evidence archive"),
         ("truncated_footer", EOFError, "end-of-stream"),
         ("corrupt_tar", OSError, "gzip"),
