@@ -87,8 +87,8 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zrk", type=Path)
-    parser.add_argument("report", type=Path)
     args = parser.parse_args()
+    runner_temp = Path(os.environ["RUNNER_TEMP"])
     cpus = select_guest_cpus(2)
     try:
         receiver = select_guest_cpus(3)[2:]
@@ -100,7 +100,7 @@ def main():
         "receiver_cpus": receiver,
         "receiver": f"python/{CONTROL_ADAPTER}",
     }
-    with TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as temp:
+    with TemporaryDirectory(dir=runner_temp) as temp:
         workspace = Path(temp)
         session = LocalTargetSession(
             Adapter("python", CONTROL_ADAPTER), workspace, receiver, load_cpus=()
@@ -111,7 +111,7 @@ def main():
                 result[scenario] = exercise(
                     args.zrk, workspace / scenario, scenario, cpus, endpoint, session
                 )
-                write_json(args.report, result)
+                write_json(runner_temp / "http-generator.json", result)
 
 
 if __name__ == "__main__":
