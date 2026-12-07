@@ -56,6 +56,7 @@ Feature: Typed JSON ingestion
       | escaped repeated key   |
       | truncated body         |
       | trailing document      |
+      | UTF-8 BOM              |
       | UTF-16 BOM             |
       | UTF-16 declared BOM    |
       | UTF-16 declared        |

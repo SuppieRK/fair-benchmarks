@@ -65,3 +65,4 @@ GLOSSARY.md
 /site/.astro/
 /site/test-results/
 __pycache__/
+/.github/benchmark-artifacts/node_modules/

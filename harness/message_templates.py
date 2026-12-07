@@ -1,0 +1,69 @@
+"""Finite seeded message shapes and an independently replayable per-client sequence."""
+
+import hmac
+
+from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
+
+LEGACY_RECIPE = "seeded-messages-v1"
+RECIPE = "seeded-messages-v2"
+RECIPES = (LEGACY_RECIPE, RECIPE)
+RECIPE_FILE = "message-recipe.txt"
+# Eight-row size blocks and five-request signature groups both fit in 120 rows.
+TEMPLATE_COUNT = 120
+
+
+def prepare_templates(workload, root, seed, key, concurrency, recipe=RECIPE):
+    if not 1 <= concurrency <= 65536:
+        raise ValueError("Message concurrency exceeds the recipe's client ID space")
+    if workload == "webhook":
+        directory = root / "measurement"
+        webhook_corpus(
+            directory, seed, TEMPLATE_COUNT, 0, key, inline=True, event_id_first=recipe == RECIPE
+        )
+        (directory / "signing-key.txt").write_text(key.hex())
+    else:
+        directory = root
+        websocket_corpus(directory, seed, TEMPLATE_COUNT, warmup=0, seconds=1)
+    (directory / RECIPE_FILE).write_text(f"{recipe}\n{concurrency}\n")
+    return directory
+
+
+def request_id(base, lane, sequence):
+    if len(base) < 20 or not 0 <= lane < 2**16 or not 0 <= sequence < 2**48:
+        raise ValueError("Invalid message template identity")
+    return f"{base[:-16]}{lane:04x}{sequence:012x}"
+
+
+def webhook_signature(key, body, expected_status):
+    digest = bytearray(hmac.digest(key, body.encode("utf-8"), "sha256"))
+    if expected_status == "403":
+        digest[0] ^= 1
+    return "sha256=" + digest.hex()
+
+
+def observed_rows(directory, workload):
+    """Expand only admitted records and reject skipped, repeated or cross-client IDs."""
+    recipe, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
+    templates = read_rows(directory / CORPUS_FILE)
+    if recipe not in RECIPES or len(templates) != TEMPLATE_COUNT:
+        raise ValueError("Unexpected message recipe")
+    next_sequence = {}
+    webhook = workload == "webhook"
+    key = bytes.fromhex((directory / "signing-key.txt").read_text()) if webhook else None
+    column = 0 if webhook else 1
+    lane_count = int(concurrency) if webhook else 1
+    for id_, _ in iter_rows(directory / "admitted.tsv"):
+        lane, sequence = int(id_[-16:-12], 16), int(id_[-12:], 16)
+        if lane >= lane_count or sequence != next_sequence.get(lane, 0):
+            raise ValueError("Unexpected message sequence in admission log")
+        next_sequence[lane] = sequence + 1
+        row = templates[(lane * 8 + sequence) % TEMPLATE_COUNT].copy()
+        original = row[column]
+        if id_ != request_id(original, lane, sequence):
+            raise ValueError("Message sequence differs from the seeded template")
+        row[column] = id_
+        row[-1] = row[-1].replace(original, id_)
+        if webhook:
+            row[2] = webhook_signature(key, row[-1], row[1])
+            row[3] = row[3].replace(original, id_)
+        yield row

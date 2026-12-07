@@ -1,0 +1,61 @@
+name: Withdraw a benchmark release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Exact indexed release tag (benchmark-RUN-ATTEMPT).
+        required: true
+        type: string
+      date:
+        description: Public withdrawal date in YYYY-MM-DD format.
+        required: true
+        type: string
+      reason:
+        description: Public reason for withdrawal (one line, up to 500 characters).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  withdraw:
+    concurrency:
+      group: benchmark-publication
+      queue: max
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop'
+    environment: benchmark-publication
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Create the publisher installation token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.BENCHMARK_PUBLISHER_CLIENT_ID }}
+          private-key: ${{ secrets.BENCHMARK_PUBLISHER_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Record reviewed withdrawal
+        env:
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+          BENCHMARK_RELEASE_TAG: ${{ inputs.release_tag }}
+          BENCHMARK_WITHDRAWAL_REASON: ${{ inputs.reason }}
+          BENCHMARK_WITHDRAWAL_DATE: ${{ inputs.date }}
+        run: python -B -m harness.publish_results withdraw
+
+  site:
+    needs: withdraw
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      release_tag: ${{ inputs.release_tag }}

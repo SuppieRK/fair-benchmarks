@@ -101,6 +101,9 @@ response(200, json, wrong, 2, 0, "drain", 20000, false)
     )
     assert evidence == {"measured": ["1", "0", "0"], "drain": ["0", "1", "0"]}
 
+    counters = {row[0]: row[-1] for row in read_rows(tmp_path / "worker-1.window.tsv")}
+    assert counters == {"measured": str(len(rows[2][0])), "drain": "0"}
+
 
 def test_download_compares_the_bytes_and_required_length(tmp_path, replay):
     files = tmp_path / "files"
@@ -170,7 +173,86 @@ response(201, json, '{"id":"third","bytes":5,"sha256":"digest"}', 0, 1, "measure
         "sharded",
     )
     assert evidence == {"measured": ["0", "0", "1"], "drain": ["0", "0", "0"]}
-    assert "read_errors=1" in [fields[-1] for fields in read_rows(tmp_path / "worker-1.window.tsv")]
+    assert "read_errors=1" in [fields[-2] for fields in read_rows(tmp_path / "worker-1.window.tsv")]
     assert (tmp_path / "worker-1.receipts").read_bytes() == (
         b'0\t1\tmeasured\t12000\t{"id":"third","bytes":5,"sha256":"digest"}\0'
     )
+
+
+def test_seeded_json_wraps_templates_with_distinct_typed_values(tmp_path, replay):
+    from harness.events import event_receipt
+    from harness.http_templates import RECIPE, json_templates
+
+    seed = "a61b" * 8
+    directory = tmp_path / "events"
+    json_templates(directory, seed)
+    fixtures = (directory / CORPUS_FILE, RECIPE, seed)
+    admissions = ((0, 0), (0, 128), (2, 0), (0, 4294967295))
+    statements = []
+    for index, (connection, sequence) in enumerate(admissions):
+        path = json.dumps(str(tmp_path / f"request-{index}"))
+        statements.append(
+            f'local f = assert(io.open({path}, "wb")); f:write(request({connection}, {sequence})); f:close()'
+        )
+    replay("json", "\n".join(statements), *fixtures)
+    bodies = [(tmp_path / f"request-{index}").read_bytes() for index in range(len(admissions))]
+    assert len(set(bodies)) == len(bodies)
+    assert len(bodies[0]) == len(bodies[1])
+    replies = []
+    for body, (connection, sequence) in zip(bodies, admissions):
+        events = json.loads(body)["events"]
+        assert len({event["id"] for event in events}) == 8
+        assert all(
+            1 <= event["id"] <= 2147483647 and 0 <= event["durationMs"] <= 60000 for event in events
+        )
+        answer = json.dumps(json.dumps(event_receipt(events)))
+        replies.append(
+            f'response(200, json, {answer}, {connection}, {sequence}, "measured", 12340, false)'
+        )
+    # A previous answer for the very same template must fail at the next cycle.
+    stale = replies[0].replace(', 0, 0, "measured"', ', 0, 128, "drain"')
+    evidence = replay("json", "\n".join([*replies, stale]), *fixtures)
+    assert evidence == {"measured": ["4", "0", "0"], "drain": ["0", "1", "0"]}
+
+
+def test_seeded_upload_digest_matches_the_transmitted_file_after_wrap(tmp_path, replay):
+    import hashlib
+    from email.parser import BytesParser
+    from email.policy import default
+
+    from harness.http_templates import RECIPE, TEMPLATES, expected_upload, write_upload_templates
+    from harness.http_window import cyclic_slot
+
+    seed = "a61b" * 8
+    directory = tmp_path / "uploads"
+    write_upload_templates(directory, seed)
+    manifest = directory / CORPUS_FILE
+    rows = read_rows(manifest)
+    admissions = ((0, 0), (0, TEMPLATES), (2, 0), (0, 4294967295))
+    script = []
+    for index, (connection, sequence) in enumerate(admissions):
+        path = json.dumps(str(tmp_path / f"request-{index}"))
+        script.append(
+            f'local f = assert(io.open({path}, "wb")); f:write(request({connection}, {sequence})); f:close()'
+        )
+    replay("upload", "\n".join(script), manifest, tmp_path, RECIPE)
+    identities, digests = set(), set()
+    for index, (connection, sequence) in enumerate(admissions):
+        media = rows[cyclic_slot(connection, sequence, TEMPLATES)][1]
+        request = (tmp_path / f"request-{index}").read_bytes()
+        message = BytesParser(policy=default).parsebytes(
+            b"Content-Type: " + media.encode() + b"\r\n\r\n" + request
+        )
+        fields = {
+            p.get_param("name", header="content-disposition"): p.get_payload(decode=True)
+            for p in message.iter_parts()
+        }
+        document = fields["documentId"].decode()
+        assert fields["file"].startswith(f"{connection:04x}{sequence:08x}".encode())
+        digest = hashlib.sha256(fields["file"]).hexdigest()
+        expected = expected_upload(seed, connection, sequence)
+        actual = (document, len(fields["file"]), digest, len(request))
+        assert actual == expected
+        identities.add(document)
+        digests.add(digest)
+    assert len(identities) == len(digests) == len(admissions)

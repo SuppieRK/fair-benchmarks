@@ -75,6 +75,7 @@ def bad_batch(defect):
         "floating-point ID": body.replace(b'"id":1', b'"id":1.0', 1),
         "repeated JSON key": body.replace(b'"id":1', b'"id":1,"id":1', 1),
         "escaped repeated key": body.replace(b'"note":"last"', rb'"note":"last","\u0069d":8'),
+        "UTF-8 BOM": b"\xef\xbb\xbf" + body,
         "truncated body": b'{"events":[',
         "trailing document": body + b"{}",
     }

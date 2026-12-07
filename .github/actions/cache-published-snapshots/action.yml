@@ -1,0 +1,16 @@
+name: Cache immutable benchmark snapshots
+description: Restore content-addressed snapshot bytes and refresh the cache when the release index changes.
+runs:
+  using: composite
+  steps:
+    - id: index
+      shell: bash
+      run: |
+        set -euo pipefail
+        ref=$(git ls-remote --refs "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/benchmark-release-index)
+        printf 'revision=%s\n' "${ref%%[[:space:]]*}" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/benchmark-snapshot-cache
+        key: benchmark-snapshot-bytes-v1-${{ steps.index.outputs.revision || 'empty' }}
+        restore-keys: benchmark-snapshot-bytes-v1-

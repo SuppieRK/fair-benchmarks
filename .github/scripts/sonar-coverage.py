@@ -10,8 +10,12 @@ def java_lines(report):
     modules = {"bench/adapter": report.parent.name, "bench/workload": "common"}
     for package in ET.parse(report).getroot().findall("package"):
         name = package.attrib["name"]
+        components = name.split("/")
+        if any(part in ("", ".", "..") for part in components):
+            raise ValueError(f"Unknown Java package: {name}")
+        module = modules["/".join(components[:2])]
         for source in package.findall("sourcefile"):
-            path = Path("java", modules[name], "src/main/java", name, source.attrib["name"])
+            path = Path("java", module, "src/main/java", name, source.attrib["name"])
             for line in source.findall("line"):
                 yield path, int(line.attrib["nr"]), int(line.attrib["ci"]) > 0
 

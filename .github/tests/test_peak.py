@@ -13,7 +13,7 @@ from harness import peak
 from harness.__main__ import arguments
 from harness.__main__ import main as harness_main
 from harness.corpus import CORPUS_FILE, read_rows, write_rows
-from harness.peak import classify_capacity, sharded_events
+from harness.peak import classify_capacity
 from harness.peak_messages import room_report, webhook_report
 from harness.runtime import write_json
 
@@ -53,8 +53,10 @@ def test_closed_loop_keeps_latency_as_evidence():
         "reported_completions": 5,
         "generator_busy": 0.1,
         "p95_ms": 250,
+        "target_steal_share": 0.0,
     }
     assert classify_capacity(window) == "pass"
+    assert classify_capacity({**window, "target_steal_share": None}) == "target_steal_unavailable"
     assert classify_capacity({**window, "target_overload": True}) == "failed"
     assert classify_capacity({**window, "corpus_exhausted": True}) == "generator_limited"
 
@@ -87,7 +89,7 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
 
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java",))
-    monkeypatch.setattr(peak, "prepare_messages", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(peak, "run_generator", run)
     config = SimpleNamespace(scenario="webhook", load_cpus=(1,), concurrency=6, fixture_rate=10)
     driver = peak.MessageWindows(config, tmp_path)
@@ -378,7 +380,7 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
                 json.dumps(
                     rejection if id_ in expected_rejection else {"accepted": True, "eventId": id_}
                 ),
-                "{}",
+                '{"v":"é"}',
             )
             for id_ in ids
         ],
@@ -399,6 +401,12 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
     write_rows(directory / "received.tsv", list(reversed(responses)))
     report = webhook_report(tmp_path, 2, closed=True)
     assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drained}
+    # All seven admitted request bodies count. Only the two HTTP responses before cutoff count.
+    responses_bytes = sum(len(base64.b64decode(row[2])) for row in responses[:2])
+    assert report["estimated_transfer_bytes"] == {
+        "upload": 7 * (10 + 256),
+        "download": responses_bytes + 2 * 256,
+    }
     assert report["issued"] == 7
     assert (report["correct"], report["incorrect"], report["terminal_failures"]) == (1, 1, 1)
     assert report["outstanding_at_cutoff"] == 4
@@ -493,21 +501,6 @@ def test_room_reconciliation_requires_each_recipient_and_catches_leaks(tmp_path)
     assert (summary["goodput_count"], summary["goodput"]) == (2, 1)
 
 
-def test_json_shards_have_disjoint_receipts_and_the_same_mean_payload(tmp_path):
-    shards = tmp_path / "shards"
-    sharded_events(shards, "0123456789abcdef0123456789abcdef", (256, 256))
-    receipts = set()
-    for path in sorted(shards.glob("*.tsv")):
-        rows = [line.split(b"\t") for line in path.read_bytes().splitlines()]
-        assert len(rows) == 256
-        assert sum(len(body) for body, _ in rows) == 256 * 5490
-        for body, receipt in rows:
-            key = json.loads(receipt)["idSum"]
-            assert key not in receipts
-            assert key == sum(event["id"] for event in json.loads(body)["events"])
-            receipts.add(key)
-
-
 def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     start, cutoff, drain_end = 1_000_000_000, 3_000_000_000, 4_000_000_000
     write_rows(tmp_path / "rooms.tsv", [("alpha", "beta", "empty")])
@@ -530,6 +523,10 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
         )
     }
 
+    # The driver sends the original serialized text, including optional whitespace.
+    fixtures["partial"]["payload"] = "x" * 1700
+    publish_text = {key: json.dumps(body) + " " for key, body in fixtures.items()}
+
     def ack(id_, recipients, when):
         return (
             "publisher",
@@ -542,7 +539,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
 
     write_rows(
         tmp_path / "corpus.tsv",
-        [("measured", id_, body["room"], json.dumps(body)) for id_, body in fixtures.items()],
+        [("measured", id_, body["room"], publish_text[id_]) for id_, body in fixtures.items()],
     )
     write_rows(tmp_path / "window.tsv", [(start, cutoff, drain_end)])
     write_rows(tmp_path / "admitted.tsv", [(key, start) for key in fixtures if key != "unissued"])
@@ -572,6 +569,16 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     assert (report["issued"], report["correct"], report["late_correct"]) == (5, 0, 3)
     assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (5, 2)
     assert report["correct_completion_share"] == 0
+    assert report["estimated_transfer_bytes"] == {
+        "upload": sum(len(publish_text[key].encode()) for key in ("boundary", "partial", "empty"))
+        + 6
+        + 8
+        + 6,
+        "download": sum(len(base64.b64decode(raw)) for _, when, raw in receipts if when < cutoff)
+        + 2
+        + 2
+        + 4,
+    }
     assert report["target_overload"]
     assert report["groups"]["acknowledgments"]["correct"] == 2
     deliveries = report["groups"]["deliveries"]
@@ -629,6 +636,14 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     }
     assert report["wrong"] == 8
 
+    failed_bytes = report["estimated_transfer_bytes"]["download"]
+    with (tmp_path / "received.tsv").open("a") as log:
+        payload = base64.b64encode(b"!" * 1024).decode()
+        log.write(f"publisher\t{cutoff - 1}\t{payload}\n")
+    malformed = room_report(tmp_path, 2, closed=True)
+    assert malformed["estimated_transfer_bytes"]["download"] == failed_bytes + 1024 + 4
+    assert malformed["wrong"] == report["wrong"] + 1
+
     write_rows(tmp_path / "admitted.tsv", [("boundary", cutoff)])
     with pytest.raises(ValueError, match="Unreconciled WebSocket admission"):
         room_report(tmp_path, 2, closed=True)
@@ -637,7 +652,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
 def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path, monkeypatch):
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java", "-cp", "message-drivers"))
-    monkeypatch.setattr(peak, "prepare_messages", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
     config = SimpleNamespace(scenario="websocket", load_cpus=(2,), concurrency=11, fixture_rate=80)
     driver = peak.MessageWindows(config, tmp_path)
     path = tmp_path / "measurement-1"
@@ -655,11 +670,145 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
         "11",
     ]
 
+    doubled = driver.doubled_load()
+    assert doubled.prepare("http://target.example:8080", tmp_path / "probe-1", 4)[-1] == "22"
+    assert driver.config.concurrency == 11
+    assert doubled.connections == driver.connections == 5
+
 
 def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
-    window = {"generator_busy": 0.1, "wrong": 0, "correct": 0, "reported_completions": 0}
+    window = {
+        "generator_busy": 0.1,
+        "target_steal_share": 0.0,
+        "wrong": 0,
+        "correct": 0,
+        "reported_completions": 0,
+    }
     assert classify_capacity({**window, "goodput_count": 5}) == "pass"
     assert (
         classify_capacity({**window, "correct": 1, "reported_completions": 1, "goodput_count": 0})
         == "no_completions"
+    )
+
+
+def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path, monkeypatch):
+    endpoint = "http://target.example:8080"
+    active = False
+    events = []
+
+    @contextmanager
+    def running(_scenario, *, seed):
+        nonlocal active
+        assert seed == "fixed"
+        active = True
+        events.append("ready")
+        try:
+            yield endpoint
+        finally:
+            active = False
+
+    def prepare(origin, path, _seconds):
+        assert origin == endpoint
+        events.append((path.name, active))
+        path.mkdir()
+        return []
+
+    def measured(_session, _command, path, _seconds):
+        assert active
+        events.append(path.name)
+        return {"verdict": "pass", "goodput": 12}
+
+    config = SimpleNamespace(scenario="health", repeat=2, seconds=10)
+    windows = SimpleNamespace(prepare=prepare, run=measured, seed="fixed")
+    profile = SimpleNamespace(benchmark_endpoint=endpoint, lease_seconds=900)
+    target = SimpleNamespace(running=running)
+    (tmp_path / "evidence/windows").mkdir(parents=True)
+    peak.run_windows(config, tmp_path, target, windows, 15, [], [], target=profile)
+    assert events == [
+        ("measurement-1", False),
+        ("warmup-1", False),
+        "ready",
+        "warmup-1",
+        "measurement-1",
+        ("measurement-2", True),
+        ("warmup-2", True),
+        "warmup-2",
+        "measurement-2",
+    ]
+    retry = tmp_path / "short-lease"
+    (retry / "evidence/windows").mkdir(parents=True)
+    events.clear()
+    times = iter((0, 60, 60, 100))
+    monkeypatch.setattr(peak, "monotonic", lambda: next(times))
+    profile.lease_seconds = 250
+    with pytest.raises(ValueError, match="fixture preparation"):
+        peak.run_windows(config, retry, target, windows, 15, [], [], target=profile)
+    assert events == [("measurement-1", False), ("warmup-1", False), "ready"]
+
+
+@pytest.mark.parametrize(
+    ("failed_phase", "expected"),
+    [("warmup-probe-1", "warmup_failed"), ("probe-1", "verification_failed"), (None, "pass")],
+)
+def test_probe_failure_preserves_baselines_and_reports_launch_outcome(
+    tmp_path, monkeypatch, failed_phase, expected
+):
+    calls = []
+
+    class Driver:
+        version = "fixture"
+        threads = 1
+        seed = "0" * 32
+
+        def __init__(self, config, workspace):
+            self.connections = config.concurrency
+
+        doubled_load = peak.ZrkWindows.doubled_load
+
+        def prepare(self, endpoint, path, seconds):
+            path.mkdir()
+            return []
+
+        def run(self, session, command, path, seconds):
+            calls.append((path.name, self.connections))
+            verdict = "verification_failed" if path.name == failed_phase else "pass"
+            return {"verdict": verdict, "goodput": 5}
+
+    class Session:
+        @contextmanager
+        def running(self, scenario, *, seed):
+            yield "http://localhost:8080"
+
+    monkeypatch.setattr(peak, "ZrkWindows", Driver)
+    monkeypatch.setattr(
+        peak, "measure_peak", partial(peak.measure_peak, session_factory=lambda *a, **k: Session())
+    )
+    result = harness_main(
+        [
+            "run",
+            *RUN_ARGUMENTS,
+            "--repeat",
+            "2",
+            "--probe-order",
+            "probe-first",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+    assert result == int(failed_phase is not None)
+    outcome = json.loads(next(tmp_path.glob("*/evidence/result.json")).read_text())
+    assert outcome["status"] == ("concurrency_probe_failed" if failed_phase else "measured")
+    assert [w["verdict"] for w in outcome["concurrency_probes"]] == [expected, "pass"]
+    assert [w["goodput"] for w in outcome["windows"]] == [5, 5]
+    assert calls == (
+        [("warmup-probe-1", 32)]
+        + ([] if failed_phase == "warmup-probe-1" else [("probe-1", 32)])
+        + [
+            ("warmup-1", 16),
+            ("measurement-1", 16),
+            ("warmup-2", 16),
+            ("measurement-2", 16),
+            ("warmup-probe-2", 32),
+            ("probe-2", 32),
+        ]
     )

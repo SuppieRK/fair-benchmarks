@@ -1,13 +1,13 @@
 ---
 import ResultBar from "./ResultBar.astro";
 import ScoreBreakdown from "./ScoreBreakdown.astro";
-import { complete, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
-import { frameworkProfile, intervalText, leaderboard } from "../lib/presentation.mjs";
+import { completionLabel, format, formatDate, keyFor, route, runPath, scenarios } from "../lib/results.mjs";
+import { frameworkProfile, scoreMaximum, intervalText, leaderboard } from "../lib/presentation.mjs";
 
-const { run, showRunId = true, hasNewerRuns = false } = Astro.props;
+const { run, showRunId = true, hasNewerRuns = false, board } = Astro.props;
 const { overall, workloads, defaultMetric } = leaderboard(run);
 const qualified = overall.some((entry) => entry.score);
-const runStatus = complete(run) ? "Complete" : "Incomplete";
+const runStatus = completionLabel(run);
 const languages = [...new Set(overall.map(({ id }) => id.split("/")[0]))].sort((a, b) => a.localeCompare(b, "en"));
 const work = Object.entries(scenarios).filter(([id]) => run.scenarios[id]);
 const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMetric];
@@ -15,9 +15,9 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
 <section class="rankings" aria-label="Framework rankings" data-rankings>
   <div class="ranking-context">
     {showRunId && <h2><a href={route(runPath(run))}>Run {keyFor(run)}</a></h2>}
-    <a class="ranking-compare" href={route(`${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
+    <a class="ranking-compare" href={route(board ? `leaderboards/${board.id}/compare/` : `${runPath(run)}compare/`)}>Compare frameworks <span aria-hidden="true">→</span></a>
     <p class="status">
-      {formatDate(run.started_at)} UTC · {hasNewerRuns ? "Latest complete run" : runStatus}
+      {board ? `Measurement harness ${run.harness_revision.slice(0, 12)} · ${board.origins.size} published of ${run.server_roster.length} servers` : `${formatDate(run.started_at)} UTC · ${hasNewerRuns ? "Latest complete run" : runStatus}`}
       {!qualified && " · Overall ranking pending"}
     </p>
   </div>
@@ -39,8 +39,9 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
   </div>
   <ol id="framework-rankings" class="ranking-list" role="list" data-ranking-list>
     {visibleOrder.map(({ id }) => {
-      const { name, language, frameworkVersion } = frameworkProfile(run, id);
-      const frameworkURL = route(`${runPath(run)}${id}/`);
+      const source = board?.origins.get(id) ?? run;
+      const { name, language, frameworkVersion } = frameworkProfile(source, id);
+      const frameworkURL = route(`${runPath(source)}${id}/`);
       const scoreOrder = overall.findIndex((entry) => entry.id === id);
       const { score, rank } = overall[scoreOrder];
       return (
@@ -48,19 +49,19 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
           <div class="ranking-row ranking-grid">
             <div class="framework-name">
               <a href={frameworkURL}>{name}</a>
-              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}</small>
+              <small>{language}{frameworkVersion && ` · ${frameworkVersion}`}{language === "java" && source.cycle?.jdk_build && ` · JDK ${source.cycle.jdk_build}`}{board && ` · ${formatDate(source.started_at)} UTC`}</small>
             </div>
             <div class="ranking-metric" data-metric="overall" data-order={scoreOrder} hidden={defaultMetric !== "overall"}>
-              <span class="rank-number"><span class="sr-only">Rank </span>{rank ?? "—"}</span>
-              <span class="rank-meter"><ResultBar value={score?.displayed} scale={100} /></span>
-              <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> <small>/ 100</small><small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
+              <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? rank ?? "—" : "—"}</span>
+              <span class="rank-meter"><ResultBar value={score?.displayed} scale={scoreMaximum(source.scoring)} /></span>
+              <span class="rank-value">{score ? <><span class="sr-only">Overall score </span><strong>{score.displayed.toFixed(score.precision)}</strong> {scoreMaximum(source.scoring) != null && <small>/ {scoreMaximum(source.scoring)}</small>}<small class="metric-note">95% CI {intervalText(score.bounds)}</small></> : <small>Unranked</small>}</span>
             </div>
             {work.map(([key, info]) => {
               const order = workloads[key].findIndex((entry) => entry.id === id);
               const entry = workloads[key][order];
               return (
                 <div class="ranking-metric" data-metric={key} data-order={order} hidden={defaultMetric !== key}>
-                  <span class="rank-number"><span class="sr-only">Rank </span>{entry.rank ?? "—"}</span>
+                  <span class="rank-number"><span class="sr-only">Rank </span>{(board || run.schema === 1) ? entry.rank ?? "—" : "—"}</span>
                   <span class="rank-meter"><ResultBar value={entry.share} caption /></span>
                   <span class="rank-value">{entry.value !== null ? <><strong>{format(entry.value)}</strong> <small>{info.unit}</small>
                     {entry.status !== "Measured" && <small class="metric-note">{entry.status}</small>}
@@ -72,7 +73,7 @@ const visibleOrder = defaultMetric === "overall" ? overall : workloads[defaultMe
           <details open data-collapsed data-score-details class="ranking-details">
             <summary>Score details<span class="sr-only"> for {name}</span><span class="disclosure-chevron" aria-hidden="true"></span></summary>
             <div class="ranking-detail-body">
-              <ScoreBreakdown run={run} id={id} />
+              <ScoreBreakdown run={source} comparison={run} id={id} />
               <a href={frameworkURL}>Measurements and evidence for {name}</a>
             </div>
           </details>

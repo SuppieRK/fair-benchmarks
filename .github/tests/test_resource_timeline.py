@@ -32,17 +32,23 @@ def fake_target():
 
 def test_periodic_samples_keep_process_and_host_scopes(tmp_path):
     path = tmp_path / "resources.ndjson"
+
+    def warmup_sample(row):
+        return row["kind"] == "sample" and row["phase"] == "warmup"
+
     with ResourceTimeline(path, interval=0.01).recording() as recording:
         recording.mark("warmup", pid=os.getpid())
         deadline = time.monotonic() + 2
-        while not any(row["kind"] == "sample" for row in events(path)):
+        while True:
+            with recording.lock:
+                if any(map(warmup_sample, events(path))):
+                    break
             assert time.monotonic() < deadline
             time.sleep(0.01)
     rows = events(path)
     assert rows[0]["phase"] == "baseline"
     assert rows[-1]["phase"] == "shutdown"
-    sample = next(row for row in rows if row["kind"] == "sample")
-    assert sample["phase"] == "warmup"
+    sample = next(filter(warmup_sample, rows))
     process = sample["values"]["workload_process"]
     assert process["pid"] == os.getpid()
     assert process["start_time_ticks"] > 0

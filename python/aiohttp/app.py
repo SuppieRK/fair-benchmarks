@@ -9,11 +9,14 @@ import stat
 import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from email import policy
+from email.message import Message
 from functools import partial
 from pathlib import Path
 from typing import BinaryIO
 
 from aiohttp import BodyPartReader, WSMsgType, web
+from aiohttp.http_exceptions import BadHttpMessage
 
 MAX_BATCH_BYTES = 128 * 1024
 COPY_BUFFER_BYTES = 64 * 1024
@@ -118,7 +121,7 @@ def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def decode_batch(body: bytes) -> tuple[Event, ...]:
-    batch = json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique_object)
+    batch = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
     if not isinstance(batch, dict) or batch.keys() != {"events"}:
         raise ValueError("Invalid batch fields")
     events = batch["events"]
@@ -231,7 +234,7 @@ async def webhook(key: bytes, request: web.Request) -> web.Response:
 
     try:
         event = WebhookEvent.from_json(
-            json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique_object)
+            json.loads(body.decode("utf-8"), object_pairs_hook=unique_object)
         )
     except ValueError, RecursionError:
         return web.json_response({"error": "invalid_event"}, status=400, headers=NO_STORE)
@@ -243,18 +246,41 @@ def check_upload_length(length: int) -> None:
         raise web.HTTPRequestEntityTooLarge(max_size=MAX_MULTIPART_BYTES, actual_size=length)
 
 
+def upload_field(part) -> str:
+    if not isinstance(part, BodyPartReader):
+        raise ValueError("Expected a form part")
+    # aiohttp strips leading path separators from quoted disposition parameters.
+    dispositions = part.headers.getall("Content-Disposition", ())
+    if len(dispositions) != 1:
+        raise ValueError("Expected one multipart disposition")
+    disposition = Message()
+    disposition["Content-Disposition"] = dispositions[0]
+    field = disposition.get_param("name", header="Content-Disposition")
+    filename = disposition.get_param("filename", header="Content-Disposition")
+    if (
+        disposition.get_content_disposition() != "form-data"
+        or field != part.name
+        or filename != part.filename
+    ):
+        raise ValueError("Unexpected multipart disposition")
+    return field
+
+
 async def read_upload(request: web.Request, staged: BinaryIO) -> tuple[str, int, str]:
+    content_type = request.headers["Content-Type"]
+    # aiohttp strips unmatched quotes when extracting a multipart boundary.
+    if '"' in content_type and policy.default.header_factory("Content-Type", content_type).defects:
+        raise ValueError("Malformed quoted multipart boundary")
     reader = await request.multipart()
     document_id = None
     file = None
     async for part in reader:
         check_upload_length(request.content.total_raw_bytes)
-        if not isinstance(part, BodyPartReader):
-            raise ValueError("Expected a form part")
-        if part.name == "documentId" and document_id is None and part.filename is None:
+        field = upload_field(part)
+        if field == "documentId" and document_id is None and part.filename is None:
             document_id = await read_document_id(request, part)
         elif (
-            part.name == "file"
+            field == "file"
             and file is None
             and part.filename is not None
             and UPLOAD_FILENAME.fullmatch(part.filename)
@@ -317,7 +343,7 @@ async def upload(uploads: Path, spool: Path, request: web.Request) -> web.Respon
             document_id, size, digest = await read_upload(request, staged)
         except web.HTTPRequestEntityTooLarge:
             return web.json_response({"error": "body_too_large"}, status=413, headers=NO_STORE)
-        except ValueError, AssertionError, ConnectionError, web.HTTPBadRequest:
+        except ValueError, AssertionError, ConnectionError, web.HTTPBadRequest, BadHttpMessage:
             return web.json_response({"error": "invalid_upload"}, status=400, headers=NO_STORE)
         try:
             await asyncio.to_thread(publish_upload, staged, uploads / f"{document_id}.bin")

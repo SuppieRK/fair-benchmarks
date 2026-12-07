@@ -1,0 +1,200 @@
+{
+  "schema": 2,
+  "run_id": 201,
+  "attempt": 2,
+  "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "publication_revision": null,
+  "started_at": "2026-12-05T10:00:00Z",
+  "finished_at": null,
+  "conclusion": "failure",
+  "scoring": null,
+  "target_fingerprint": "[[\"{\\\"model name\\\": \\\"Fixture CPU\\\"}\"], 2, 4294967296, \"Linux\", \"x86_64\", \"ext4\", {\"plan\": \"fixture\"}, null]",
+  "methodology_version": 1,
+  "methodology_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "scenarios": {
+    "health": {
+      "load_profile": {
+        "seconds": 10,
+        "warmup_seconds": 15,
+        "concurrency": 4,
+        "repeat": 1,
+        "launches": 2
+      },
+      "seed": "seed",
+      "generator_host": {
+        "architecture": "x86_64",
+        "kernel": "Linux",
+        "cpu_models": {
+          "0": {
+            "model name": "Fixture CPU"
+          }
+        },
+        "cpu_capacity": 2,
+        "memory_limit_bytes": 4294967296,
+        "filesystem": "ext4",
+        "runner": {}
+      },
+      "order_seed": "test-order",
+      "rounds": [
+        [
+          "java/javalin"
+        ],
+        [
+          "java/javalin"
+        ]
+      ],
+      "harness_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "server_roster": [
+        "java/javalin",
+        "python/aiohttp"
+      ],
+      "reference_path": null,
+      "methodology_version": 1,
+      "methodology_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "adapters": {
+        "java/javalin": {
+          "status": "incomplete_launches",
+          "failure": {},
+          "median_goodput": 12,
+          "goodput_range": [
+            12,
+            12
+          ],
+          "windows": [
+            {
+              "verdict": "pass",
+              "goodput": 12,
+              "issued": 25,
+              "correct": 24,
+              "latency_ms": {},
+              "latency_histograms": {},
+              "delivery": {},
+              "target_before": {
+                "rss_kib": 11
+              },
+              "target_after": {
+                "peak_rss_kib": 15
+              },
+              "launch": 1,
+              "repetition": 1
+            }
+          ],
+          "warmups": [
+            "pass"
+          ],
+          "generator": "zrk",
+          "deployment": {
+            "declared_machine": {
+              "plan": "fixture"
+            }
+          },
+          "generator_host": {
+            "architecture": "x86_64",
+            "kernel": "Linux",
+            "cpu_models": {
+              "0": {
+                "model name": "Fixture CPU"
+              }
+            },
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 4294967296,
+            "filesystem": "ext4",
+            "runner": {}
+          },
+          "source_sha256": "43ee4f4466e6e34ae325711f93b7aae75c7034f1459d97e4425bcfba922903ee",
+          "build_sha256": "282b2cea844f8cb9e00e6e35a6d7a744910824b65ea85033495f540bf132ecdd",
+          "dependencies_sha256": "f6211fe8d8ac929a1b5dff51d9164603e5c282ba70515ababf7c65777ff16877",
+          "target": {
+            "architecture": "x86_64",
+            "kernel": "Linux",
+            "cpu_models": {
+              "0": {
+                "model name": "Fixture CPU"
+              }
+            },
+            "cpu_capacity": 2,
+            "memory_limit_bytes": 4294967296,
+            "filesystem": "ext4",
+            "runner": {}
+          },
+          "runtime": {
+            "version": "27.0.1.1",
+            "framework_version": "7.0.0"
+          },
+          "startup": [
+            {
+              "status": "ready",
+              "readiness_elapsed_ns": 10,
+              "cpu_seconds": 0.1,
+              "peak_rss_kib": 9,
+              "launch": 1
+            }
+          ],
+          "launch": 1,
+          "exit_code": null,
+          "launch_interval": null,
+          "eligible_windows": false,
+          "launches": [
+            {
+              "launch": 1,
+              "status": "measured",
+              "failure": {},
+              "median_goodput": 12,
+              "goodput_range": [
+                12,
+                12
+              ],
+              "source_sha256": "43ee4f4466e6e34ae325711f93b7aae75c7034f1459d97e4425bcfba922903ee",
+              "target": {
+                "architecture": "x86_64",
+                "kernel": "Linux",
+                "cpu_models": {
+                  "0": {
+                    "model name": "Fixture CPU"
+                  }
+                },
+                "cpu_capacity": 2,
+                "memory_limit_bytes": 4294967296,
+                "filesystem": "ext4",
+                "runner": {}
+              },
+              "deployment": {
+                "declared_machine": {
+                  "plan": "fixture"
+                }
+              },
+              "build_sha256": "282b2cea844f8cb9e00e6e35a6d7a744910824b65ea85033495f540bf132ecdd",
+              "dependencies_sha256": "f6211fe8d8ac929a1b5dff51d9164603e5c282ba70515ababf7c65777ff16877",
+              "runtime": {
+                "version": "27.0.1.1",
+                "framework_version": "7.0.0"
+              }
+            }
+          ],
+          "asset": "health--java--javalin.tar.gz",
+          "sha256": "d64feeaa69ab8ff596dafff503ad2db761025207a027bd879d561f95c6038a02"
+        }
+      }
+    },
+    "json": null,
+    "download": null,
+    "catalog": null,
+    "webhook": null,
+    "websocket": null,
+    "upload": null
+  },
+  "server": {
+    "id": "java/javalin",
+    "version": "7.0.0",
+    "build_sha256": "282b2cea844f8cb9e00e6e35a6d7a744910824b65ea85033495f540bf132ecdd",
+    "dependencies_sha256": "f6211fe8d8ac929a1b5dff51d9164603e5c282ba70515ababf7c65777ff16877"
+  },
+  "harness_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "main_sequence": 5,
+  "server_roster": [
+    "java/javalin",
+    "python/aiohttp"
+  ],
+  "scores": {},
+  "comparison_id": null
+}

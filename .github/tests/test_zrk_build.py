@@ -93,6 +93,12 @@ def test_build_verifies_and_packages_the_patched_tool(tmp_path, monkeypatch):
         with tarfile.open(destination, "w:xz") as archive:
             archive.add(compiler_directory, arcname=compiler_directory.name)
 
+    mock_binary = f"#!{sys.executable}\nimport sys\nprint('zrk {zrk_build.ZRK_VERSION}' if sys.argv[1] == '--version' else '--closed-window')\n"
+    import hashlib
+
+    monkeypatch.setattr(
+        zrk_build, "BINARY_SHA256", hashlib.sha256(mock_binary.encode()).hexdigest()
+    )
     monkeypatch.setattr(zrk_build, "release_asset", download_fixture)
     output = tmp_path / "packaged"
     executable = zrk_build.build_zrk(output, run_tests=True)
@@ -101,5 +107,8 @@ def test_build_verifies_and_packages_the_patched_tool(tmp_path, monkeypatch):
     assert manifest["test_filters"] == list(zrk_build.TEST_FILTERS)
 
     binary.write_text("changed after packaging")
-    with pytest.raises(ValueError, match="build provenance does not match"):
+    from harness.runtime import write_json
+
+    write_json(binary.parent / "build.json", zrk_build.build_identity(binary))
+    with pytest.raises(ValueError, match="binary checksum"):
         zrk_build.checked_zrk(binary)

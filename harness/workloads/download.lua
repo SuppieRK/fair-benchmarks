@@ -47,6 +47,13 @@ function response(status, headers, body, connection, sequence, phase, latency_ns
         local valid, length, transfer = window.headers(headers, duplicates, "application/octet-stream")
         valid = valid and status == 200 and not transfer and body == fixture.body and length == tostring(#body)
         window:record(phase, valid, latency_ns, #body, #fixture.body)
+        if phase == "drain" then
+            -- A closed connection can have only its final request in the drain.
+            local path = window.path .. "/worker-" .. workerId .. ".drain.tsv"
+            local file = assert(io.open(path, "ab"))
+            assert(file:write(connection, "\t", sequence, "\n"))
+            assert(file:close())
+        end
         return
     end
     -- One HTTP/1.1 connection preserves the order of completed responses.

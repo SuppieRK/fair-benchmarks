@@ -1,5 +1,5 @@
-name: Delete the disposable benchmark target
-description: Recover the allocation scope and verify its resources have been deleted.
+name: Release the benchmark target
+description: Recover the receipt and release resources owned by the source attempt.
 inputs:
   run-id:
     description: Run that allocated the target
@@ -7,6 +7,9 @@ inputs:
   attempt:
     description: Attempt that allocated the target
     required: true
+  receipt-id:
+    description: Immutable artifact ID from the producing benchmark job
+    required: false
   scaleway-key:
     description: Project-scoped Scaleway credential for teardown
     required: true
@@ -32,27 +35,38 @@ runs:
         GH_TOKEN: ${{ github.token }}
         SOURCE_RUN_ID: ${{ inputs.run-id }}
         SOURCE_ATTEMPT: ${{ inputs.attempt }}
+        EXPECTED_ID: ${{ inputs.receipt-id }}
         RECEIPT: benchmark-lease-${{ inputs.attempt }}
       run: |
         if [[ ! "$SOURCE_RUN_ID" =~ ^[1-9][0-9]*$ || ! "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
           echo "::error::Provide numeric benchmark run and attempt IDs."
           exit 1
         fi
-        receipts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts" --jq '.artifacts[] | [.name, .expired] | @tsv')
-        while IFS=$'\t' read -r name expired; do
+        receipts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/artifacts" --jq '.artifacts[] | [.name, .expired, .id] | @tsv')
+        while IFS=$'\t' read -r name expired id; do
           if [[ "$name" == "$RECEIPT" ]]; then
             if [[ "$expired" == true ]]; then
               echo "::error::This attempt's cleanup receipt expired. Check its resources in Scaleway."
               exit 1
             fi
+            if [[ -n "$EXPECTED_ID" && "$EXPECTED_ID" != "$id" ]]; then
+              echo "::error::Lease artifact ID differs from the producing job."
+              exit 1
+            fi
+            echo "artifact_id=$id" >> "$GITHUB_OUTPUT"
             echo "found=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
         done <<< "$receipts"
         unverified=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID/attempts/$SOURCE_ATTEMPT/jobs" --jq '
           .jobs[]
-          | select(.name == "Allocate a disposable Scaleway target" and .conclusion != "skipped")
-          | select(all(.steps[]; .name != "Provision and verify the target" or .conclusion != "skipped"))
+          | select(.name == "Benchmark one server" or .name == "Allocate a disposable Scaleway target")
+          | select(.conclusion != "skipped")
+          | select(any(.steps[]; (.name == "Record the target and attempt before any provider mutation"
+                     or .name == "Record the allocation scope before creating resources")
+                     and .conclusion == "success"))
+          | select(any(.steps[]; (.name == "Prepare runner inputs and start the target"
+                     or .name == "Provision and verify the target") and .conclusion != "skipped"))
           | .id')
         if [[ -n "$unverified" ]]; then
           echo "::error::The allocation receipt is missing and provisioning may have started. Check Scaleway for this attempt's resources."
@@ -62,11 +76,11 @@ runs:
       if: steps.receipt.outputs.found == 'true'
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: benchmark-lease-${{ inputs.attempt }}
+        artifact-ids: ${{ steps.receipt.outputs.artifact_id }}
         path: ${{ runner.temp }}/benchmark-lease
         run-id: ${{ inputs.run-id }}
         github-token: ${{ github.token }}
-    - name: Delete and verify absence of attempt resources
+    - name: Release and verify attempt resources
       if: steps.receipt.outputs.found == 'true'
       shell: bash
       env:
