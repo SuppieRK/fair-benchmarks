@@ -1,7 +1,19 @@
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+
+async function findRetainedManifest(client, name) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await client.getArtifact(name);
+    } catch (error) {
+      if (error.name !== "ArtifactNotFoundError" || attempt >= 4) throw error;
+      await delay(500 * 2 ** attempt);
+    }
+  }
+}
 
 export async function retainManifest(client, name, root) {
   const members = ["cohort.json", "generator-host.json"];
@@ -9,7 +21,7 @@ export async function retainManifest(client, name, root) {
     await client.uploadArtifact(name, members.map((file) => join(root, file)), root, { retentionDays: 30 });
   } catch (error) {
     // The service may have finalized the upload before the acknowledgment was lost.
-    const { artifact: existing } = await client.getArtifact(name);
+    const { artifact: existing } = await findRetainedManifest(client, name);
     const path = await mkdtemp(join(tmpdir(), "benchmark-manifest-"));
     try {
       await client.downloadArtifact(existing.id, { path });
