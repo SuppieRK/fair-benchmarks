@@ -22,6 +22,45 @@ DISPATCH = {
 ENDPOINT = "repos/org/project/contents/benchmark-releases.json"
 
 
+@pytest.mark.parametrize(
+    ("immutable", "writer", "history", "protect_deletion", "error"),
+    [
+        (True, "always", "never", True, None),
+        (False, "always", "never", True, "immutable"),
+        (True, "never", "never", True, "creation"),
+        (True, "pull_requests_only", "never", True, "creation"),
+        (True, "always", "always", True, "non_fast_forward"),
+        (True, "always", "never", False, "deletion"),
+    ],
+)
+def test_publisher_setup_checks_access_without_writing(
+    monkeypatch, immutable, writer, history, protect_deletion, error
+):
+    protections = [{"type": "non_fast_forward", "ruleset_id": 2}]
+    if protect_deletion:
+        protections.append({"type": "deletion", "ruleset_id": 2})
+    responses = {
+        ("api", "repos/org/project/immutable-releases"): {"enabled": immutable},
+        (
+            "api",
+            "--paginate",
+            "--slurp",
+            "repos/org/project/rules/branches/benchmark-release-index",
+        ): [
+            [{"type": "creation", "ruleset_id": 1}, {"type": "update", "ruleset_id": 1}],
+            protections,
+        ],
+        ("api", "repos/org/project/rulesets/1"): {"current_user_can_bypass": writer},
+        ("api", "repos/org/project/rulesets/2"): {"current_user_can_bypass": history},
+    }
+    monkeypatch.setattr(publish_results, "github", lambda *args: json.dumps(responses[args]))
+    if error:
+        with pytest.raises(ValueError, match=error):
+            publish_results.main(DISPATCH, "check-access")
+    else:
+        publish_results.main(DISPATCH, "check-access")
+
+
 @pytest.fixture
 def index(monkeypatch):
     state = {"records": [OTHER, RECORD], "commits": []}

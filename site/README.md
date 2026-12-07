@@ -24,6 +24,15 @@ To enable the publisher:
 2. Store its **client ID** as the environment variable `BENCHMARK_PUBLISHER_CLIENT_ID` and its private key as the environment secret `BENCHMARK_PUBLISHER_PRIVATE_KEY`. Publication and withdrawal mint a short-lived installation token after environment approval. The withdrawal workflow requests only Contents write.
 3. In **Settings → Rules → Rulesets**, add that installed App as the sole bypass actor on **Restrict benchmark release index writes**, with **Always allow**. For the API, use actor type `Integration` and the numeric **App ID**. Keep the history ruleset's bypass list empty, including for the publisher. [GitHub ruleset API](https://docs.github.com/en/rest/repos/rules#create-a-repository-ruleset)
 
+From the repository checkout, store the client ID and key in the protected environment:
+
+```sh
+gh variable set BENCHMARK_PUBLISHER_CLIENT_ID --env benchmark-publication --body "$PUBLISHER_CLIENT_ID"
+gh secret set BENCHMARK_PUBLISHER_PRIVATE_KEY --env benchmark-publication < "$PUBLISHER_PRIVATE_KEY_FILE"
+```
+
+Dispatch **Publish benchmark results** on `develop` with the run ID blank and approve the environment. The workflow requests the same installation token used for publication. It checks release immutability and the App's effective access to the release-index branch, including before the first release creates the branch. It also checks the configured comparison seed and runs the benchmark's load-profile and disk preflight. This mode ends before release creation and Pages deployment. Provide the measured run ID and attempt for actual publication.
+
 ## Withdraw or recover a result
 
 Dispatch **Withdraw a benchmark release** from `develop` with the exact release tag, the public reason, and the decision date in `YYYY-MM-DD` form. After environment approval the workflow records the decision in the release index and requests a Pages rebuild. Its archive, snapshot, checksums and permanent URLs stay accessible. The site labels the result with the reason and date and excludes it from rankings. Repeating the same decision is safe. Republishing the release preserves the withdrawal.
