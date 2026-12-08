@@ -240,7 +240,10 @@ jobs:
         shell: bash
         run: |
           npm ci --ignore-scripts --prefix .github/benchmark-artifacts
-          node --test .github/tests/artifact-manifest.test.mjs
+          node --test --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination="$RUNNER_TEMP/checkpoint.lcov" \
+            .github/tests/artifact-manifest.test.mjs
           mkdir "$RUNNER_TEMP/checkpoint-source"
           cd "$RUNNER_TEMP/checkpoint-source"
           head -c 128 /dev/urandom > probe.bin
@@ -273,6 +276,13 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}/checkpoint-received
         run: sha256sum --check "$RUNNER_TEMP/probe.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
+        with:
+          name: coverage-checkpoint
+          path: ${{ runner.temp }}/checkpoint.lcov
+          if-no-files-found: error
+          retention-days: 7
 
   site:
     name: Verify results site
@@ -391,10 +401,11 @@ jobs:
 
   sonar:
     name: SonarQube Cloud
-    needs: [changes, harness, verify, site]
+    needs: [changes, harness, verify, site, artifact-checkpoint]
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
       needs.harness.result == 'success' && needs.site.result == 'success' &&
+      needs.artifact-checkpoint.result == 'success' &&
       (needs.verify.result == 'success' ||
        (needs.verify.result == 'skipped' && fromJSON(needs.changes.outputs.matrix).include[0] == null)) &&
       (github.event_name == 'workflow_dispatch' ||
@@ -459,4 +470,4 @@ jobs:
             -Dsonar.java.jdkHome=${{ env.PILOT_JAVA_HOME }}
             -Dsonar.java.libraries=${{ runner.temp }}/sonar-libs/**/*.jar
             -Dsonar.coverageReportPaths=${{ runner.temp }}/coverage/sonar.xml
-            -Dsonar.javascript.lcov.reportPaths=${{ runner.temp }}/coverage/coverage-site/site.lcov
+            -Dsonar.javascript.lcov.reportPaths=${{ runner.temp }}/coverage/coverage-site/site.lcov,${{ runner.temp }}/coverage/coverage-checkpoint/checkpoint.lcov
