@@ -15,18 +15,19 @@ test("a lost acknowledgement only accepts the identical complete manifest", asyn
   await write(root, files);
   let retained = files;
   let lookups = 0;
+  let downloads = 0;
+  const notVisible = Object.assign(new Error("artifact is not visible yet"), {
+    name: "ArtifactNotFoundError",
+  });
   const client = {
     async uploadArtifact() { throw new Error("lost acknowledgement"); },
     async getArtifact() {
-      if (++lookups === 1) {
-        const error = new Error("artifact is not visible yet");
-        error.name = "ArtifactNotFoundError";
-        throw error;
-      }
+      if (++lookups === 1) throw notVisible;
       return { artifact: { id: 17 } };
     },
     async downloadArtifact(id, { path }) {
       assert.equal(id, 17);
+      if (++downloads === 1) throw notVisible;
       await write(path, retained);
     },
   };
@@ -37,4 +38,19 @@ test("a lost acknowledgement only accepts the identical complete manifest", asyn
     retained = invalid;
     await assert.rejects(retainManifest(client, "attempt-1", root), /lost acknowledgement/);
   }
+});
+
+test("manifest recovery surfaces other download errors immediately", async () => {
+  const unavailable = new Error("artifact download is forbidden");
+  let downloads = 0;
+  const client = {
+    async uploadArtifact() { throw new Error("lost acknowledgement"); },
+    async getArtifact() { return { artifact: { id: 17 } }; },
+    async downloadArtifact() {
+      downloads += 1;
+      throw unavailable;
+    },
+  };
+  await assert.rejects(retainManifest(client, "attempt-1", tmpdir()), (error) => error === unavailable);
+  assert.equal(downloads, 1);
 });

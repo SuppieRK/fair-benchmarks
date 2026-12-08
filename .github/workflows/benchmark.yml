@@ -71,8 +71,42 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  build-generator:
+    name: Prepare the native load generator
+    if: inputs.java_reviewed && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Cache the verified closed-window generator
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/benchmark-tools/zrk
+          key: benchmark-zrk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/zrk_build.py', 'harness/third_party/zrk/**', 'harness/measure.py') }}
+      - name: Compile the pinned generator on a cache miss
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: python -B -m harness.zrk_build --out "$RUNNER_TEMP/benchmark-tools/zrk"
+      - name: Retain the generator for the measurement runner
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-zrk-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/benchmark-tools/zrk/zrk
+            ${{ runner.temp }}/benchmark-tools/zrk/build.json
+          if-no-files-found: error
+          retention-days: 7
+
   benchmark:
-    needs: build-bundles
+    needs: [build-bundles, build-generator]
     outputs:
       lease_attempt: ${{ steps.record.outputs.attempt }}
       lease_id: ${{ steps.lease.outputs.artifact-id }}
@@ -105,6 +139,17 @@ jobs:
           artifact-ids: ${{ needs.build-bundles.outputs.artifact_id }}
           merge-multiple: true
           path: ${{ runner.temp }}/benchmark-input-bundles
+      - name: Download the native generator from its producing job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-generator.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/benchmark-tools/zrk
+      - name: Restore execute permission and verify the generator and its build manifest
+        run: |
+          binary="$RUNNER_TEMP/benchmark-tools/zrk/zrk"
+          chmod u+x "$binary"
+          python -B -c 'from harness.zrk_build import checked_zrk; import sys; checked_zrk(sys.argv[1])' "$binary"
       - name: Verify the build outputs before admitting the target
         run: |
           python -B -m harness.bundle_transfer verify
@@ -118,11 +163,6 @@ jobs:
           cache-dependency-path: .github/benchmark-artifacts/package-lock.json
       - name: Install pinned artifact client
         run: npm ci --ignore-scripts --prefix .github/benchmark-artifacts
-      - name: Cache the verified closed-window generator
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/benchmark-tools/zrk
-          key: benchmark-zrk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/zrk_build.py', 'harness/third_party/zrk/**', 'harness/measure.py') }}
       - name: Cache JVM toolchain and Gatling dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
