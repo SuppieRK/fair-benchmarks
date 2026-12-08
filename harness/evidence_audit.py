@@ -86,7 +86,8 @@ def audit_stream(stream, markers, *, depth=0):
     if depth > 12:
         raise ValueError("Too many nested compressed evidence files")
     prefix = stream.read(6)
-    if not prefix.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b")):
+    # Match the gzip magic and the DEFLATE method byte before decoding binary evidence.
+    if not prefix.startswith((b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b\x08")):
         audit_bytes(stream, markers, prefix=prefix)
         return
     with TemporaryFile() as child:

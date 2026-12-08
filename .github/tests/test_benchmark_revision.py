@@ -126,6 +126,24 @@ def test_audit_reads_gzip_inside_jar_inside_evidence(tmp_path):
         audit_evidence(path, (b"private marker",))
 
 
+def test_audit_scans_binary_evidence_that_only_matches_gzip_magic(tmp_path):
+    payload = b"\x1f\x8b\x00\x00" + b"\x00" * 6 + b"private marker"
+    nested = io.BytesIO()
+    with tarfile.open(fileobj=nested, mode="w:gz") as archive:
+        member = tarfile.TarInfo("payload.bin")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    path = tmp_path / "evidence.tar.gz"
+    with tarfile.open(path, "w:gz") as archive:
+        member = tarfile.TarInfo("remote-target.tar.gz")
+        member.size = nested.tell()
+        archive.addfile(member, io.BytesIO(nested.getvalue()))
+
+    audit_evidence(path, (b"unrelated",))
+    with pytest.raises(ValueError, match="private connection"):
+        audit_evidence(path, (b"private marker",))
+
+
 def test_audit_recurses_into_partial_nested_archives(tmp_path):
     payload = b"private synthetic marker"
     buffer = io.BytesIO()
