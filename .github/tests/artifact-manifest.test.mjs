@@ -39,3 +39,18 @@ test("a lost acknowledgement only accepts the identical complete manifest", asyn
     await assert.rejects(retainManifest(client, "attempt-1", root), /lost acknowledgement/);
   }
 });
+
+test("manifest recovery surfaces other download errors immediately", async () => {
+  const unavailable = new Error("artifact download is forbidden");
+  let downloads = 0;
+  const client = {
+    async uploadArtifact() { throw new Error("lost acknowledgement"); },
+    async getArtifact() { return { artifact: { id: 17 } }; },
+    async downloadArtifact() {
+      downloads += 1;
+      throw unavailable;
+    },
+  };
+  await assert.rejects(retainManifest(client, "attempt-1", tmpdir()), (error) => error === unavailable);
+  assert.equal(downloads, 1);
+});
