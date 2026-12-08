@@ -68,6 +68,9 @@ git -C "$checkout" checkout --detach FETCH_HEAD
 [[ "$(git -C "$checkout" rev-parse HEAD)" == "$revision" ]]
 
 cd "$checkout"
+# On Ubuntu 24.04, masking a service while its timer is armed can leave the
+# timer failed. Stop updater triggers before systemd reloads the masked units.
+systemctl stop 'apt-daily*.timer' 'snapd.*timer' 'snapd.*socket'
 "$tools/python" -B -m harness.target_updates mask
 "$tools/python" -B - <<'PYTHON'
 from pathlib import Path
