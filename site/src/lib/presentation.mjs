@@ -49,7 +49,7 @@ export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";
   if (!result || result.status === "missing") return "Missing";
   return {
-    measured: result.eligible_windows === true && (run.methodology_version !== 7 || run.comparison_id) ? "Measured" : "Unqualified",
+    measured: result.eligible_windows === true && ((run.methodology_version ?? 0) < 7 || run.comparison_id) ? "Measured" : "Unqualified",
     incomplete_launches: Number.isFinite(result.median_goodput) ? "Incomplete" : "Failed",
   }[result.status] ?? result.status.replaceAll("_", " ");
 }

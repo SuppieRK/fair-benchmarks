@@ -127,12 +127,11 @@ def test_fixture_disk_preflight_uses_the_bounded_pool(tmp_path, monkeypatch):
     from harness.cycle_inputs import check_fixture_disk
 
     profile = {
-        "fixture_rate": 640,
         "concurrency": 128,
         "load_cpus": [1, 2],
+        "seconds": 10,
         "warmup_seconds": 10,
         "later_warmup_seconds": 5,
-        "fixture_rows_per_connection": 10**8,
     }
     check_fixture_disk(tmp_path, {"upload": profile})
     from types import SimpleNamespace
@@ -178,12 +177,22 @@ def test_resource_journals_cap_rows_and_samples():
 
 
 def test_fixture_exhaustion_preserves_its_diagnosis():
-    from harness.cycle_measure import cycle_window_verdict
+    from harness.peak import classify_capacity
     from harness.window_quality import cycle_qualification
 
-    verdict = cycle_window_verdict({"verdict": "generator_limited", "corpus_exhausted": True})
+    verdict = classify_capacity({"correct": 1, "reported_completions": 1, "corpus_exhausted": True})
     assert verdict == "fixture_exhausted"
     assert "fixture_exhausted" in cycle_qualification([{"launch": 1, "verdict": verdict}])["flags"]
+
+
+@pytest.mark.parametrize("field", ("fixture_rate", "fixture_rows_per_connection"))
+@pytest.mark.parametrize("section", ("cohort", "workload"))
+def test_current_evidence_rejects_retired_fixture_settings(field, section):
+    cohort = {"scenario": "upload", "methodology_version": 8, "load_profile": {}}
+    workload = {}
+    (cohort["load_profile"] if section == "cohort" else workload)[field] = 100
+    with pytest.raises(ValueError, match="Retired fixture settings"):
+        publication.expected_load_fields(cohort, workload)
 
 
 @pytest.mark.parametrize("verified", [0, 1, (240 * 1024**2) + 1, 2 * 1024**2, 240 * 1024**2])

@@ -17,7 +17,7 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
     cpu = min(os.sched_getaffinity(0))
     profiles = {
         scenario: {
-            "fixture_rate": 8,
+            "seconds": 10,
             "load_cpus": [cpu],
             "concurrency": 2,
             "warmup_seconds": 10,
@@ -29,8 +29,8 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
     root = tmp_path / "benchmark-stage"
     inputs = cycle_inputs.StagedInputs(root, read_json(root / "stage.json"))
     for scenario in profiles:
-        spec = ("measurement-1", 10, False)
-        workspace = root / cycle_inputs.stage_key(scenario, *spec[:2])
+        spec = ("measurement-1", 10)
+        workspace = root / cycle_inputs.stage_key(scenario, *spec)
         source = workspace / "evidence" / spec[0]
         manifest = source / "staged-inputs.sha256"
         checksums = {}
@@ -56,7 +56,7 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
             destination.mkdir(parents=True)
             endpoint = f"http://target-{launch}.invalid:8080"
             driver, replay = inputs.prepare(endpoint, destination, scenario, spec)
-            assert driver.config.fixture_rate == 8
+            assert driver.config.seconds == 10
             assert str(replay.path) in " ".join(replay.command)
             assert str(source) not in " ".join(replay.command)
             target = endpoint.replace("http://", "ws://") if scenario == "websocket" else endpoint
@@ -64,9 +64,9 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
             if scenario == "json":
                 assert Path(replay.command[-3]).is_file()
             if scenario == "upload":
-                assert Path(replay.command[-3]).is_file()
+                assert Path(replay.command[-2]).is_file()
             if scenario in {"catalog", "download"}:
-                assert Path(replay.command[-3]).is_file()
+                assert Path(replay.command[-1]).is_file()
             if scenario == "webhook":
                 assert (replay.path / "measurement/corpus.tsv").is_file()
             if scenario == "websocket":
@@ -86,7 +86,8 @@ def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, mon
     from types import SimpleNamespace
 
     profiles = {
-        name: {"warmup_seconds": 10, "later_warmup_seconds": 5} for name in cycle_inputs.SCENARIOS
+        name: {"warmup_seconds": 10, "later_warmup_seconds": 5, "seconds": 10}
+        for name in cycle_inputs.SCENARIOS
     }
     # A recorded order with health always first never stages a ten-second catalog warm-up.
     monkeypatch.setattr(
@@ -94,22 +95,23 @@ def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, mon
     )
     visits = []
 
-    def record(name, _profile, seconds):
-        visits.append((name, seconds))
+    def record(name):
+        visits.append(name)
         return 1
 
     monkeypatch.setattr(cycle_inputs, "staged_bytes", record)
     monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
     cycle_inputs.check_fixture_disk(tmp_path, profiles)
-    # Both also stage a ten-second probe.
-    assert visits.count(("catalog", 10)) == 2
-    assert visits.count(("health", 10)) == 3
+    schedule = cycle_inputs.staged_schedule(profiles, cycle_inputs.cycle_seeds(tmp_path)["order"])
+    assert ("catalog", "warmup-1", 10) not in schedule
+    assert ("health", "warmup-1", 10) in schedule
+    assert visits == [scenario for scenario, _, _ in schedule]
 
 
-def test_v7_corpus_capacity_allows_explicit_profile_overrides():
-    assert cycle_inputs.cycle_fixture_rate("upload", {}) == 640
-    assert cycle_inputs.cycle_fixture_rate("json", {}) > 640
-    assert cycle_inputs.cycle_fixture_rate("upload", {"fixture_rate": 732}) == 732
+def test_websocket_preflight_reserves_the_template_pool():
+    from harness.message_templates import TEMPLATE_COUNT
+
+    assert cycle_inputs.staged_bytes("websocket") == TEMPLATE_COUNT * (4096 + 1024)
 
 
 def test_cache_replays_maven_order_and_exports_validated_provenance(tmp_path, monkeypatch):

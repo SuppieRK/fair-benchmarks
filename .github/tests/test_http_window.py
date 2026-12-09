@@ -375,19 +375,19 @@ def test_cpu_and_lua_capacity_exclude_idle_drain(tmp_path):
     window["cpu_cutoff"]["process_ns"] = window["cpu_start"]["process_ns"] + 3_900_000_000
     result = reconcile_http_window(tmp_path, report, 4, "health", 1, 1)
     assert result["generator_busy"] == 0.975
-    assert peak.classify_capacity(result) == "generator_limited"
+    assert "generator_limited" in peak.capacity_diagnostics(result)
     window["cpu_cutoff"]["monotonic_ns"] += 1_000_000_000
     result = reconcile_http_window(tmp_path, report, 4, "health", 1, 1)
     assert result["generator_busy"] == 0.78
     assert result["measurement_cpu_share_upper_bound"] == 0.975
-    assert peak.classify_capacity(result) == "generator_limited"
+    assert "generator_limited" in peak.capacity_diagnostics(result)
     constrained = reconcile_http_window(tmp_path, report, 4, "health", 1, 1, cpu_capacity=0.5)
     assert constrained["measurement_cpu_share_upper_bound"] == 1.95
     window["measured_max_lua_worker_ns"] = 3_900_000_000
     window["cpu_cutoff"]["process_ns"] = 400_000_010
     result = reconcile_http_window(tmp_path, report, 4, "health", 1, 1)
     assert result["verification_thread_share"] == 0.975
-    assert peak.classify_capacity(result) == "generator_limited"
+    assert "generator_limited" in peak.capacity_diagnostics(result)
 
 
 def test_rejects_malformed_health_bytes_and_unresolved_dispositions(tmp_path):

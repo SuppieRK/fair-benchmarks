@@ -6,7 +6,6 @@ from statistics import median
 
 NETWORK_SHARE_LIMIT = 0.80
 RTT_SHARE_LIMIT = 0.80
-PLATEAU_METHODOLOGY = 6
 MINIMUM_WARMUP_SECONDS = 15
 PLATEAU_MINIMUM_SECONDS = 30
 STEAL_SHARE_LIMIT = 0.05
@@ -40,15 +39,17 @@ class NetworkGate:
 
 
 HTTP_BYTES_GATE = NetworkGate(15, "estimated_transfer_bytes", http_byte_field="http_message_bytes")
+CYCLE_NETWORK_GATE = NetworkGate(
+    TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
+)
 
 NETWORK_GATES = {
     3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
     4: NetworkGate(15, "estimated_transfer_bytes"),
     5: HTTP_BYTES_GATE,
     6: HTTP_BYTES_GATE,
-    7: NetworkGate(
-        TRANSFER_SECONDS, "estimated_transfer_bytes", http_byte_field="http_message_bytes"
-    ),
+    7: CYCLE_NETWORK_GATE,
+    8: CYCLE_NETWORK_GATE,
 }
 
 
@@ -210,14 +211,20 @@ def reference_rtt_ceiling(references, concurrency):
     return concurrency * 1e9 / median(durations)
 
 
-def rtt_verdict(window, scenario, references, profile):
+def rtt_verdict(window, scenario, references, profile, *, methodology_version=7):
     ceiling = reference_rtt_ceiling(references, profile.get("concurrency"))
     window["rtt_ceiling_per_second"] = ceiling
     rate = window.get("goodput")
     if scenario == "websocket":
-        acks = window.get("publisher_acknowledgments")
+        completions = window.get(
+            "correct" if methodology_version >= 8 else "publisher_acknowledgments"
+        )
         seconds = window.get("measured_seconds")
-        rate = acks / seconds if type(acks) is int and numeric(seconds) and seconds > 0 else None
+        rate = (
+            completions / seconds
+            if type(completions) is int and numeric(seconds) and seconds > 0
+            else None
+        )
     if not ceiling or not numeric(rate) or rate <= 0:
         return "rtt_evidence_missing"
     window["rtt_share"] = rate / ceiling
@@ -252,7 +259,9 @@ def capacity_verdicts(window, scenario, references, version, profile):
         steal_verdict(window.get("target_steal_share")),
     ]
     if version >= 5:
-        verdicts.append(rtt_verdict(window, scenario, references, profile))
+        verdicts.append(
+            rtt_verdict(window, scenario, references, profile, methodology_version=version)
+        )
     return verdicts
 
 
@@ -289,6 +298,7 @@ def plateau_verdict(window, scenario, references, profile):
 # High individual observations remain in evidence for cycle medians. A missing
 # reading or a failed correctness, generator or warm-up check cannot be averaged away.
 GENERATOR_SHARE_LIMIT = 0.90
+SATURATION_REASONS = {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
 CYCLE_DIAGNOSTICS = {
     "network_limited",
     "rtt_limited",
@@ -313,20 +323,20 @@ def generator_cpu_verdict(window, scenario):
     return "generator_limited" if window["generator_share"] >= GENERATOR_SHARE_LIMIT else "pass"
 
 
-def qualify_cycle_arm(window, scenario, references, profile):
-    verdicts = capacity_verdicts(window, scenario, references, 7, profile)
+def qualify_cycle_arm(window, scenario, references, profile, *, methodology_version=7):
+    verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
     if "target_steal_bounds" in window:
         verdicts.append(steal_bound_verdict(window["target_steal_bounds"]))
     verdicts.append(generator_cpu_verdict(window, scenario))
-    if (window.get("client_load") or {}).get("qualified") is False:
+    client_load = window.get("client_load") or {}
+    if client_load.get("qualified") is False or (
+        methodology_version >= 8 and client_load.get("qualified") is not True
+    ):
         verdicts.append("insufficient_client_load")
     reasons = set(window.get("generator_limit_reasons") or [])
     if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
         verdicts.append("fixture_exhausted")
-    elif window.get("verdict") == "generator_limited" or reasons - {
-        "process_cpu_at_or_near_capacity",
-        "lua_worker_saturation",
-    }:
+    elif window.get("verdict") == "generator_limited" or reasons - SATURATION_REASONS:
         verdicts.append("generator_evidence_invalid")
     if window.get("warmup_verdict") != "pass":
         verdicts.append("warmup_unverified")
@@ -371,9 +381,11 @@ def summarize_baseline_capacity(windows, summary):
         flags.append("target_cpu_steal")
 
 
-def cycle_qualification(windows):
+def cycle_qualification(windows, *, methodology_version=7):
     flags = []
-    summary = {"flags": flags, "probe_ratio": None}
+    summary = {"flags": flags}
+    if methodology_version == 7:
+        summary["probe_ratio"] = None
     exhausted = any(
         arm.get("verdict") == "fixture_exhausted"
         or arm.get("warmup_verdict") == "fixture_exhausted"
@@ -385,9 +397,26 @@ def cycle_qualification(windows):
     if [w["launch"] for w in windows] != list(range(1, 7)) or any(
         w["verdict"] != "pass" or w.get("warmup_verdict", "pass") != "pass" for w in windows
     ):
-        flags.append("incomplete_baseline_evidence")
+        flags.append(
+            "incomplete_baseline_evidence"
+            if methodology_version == 7
+            else "incomplete_measurement_evidence"
+        )
         return summary
     summarize_baseline_capacity(windows, summary)
+    if methodology_version >= 8:
+        summary["target_pressure_windows"] = sum(
+            (window.get("target_pressure") or {}).get("observed") is True for window in windows
+        )
+        if summary["target_pressure_windows"] <= len(windows) // 2:
+            flags.append("target_capacity_unconfirmed")
+        return summary
+    summarize_legacy_probes(windows, summary)
+    return summary
+
+
+def summarize_legacy_probes(windows, summary):
+    flags = summary["flags"]
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(
         probe
@@ -397,7 +426,7 @@ def cycle_qualification(windows):
         for probe in probes
     ):
         flags.append("concurrency_probe_inconclusive")
-        return summary
+        return
     # All arms run ten seconds. Compare integer counts exactly at the boundaries.
     baseline = sorted(w["goodput_count"] for w in windows)
     denominator = baseline[2] + baseline[3]
@@ -407,15 +436,16 @@ def cycle_qualification(windows):
         flags.append("target_not_saturated")
     elif 100 * numerator < 85 * denominator:
         flags.append("throughput_regressed")
-    return summary
 
 
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
-    if methodology_version == 7:
-        qualify_cycle_arm(window, scenario, references, profile)
-        if probe := window.get("concurrency_probe"):
+    if methodology_version >= 7:
+        qualify_cycle_arm(
+            window, scenario, references, profile, methodology_version=methodology_version
+        )
+        if methodology_version == 7 and (probe := window.get("concurrency_probe")):
             qualify_cycle_arm(
                 probe, scenario, references, {**profile, "concurrency": 2 * profile["concurrency"]}
             )

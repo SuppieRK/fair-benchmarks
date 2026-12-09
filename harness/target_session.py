@@ -77,10 +77,13 @@ class LocalTargetSession:
         if scenario == "webhook":
             (fixtures / "signing-key").write_bytes(signing_key(seed))
         path = self.target.context / "target-resources.ndjson"
-        with ResourceTimeline(path, allocated_cpus=self.allocated_cpus).recording() as timeline:
+        with ResourceTimeline(
+            path, interval=0.25, allocated_cpus=self.allocated_cpus
+        ).recording() as timeline:
             self.target.resource_timeline = timeline
             try:
                 with self.target.running(startup_seed=seed):
+                    timeline.track_listener(self.target.port)
                     conformance(self.target, scenario, measurement=scenario != "upload")
                     yield f"http://127.0.0.1:{self.target.port}"
                     complete_routes(self.target)
@@ -198,6 +201,7 @@ class LocalTargetSession:
                     with phase("startup"):
                         process.enter_context(target.running(startup_seed=seeds["json"]))
                         cycle["pid"] = target.pid
+                        timeline.track_listener(target.port)
                     with phase("preflight"):
                         complete_routes(target, startup=True)
                     yield

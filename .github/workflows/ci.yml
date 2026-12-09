@@ -355,7 +355,7 @@ jobs:
       - name: Compile the patched source, run native tests and verify the release binary
         shell: bash
         run: python -B -m harness.zrk_build --test --out "$RUNNER_TEMP/native-zrk"
-      - name: Exercise the HTTP generator at 16 and 32 connections
+      - name: Exercise HTTP receipt replay and template reuse
         shell: bash
         env:
           PYTHONPATH: .
@@ -398,14 +398,21 @@ jobs:
         env:
           PYTHONPATH: .
         run: python -B .github/scripts/check-message-generators.py "$RUNNER_TEMP/message-generator-check"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.REPORT_COVERAGE == 'true'
+        with:
+          name: coverage-gatling
+          path: ${{ runner.temp }}/coverage-reports
+          if-no-files-found: error
+          retention-days: 7
 
   sonar:
     name: SonarQube Cloud
-    needs: [changes, harness, verify, site, artifact-checkpoint]
+    needs: [changes, harness, verify, site, artifact-checkpoint, messages]
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
       needs.harness.result == 'success' && needs.site.result == 'success' &&
-      needs.artifact-checkpoint.result == 'success' &&
+      needs.artifact-checkpoint.result == 'success' && needs.messages.result == 'success' &&
       (needs.verify.result == 'success' ||
        (needs.verify.result == 'skipped' && fromJSON(needs.changes.outputs.matrix).include[0] == null)) &&
       (github.event_name == 'workflow_dispatch' ||
@@ -446,7 +453,7 @@ jobs:
         with:
           pattern: coverage-*
           path: ${{ runner.temp }}/coverage
-      - name: Combine adapter line coverage
+      - name: Combine line coverage
         run: |
           import os
           from pathlib import Path

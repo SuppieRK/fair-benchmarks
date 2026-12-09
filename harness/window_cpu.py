@@ -187,6 +187,55 @@ def measured_cpu_share(
     }
 
 
+def thread_ticks_by_identity(point):
+    return {
+        (tid, start): ticks
+        for tid, start, ticks in point["resources"].get("workload_threads", ())
+        if all(type(value) is int and value >= 0 for value in (tid, start, ticks))
+    }
+
+
+def target_pressure(timeline, interval, cpu, seconds):
+    """Use workload thread time and ready work on the target's listening sockets."""
+    if not interval or not cpu:
+        return None
+    begin, end = interval
+    rows = [
+        row
+        for row in timeline
+        if row.get("phase") == "measurement-start" and within_traffic_interval(row, begin, end)
+    ]
+    if len(rows) < 3:
+        return None
+    first, last = rows[0], rows[-1]
+    before, after = thread_ticks_by_identity(first), thread_ticks_by_identity(last)
+    hz = cpu["clock_ticks_per_second"]
+    elapsed = (last["sample_finished_monotonic_ns"] - first["clock"]["monotonic_ns"]) / 1e9
+    thread_share = max(
+        (
+            max(0, after[thread] - ticks - 2) / (hz * seconds)
+            for thread, ticks in before.items()
+            if thread in after and 0 <= after[thread] - ticks <= hz * elapsed + 2
+        ),
+        default=0,
+    )
+    queues = [row["resources"].get("server_receive_queue") for row in rows]
+    queued_share = sum(
+        isinstance(queue, list)
+        and len(queue) == 2
+        and all(type(value) is int for value in queue)
+        and 0 < queue[0] <= queue[1]
+        for queue in queues
+    ) / len(rows)
+    return {
+        "process_cpu_lower": cpu["lower"],
+        "busiest_thread_cpu_lower": thread_share,
+        "receive_queue_sample_share": queued_share,
+        "sample_count": len(rows),
+        "observed": cpu["lower"] >= 0.80 or thread_share >= 0.85 or queued_share >= 0.80,
+    }
+
+
 def within_traffic_interval(point, start, end):
     begin = point.get("clock", {}).get("monotonic_ns")
     finish = point.get("sample_finished_monotonic_ns")

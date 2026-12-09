@@ -1,4 +1,4 @@
-"""Prepare and reconcile paced signed webhooks and room deliveries."""
+"""Reconcile continuous signed webhook and WebSocket traffic."""
 
 import base64
 import hashlib
@@ -7,25 +7,24 @@ import json
 from collections import Counter
 
 from harness.client_load import IdleLimits
-from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
+from harness.corpus import CORPUS_FILE, iter_rows, read_rows
 from harness.http import assert_json, unique_object
 from harness.http_window import TrafficEvidenceError
 from harness.measure import latency
-from harness.message_templates import RECIPE, RECIPE_FILE, observed_rows
+from harness.message_templates import (
+    RECIPE,
+    RECIPE_FILE,
+    WEBSOCKET_RECIPE,
+    lane_suffix,
+    message_lane,
+    observed_rows,
+    publisher_depths,
+)
 from harness.window_quality import http_transfer_bytes
 
 
 def signing_key(seed):
     return hashlib.sha256(f"reliable-benchmarks:webhook:{seed}".encode()).digest()
-
-
-def prepare_messages(scenario, path, seed, *, run_seed, rate, seconds):
-    if scenario == "webhook":
-        webhook_corpus(
-            path / "measurement", seed, rate * seconds, 0, signing_key(run_seed), inline=True
-        )
-    else:
-        websocket_corpus(path, seed, rate, warmup=0, seconds=seconds)
 
 
 def latency_distribution(values):
@@ -37,25 +36,6 @@ def latency_distribution(values):
 
 def measured_group(values, planned):
     return {"planned": planned, "correct": len(values), **latency_distribution(values)}
-
-
-def report(groups, correct, wrong, sent, planned, seconds, *, extra=()):
-    span = (max(sent) - min(sent)) / 1000 if sent else None
-    percentiles = [group["latency_ms"].get("p95") for group in groups.values()]
-    return {
-        "correct": correct,
-        "wrong": wrong,
-        "reported_completions": correct,
-        "p95_ms": max(percentiles) if None not in percentiles else None,
-        "measured_seconds": seconds,
-        "groups": groups,
-        "dispatched": len(sent),
-        "dispatch_span_seconds": span,
-        "pacing_failed": len(sent) >= planned * 0.999
-        and span is not None
-        and abs(span - seconds) > max(0.1, 2 * seconds / planned),
-        **dict(extra),
-    }
 
 
 RECEIVED = "received.tsv"
@@ -286,15 +266,14 @@ def verify_lane_signatures(directory, digests):
         raise TrafficEvidenceError("webhook_signature_mismatch", "Missing webhook lane signatures")
 
 
-def webhook_expectations(fixtures, closed, digests):
+def webhook_expectations(fixtures, digests):
     expected, request_sizes = {}, {}
     for id_, status, signature, receipt, *request in fixtures:
         if id_ in expected or status not in WEBHOOK_CLASSES:
             raise ValueError("Invalid webhook fixture IDs or signature classes")
         expected[id_] = status, json.loads(receipt)
-        if closed:
-            (body,) = request
-            request_sizes[id_] = len(body.encode("utf-8"))
+        (body,) = request
+        request_sizes[id_] = len(body.encode("utf-8"))
         if digests is not None:
             lane = int(id_[-16:-12], 16)
             digests[lane].update(f"{id_}\t{signature}\n".encode())
@@ -305,13 +284,12 @@ def webhook_report(
     path,
     seconds,
     *,
-    closed=False,
     require_headers=False,
     verify_signatures=False,
     idle_limits=IdleLimits(),
 ):
     directory = path / "measurement"
-    templated = closed and (directory / RECIPE_FILE).is_file()
+    templated = (directory / RECIPE_FILE).is_file()
     fixtures = (
         observed_rows(directory, "webhook") if templated else iter_rows(directory / CORPUS_FILE)
     )
@@ -319,56 +297,15 @@ def webhook_report(
     if verify_signatures and templated:
         _, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
         digests = {lane: hashlib.sha256() for lane in range(int(concurrency))}
-    expected, request_sizes = webhook_expectations(fixtures, closed, digests)
+    expected, request_sizes = webhook_expectations(fixtures, digests)
     if digests is not None:
         verify_lane_signatures(directory, digests)
-    if closed:
-        result = closed_webhook_report(
-            directory, seconds, expected, request_sizes, require_headers, idle_limits
-        )
-        if templated:
-            result["corpus_exhausted"] = False
-        return result
-    return paced_webhook_report(directory, seconds, expected)
-
-
-def paced_webhook_report(directory, seconds, expected):
-    planned = Counter(status for status, _ in expected.values())
-    verified = {"200": [], "403": []}
-    seen = set()
-    starts = []
-    wrong = 0
-    received = read_rows(directory / RECEIVED)
-    missing = 0
-    for id_, status, body, start, end, ms, ok in received:
-        if id_ in seen or id_ not in expected:
-            wrong += 1
-            continue
-        seen.add(id_)
-        starts.append(int(start))
-        result, _ = webhook_result(status, body, ok, expected[id_])
-        if result == "terminal_failures":
-            missing += 1
-        elif result == "incorrect":
-            wrong += 1
-        else:
-            verified[status].append(max(int(ms), int(end) - int(start)))
-    groups = {
-        label: measured_group(verified[code], planned[code])
-        for label, code in (("valid", "200"), ("invalid", "403"))
-    }
-    return report(
-        groups,
-        sum(map(len, verified.values())),
-        wrong,
-        starts,
-        len(expected),
-        seconds,
-        extra=(
-            ("errors", {"transport": missing}),
-            ("corpus_exhausted", False),
-        ),
+    result = closed_webhook_report(
+        directory, seconds, expected, request_sizes, require_headers, idle_limits
     )
+    if templated:
+        result["corpus_exhausted"] = False
+    return result
 
 
 def room_window_counts(issued_at, received_at, cutoff, latency_scope):
@@ -466,7 +403,9 @@ def room_frame_discrepancy(body, time, issued, writes):
     return None
 
 
-def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveries, *, writes=None):
+def receive_room_frames(
+    path, boundary, issued, rooms, expected, wanted_deliveries, *, writes=None, parallel=False
+):
     start, cutoff, drain_end = boundary
     download_bytes = 0
     acknowledgments = {}
@@ -488,7 +427,7 @@ def receive_room_frames(path, boundary, issued, rooms, expected, wanted_deliveri
             record_room_delivery(
                 (id_, peer), time, body, expected, wanted_deliveries, deliveries, discrepancies
             )
-        elif peer == "publisher":
+        elif peer == (f"publisher-{message_lane(id_)}" if parallel else "publisher"):
             record_room_ack(
                 id_, time, body, len(rooms[expected[id_]["room"]]), acknowledgments, discrepancies
             )
@@ -507,8 +446,8 @@ def completed_publishes(acknowledgments, deliveries, rooms, expected):
     return complete
 
 
-def room_socket_events(path, rooms, drain_end):
-    peers = {"observer", "publisher"}.union(*rooms.values())
+def room_socket_events(path, rooms, drain_end, publishers):
+    peers = {"observer", *publishers}.union(*rooms.values())
     socket_events = []
     for peer, raw_time, kind, detail in iter_rows(path / "socket-events.tsv"):
         time = int(raw_time)
@@ -529,11 +468,22 @@ def next_sender_slot(pending, completed, concurrency):
 
 
 def websocket_sender_load(
-    path, issued, outcomes, writes, acks, boundary, concurrency, limits=IdleLimits()
+    path,
+    issued,
+    outcomes,
+    writes,
+    acks,
+    boundary,
+    concurrency,
+    limits=IdleLimits(),
+    *,
+    terminal=None,
 ):
     """Bound idle time whenever the serial sender has both a free slot and a free writer."""
     start, cutoff, drain = boundary
-    [(reason, last_operation, exited)] = read_rows(path / "sender-loop.tsv")
+    if terminal is None:
+        [terminal] = read_rows(path / "sender-loop.tsv")
+    reason, last_operation, exited = terminal
     wait, end = int(last_operation), int(exited)
     if not start <= wait <= end <= drain or concurrency < 1:
         raise ValueError("Invalid WebSocket sender loop bounds")
@@ -570,8 +520,9 @@ def websocket_sender_load(
     }
 
 
-def verify_sender_writes(path, start, cutoff, writes, outcomes):
-    [sample] = read_rows(path / "sender.tsv")
+def verify_sender_writes(path, start, cutoff, writes, outcomes, *, sample=None):
+    if sample is None:
+        [sample] = read_rows(path / "sender.tsv")
     observed_start, observed_cutoff, _, _, write_wait, _ = map(int, sample)
     elapsed = sum(max(0, min(cutoff, outcomes[id_][0]) - begin) for id_, begin in writes.items())
     if (observed_start, observed_cutoff, write_wait) != (start, cutoff, elapsed):
@@ -581,48 +532,156 @@ def verify_sender_writes(path, start, cutoff, writes, outcomes):
         )
 
 
+def sender_reading(fields, native):
+    try:
+        start, cutoff, at, cpu, write, ack = map(int, fields)
+    except ValueError:
+        return None
+    if (
+        start != native.get("start_ns")
+        or cutoff != native.get("cutoff_ns")
+        or not start < cutoff <= at <= native.get("drain_end_ns", -1)
+        or not 0 <= cpu <= at - start + 1_000_000
+        or min(write, ack) < 0
+        or write + ack > cutoff - start
+    ):
+        return None
+    return {
+        "cpu_seconds": cpu / 1e9,
+        "sample_after_cutoff_ns": at - cutoff,
+        "write_wait_seconds": write / 1e9,
+        "ack_wait_seconds": ack / 1e9,
+        "one_core_share_upper": min(1.0, cpu / (cutoff - start)),
+    }
+
+
+def sender_telemetry(data, native, *, concurrency=None):
+    rows = [line.split() for line in data.splitlines()]
+    if concurrency is None:
+        return sender_reading(rows[0], native) if len(rows) == 1 else None
+    lanes = len(publisher_depths(concurrency))
+    if [row[0] for row in rows if row] != [str(lane).encode() for lane in range(lanes)]:
+        return None
+    readings = [sender_reading(row[1:], native) for row in rows]
+    if None in readings:
+        return None
+    busiest = max(readings, key=lambda row: row["one_core_share_upper"])
+    return {**busiest, "publishers": readings}
+
+
+def sender_rows(path, name, lanes):
+    rows = read_rows(path / name)
+    if [row[0] for row in rows] != [str(lane) for lane in range(lanes)]:
+        raise ValueError(f"WebSocket sender journal {name} has unexpected lanes")
+    return [row[1:] for row in rows]
+
+
+def parallel_sender_load(path, boundary, issued, outcomes, writes, acks, concurrency, limits):
+    depths = publisher_depths(concurrency)
+    samples = sender_rows(path, "sender.tsv", len(depths))
+    terminals = sender_rows(path, "sender-loop.tsv", len(depths))
+    lanes = [{} for _ in depths]
+    for id_, time in issued.items():
+        lanes[message_lane(id_)][id_] = time
+    result = []
+    for depth, admissions, sample, terminal in zip(depths, lanes, samples, terminals, strict=True):
+        lane_writes = {id_: writes[id_] for id_ in admissions}
+        verify_sender_writes(path, *boundary[:2], lane_writes, outcomes, sample=sample)
+        result.append(
+            websocket_sender_load(
+                path,
+                admissions,
+                outcomes,
+                lane_writes,
+                acks,
+                boundary,
+                depth,
+                limits,
+                terminal=terminal,
+            )
+        )
+    active = sum(bool(lane) for lane in lanes)
+    gap = max(row["max_idle_gap_ns"] for row in result)
+    mean_idle = sum(row["max_idle_share"] for row in result) / len(result)
+    return {
+        "configured": len(depths),
+        "active": active,
+        "max_idle_gap_ns": gap,
+        "max_idle_share": max(row["max_idle_share"] for row in result),
+        "mean_idle_share": mean_idle,
+        "qualified": active == len(depths)
+        and all(row["exit_reason"] == "cutoff" for row in result)
+        and gap <= limits.max_client_idle_gap_ns
+        and mean_idle <= limits.max_client_idle_percent / 100,
+    }
+
+
+def checked_sender_load(path, boundary, issued, outcomes, writes, completions, concurrency, limits):
+    recipe = path / RECIPE_FILE
+    lines = recipe.read_text().splitlines() if recipe.is_file() else []
+    if lines and lines[0] == WEBSOCKET_RECIPE:
+        if concurrency is None or lines[1:] != [str(concurrency)]:
+            raise ValueError("WebSocket sender lanes do not match the load profile")
+        load = parallel_sender_load(
+            path, boundary, issued, outcomes, writes, completions, concurrency, limits
+        )
+        publishers = [f"publisher-{lane}" for lane in range(len(publisher_depths(concurrency)))]
+        return publishers, {"client_load": load}
+    if concurrency is None:
+        return ["publisher"], {}
+    start, cutoff, _ = boundary
+    verify_sender_writes(path, start, cutoff, writes, outcomes)
+    load = websocket_sender_load(
+        path, issued, outcomes, writes, completions, boundary, concurrency, limits
+    )
+    return ["publisher"], {"client_load": load}
+
+
+def room_admissions(path, expected, start, cutoff):
+    issued = {}
+    for id_, raw_time in iter_rows(path):
+        time = int(raw_time)
+        if id_ not in expected or id_ in issued or not start <= time < cutoff:
+            raise ValueError(f"Unreconciled WebSocket admission {id_}")
+        issued[id_] = time
+    return issued
+
+
 def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
         raise ValueError("Invalid WebSocket cutoff or receive drain")
 
-    issued = {}
-    for id_, raw_time in iter_rows(path / "admitted.tsv"):
-        time = int(raw_time)
-        if id_ not in expected or id_ in issued or not start <= time < cutoff:
-            raise ValueError(f"Unreconciled WebSocket admission {id_}")
-        issued[id_] = time
+    issued = room_admissions(path / "admitted.tsv", expected, start, cutoff)
     send_outcomes, writes = room_send_outcomes(path, issued)
+    recipe = path / RECIPE_FILE
+    parallel = recipe.is_file() and recipe.read_text().splitlines()[0] == WEBSOCKET_RECIPE
+    if concurrency is not None and (
+        writes.keys() != issued.keys() or send_outcomes.keys() != issued.keys()
+    ):
+        raise ValueError("Missing WebSocket write evidence for admitted publishes")
+    boundary = start, cutoff, drain_end
 
     wanted_deliveries = {
         (id_, peer): time for id_, time in issued.items() for peer in rooms[expected[id_]["room"]]
     }
     acknowledgments, deliveries, discrepancies, download_bytes = receive_room_frames(
         path,
-        (start, cutoff, drain_end),
+        boundary,
         issued,
         rooms,
         expected,
         wanted_deliveries,
         writes=writes if concurrency is not None else None,
+        parallel=parallel,
     )
-    load = {}
-    if concurrency is not None:
-        verify_sender_writes(path, start, cutoff, writes, send_outcomes)
-        load["client_load"] = websocket_sender_load(
-            path,
-            issued,
-            send_outcomes,
-            writes,
-            acknowledgments,
-            (start, cutoff, drain_end),
-            concurrency,
-            idle_limits,
-        )
     complete = completed_publishes(acknowledgments, deliveries, rooms, expected)
-
-    socket_events = room_socket_events(path, rooms, drain_end)
+    completions = complete if parallel else acknowledgments
+    publishers, load = checked_sender_load(
+        path, boundary, issued, send_outcomes, writes, completions, concurrency, idle_limits
+    )
+    socket_events = room_socket_events(path, rooms, drain_end, publishers)
 
     publishes = room_window_counts(issued, complete, cutoff, "publish_admission_to_full_fanout")
     groups = {
@@ -651,7 +710,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrenc
     duration = (cutoff - start) / 1e9
     return {
         "issued": len(issued),
-        "peak_pending": peak_pending(issued, acknowledgments),
+        "peak_pending": peak_pending(issued, completions),
         **load,
         "correct": publishes["correct"],
         "reported_completions": publishes["correct"],
@@ -702,12 +761,20 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrenc
     }
 
 
-def subscribed_rooms(path):
+def subscribed_rooms(path, lanes=1):
     [(alpha, beta, empty)] = read_rows(path / "rooms.tsv")
-    memberships = (("a", alpha), ("b", alpha), ("c", beta))
-    rooms = {room: set() for room in (alpha, beta, empty)}
-    if len(rooms) != 3:
+    if len({alpha, beta, empty}) != 3:
         raise ValueError("Expected three distinct WebSocket room names")
+    memberships = []
+    rooms = {}
+    for lane in range(lanes):
+        suffix = lane_suffix(lane, lanes)
+        for room in (alpha, beta, empty):
+            rooms[room + suffix] = set()
+        memberships.extend(
+            (peer + suffix, room + suffix)
+            for peer, room in (("a", alpha), ("b", alpha), ("c", beta))
+        )
     for peer, room in memberships:
         rooms[room].add(peer)
     subscriptions = [
@@ -726,111 +793,40 @@ def subscribed_rooms(path):
     return rooms
 
 
-def room_report(path, seconds, *, closed=False, concurrency=None, idle_limits=IdleLimits()):
-    rooms = subscribed_rooms(path)
-    templated = closed and (path / RECIPE_FILE).is_file()
-    fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
+def expected_room_fixtures(fixtures, rooms, *, templated):
     expected, publish_sizes = {}, {}
     payloads = {}
     for _, id_, room, raw in fixtures:
         body = json.loads(raw, object_pairs_hook=unique_object)
-        if closed:
-            if (
-                id_ in expected
-                or not isinstance(body, dict)
-                or set(body) != {"type", "id", "room", "payload"}
-                or body["type"] != "publish"
-                or body["id"] != id_
-                or body["room"] != room
-                or room not in rooms
-                or not isinstance(body["payload"], str)
-            ):
-                raise ValueError("Invalid WebSocket fixture IDs or rooms")
-            publish_sizes[id_] = len(raw.encode("utf-8"))
+        if (
+            id_ in expected
+            or not isinstance(body, dict)
+            or set(body) != {"type", "id", "room", "payload"}
+            or body["type"] != "publish"
+            or body["id"] != id_
+            or body["room"] != room
+            or room not in rooms
+            or not isinstance(body["payload"], str)
+        ):
+            raise ValueError("Invalid WebSocket fixture IDs or rooms")
+        publish_sizes[id_] = len(raw.encode("utf-8"))
         if templated:
             # One immutable payload per template; only the identity varies after a wrap.
             body["payload"] = payloads.setdefault(body["payload"], body["payload"])
         expected[id_] = body
-    if closed:
-        result = closed_room_report(
-            path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits
-        )
-        if templated:
-            result["corpus_exhausted"] = False
-        return result
-    return paced_room_report(path, seconds, rooms, expected)
+    return expected, publish_sizes
 
 
-def paced_room_frames(path, sent, rooms, expected):
-    acknowledged = {}
-    deliveries = {}
-    wrong = 0
-    for socket, time, raw in iter_rows(path / RECEIVED):
-        body = json.loads(base64.b64decode(raw))
-        id_ = body.get("id")
-        if id_ not in sent or id_ not in expected:
-            wrong += 1
-            continue
-        fixture = expected[id_]
-        room = fixture["room"]
-        received_at = int(time)
-        if socket == "publisher":
-            wanted = {"type": "published", "id": id_, "recipients": len(rooms[room])}
-            if id_ not in acknowledged and type(body.get("recipients")) is int and body == wanted:
-                acknowledged[id_] = received_at
-                continue
-        elif socket in rooms[room]:
-            wanted = {**fixture, "type": "message"}
-            peer_deliveries = deliveries.setdefault(id_, {})
-            if socket not in peer_deliveries and body == wanted:
-                peer_deliveries[socket] = received_at
-                continue
-        wrong += 1
-    return acknowledged, deliveries, wrong
-
-
-def paced_room_report(path, seconds, rooms, expected):
-    published = read_rows(path / "published.tsv")
-    peer_closes = dict(read_rows(path / "closed.tsv"))
-    sent = {id_: int(scheduled) for id_, scheduled, _ in published}
-    dispatch_times = [int(actual) / 1e6 for _, _, actual in published]
-    dispatch_lag = [
-        round(max(0, int(actual) - int(scheduled)) / 1e6, 3) for _, scheduled, actual in published
-    ]
-    acknowledged, deliveries, wrong = paced_room_frames(path, sent, rooms, expected)
-    wrong += len(published) - len(sent) + len(sent.keys() - expected.keys())
-    wrong += sum(code not in {"1000", "1001", "1011", "1013"} for code in peer_closes.values())
-    complete = {
-        id_: max((acknowledged[id_], *deliveries.get(id_, {}).values()))
-        for id_, fixture in expected.items()
-        if id_ in acknowledged and len(deliveries.get(id_, ())) == len(rooms[fixture["room"]])
-    }
-    correct = len(complete)
-    acks = [round(max(0, arrived - sent[id_]) / 1e6, 3) for id_, arrived in acknowledged.items()]
-    received = [
-        round(max(0, arrived - sent[id_]) / 1e6, 3)
-        for id_, group in deliveries.items()
-        for arrived in group.values()
-    ]
-    planned = sum(len(rooms[fixture["room"]]) for fixture in expected.values())
-    groups = {
-        "acknowledgments": measured_group(acks, len(expected)),
-        "deliveries": measured_group(received, planned),
-    }
-    return report(
-        groups,
-        correct,
-        wrong,
-        dispatch_times,
-        len(expected),
-        seconds,
-        extra=(
-            ("goodput_count", len(received)),
-            ("verified_deliveries_per_second", len(received) / seconds),
-            ("dispatch_lag_ms", latency(dispatch_lag) if dispatch_lag else {}),
-            ("peer_close_codes", peer_closes),
-            ("target_overload", "1013" in peer_closes.values()),
-            ("errors", {"missing_after_drain": len(sent) - len(complete)}),
-            ("corpus_exhausted", False),
-        ),
+def room_report(path, seconds, *, concurrency=None, idle_limits=IdleLimits()):
+    templated = (path / RECIPE_FILE).is_file()
+    parallel = templated and (path / RECIPE_FILE).read_text().splitlines()[0] == WEBSOCKET_RECIPE
+    lanes = len(publisher_depths(concurrency)) if parallel and concurrency else 1
+    rooms = subscribed_rooms(path, lanes)
+    fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
+    expected, publish_sizes = expected_room_fixtures(fixtures, rooms, templated=templated)
+    result = closed_room_report(
+        path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits
     )
+    if templated:
+        result["corpus_exhausted"] = False
+    return result
