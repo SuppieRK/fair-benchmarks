@@ -298,6 +298,7 @@ def plateau_verdict(window, scenario, references, profile):
 # High individual observations remain in evidence for cycle medians. A missing
 # reading or a failed correctness, generator or warm-up check cannot be averaged away.
 GENERATOR_SHARE_LIMIT = 0.90
+SATURATION_REASONS = {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
 CYCLE_DIAGNOSTICS = {
     "network_limited",
     "rtt_limited",
@@ -335,10 +336,7 @@ def qualify_cycle_arm(window, scenario, references, profile, *, methodology_vers
     reasons = set(window.get("generator_limit_reasons") or [])
     if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
         verdicts.append("fixture_exhausted")
-    elif window.get("verdict") == "generator_limited" or reasons - {
-        "process_cpu_at_or_near_capacity",
-        "lua_worker_saturation",
-    }:
+    elif window.get("verdict") == "generator_limited" or reasons - SATURATION_REASONS:
         verdicts.append("generator_evidence_invalid")
     if window.get("warmup_verdict") != "pass":
         verdicts.append("warmup_unverified")

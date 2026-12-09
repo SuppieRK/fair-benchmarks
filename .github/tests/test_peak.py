@@ -113,6 +113,7 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
     assert json.loads((window / "window.json").read_bytes())["verdict"] == result["verdict"]
 
 
+@pytest.mark.parametrize("generator_at_capacity", (False, True))
 @pytest.mark.parametrize(
     ("warmup_verdict", "measurements", "postflight_fails", "expected_status", "expected_goodput"),
     [
@@ -143,6 +144,7 @@ def test_run_warms_and_measures_one_profile(
     postflight_fails,
     expected_status,
     expected_goodput,
+    generator_at_capacity,
 ):
     calls = []
 
@@ -181,6 +183,8 @@ def test_run_warms_and_measures_one_profile(
             if verdict == "execution_failed":
                 raise subprocess.TimeoutExpired("generator", seconds)
             window = {"verdict": verdict, "goodput": goodput}
+            if generator_at_capacity and path.name.startswith("measurement-"):
+                window["diagnostic_flags"] = ["generator_limited"]
             write_json(path / "window.json", window)
             return window
 
@@ -193,6 +197,8 @@ def test_run_warms_and_measures_one_profile(
     monkeypatch.setattr(peak, "ZrkWindows", Windows)
     monkeypatch.setattr(peak, "measure_peak", partial(peak.measure_peak, session_factory=factory))
     result = harness_main(["run", *RUN_ARGUMENTS, "--out", str(tmp_path)])
+    if expected_status == "measured" and generator_at_capacity:
+        expected_status = "infrastructure_limited"
     assert result == int(expected_status != "measured")
     expected_calls = []
     for attempt in range(1, max(1, len(measurements)) + 1):
@@ -210,6 +216,9 @@ def test_run_warms_and_measures_one_profile(
     outcome = json.loads(report_path.read_bytes())
     assert outcome["status"] == expected_status
     assert outcome["median_goodput"] == expected_goodput
+    assert outcome["limits"] == (
+        ["generator_limited"] if generator_at_capacity and measurements else []
+    )
     assert [row["verdict"] for row in outcome["windows"]] == [row[0] for row in measurements]
     assert all((report_path.parent / row["evidence"]).is_file() for row in outcome["windows"])
     for attempt in range(1, len(measurements) + 1):

@@ -957,6 +957,11 @@ def validate_fixture_recipe(scenario, load_profile, profile, contract):
 def expected_load_fields(cohort, profile):
     scenario = cohort["scenario"]
     load_profile = cohort["load_profile"]
+    legacy_fields = {"fixture_rate", "fixture_rows_per_connection"}
+    if cohort["methodology_version"] >= 8 and legacy_fields & (
+        load_profile.keys() | profile.keys()
+    ):
+        raise ValueError(f"Retired fixture settings in continuous load evidence for {scenario}")
     expected = {
         **take(
             load_profile,

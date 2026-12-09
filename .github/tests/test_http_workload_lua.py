@@ -68,43 +68,6 @@ response(200, headers, "ok\n", 2, 1, "drain", 12340, true)
     assert evidence == {"measured": ["2", "0", "0"], "drain": ["0", "2", "0"]}
 
 
-def test_json_uses_connection_lanes_and_legal_json_whitespace(tmp_path, replay):
-    rows = [
-        (
-            '{"fixture":1}',
-            '{"accepted":8,"clicks":2,"durationMsTotal":10,"idSum":1,"noteBytes":16}',
-        ),
-        (
-            '{"fixture":2}',
-            '{"accepted":8,"clicks":2,"durationMsTotal":10,"idSum":2,"noteBytes":16}',
-        ),
-        (
-            '{"fixture":3}',
-            '{"accepted":8,"clicks":0,"durationMsTotal":11,"idSum":3,"noteBytes":18}',
-        ),
-    ]
-    write_rows(tmp_path / "1.tsv", rows)
-    evidence = replay(
-        "json",
-        r"""
-assert(request(0, 0) == '{"fixture":1}')
-assert(request(2, 0) == '{"fixture":2}')
-assert(request(0, 1) == '{"fixture":3}')
-assert(request(2, 1) == nil)
-local reply = [[{"id\u0053um":3,"noteBytes":18,"durationMsTotal":11,"clicks":-0,"accepted":8}]]
-response(200, json, reply, 0, 1, "measured", 20000, false)
-local wrong = '{"accepted":8,\v"clicks":2,"durationMsTotal":10,"idSum":2,"noteBytes":16}'
-response(200, json, wrong, 2, 0, "drain", 20000, false)
-""",
-        tmp_path,
-        "sharded",
-    )
-    assert evidence == {"measured": ["1", "0", "0"], "drain": ["0", "1", "0"]}
-
-    counters = {row[0]: row[-1] for row in read_rows(tmp_path / "worker-1.window.tsv")}
-    assert counters == {"measured": str(len(rows[2][0])), "drain": "0"}
-
-
 def test_download_compares_the_bytes_and_required_length(tmp_path, replay):
     files = tmp_path / "files"
     files.mkdir()
@@ -146,32 +109,30 @@ response(200, json, '{"page":2}', 0, 1, "drain", 12000, false)
 
 
 def test_upload_receipt_keeps_sequence_after_missing_response(tmp_path, replay):
-    directory = tmp_path / "1"
-    directory.mkdir()
-    for name in ("first", "other", "third"):
-        (directory / name).write_bytes(name.encode())
-    write_rows(
-        directory / CORPUS_FILE,
-        [(name, "multipart/form-data", name, 5, "digest") for name in ("first", "other", "third")],
-    )
+    from harness.http_templates import RECIPE, expected_upload, write_upload_templates
+
+    seed = "a61b" * 8
+    templates = tmp_path / "templates"
+    write_upload_templates(templates, seed)
+    name, size, digest, _ = expected_upload(seed, 0, 1)
+    reply = json.dumps({"id": name, "bytes": size, "sha256": digest})
     evidence = replay(
         "upload",
-        """
-assert(request(0, 0) == "first")
-assert(request(2, 0) == "other")
-assert(request(0, 1) == "third")
-assert(request(2, 1) == nil)
+        f"""
+assert(request(0, 0) ~= request(2, 0))
+assert(request(0, 0) ~= request(0, 1))
+assert(request(2, 4294967296) == nil)
 window_failure(0, 0, "measured", "read_errors")
-response(201, json, '{"id":"third","bytes":5,"sha256":"digest"}', 0, 1, "measured", 12000, false)
+response(201, json, {json.dumps(reply)}, 0, 1, "measured", 12000, false)
 """,
-        tmp_path,
-        "sharded",
+        templates / CORPUS_FILE,
+        RECIPE,
     )
     assert evidence == {"measured": ["0", "0", "1"], "drain": ["0", "0", "0"]}
     assert "read_errors=1" in [fields[-2] for fields in read_rows(tmp_path / "worker-1.window.tsv")]
-    assert (tmp_path / "worker-1.receipts").read_bytes() == (
-        b'0\t1\tmeasured\t12000\t{"id":"third","bytes":5,"sha256":"digest"}\0'
-    )
+    assert (
+        tmp_path / "worker-1.receipts"
+    ).read_bytes() == f"0\t1\tmeasured\t12000\t{reply}\0".encode()
 
 
 def test_seeded_json_wraps_templates_with_distinct_typed_values(tmp_path, replay):
@@ -200,7 +161,8 @@ def test_seeded_json_wraps_templates_with_distinct_typed_values(tmp_path, replay
         assert all(
             1 <= event["id"] <= 2147483647 and 0 <= event["durationMs"] <= 60000 for event in events
         )
-        answer = json.dumps(json.dumps(event_receipt(events)))
+        receipt = json.dumps(event_receipt(events), indent=1).replace('"idSum"', r'"id\u0053um"')
+        answer = json.dumps(receipt)
         replies.append(
             f'response(200, json, {answer}, {connection}, {sequence}, "measured", 12340, false)'
         )

@@ -46,11 +46,14 @@ from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
 from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
 from harness.verify import SCENARIOS
-from harness.window_quality import steal_shares, steal_verdict
+from harness.window_quality import (
+    GENERATOR_SHARE_LIMIT,
+    SATURATION_REASONS,
+    steal_shares,
+    steal_verdict,
+)
 from harness.zrk_build import checked_zrk
 
-CAPACITY_LIMIT = 0.9
-SATURATION_REASONS = {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
 HTTP_ORIGIN = "${BENCHMARK_HTTP_ORIGIN}"
 RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
 HTTP_ROUTES = {
@@ -547,9 +550,10 @@ class ZrkWindows:
                 "cpu_limits_unavailable": self.cpu_limits["cpu_capacity"] is None,
                 "response_capture_failure": bool(summary["errors"]["capture_errors"]),
                 "process_cpu_at_or_near_capacity": (
-                    summary["measurement_cpu_share_upper_bound"] >= CAPACITY_LIMIT
+                    summary["measurement_cpu_share_upper_bound"] >= GENERATOR_SHARE_LIMIT
                 ),
-                "lua_worker_saturation": summary["verification_thread_share"] >= CAPACITY_LIMIT,
+                "lua_worker_saturation": summary["verification_thread_share"]
+                >= GENERATOR_SHARE_LIMIT,
             }
             summary["generator_limit_reasons"] = [
                 reason for reason, active in limits.items() if active
@@ -620,7 +624,7 @@ def capacity_diagnostics(window):
             window.get("verification_thread_share", 0),
             window.get("sender_cpu_share", 0),
         )
-        >= CAPACITY_LIMIT
+        >= GENERATOR_SHARE_LIMIT
     ):
         flags.append("generator_limited")
     if (steal := steal_verdict(window.get("target_steal_share"))) != "pass":
@@ -768,6 +772,7 @@ def collect_windows(pairs, session, driver, scenario, workspace, measurements, w
                 "evidence": f"windows/{measurement.path.name}/window.json",
                 "verdict": window["verdict"],
                 "goodput": window["goodput"],
+                "diagnostic_flags": window.get("diagnostic_flags", []),
             }
         )
         if window["verdict"] == "execution_failed":
@@ -938,11 +943,15 @@ def run_peak(adapter, config, workspace, session_factory):
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
         status = run_status(measurements, warmups, valid, failure, interruption_status)
+        limits = sorted({flag for window in measurements for flag in window["diagnostic_flags"]})
+        if status == "measured" and limits:
+            status = "infrastructure_limited"
         outcome = {
             "status": status,
             "warmups": warmups,
             "windows": measurements,
             "median_goodput": median(valid) if valid else None,
+            "limits": limits,
             "failure": failure,
         }
         write_json(evidence / "result.json", outcome)

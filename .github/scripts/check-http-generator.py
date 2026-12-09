@@ -25,7 +25,7 @@ def fixture_storage(path):
 
 def exercise(binary, workspace, scenario, cpus, endpoint, session):
     workspace.mkdir()
-    config = Namespace(scenario=scenario, concurrency=16, load_cpus=cpus, fixture_rate=1)
+    config = Namespace(scenario=scenario, concurrency=16, load_cpus=cpus)
     driver = ZrkWindows(config, workspace, executable=binary, seed="c7" * 16)
     evidence = []
     # Keep the seed, connections and phase name fixed to check template reuse

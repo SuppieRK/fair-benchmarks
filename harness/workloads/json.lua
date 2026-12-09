@@ -81,20 +81,14 @@ function init(args)
     window, args = dofile(args[2]).open(args, workerId)
     corpus = {}
     local path = assert(args[1], "pass the JSON corpus path after the URL")
-    if args[2] == "seeded-http-v2" then
-        local seed = assert(args[3])
-        seedA, seedB = tonumber(seed:sub(1, 8), 16), tonumber(seed:sub(9, 16), 16)
-    end
-    sharded = args[2] == "sharded"
-    if sharded then
-        path = path .. "/" .. workerId .. ".tsv"
-    end
+    assert(args[2] == "seeded-http-v2", "JSON requires seeded templates")
+    local seed = assert(args[3])
+    seedA, seedB = tonumber(seed:sub(1, 8), 16), tonumber(seed:sub(9, 16), 16)
     for line in io.lines(path) do
         local body, expected = line:match("^([^\t]+)\t([^\t]+)$")
         local request = wrk.format("POST", nil, {["Content-Type"] = "application/json", ["Accept-Encoding"] = "identity"}, body)
         table.insert(corpus, {
-            request = not seedA and request or nil,
-            fragments = seedA and eventFragments(request) or nil,
+            fragments = eventFragments(request),
             body_bytes = #body,
             answer = assert(parseAnswer(expected), "malformed expected JSON answer")
         })
@@ -103,26 +97,21 @@ function init(args)
 end
 
 function request(connection, sequence)
-    if seedA then
-        if sequence > 4294967295 then return nil end
-        local f = corpus[window.cyclic_slot(connection, sequence, #corpus)].fragments
-        local first, second, duration = eventValues(connection, sequence)
-        return f[1] .. first .. f[2] .. duration .. f[3] .. second .. f[4]
-    end
-    local fixture = corpus[window:shard_slot(connection, sequence)]
-    return fixture and fixture.request
+    if sequence > 4294967295 then return nil end
+    local f = corpus[window.cyclic_slot(connection, sequence, #corpus)].fragments
+    local first, second, duration = eventValues(connection, sequence)
+    return f[1] .. first .. f[2] .. duration .. f[3] .. second .. f[4]
 end
 
 function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
-    local slot = seedA and window.cyclic_slot(connection, sequence, #corpus) or window:shard_slot(connection, sequence)
-    local fixture = corpus[slot]
+    local fixture = corpus[window.cyclic_slot(connection, sequence, #corpus)]
     local actual = parseAnswer(body)
-    if seedA and actual then
+    if actual then
         local first, second, duration = eventValues(connection, sequence)
         actual.idSum = actual.idSum - first - second + 2000000003
         actual.durationMsTotal = actual.durationMsTotal - duration + 10000
     end
-    local valid = status == 200 and fixture and window.headers(headers, duplicates, "application/json")
+    local valid = status == 200 and window.headers(headers, duplicates, "application/json")
         and matches(actual, fixture.answer)
-    window:record(phase, valid, latency_ns, #body, nil, fixture and fixture.body_bytes)
+    window:record(phase, valid, latency_ns, #body, nil, fixture.body_bytes)
 end
