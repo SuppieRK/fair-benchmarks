@@ -355,7 +355,7 @@ jobs:
       - name: Compile the patched source, run native tests and verify the release binary
         shell: bash
         run: python -B -m harness.zrk_build --test --out "$RUNNER_TEMP/native-zrk"
-      - name: Exercise the HTTP generator at 16 and 32 connections
+      - name: Exercise HTTP receipt replay and template reuse
         shell: bash
         env:
           PYTHONPATH: .

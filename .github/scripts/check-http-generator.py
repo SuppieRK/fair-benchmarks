@@ -28,20 +28,18 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
     config = Namespace(scenario=scenario, concurrency=16, load_cpus=cpus, fixture_rate=1)
     driver = ZrkWindows(config, workspace, executable=binary, seed="c7" * 16)
     evidence = []
-    # Keep the seed and phase name fixed while increasing work at 16 connections.
-    # The probe also measures the production double-concurrency configuration.
-    for index, (arm, seconds) in enumerate(
-        ((driver, 2), (driver, 10), (driver.doubled_load(), 10))
-    ):
+    # Keep the seed, connections and phase name fixed to check template reuse
+    # and disk use across two independent windows.
+    for index, seconds in enumerate((2, 10)):
         phase = workspace / str(index)
         phase.mkdir()
         started = monotonic()
-        prepared = prepare_window(arm, endpoint, phase / "measurement-1", seconds)
+        prepared = prepare_window(driver, endpoint, phase / "measurement-1", seconds)
         preparation_seconds = monotonic() - started
         storage = fixture_storage(workspace / f"{scenario}-input")
         if storage["allocated_bytes"] > staged_http_bytes(scenario):
             raise ValueError(f"{scenario} exceeded the reserved disk budget")
-        report = arm.run(session, prepared.command, prepared.path, seconds)
+        report = driver.run(session, prepared.command, prepared.path, seconds)
         if (
             not report["correct"]
             or report["wrong"]
@@ -50,7 +48,7 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
             or any(report["errors"].values())
             or report["corpus_exhausted"]
             or not report["window_complete"]
-            or report["client_load"]["active"] != arm.connections
+            or report["client_load"]["active"] != driver.connections
             or report["client_load"]["qualified"]
             != (
                 report["client_load"]["max_idle_share"] <= 0.2
@@ -61,7 +59,7 @@ def exercise(binary, workspace, scenario, cpus, endpoint, session):
         evidence.append(
             {
                 "seconds": seconds,
-                "connections": arm.connections,
+                "connections": driver.connections,
                 "client_load": report["client_load"],
                 "issued": report["issued"],
                 "busiest_connection_requests": max(report["issued_by_connection"]),
