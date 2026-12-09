@@ -39,10 +39,7 @@ def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates
     assert "generator_limited" in window["diagnostic_flags"]
 
 
-@pytest.mark.parametrize("fail_probe", (False, True))
-def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate(
-    tmp_path, monkeypatch, fail_probe
-):
+def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeypatch):
     import json
     import tarfile
     from contextlib import contextmanager
@@ -98,14 +95,12 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
             (directory / "build-test.txt").write_text(f"pinned {scenario}")
 
         def prepare(self, endpoint, destination, scenario, spec):
-            name, seconds, doubled = spec
-            if fail_probe and doubled:
-                raise OSError("probe fixture unavailable")
+            name, seconds = spec
             path = destination / name
             path.mkdir()
 
             def run(session, command, path, seconds):
-                events.append((scenario, name, seconds, doubled))
+                events.append((scenario, name, seconds))
                 return {"verdict": "pass", "goodput": 5, "goodput_count": seconds * 5}
 
             driver = SimpleNamespace(run=run, connections=4, threads=1, version="test")
@@ -126,27 +121,21 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         order,
         generator_host=host,
     )
-    assert code == int(fail_probe)
-    baselines = [e[0] for e in events if len(e) == 4 and e[1] == "measurement-1"]
-    assert baselines == order
-    if not fail_probe:
-        arms = [e[-1] for e in events if len(e) == 4]
-        assert arms == sorted(arms)
+    assert code == 0
+    assert [event for event in events if len(event) == 3] == [
+        item
+        for position, scenario in enumerate(order)
+        for item in ((scenario, "warmup-1", 5 if position else 10), (scenario, "measurement-1", 10))
+    ]
     assert events[0] == ("open", tuple(order))
     assert events[-1] == ("close",)
-    assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
+    assert len([e for e in events if e == ("upload-reset",)]) == 2
     with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
 
         def read(name):
             return json.load(archive.extractfile("evidence/" + name))
 
         assert read("launch.json")["order"] == order
-        if fail_probe:
-            outcome = read(f"workloads/{order[0]}/result.json")
-            assert outcome["status"] == "execution_failed"
-            assert outcome["median_goodput"] == outcome["windows"][0]["goodput"] == 5
-            assert read(f"workloads/{order[-1]}/result.json")["median_goodput"] == 5
-            return
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
         for position, scenario in enumerate(order):
             prefix = f"workloads/{scenario}/"
@@ -160,5 +149,4 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
             assert read(prefix + "result.json")["windows"] == [
                 {"evidence": "windows/measurement-1/window.json", "verdict": "pass", "goodput": 5}
             ]
-            assert read(prefix + "windows/probe-1/window.json")["goodput"] == 5
             assert read(prefix + "generator-host.json")["cpu_ids"] == [0]

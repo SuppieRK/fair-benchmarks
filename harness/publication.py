@@ -34,14 +34,16 @@ from harness.http_window import (
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
-from harness.peak import FIXTURE_RECIPES, window_seed
+from harness.peak import CONTINUOUS_FIXTURE_RECIPES, FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity, verify_request_bytes
+from harness.peak_messages import sender_telemetry
 from harness.receipt_replay import (
     latency_matches,
     native_replays,
     verified_download_drain,
     verify_connection_times,
 )
+from harness.resource_timeline import public_resource_sample as public_sample
 from harness.run_bundle import inspect_bundle, installed_build_identity
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
 from harness.scoring import (
@@ -57,6 +59,7 @@ from harness.window_cpu import (
     clock_drift_ns,
     measured_cpu_share,
     target_interval,
+    target_pressure,
     traffic_cpu_share,
     traffic_edges,
 )
@@ -300,33 +303,6 @@ def public_timeline(data):
     return read_resource_journal(io.BytesIO(data.encode() if isinstance(data, str) else data))
 
 
-def public_sample(record):
-    fields = ("pid", "start_time_ticks", "cpu_seconds", "rss_kib", "peak_rss_kib")
-    values = record.get("values", {})
-    process = take(values.get("workload_process", {}), fields)
-    return {
-        **take(
-            record,
-            ("kind", "phase", "sample_finished_monotonic_ns", "clock_ticks_per_second"),
-        ),
-        "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
-        "process": process,
-        "resources": take(
-            values,
-            (
-                "host_cpu_ticks",
-                "allocated_cpu_ticks",
-                "host_memory_bytes",
-                "guest_oom_kill_count",
-                "cgroup_memory.current",
-                "cgroup_memory.peak",
-                "tcp_counters",
-                "tcp_extended_counters",
-            ),
-        ),
-    }
-
-
 def startup_receipt_matches(record, seed, contract):
     payload, expected = startup_events(seed, 1)
     if record["representative_request"] != {
@@ -543,29 +519,6 @@ def sample_window(documents, sample, cpu_context):
     return public_window(documents, name, window, cpu_context)
 
 
-def sender_telemetry(data, native):
-    try:
-        start, cutoff, at, cpu, write, ack = map(int, data.split())
-    except AttributeError, ValueError:
-        return None
-    if (
-        start != native.get("start_ns")
-        or cutoff != native.get("cutoff_ns")
-        or not start < cutoff <= at <= native.get("drain_end_ns", -1)
-        or not 0 <= cpu <= at - start + 1_000_000
-        or min(write, ack) < 0
-        or write + ack > cutoff - start
-    ):
-        return None
-    return {
-        "cpu_seconds": cpu / 1e9,
-        "sample_after_cutoff_ns": at - cutoff,
-        "write_wait_seconds": write / 1e9,
-        "ack_wait_seconds": ack / 1e9,
-        "one_core_share_upper": min(1.0, cpu / (cutoff - start)),
-    }
-
-
 def native_cpu_ticks(point, timeline, cpus):
     resources = point["resources"]
     if "allocated_cpu_ticks" not in resources:
@@ -743,7 +696,13 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     shares = native_target_steal(context, window, interval, summary)
     profile = document(documents, PROFILE_DOCUMENT)
     if context.get("target_contract_version", 0) >= 4 and profile.get("scenario") == "websocket":
-        sender = sender_telemetry(documents.get(prefix + "sender.tsv"), native)
+        sender = sender_telemetry(
+            documents.get(prefix + "sender.tsv") or b"",
+            native,
+            concurrency=profile["concurrency"]
+            if profile.get("fixture_recipe") == CONTINUOUS_FIXTURE_RECIPES["websocket"]
+            else None,
+        )
         summary["sender"] = sender
         summary["sender_cpu_share"] = sender["one_core_share_upper"] if sender else None
     # Retain invocation-wide warnings for diagnostics. Capacity gates below
@@ -783,6 +742,17 @@ def summarize_window_cpu(documents, name, window, cpu_context, summary):
             strict=current,
             require_exchanges=current,
         )
+        cpu = summary["measured_target_cpu"]
+        if cpu and any(
+            "server_receive_queue" in row["resources"]
+            for row in cpu_context.get("target_timeline", ())
+        ):
+            summary["target_pressure"] = target_pressure(
+                cpu_context["target_timeline"],
+                cpu["target_interval_ns"],
+                cpu,
+                window["measured_seconds"],
+            )
     shares = steal_shares(window.get("target_before", {}), window.get("target_after", {}))
     if cpu_context and cpu_context.get("target_contract_version") in (3, 4, 5, 6):
         summary["target_invocation_steal_by_cpu"] = shares
@@ -996,8 +966,9 @@ def expected_load_fields(cohort, profile):
     }
     if cohort.get("target_contract_version", 0) >= 6:
         expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
-    if cohort.get("target_contract_version", 0) >= 5 and scenario in FIXTURE_RECIPES:
-        required = FIXTURE_RECIPES[scenario]
+    recipes = CONTINUOUS_FIXTURE_RECIPES if cohort["methodology_version"] >= 8 else FIXTURE_RECIPES
+    if cohort.get("target_contract_version", 0) >= 5 and scenario in recipes:
+        required = recipes[scenario]
         if (
             load_profile.get("fixture_recipe") != required
             or profile.get("fixture_recipe") != required
@@ -1006,7 +977,7 @@ def expected_load_fields(cohort, profile):
     validate_fixture_recipe(
         scenario, load_profile, profile, cohort.get("target_contract_version", 0)
     )
-    if cohort["methodology_version"] == 7:
+    if cohort["methodology_version"] >= 7:
         rate = cycle_fixture_rate(scenario, load_profile)
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
@@ -1095,7 +1066,7 @@ def workload_result(documents, details, digest, cohort, *, control, include_prob
             cpu_context,
             load_profile,
             control or not include_probe,
-            cycle=cohort["methodology_version"] == 7,
+            cycle=cohort["methodology_version"] >= 7,
         )
     checked_median(windows, result.get("median_goodput"))
     qualify_measurement_windows(windows, cohort, details.get("target") or {}, control=control)
@@ -1249,8 +1220,10 @@ def collect_launches(directory, cohort, adapters, expected_launches):
 
 def publish_launches(release, asset, cohort, launches, codes, expected_launches, control=None):
     result = combine_launches(launches, codes, expected_launches)
-    if cohort["methodology_version"] == 7 and control is None:
-        result["qualification"] = cycle_qualification(result["windows"])
+    if cohort["methodology_version"] >= 7 and control is None:
+        result["qualification"] = cycle_qualification(
+            result["windows"], methodology_version=cohort["methodology_version"]
+        )
         result["eligible_windows"] &= not result["qualification"]["flags"]
     result["telemetry"] = [
         take(record, ("launch", "runner_timelines", "target_timeline", "replay"))
@@ -1396,7 +1369,7 @@ def collect_scenario(directory, scenario, identity, release):
 
 def check_cycle(cohort, identity):
     if (
-        cohort.get("methodology_version") != 7
+        cohort.get("methodology_version") not in (7, 8)
         or any(cohort.get(key) != value for key, value in identity.items())
         or not SHA256.fullmatch(cohort.get("methodology_sha256", ""))
         or not SHA256.fullmatch(cohort.get("harness_revision", ""))
@@ -2170,7 +2143,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     target_phases = recorded_target_phases(
         target, deployment, cohort, launch, expected, prepared, process
     )
-    probe = number in (2, 5)
+    probe = cohort["methodology_version"] == 7 and number in (2, 5)
     session_phase, workload_phases, probe_phases = cycle_generator_phases(
         metadata, cohort, launch, probe
     )

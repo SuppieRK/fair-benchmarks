@@ -20,7 +20,7 @@ from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import LEGACY_RECIPE as OLD_MESSAGE_RECIPE
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
-from harness.message_templates import prepare_templates, request_id
+from harness.message_templates import WEBSOCKET_RECIPE, prepare_templates, request_id
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
 from harness.peak_messages import prepare_messages, room_report, signing_key, webhook_report
@@ -386,11 +386,13 @@ def http_recipe(contract):
     return http_templates.RECIPE if contract >= 5 else http_templates.LEGACY_RECIPE
 
 
-def message_recipe(contract):
+def message_recipe(contract, scenario=None, methodology=7):
+    if scenario == "websocket" and methodology >= 8:
+        return WEBSOCKET_RECIPE
     return MESSAGE_RECIPE if contract >= 5 else OLD_MESSAGE_RECIPE
 
 
-def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract):
+def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract, methodology):
     sec = sample["measured_seconds"]
     with TemporaryDirectory() as temp:
         path = Path(temp)
@@ -403,7 +405,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 phase_seed,
                 signing_key(seed),
                 sample["concurrency"],
-                message_recipe(contract),
+                message_recipe(contract, scenario, methodology),
             )
         else:
             prepare_messages(scenario, path, phase_seed, run_seed=seed, rate=rate, seconds=sec)
@@ -428,6 +430,8 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                     row[3] = row[3].replace(original, id_)
         admissions, frames, sent = [], [], []
         if scenario == "websocket":
+            publisher = "publisher-0" if methodology >= 8 else "publisher"
+            sender_tag = "0\t" if methodology >= 8 else ""
             alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
             peers = {alpha: ["a", "b"], beta: ["c"], empty: []}
             (dest / "subscriptions.tsv").write_text(
@@ -453,14 +457,16 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                     raw = base64_json({**json.loads(body), "type": "message"})
                     frames.append(f"{peer}\t{acknowledged}\t{raw}\n")
                 raw = base64_json(dict(type="published", id=id_, recipients=len(peers[room])))
-                frames.append(f"publisher\t{acknowledged}\t{raw}\n")
+                frames.append(f"{publisher}\t{acknowledged}\t{raw}\n")
                 writing = f"\t{at}" if contract >= 6 else ""
                 sent.append(f"{id_}\t{write_end}\tsent{writing}\n")
             if contract >= 6:
-                (dest / "sender-loop.tsv").write_text(f"cutoff\t{cutoff - 1}\t{cutoff}\n")
+                (dest / "sender-loop.tsv").write_text(
+                    f"{sender_tag}cutoff\t{cutoff - 1}\t{cutoff}\n"
+                )
                 write_wait = sum(int(row.split()[1]) - int(row.split()[3]) for row in sent)
                 (dest / "sender.tsv").write_text(
-                    f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t{write_wait}\t0\n"
+                    f"{sender_tag}{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t{write_wait}\t0\n"
                 )
             (dest / "send-outcomes.tsv").write_text("".join(sent))
         else:
@@ -568,7 +574,7 @@ def time_http_fixture(files, sample, scenario, seed, measured):
     )
 
 
-def native_window(scenario, sample, at, name, seed, contract=2):
+def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
     seconds = sample["measured_seconds"]
     end = at + seconds
     start, cutoff, drain = (t * 10**9 for t in (at, end, end + 1))
@@ -621,7 +627,11 @@ def native_window(scenario, sample, at, name, seed, contract=2):
     }
 
     if scenario in ("webhook", "websocket"):
-        files.update(message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract))
+        files.update(
+            message_fixture(
+                scenario, seed, name, sample, start, cutoff, drain, contract, methodology
+            )
+        )
         if scenario == "websocket" and 4 <= contract < 6:
             files["sender.tsv"] = (
                 f"{start}\t{cutoff}\t{cutoff + 500}\t{(cutoff - start) // 10}\t0\t0\n".encode()
@@ -749,8 +759,11 @@ def native_window(scenario, sample, at, name, seed, contract=2):
     return files
 
 
-def with_phase_markers(journal, entries):
+def with_phase_markers(journal, entries, *, queued=None):
     rows = [json.loads(line) for line in journal.splitlines()]
+    if queued is not None:
+        for row in rows:
+            row["values"]["server_receive_queue"] = [int(queued), 4]
     for path, window in entries.items():
         if not path.endswith("/window.json"):
             continue
@@ -887,7 +900,16 @@ def reference_fixture(base, reference):
 
 
 def cycle_artifacts(
-    root, *, probes=(100, 100), edit=None, through=6, bundles=False, contract=None, manifest=False
+    root,
+    *,
+    probes=(100, 100),
+    edit=None,
+    through=6,
+    bundles=False,
+    contract=None,
+    manifest=False,
+    methodology=7,
+    queued=True,
 ):
     bundles = bundles or contract in (3, 4, 5, 6)
     contract = contract or (3 if bundles else 2)
@@ -944,7 +966,7 @@ def cycle_artifacts(
         "revision": REVISION,
         "github_run_id": "128",
         "github_run_attempt": "2",
-        "methodology_version": 7,
+        "methodology_version": methodology,
         "methodology_sha256": "a" * 64,
         "harness_revision": "b" * 64,
         "adapters": [ADAPTER],
@@ -965,7 +987,9 @@ def cycle_artifacts(
         for scenario in ("json", "upload"):
             cohort["load_profiles"][scenario]["fixture_recipe"] = http_recipe(contract)
         for scenario in ("webhook", "websocket"):
-            cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(contract)
+            cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(
+                contract, scenario, methodology
+            )
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -1037,7 +1061,7 @@ def cycle_artifacts(
                 cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
         probe_starts = {}
-        if bundles and i in (2, 5):
+        if bundles and methodology == 7 and i in (2, 5):
             workload_starts = {key: start + 5 + pos * 25 for pos, key in enumerate(order)}
             probe_starts = {key: start + 185 + pos * 23 for pos, key in enumerate(order)}
         run_id = f"{i:032x}"
@@ -1227,7 +1251,9 @@ def cycle_artifacts(
             if contract >= 4 and scenario in ("json", "upload"):
                 entries[prefix + "profile.json"]["fixture_recipe"] = http_recipe(contract)
             if contract >= 4 and scenario in ("webhook", "websocket"):
-                entries[prefix + "profile.json"]["fixture_recipe"] = message_recipe(contract)
+                entries[prefix + "profile.json"]["fixture_recipe"] = message_recipe(
+                    contract, scenario, methodology
+                )
             baseline_rate = fixture_goodput(scenario, contract)
             entries[prefix + "result.json"] = {
                 "status": "measured",
@@ -1265,7 +1291,7 @@ def cycle_artifacts(
                 "measured_seconds": warmup,
                 "goodput_count": int(baseline_rate * warmup),
             }
-            if i in (2, 5):
+            if methodology == 7 and i in (2, 5):
                 rate = probes[0 if i == 2 else 1] if scenario == "health" else baseline_rate
                 entries[prefix + "windows/probe-1/window.json"] = {
                     **sample,
@@ -1288,13 +1314,21 @@ def cycle_artifacts(
                     end = at + sample_window["measured_seconds"] + 1
                     entries[directory_name + "phase.json"] = phase_span(at, end)
                     for file, value in native_window(
-                        scenario, sample_window, at, name, cohort["seeds"][scenario], contract
+                        scenario,
+                        sample_window,
+                        at,
+                        name,
+                        cohort["seeds"][scenario],
+                        contract,
+                        methodology,
                     ).items():
                         entries[directory_name + file] = value
                     at = end + int(contract >= 6)
         if contract >= 6:
             journal = "target/target-resources.ndjson"
-            target[journal] = with_phase_markers(target[journal], entries)
+            target[journal] = with_phase_markers(
+                target[journal], entries, queued=queued if methodology >= 8 else None
+            )
             entries["remote-target.tar.gz"] = packed(target)
         if edit:
             for scenario in order:
@@ -1320,6 +1354,7 @@ def qualify_snapshot(snapshot):
 
     contract = snapshot["cycle"].get("target_contract_version", 2)
     policy = snapshot["scoring"]
+    policy["methodology_version"] = snapshot["methodology_version"]
     snapshot["conclusion"] = "success"
     qualification = {
         "harness_revision": snapshot["harness_revision"],
@@ -1388,11 +1423,22 @@ if __name__ == "__main__":
             "control"
         ]["wheelhouse_sha256"]
         build_snapshot(cycle, root / "release-cycle", measured, policy, main_sequence=5)
+        continuous = root / "continuous-input"
+        cycle_artifacts(continuous, contract=6, methodology=8)
+        restore_checkpoints(continuous, 2)
+        build_snapshot(
+            continuous,
+            root / "release-continuous",
+            measured,
+            read_json(Path("site/scoring.json")),
+            main_sequence=5,
+        )
         write_json(
             Path(sys.argv[1]),
             [
                 read_json(root / "release/snapshot.json"),
                 read_json(root / "release-v2/snapshot.json"),
                 read_json(root / "release-cycle/snapshot.json"),
+                {**read_json(root / "release-continuous/snapshot.json"), "run_id": 130},
             ],
         )

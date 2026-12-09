@@ -29,8 +29,8 @@ def test_cycle_replays_identical_corpora_at_two_distinct_launch_origins(tmp_path
     root = tmp_path / "benchmark-stage"
     inputs = cycle_inputs.StagedInputs(root, read_json(root / "stage.json"))
     for scenario in profiles:
-        spec = ("measurement-1", 10, False)
-        workspace = root / cycle_inputs.stage_key(scenario, *spec[:2])
+        spec = ("measurement-1", 10)
+        workspace = root / cycle_inputs.stage_key(scenario, *spec)
         source = workspace / "evidence" / spec[0]
         manifest = source / "staged-inputs.sha256"
         checksums = {}
@@ -101,9 +101,15 @@ def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, mon
     monkeypatch.setattr(cycle_inputs, "staged_bytes", record)
     monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
     cycle_inputs.check_fixture_disk(tmp_path, profiles)
-    # Both also stage a ten-second probe.
-    assert visits.count(("catalog", 10)) == 2
-    assert visits.count(("health", 10)) == 3
+    assert visits.count(("catalog", 10)) == 1
+    assert visits.count(("health", 10)) == 2
+
+
+def test_websocket_preflight_reserves_the_template_pool():
+    from harness.message_templates import TEMPLATE_COUNT, WEBSOCKET_RECIPE
+
+    profile = {"fixture_recipe": WEBSOCKET_RECIPE}
+    assert cycle_inputs.staged_bytes("websocket", profile, 10) == TEMPLATE_COUNT * (4096 + 1024)
 
 
 def test_v7_corpus_capacity_allows_explicit_profile_overrides():

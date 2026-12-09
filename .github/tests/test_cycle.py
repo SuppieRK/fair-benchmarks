@@ -14,10 +14,7 @@ def test_recordable_order_and_workload_timings():
     for launch, order in enumerate(orders):
         for index, _ in enumerate(order):
             windows = window_plan(profile, launch, index)
-            assert windows[:2] == [
-                ("warmup-1", 5 if launch == 0 or index else 10, False),
-                ("measurement-1", 5 if launch == 0 else 10, False),
-            ]
-            assert windows[2:] == (
-                [("warmup-probe-1", 5, True), ("probe-1", 10, True)] if launch in (2, 5) else []
+            assert windows == (
+                ("warmup-1", 5 if launch == 0 or index else 10),
+                ("measurement-1", 5 if launch == 0 else 10),
             )

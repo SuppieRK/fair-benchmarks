@@ -6,10 +6,26 @@ from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, we
 
 LEGACY_RECIPE = "seeded-messages-v1"
 RECIPE = "seeded-messages-v2"
-RECIPES = (LEGACY_RECIPE, RECIPE)
+WEBSOCKET_RECIPE = "seeded-websocket-v3"
+RECIPES = (LEGACY_RECIPE, RECIPE, WEBSOCKET_RECIPE)
 RECIPE_FILE = "message-recipe.txt"
 # Eight-row size blocks and five-request signature groups both fit in 120 rows.
 TEMPLATE_COUNT = 120
+PUBLISHES_PER_SOCKET = 8
+
+
+def publisher_depths(concurrency):
+    lanes = (concurrency + PUBLISHES_PER_SOCKET - 1) // PUBLISHES_PER_SOCKET
+    depth, extra = divmod(concurrency, lanes)
+    return [depth + (lane < extra) for lane in range(lanes)]
+
+
+def message_lane(id_):
+    return int(id_[-16:-12], 16)
+
+
+def lane_suffix(lane, lanes):
+    return f"-{lane}" if lanes > 1 else ""
 
 
 def prepare_templates(workload, root, seed, key, concurrency, recipe=RECIPE):
@@ -52,8 +68,10 @@ def observed_rows(directory, workload):
     key = bytes.fromhex((directory / "signing-key.txt").read_text()) if webhook else None
     column = 0 if webhook else 1
     lane_count = int(concurrency) if webhook else 1
+    if not webhook and recipe == WEBSOCKET_RECIPE:
+        lane_count = len(publisher_depths(int(concurrency)))
     for id_, _ in iter_rows(directory / "admitted.tsv"):
-        lane, sequence = int(id_[-16:-12], 16), int(id_[-12:], 16)
+        lane, sequence = message_lane(id_), int(id_[-12:], 16)
         if lane >= lane_count or sequence != next_sequence.get(lane, 0):
             raise ValueError("Unexpected message sequence in admission log")
         next_sequence[lane] = sequence + 1
@@ -66,4 +84,8 @@ def observed_rows(directory, workload):
         if webhook:
             row[2] = webhook_signature(key, row[-1], row[1])
             row[3] = row[3].replace(original, id_)
+        elif suffix := lane_suffix(lane, lane_count):
+            room = row[2]
+            row[2] += suffix
+            row[-1] = row[-1].replace(f'"room":"{room}"', f'"room":"{row[2]}"')
         yield row

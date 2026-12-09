@@ -241,8 +241,8 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     const methodology = html("methodology");
     assert.match(methodology, /whole machine/i);
     assert.match(methodology, /Start six fresh candidate processes/);
-    assert.match(methodology, /launches 2 and 5 finish all seven baseline workloads first/i);
-    assert.match(methodology, /1\.15 or higher/);
+    assert.match(methodology, /Clients keep offering work throughout the window/);
+    assert.doesNotMatch(methodology, /doubl(?:ed|e)[ -](?:load|concurrency)/i);
     assert.match(methodology, /lowest and highest give the 95% interval/);
     assert.match(html("methodology"), /id="workloads"/);
     assert.match(html("methodology"), /verified subscriber deliveries per second/);
@@ -253,7 +253,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     run.scenarios.health.anchor = { after: {status: "failed", asset: "anchor-after--health.tar.gz", sha256: digest} };
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
     if (external) {
-      const fixture = readSnapshots(external).find(({ schema }) => schema === 2);
+      const fixture = readSnapshots(external).find(({ schema, cycle }) => schema === 2 && !cycle);
       assert.equal(fixture.server.version, "7.0.0");
       assert.deepEqual(latestServerRuns([fixture]), []);
     }
@@ -303,6 +303,12 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       assert.match(cyclePage, /Launch 3 ·/);
       assert.match(cyclePage, /Launch 4 ·/);
       assert.match(html(), /<span class="sr-only">Rank <\/span>1/);
+      const current = readSnapshots(external).find(({methodology_version}) => methodology_version === 8);
+      writeFileSync(input, JSON.stringify([current]));
+      build(input);
+      const currentPage = html("runs","130-2","java","javalin");
+      assert.match(currentPage, /Launches with target pressure/);
+      assert.doesNotMatch(currentPage, /Double-concurrency probe ratio/);
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

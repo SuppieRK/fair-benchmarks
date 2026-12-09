@@ -6,7 +6,6 @@ import shutil
 import signal
 import subprocess
 from contextlib import contextmanager, suppress
-from copy import copy
 from dataclasses import dataclass
 from itertools import chain
 from math import ceil
@@ -17,7 +16,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from harness import http_templates
-from harness.client_load import IdleLimits
+from harness.client_load import IdleLimits, continuous_idle_limits
 from harness.corpus import CORPUS_FILE, fixed_seed
 from harness.host_inventory import (
     check_cpu_cores,
@@ -40,9 +39,9 @@ from harness.measure import (
     websocket_endpoint,
 )
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
-from harness.message_templates import prepare_templates
+from harness.message_templates import WEBSOCKET_RECIPE, prepare_templates, publisher_depths
 from harness.peak_http import HttpFixtures, offered_json, verify_request_bytes
-from harness.peak_messages import room_report, signing_key, webhook_report
+from harness.peak_messages import room_report, sender_telemetry, signing_key, webhook_report
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
@@ -79,11 +78,6 @@ def add_arguments(command):
     command.add_argument("--load-cpus", type=integer_list, required=True)
     command.add_argument("--seconds", type=int, default=4)
     command.add_argument("--warmup-seconds", type=int)
-    command.add_argument(
-        "--probe-order",
-        choices=("baseline-first", "probe-first"),
-        help="Pair every scored window with a warmed window at double concurrency",
-    )
     command.add_argument("--repeat", type=int, default=1)
     command.add_argument(
         "--fixture-rate", type=int, help="Capacity to prepare unique input fixtures for, per second"
@@ -311,7 +305,11 @@ class MessageWindows:
         check_cpu_cores(config.load_cpus)
         self.config = config
         self.threads = None
-        self.connections = 5 if config.scenario == "websocket" else None
+        self.connections = (
+            1 + 4 * len(publisher_depths(config.concurrency))
+            if config.scenario == "websocket"
+            else None
+        )
         self.seed = fixed_seed(
             config.scenario, seed or os.environ.get(f"BENCH_{config.scenario.upper()}_SEED")
         )
@@ -320,19 +318,16 @@ class MessageWindows:
         self.version = "Gatling 3.16.1" if config.scenario == "webhook" else "JDK WebSocket client"
         self.prefix = (*affinity, *(gatling or build_gatling(os.environ, workspace, evidence)))
 
-    def doubled_load(self):
-        probe = copy(self)
-        probe.config = copy(self.config)
-        probe.config.concurrency *= 2
-        return probe
-
     def prepare(self, endpoint, path, seconds):
         config = self.config
         path.mkdir()
         seed = window_seed(self.seed, path)
         group_size = 8 if config.scenario == "websocket" else 5
         input_rate = ceil(fixture_rate(config) / group_size) * group_size
-        prepare_templates(config.scenario, path, seed, signing_key(self.seed), config.concurrency)
+        recipe = WEBSOCKET_RECIPE if config.scenario == "websocket" else MESSAGE_RECIPE
+        prepare_templates(
+            config.scenario, path, seed, signing_key(self.seed), config.concurrency, recipe
+        )
         if config.scenario == "webhook":
             command = gatling_command(
                 self.prefix,
@@ -378,7 +373,7 @@ class MessageWindows:
                 closed=True,
                 require_headers=True,
                 verify_signatures=True,
-                idle_limits=IdleLimits.from_profile(vars(config)),
+                idle_limits=continuous_idle_limits(config.scenario, vars(config)),
             )
             if config.scenario == "webhook"
             else room_report(
@@ -386,7 +381,7 @@ class MessageWindows:
                 seconds,
                 closed=True,
                 concurrency=config.concurrency,
-                idle_limits=IdleLimits.from_profile(vars(config)),
+                idle_limits=continuous_idle_limits(config.scenario, vars(config)),
             )
         )
         record_native_phase_markers(path, report.get("window"))
@@ -397,6 +392,14 @@ class MessageWindows:
             **observed,
             **report,
         }
+        if config.scenario == "websocket":
+            sender = sender_telemetry(
+                (path / "sender.tsv").read_bytes(), report["window"], concurrency=config.concurrency
+            )
+            if sender is None:
+                raise ValueError("Missing WebSocket sender CPU evidence")
+            summary["sender"] = sender
+            summary["sender_cpu_share"] = sender["one_core_share_upper"]
         return finish_window(summary, path)
 
 
@@ -424,11 +427,6 @@ class ZrkWindows:
             if config.scenario in {"upload", "download", "catalog"}
             else None
         )
-
-    def doubled_load(self):
-        probe = copy(self)
-        probe.connections *= 2
-        return probe
 
     def prepare(self, endpoint, path, seconds):
         config = self.config
@@ -594,10 +592,10 @@ def window_failure(window):
         return "verification_failed"
     if window.get("exit_code"):
         return "execution_failed"
-    if (window.get("client_load") or {}).get("qualified") is False:
-        return "insufficient_client_load"
     if window.get("target_overload") or any(window.get("errors", {}).values()):
         return "failed"
+    if (window.get("client_load") or {}).get("qualified") is False:
+        return "insufficient_client_load"
     return None
 
 
@@ -611,6 +609,7 @@ def classify_capacity(window):
         or max(
             window.get("measurement_cpu_share_upper_bound", window["generator_busy"]),
             window.get("verification_thread_share", 0),
+            window.get("sender_cpu_share", 0),
         )
         >= CAPACITY_LIMIT
     ):
@@ -666,6 +665,14 @@ def record_download_cache(session, path):
         raise
     finally:
         write_json(path / "download-cache.json", {**details, "start": started, "end": timestamp()})
+
+
+def workload_window(session, driver, prepared, scenario):
+    if scenario == "upload":
+        write_json(prepared.path / "upload-reset.json", session.reset_uploads())
+    if scenario == "download":
+        record_download_cache(session, prepared.path)
+    return record_window(driver, session, prepared)
 
 
 class BenchmarkInterrupted(Exception):
@@ -731,39 +738,19 @@ def record_pair(session, driver, measurement, warmup, scenario):
 
 
 def prepare_pairs(config, driver, endpoint, windows, warmup_seconds):
-    arms = [(driver, "measurement", "warmup")]
-    order = getattr(config, "probe_order", None)
-    if order:
-        arms.append((driver.doubled_load(), "probe", "warmup-probe"))
-    if order == "probe-first":
-        arms.reverse()
     for attempt in range(1, config.repeat + 1):
-        for arm, name, warmup_name in arms:
-            measurement = prepare_window(
-                arm, endpoint, windows / f"{name}-{attempt}", config.seconds
-            )
-            warmup = prepare_window(
-                arm, endpoint, windows / f"{warmup_name}-{attempt}", warmup_seconds
-            )
-            yield arm, name, measurement, warmup
-        arms.reverse()
+        measurement = prepare_window(
+            driver, endpoint, windows / f"measurement-{attempt}", config.seconds
+        )
+        warmup = prepare_window(driver, endpoint, windows / f"warmup-{attempt}", warmup_seconds)
+        yield measurement, warmup
 
 
-def collect_windows(pairs, session, scenario, workspace, measurements, warmups):
-    probes = []
-    for arm, name, measurement, prepared_warmup in pairs:
-        warmed, window = record_pair(session, arm, measurement, prepared_warmup, scenario)
+def collect_windows(pairs, session, driver, scenario, workspace, measurements, warmups):
+    for measurement, prepared_warmup in pairs:
+        warmed, window = record_pair(session, driver, measurement, prepared_warmup, scenario)
         if window is None:
             release_prepared_inputs(workspace)
-        if name == "probe":
-            probe = {"verdict": "warmup_failed", "warmup_verdict": warmed["verdict"]}
-            if window is not None:
-                probe.update(
-                    verdict=window["verdict"],
-                    evidence=f"windows/{measurement.path.name}/window.json",
-                )
-            probes.append(probe)
-            continue
         warmups.append(
             {
                 "evidence": f"windows/{prepared_warmup.path.name}/window.json",
@@ -781,7 +768,6 @@ def collect_windows(pairs, session, scenario, workspace, measurements, warmups):
         )
         if window["verdict"] == "execution_failed":
             break
-    return probes
 
 
 def run_windows(
@@ -806,8 +792,9 @@ def run_windows(
         remaining = pairs(target.benchmark_endpoint)
         first = next(remaining)
         prep_seconds = monotonic() - started
-        pair_count = config.repeat * (2 if getattr(config, "probe_order", None) else 1)
-        required = pair_count * (config.seconds + warmup_seconds) + (pair_count - 1) * prep_seconds
+        required = (
+            config.repeat * (config.seconds + warmup_seconds) + (config.repeat - 1) * prep_seconds
+        )
         staged = chain((first,), remaining)
     opening = monotonic()
     with session.running(config.scenario, seed=driver.seed) as endpoint:
@@ -816,10 +803,12 @@ def run_windows(
                 "Measured setup and fixture preparation leave insufficient target lease"
             )
         prepared = staged if staged is not None else pairs(endpoint)
-        return collect_windows(prepared, session, config.scenario, workspace, measurements, warmups)
+        collect_windows(
+            prepared, session, driver, config.scenario, workspace, measurements, warmups
+        )
 
 
-def run_status(measurements, warmups, probes, valid, failure, interruption_status):
+def run_status(measurements, warmups, valid, failure, interruption_status):
     verdicts = {window["verdict"] for window in measurements}
 
     if interruption_status is not None:
@@ -828,8 +817,6 @@ def run_status(measurements, warmups, probes, valid, failure, interruption_statu
         status = "execution_failed"
     elif any(warmup["verdict"] != "pass" for warmup in warmups):
         status = "warmup_failed"
-    elif any(probe["verdict"] != "pass" for probe in probes):
-        status = "concurrency_probe_failed"
     elif "verification_failed" in verdicts:
         status = "verification_failed"
     else:
@@ -850,6 +837,7 @@ FIXTURE_RECIPES = {
     "webhook": MESSAGE_RECIPE,
     "websocket": MESSAGE_RECIPE,
 }
+CONTINUOUS_FIXTURE_RECIPES = {**FIXTURE_RECIPES, "websocket": WEBSOCKET_RECIPE}
 
 
 def run_peak(adapter, config, workspace, session_factory):
@@ -867,7 +855,7 @@ def run_peak(adapter, config, workspace, session_factory):
         "adapter": f"{adapter.language}/{adapter.name}",
         "mode": "closed-loop",
         "concurrency": config.concurrency,
-        **vars(IdleLimits.from_profile(vars(config))),
+        **vars(continuous_idle_limits(config.scenario, vars(config))),
         "fixture_rate": fixture_rate(config),
         "seconds": config.seconds,
         "repetitions": config.repeat,
@@ -880,11 +868,11 @@ def run_peak(adapter, config, workspace, session_factory):
     }
     if not external:
         profile["traffic_path"] = "loopback"
-    if config.scenario in FIXTURE_RECIPES:
-        profile["fixture_recipe"] = FIXTURE_RECIPES[config.scenario]
+    if config.scenario in CONTINUOUS_FIXTURE_RECIPES:
+        profile["fixture_recipe"] = CONTINUOUS_FIXTURE_RECIPES[config.scenario]
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
-    measurements, warmups, probes = [], [], []
+    measurements, warmups = [], []
     failure = None
     interruption_status = None
     try:
@@ -926,7 +914,7 @@ def run_peak(adapter, config, workspace, session_factory):
                 load_cpus=config.load_cpus,
                 bundle_dir=config.target_bundles,
             )
-        probes = run_windows(
+        run_windows(
             config,
             workspace,
             session,
@@ -946,12 +934,11 @@ def run_peak(adapter, config, workspace, session_factory):
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
-        status = run_status(measurements, warmups, probes, valid, failure, interruption_status)
+        status = run_status(measurements, warmups, valid, failure, interruption_status)
         outcome = {
             "status": status,
             "warmups": warmups,
             "windows": measurements,
-            **({"concurrency_probes": probes} if probes else {}),
             "median_goodput": median(valid) if valid else None,
             "failure": failure,
         }

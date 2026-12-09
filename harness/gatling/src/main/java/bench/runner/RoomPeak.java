@@ -6,6 +6,7 @@ import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
+import java.io.BufferedWriter;
 import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
@@ -15,7 +16,6 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
@@ -24,10 +24,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -42,9 +45,11 @@ final class RoomPeak {
     private record Frame(long receivedAt, String text) {}
     private record SocketEvent(long occurredAt, String kind, String detail) {}
     private record Window(long start, long cutoff, long drainEnd) {}
-    private record Publish(String id, int recipients, String body) {}
+    private record Publish(String id, String room, int deliveryMask, String body) {}
     private record SendOutcome(long completedAt, String status) {}
     private record SenderReading(long sampledAt, long cpuNanos) {}
+    private record Sender(int lane, String suffix, Peer peer, PublishSlots slots) {}
+    private record SenderResult(String resources, String terminal) {}
 
     private static FutureTask<SenderReading> sampleSenderAtCutoff(long cutoff, long sender, long initialCpu) {
         var metrics = ManagementFactory.getThreadMXBean();
@@ -56,8 +61,9 @@ final class RoomPeak {
         Thread.ofPlatform().daemon().name("sender-cutoff").start(sample);
         return sample;
     }
-    private record Membership(String peer, String room) {}
-    private record PendingPublish(int recipients, long admittedAt) {}
+    private static final int ACK = 1;
+    private static final int FIRST_SUBSCRIBER = 2;
+    private record PendingPublish(Publish fixture, long admittedAt, AtomicInteger seen) {}
 
     static final class PublishSlots {
         private final Semaphore slots;
@@ -72,53 +78,79 @@ final class RoomPeak {
             return remaining > 0 && slots.tryAcquire(remaining, TimeUnit.NANOSECONDS);
         }
 
-        void admit(String id, int recipients, long admittedAt) {
-            if (pending.putIfAbsent(id, new PendingPublish(recipients, admittedAt)) != null) {
-                throw new IllegalStateException("Publish ID already pending: " + id);
+        void admit(Publish fixture, long admittedAt) {
+            var record = new PendingPublish(fixture, admittedAt, new AtomicInteger());
+            if (pending.putIfAbsent(fixture.id(), record) != null) {
+                throw new IllegalStateException("Publish ID already pending: " + fixture.id());
             }
         }
 
-        void accept(String text, long receivedAt) {
+        void accept(String text, long receivedAt, int bit) {
             try {
                 var message = JSON.readTree(text);
-                if (message == null || !message.isObject() || message.size() != 3
-                        || !message.path("type").asString("").equals("published")) {
+                if (message == null || !message.isObject() || !message.path("id").isString()) {
                     return;
                 }
-                var recipients = message.path("recipients");
-                var id = message.path("id");
-                if (!id.isString() || !recipients.isIntegralNumber() || !recipients.canConvertToInt()) {
+                var id = message.path("id").asString();
+                var publish = pending.get(id);
+                if (publish == null || receivedAt <= publish.admittedAt()) {
                     return;
                 }
-                var publish = pending.get(id.asString());
-                if (publish != null && receivedAt > publish.admittedAt() && recipients.asInt() == publish.recipients()
-                        && pending.remove(id.asString(), publish)) {
+                var fixture = publish.fixture();
+                int expected = ACK | fixture.deliveryMask();
+                if ((bit & expected) == 0) {
+                    return;
+                }
+                if (bit == ACK) {
+                    var recipients = message.path("recipients");
+                    if (message.size() != 3 || !message.path("type").asString("").equals("published")
+                            || !recipients.isIntegralNumber() || !recipients.canConvertToInt()
+                            || recipients.asInt() != Integer.bitCount(fixture.deliveryMask())) {
+                        return;
+                    }
+                } else if (message.size() != 4 || !message.path("type").asString("").equals("message")
+                        || !message.path("payload").isString()
+                        || !message.path("room").asString("").equals(fixture.room())) {
+                    return;
+                }
+                if (publish.seen().updateAndGet(flags -> flags | bit) == expected
+                        && pending.remove(id, publish)) {
                     slots.release();
                 }
             } catch (JacksonException _) {
-                // Receipt verification reports malformed acknowledgments from the retained frames.
+                // Receipt verification reports malformed frames from the retained evidence.
             }
         }
     }
 
     private static final class Peer implements WebSocket.Listener {
         private final PrintWriter receipts;
+        private final Path receiptPath;
         private final List<SocketEvent> events = new ArrayList<>();
         private final CompletableFuture<Frame> subscription = new CompletableFuture<>();
         private final StringBuilder fragments = new StringBuilder();
         private final String name;
         private final WebSocket socket;
         private final PublishSlots publishSlots;
+        private final int completionBit;
         private boolean awaitingSubscription;
         private long captureEnd = Long.MAX_VALUE;
         private boolean sealed;
 
-        Peer(HttpClient client, URI uri, String name, boolean subscriber, PublishSlots publishSlots, PrintWriter receipts) {
-            this.receipts = receipts;
+        Peer(HttpClient client, URI uri, String name, boolean subscriber, PublishSlots publishSlots, int completionBit, Path directory)
+                throws IOException {
+            receiptPath = directory.resolve("received-" + name + ".tsv");
+            receipts = new PrintWriter(new BufferedWriter(Files.newBufferedWriter(receiptPath, UTF_8), 128 * 1024));
             this.name = name;
             this.publishSlots = publishSlots;
+            this.completionBit = completionBit;
             awaitingSubscription = subscriber;
-            socket = client.newWebSocketBuilder().buildAsync(uri, this).orTimeout(5, TimeUnit.SECONDS).join();
+            try {
+                socket = client.newWebSocketBuilder().buildAsync(uri, this).orTimeout(5, TimeUnit.SECONDS).join();
+            } catch (RuntimeException failure) {
+                receipts.close();
+                throw failure;
+            }
         }
 
         String subscribe(String room) {
@@ -138,19 +170,21 @@ final class RoomPeak {
             sealed = true;
         }
 
-        private synchronized Frame recordFrame(String text) {
+        private synchronized void recordFrame(String text) {
             long time = System.nanoTime();
             if (sealed || time >= captureEnd) {
-                return null;
+                return;
             }
             var frame = new Frame(time, text);
             if (awaitingSubscription) {
                 awaitingSubscription = false;
                 subscription.complete(frame);
             } else {
+                if (publishSlots != null) {
+                    publishSlots.accept(frame.text(), frame.receivedAt(), completionBit);
+                }
                 receipts.println(name + "\t" + time + "\t" + encode(text));
             }
-            return frame;
         }
 
         private synchronized boolean recordEvent(String kind, String detail) {
@@ -168,10 +202,7 @@ final class RoomPeak {
             if (last) {
                 String text = fragments.toString();
                 fragments.setLength(0);
-                var frame = recordFrame(text);
-                if (frame != null && publishSlots != null) {
-                    publishSlots.accept(frame.text(), frame.receivedAt());
-                }
+                recordFrame(text);
             }
             connection.request(1);
             return null;
@@ -203,119 +234,171 @@ final class RoomPeak {
         Path directory = Path.of(args[0]);
         URI endpoint = URI.create(args[1]);
         int seconds = Integer.parseInt(args[2]);
-        var slots = new PublishSlots(Integer.parseInt(args[3]));
+        int concurrency = Integer.parseInt(args[3]);
         var rooms = Files.readString(directory.resolve("rooms.tsv"), UTF_8).strip().split("\t");
         if (rooms.length != 3 || new HashSet<>(List.of(rooms)).size() != 3) {
             throw new IllegalArgumentException("Expected three distinct WebSocket room names");
         }
-        var memberships = List.of(new Membership("a", rooms[0]), new Membership("b", rooms[0]),
-                new Membership("c", rooms[1]));
-        var roomSizes = new HashMap<String, Integer>();
-        for (String room : rooms) {
-            roomSizes.put(room, 0);
+        var roomMasks = Map.of(rooms[0], FIRST_SUBSCRIBER | (FIRST_SUBSCRIBER << 1),
+                rooms[1], FIRST_SUBSCRIBER << 2, rooms[2], 0);
+        var fixtures = fixtures(directory, roomMasks);
+        if (!Files.isRegularFile(directory.resolve("message-recipe.txt"))) {
+            throw new IllegalArgumentException("Expected seeded WebSocket templates");
         }
-        memberships.forEach(member -> roomSizes.merge(member.room(), 1, Integer::sum));
-        var fixtures = fixtures(directory, roomSizes);
-        boolean templated = Files.exists(directory.resolve("message-recipe.txt"));
+        int publishers = Math.ceilDiv(concurrency, 8);
         var peers = new ArrayList<Peer>();
-        try (var client = HttpClient.newHttpClient();
-             var receipts = new PrintWriter(Files.newBufferedWriter(directory.resolve("received.tsv"), UTF_8))) {
+        try (var client = HttpClient.newHttpClient()) {
             try {
-                for (var member : memberships) {
-                    peers.add(new Peer(client, endpoint, member.peer(), true, null, receipts));
-                }
-                peers.add(new Peer(client, endpoint, "observer", false, null, receipts));
-                var publisher = new Peer(client, endpoint, "publisher", false, slots, receipts);
-                peers.add(publisher);
+                peers.add(new Peer(client, endpoint, "observer", false, null, 0, directory));
+                var senders = new ArrayList<Sender>();
                 var subscriptionAcks = new ArrayList<String>();
-                for (int i = 0; i < memberships.size(); i++) {
-                    subscriptionAcks.add(peers.get(i).subscribe(memberships.get(i).room()));
+                for (int lane = 0; lane < publishers; lane++) {
+                    int depth = concurrency / publishers + (lane < concurrency % publishers ? 1 : 0);
+                    var slots = new PublishSlots(depth);
+                    String suffix = publishers == 1 ? "" : "-" + lane;
+                    for (int member = 0; member < 3; member++) {
+                        String name = String.valueOf((char) ('a' + member)) + suffix;
+                        var peer = new Peer(client, endpoint, name, true, slots,
+                                FIRST_SUBSCRIBER << member, directory);
+                        peers.add(peer);
+                        subscriptionAcks.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + suffix));
+                    }
+                    var peer = new Peer(client, endpoint, "publisher-" + lane, false, slots, ACK, directory);
+                    senders.add(new Sender(lane, suffix, peer, slots));
+                    peers.add(peer);
                 }
                 Files.write(directory.resolve("subscriptions.tsv"), subscriptionAcks, UTF_8);
-                try (var admissions = Files.newBufferedWriter(directory.resolve("admitted.tsv"), UTF_8);
-                     var outcomes = Files.newBufferedWriter(directory.resolve("send-outcomes.tsv"), UTF_8)) {
-                    var metrics = ManagementFactory.getThreadMXBean();
-                    long initialCpu = metrics.isThreadCpuTimeEnabled() ? metrics.getCurrentThreadCpuTime() : -1;
-                    long start = System.nanoTime();
-                    long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
-                    var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
-                    var sample = sampleSenderAtCutoff(cutoff, Thread.currentThread().threadId(), initialCpu);
-                    long ackWait = 0;
-                    long writeWait = 0;
-                    peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
-                    Files.writeString(directory.resolve("window.tsv"),
-                            window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
-                    long sequence = 0;
-                    boolean canPublish = true;
-                    String exitReason = "exhausted";
-                    long finalOperationStart = start;
-                    while (canPublish && (templated || sequence < fixtures.size())) {
-                        long waiting = System.nanoTime();
-                        finalOperationStart = waiting;
-                        boolean available = slots.acquireBefore(cutoff);
-                        long admittedAt = System.nanoTime();
-                        ackWait += Math.max(0, Math.min(cutoff, admittedAt) - waiting);
-                        if (!available || admittedAt >= cutoff) {
-                            exitReason = "cutoff";
-                            break;
-                        }
-                        var fixture = publishFixture(fixtures, sequence, templated);
-                        sequence++;
-                        slots.admit(fixture.id(), fixture.recipients(), admittedAt);
-                        admissions.write(fixture.id() + "\t" + admittedAt + "\n");
-                        long writing = System.nanoTime();
-                        finalOperationStart = writing;
-                        var outcome = send(publisher, fixture, window);
-                        writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
-                        outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status() + "\t" + writing + "\n");
-                        canPublish = outcome.status().equals("sent");
-                    }
-                    long loopEnd = System.nanoTime();
-                    Files.writeString(directory.resolve("sender-loop.tsv"),
-                            (canPublish ? exitReason : "send_failed") + "\t" + finalOperationStart + "\t" + loopEnd + "\n", UTF_8);
-                    var reading = sample.get();
-                    Files.writeString(directory.resolve("sender.tsv"), start + "\t" + cutoff + "\t"
-                            + reading.sampledAt() + "\t" + reading.cpuNanos() + "\t"
-                            + writeWait + "\t" + ackWait + "\n", UTF_8);
-                    await(window.drainEnd());
-                }
+                runSenders(directory, seconds, senders, peers, fixtures);
             } finally {
                 peers.forEach(Peer::seal);
                 peers.forEach(peer -> peer.socket.abort());
+                peers.forEach(peer -> peer.receipts.close());
                 client.shutdownNow();
                 writeSocketEvents(directory, peers);
             }
-            if (receipts.checkError()) {
-                throw new IOException("Failed to retain WebSocket frame evidence");
+            try (var receipts = Files.newOutputStream(directory.resolve("received.tsv"))) {
+                for (var peer : peers) {
+                    if (peer.receipts.checkError()) {
+                        throw new IOException("Failed to retain WebSocket frame evidence for " + peer.name);
+                    }
+                    Files.copy(peer.receiptPath, receipts);
+                    Files.delete(peer.receiptPath);
+                }
             }
         }
     }
 
-    private static Publish publishFixture(List<Publish> fixtures, long sequence, boolean templated) {
-        var fixture = fixtures.get((int) (sequence % fixtures.size()));
-        if (!templated) {
-            return fixture;
+    private static void runSenders(Path directory, int seconds, List<Sender> senders, List<Peer> peers,
+                                   List<Publish> fixtures)
+            throws IOException, InterruptedException, ExecutionException {
+        var nativeFiles = Files.createDirectory(directory.resolve("writers"));
+        try (var executor = Executors.newFixedThreadPool(senders.size())) {
+            long start = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
+            long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
+            var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
+            peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
+            Files.writeString(directory.resolve("window.tsv"),
+                    window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
+            var futures = new ArrayList<Future<SenderResult>>();
+            for (var sender : senders) {
+                futures.add(executor.submit(() -> runSender(nativeFiles, sender, window, fixtures)));
+            }
+            try (var admissions = Files.newOutputStream(directory.resolve("admitted.tsv"));
+                 var outcomes = Files.newOutputStream(directory.resolve("send-outcomes.tsv"));
+                 var resources = Files.newBufferedWriter(directory.resolve("sender.tsv"), UTF_8);
+                 var terminals = Files.newBufferedWriter(directory.resolve("sender-loop.tsv"), UTF_8)) {
+                for (int lane = 0; lane < senders.size(); lane++) {
+                    var result = futures.get(lane).get();
+                    String prefix = lane + "\t";
+                    resources.write(prefix + result.resources());
+                    terminals.write(prefix + result.terminal());
+                    Path admitted = nativeFiles.resolve("admitted-" + lane);
+                    Path written = nativeFiles.resolve("outcomes-" + lane);
+                    Files.copy(admitted, admissions);
+                    Files.copy(written, outcomes);
+                    Files.delete(admitted);
+                    Files.delete(written);
+                }
+            }
+            await(window.drainEnd());
         }
-        var id = MessageTemplate.id(fixture.id(), 0, sequence);
-        return new Publish(id, fixture.recipients(), fixture.body().replace(fixture.id(), id));
+        Files.delete(nativeFiles);
     }
 
-    private static List<Publish> fixtures(Path directory, Map<String, Integer> roomSizes) throws IOException {
+    private static SenderResult runSender(Path directory, Sender sender, Window window,
+                                           List<Publish> fixtures)
+            throws IOException, InterruptedException, ExecutionException {
+        try (var admissions = Files.newBufferedWriter(directory.resolve("admitted-" + sender.lane()), UTF_8);
+             var outcomes = Files.newBufferedWriter(directory.resolve("outcomes-" + sender.lane()), UTF_8)) {
+            await(window.start());
+            var metrics = ManagementFactory.getThreadMXBean();
+            long initialCpu = metrics.isThreadCpuTimeEnabled() ? metrics.getCurrentThreadCpuTime() : -1;
+            long cutoff = window.cutoff();
+            var sample = sampleSenderAtCutoff(cutoff, Thread.currentThread().threadId(), initialCpu);
+            long ackWait = 0;
+            long writeWait = 0;
+            long sequence = 0;
+            String exitReason = "cutoff";
+            long finalOperationStart = window.start();
+            while (true) {
+                long waiting = System.nanoTime();
+                finalOperationStart = waiting;
+                boolean available = sender.slots().acquireBefore(cutoff);
+                long admittedAt = System.nanoTime();
+                ackWait += Math.max(0, Math.min(cutoff, admittedAt) - Math.min(cutoff, waiting));
+                if (!available || admittedAt >= cutoff) {
+                    break;
+                }
+                var fixture = publishFixture(fixtures, sender, sequence++);
+                sender.slots().admit(fixture, admittedAt);
+                long writing = System.nanoTime();
+                finalOperationStart = writing;
+                var outcome = send(sender.peer(), fixture, window, writing);
+                writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
+                admissions.write(fixture.id() + "\t" + admittedAt + "\n");
+                outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status()
+                        + "\t" + writing + "\n");
+                if (!outcome.status().equals("sent")) {
+                    exitReason = "send_failed";
+                    break;
+                }
+            }
+            long loopEnd = System.nanoTime();
+            var reading = sample.get();
+            return new SenderResult(
+                    window.start() + "\t" + cutoff + "\t" + reading.sampledAt() + "\t" + reading.cpuNanos()
+                            + "\t" + writeWait + "\t" + ackWait + "\n",
+                    exitReason + "\t" + finalOperationStart + "\t" + loopEnd + "\n");
+        }
+    }
+
+    private static Publish publishFixture(List<Publish> fixtures, Sender sender, long sequence) {
+        var fixture = fixtures.get((int) ((sender.lane() * 8L + sequence) % fixtures.size()));
+        var id = MessageTemplate.id(fixture.id(), sender.lane(), sequence);
+        String room = fixture.room() + sender.suffix();
+        String body = fixture.body().replace(fixture.id(), id);
+        if (!sender.suffix().isEmpty()) {
+            body = body.replace("\"room\":\"" + fixture.room() + "\"", "\"room\":\"" + room + "\"");
+        }
+        return new Publish(id, room, fixture.deliveryMask(), body);
+    }
+
+    private static List<Publish> fixtures(Path directory, Map<String, Integer> roomMasks) throws IOException {
         var fixtures = new ArrayList<Publish>();
         var ids = new HashSet<String>();
         for (String line : Files.readAllLines(directory.resolve("corpus.tsv"), UTF_8)) {
             var fields = line.split("\t", 4);
-            var count = roomSizes.get(fields[2]);
-            if (count == null || !ids.add(fields[1])) {
+            var mask = roomMasks.get(fields[2]);
+            if (mask == null || !ids.add(fields[1])) {
                 throw new IllegalArgumentException("Invalid WebSocket fixture: " + fields[1]);
             }
-            fixtures.add(new Publish(fields[1], count, fields[3]));
+            fixtures.add(new Publish(fields[1], fields[2], mask, fields[3]));
         }
         return fixtures;
     }
 
-    private static SendOutcome send(Peer publisher, Publish fixture, Window window) {
-        long remaining = Math.max(0, window.drainEnd() - System.nanoTime());
+    private static SendOutcome send(Peer publisher, Publish fixture, Window window, long writing) {
+        long remaining = Math.max(0, window.drainEnd() - writing);
         try {
             publisher.send(fixture.body(), Math.min(TimeUnit.SECONDS.toNanos(2), remaining));
             return new SendOutcome(System.nanoTime(), "sent");
