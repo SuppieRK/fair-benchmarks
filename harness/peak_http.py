@@ -149,10 +149,10 @@ class HttpFixtures:
         if self.scenario == "upload":
             scratch = self.workspace / "upload-input" / path.name
             write_upload_templates(scratch, seed)
-            return scratch / CORPUS_FILE, RECIPE
+            return [scratch / CORPUS_FILE, RECIPE]
         if self.scenario == "download":
-            return (self.base / CORPUS_FILE,)
-        return (self.catalog_inputs(path) / "requests.txt",)
+            return [self.base / CORPUS_FILE]
+        return [self.catalog_inputs(path) / "requests.txt"]
 
     def upload_shard(self, directory, seed, worker, count):
         records = []

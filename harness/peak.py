@@ -828,6 +828,8 @@ def run_status(measurements, warmups, valid, failure, interruption_status):
         status = "warmup_failed"
     elif "verification_failed" in verdicts:
         status = "verification_failed"
+    elif valid and any(window.get("diagnostic_flags") for window in measurements):
+        status = "infrastructure_limited"
     else:
         status = "measured" if valid else "inconclusive"
     return status
@@ -944,8 +946,6 @@ def run_peak(adapter, config, workspace, session_factory):
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
         status = run_status(measurements, warmups, valid, failure, interruption_status)
         limits = sorted({flag for window in measurements for flag in window["diagnostic_flags"]})
-        if status == "measured" and limits:
-            status = "infrastructure_limited"
         outcome = {
             "status": status,
             "warmups": warmups,
