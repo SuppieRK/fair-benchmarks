@@ -6,31 +6,23 @@ local function totals()
 end
 
 function M.open(args, worker)
+    assert(args[1] == "closed-window-v2", "benchmark requires closed-window accounting")
     local self = setmetatable({
         path = args[3],
-        connections = assert(tonumber(args[4])),
-        workers = assert(tonumber(args[5])),
         worker = worker,
         bands = {},
         measured = {[0] = totals()},
         drain = {[0] = totals()},
     }, M)
-    self.lanes = math.floor((self.connections - worker) / self.workers) + 1
     for boundary in args[6]:gmatch("%d+") do
         self.bands[#self.bands + 1] = tonumber(boundary)
     end
-    closed_window_v2 = true
     window_done = function() self:finish() end
     local fixtures = {}
     for i = 7, #args do
         fixtures[#fixtures + 1] = args[i]
     end
     return self, fixtures
-end
-
-function M:shard_slot(connection, sequence)
-    assert(connection >= 0 and connection < self.connections and connection % self.workers + 1 == self.worker)
-    return sequence * self.lanes + math.floor(connection / self.workers) + 1
 end
 
 function M.cyclic_slot(connection, sequence, size)

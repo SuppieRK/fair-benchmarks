@@ -6,6 +6,7 @@
     "harness/benchmark_run.py",
     "harness/calibration_evidence.py",
     "harness/conformance_evidence.py",
+    "harness/docker_target.py",
     "harness/evidence_audit.py",
     "harness/publication.py",
     "harness/receipt_replay.py",

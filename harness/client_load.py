@@ -31,3 +31,10 @@ class IdleLimits:
             idle * 100 <= duration * self.max_client_idle_percent
             and longest <= self.max_client_idle_gap_ns
         )
+
+
+def continuous_idle_limits(scenario, profile):
+    # A publish slot includes the complete fan-out. The parallel writers can
+    # briefly go idle independently while the target still has queued work.
+    defaults = {"max_client_idle_percent": 25} if scenario == "websocket" else {}
+    return IdleLimits.from_profile({**defaults, **profile})

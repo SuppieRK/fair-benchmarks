@@ -56,7 +56,7 @@ def send(output, response):
     output.flush()
 
 
-def serve_target(session, reader, output, identity=None):
+def serve_target(session, reader, output, identity=None, *, execute=execute_target_operation):
     send(output, target_ready(identity))
     for line in reader:
         request = json.loads(line)
@@ -64,7 +64,7 @@ def serve_target(session, reader, output, identity=None):
         if command == "stop":
             return
         try:
-            result = execute_target_operation(session, command, request)
+            result = execute(session, command, request)
         except FAILURES as error:
             send(output, {"error": str(error) or type(error).__name__})
         else:

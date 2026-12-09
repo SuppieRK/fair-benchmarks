@@ -11,7 +11,6 @@ from harness.automation import install_java
 from harness.corpus import ROOMS, WEBHOOK, fixed_seed
 from harness.http_templates import staged_http_bytes
 from harness.measure import build_gatling, gatling_prefix, generator_java, websocket_endpoint
-from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import TEMPLATE_COUNT
 from harness.peak import (
     MessageWindows,
@@ -20,6 +19,7 @@ from harness.peak import (
     prepare_window,
     record_window_input,
     timestamp,
+    workload_windows,
 )
 from harness.runtime import ROOT, read_json, sha256_file, write_hash_manifest, write_json
 from harness.verify import SCENARIOS
@@ -29,15 +29,7 @@ STAGING_ORIGIN = "http://benchmark.invalid"  # NOSONAR(S5332) inert replay place
 GENERATOR_METADATA = "generator.json"
 GATLING_ENTRYPOINTS = {"bench/runner/WebhookSimulation.class", "bench/runner/RoomPeak.class"}
 WINDOW_INPUT = "input.json"
-PROBE_LAUNCHES = (2, 5)
 CANDIDATE_LAUNCHES = 6
-# 640 uploads/s at the shared 87,552-byte mean already exceeds 400 Mbit/s.
-# Retain the nominal request rates in profiles for historical evidence replay.
-FIXTURE_RATES = {"upload": 640, "json": 9600, "webhook": 8000, "websocket": 8000}
-
-
-def cycle_fixture_rate(scenario, profile):
-    return profile.get("fixture_rate", FIXTURE_RATES.get(scenario, 1))
 
 
 def cycle_order(seed, launch):
@@ -48,23 +40,15 @@ def cycle_order(seed, launch):
 
 def window_plan(profile, launch, position):
     warmup = profile["warmup_seconds"] if position == 0 else profile["later_warmup_seconds"]
-    windows = [
-        ("warmup-1", 5 if launch == 0 else warmup, False),
-        ("measurement-1", 5 if launch == 0 else 10, False),
-    ]
-    if launch in PROBE_LAUNCHES:
-        windows.extend((("warmup-probe-1", 5, True), ("probe-1", 10, True)))
-    return windows
+    return workload_windows(5, 5) if launch == 0 else workload_windows(warmup, profile["seconds"])
 
 
-def staged_bytes(scenario, profile, seconds):
-    nominal = cycle_fixture_rate(scenario, profile) * seconds
+def staged_bytes(scenario):
     if scenario in ("json", "upload"):
         return staged_http_bytes(scenario)
     if scenario in ("webhook", "websocket"):
         sizes = WEBHOOK if scenario == "webhook" else ROOMS
-        rows = TEMPLATE_COUNT if profile.get("fixture_recipe") == MESSAGE_RECIPE else nominal + 128
-        return rows * (max(sizes) + 1024)
+        return TEMPLATE_COUNT * (max(sizes) + 1024)
     # Catalog's two query sets and the 129 download files have fixed sizes.
     return 32 * 1024**2 if scenario in ("catalog", "download") else 0
 
@@ -97,9 +81,7 @@ def staged_schedule(profiles, order_seed):
 
 def check_fixture_disk(runner, profiles):
     schedule = staged_schedule(profiles, cycle_seeds(runner)["order"])
-    required = sum(
-        staged_bytes(scenario, profiles[scenario], seconds) for scenario, _, seconds, _ in schedule
-    )
+    required = sum(staged_bytes(scenario) for scenario, _, _ in schedule)
     available = shutil.disk_usage(runner).free
     if available < required:
         raise ValueError(
@@ -194,15 +176,11 @@ def stage_key(scenario, name, seconds):
     return f"{scenario}/{name}-{seconds}s"
 
 
-def driver_for(scenario, profile, seed, tools, workspace, *, staged, doubled):
-    config = Namespace(
-        **{**profile, "scenario": scenario, "fixture_rate": cycle_fixture_rate(scenario, profile)}
-    )
+def driver_for(scenario, profile, seed, tools, workspace, *, staged):
+    config = Namespace(**{**profile, "scenario": scenario})
     if scenario in ("webhook", "websocket"):
-        driver = MessageWindows(config, workspace, seed=seed, gatling=tools["gatling"])
-    else:
-        driver = ZrkWindows(config, workspace, seed=seed, staged=staged, executable=tools["zrk"])
-    return driver.doubled_load() if doubled else driver
+        return MessageWindows(config, workspace, seed=seed, gatling=tools["gatling"])
+    return ZrkWindows(config, workspace, seed=seed, staged=staged, executable=tools["zrk"])
 
 
 def stage_inputs(runner, profiles, identity):
@@ -212,7 +190,7 @@ def stage_inputs(runner, profiles, identity):
     tools = cycle_tools(runner)
     seeds = cycle_seeds(runner)
     order_seed = seeds.pop("order")
-    for scenario, name, seconds, doubled in staged_schedule(profiles, order_seed):
+    for scenario, name, seconds in staged_schedule(profiles, order_seed):
         workspace = root / stage_key(scenario, name, seconds)
         evidence = workspace / "evidence"
         evidence.mkdir(parents=True)
@@ -223,7 +201,6 @@ def stage_inputs(runner, profiles, identity):
             tools,
             workspace,
             staged=False,
-            doubled=doubled,
         )
         path = evidence / name
         prepared = prepare_window(driver, STAGING_ORIGIN, path, seconds)
@@ -282,7 +259,7 @@ class StagedInputs:
         )
 
     def prepare(self, endpoint, destination, scenario, spec):
-        name, seconds, doubled = spec
+        name, seconds = spec
         key = stage_key(scenario, name, seconds)
         workspace = self.root / key
         source = workspace / "evidence" / name
@@ -294,7 +271,6 @@ class StagedInputs:
                 self.record["tools"],
                 workspace,
                 staged=True,
-                doubled=doubled,
             )
         path = destination / name
         shutil.copytree(source, path, copy_function=os.link)

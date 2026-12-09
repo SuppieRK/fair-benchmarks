@@ -18,12 +18,11 @@ from harness.benchmark_hosting import (
 )
 from harness.benchmark_identity import measurement_revision
 from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
-from harness.client_load import IdleLimits
+from harness.client_load import IdleLimits, continuous_idle_limits
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
     check_fixture_disk,
-    cycle_fixture_rate,
     cycle_order,
     prepare_driver,
     stage_inputs,
@@ -37,7 +36,7 @@ from harness.host_inventory import (
     select_guest_cpus,
 )
 from harness.http_templates import MAX_CONNECTIONS
-from harness.peak import FIXTURE_RECIPES
+from harness.peak import CONTINUOUS_FIXTURE_RECIPES
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -52,7 +51,7 @@ from harness.runtime import (
 from harness.target_contract import TARGET_CONTRACT_VERSION
 from harness.verify import SCENARIOS
 
-METHODOLOGY_VERSION = 7
+METHODOLOGY_VERSION = 8
 CPU_OPTIONS = {"load_cpus", "load_cores"}
 
 
@@ -102,10 +101,10 @@ def cycle_profile(scenario, profile):
         *fixed,
         *vars(IdleLimits()),
         *CPU_OPTIONS,
-        *({"fixture_rows_per_connection"} if scenario in ("json", "upload") else set()),
         "warmup_seconds",
         "later_warmup_seconds",
         "fixture_rate",
+        "fixture_rows_per_connection",
         "concurrency",
     }
     if (
@@ -116,8 +115,10 @@ def cycle_profile(scenario, profile):
         raise ValueError(
             f"Configure one CPU selection and supported profile settings for {scenario}"
         )
-    limits = IdleLimits.from_profile(profile)
+    limits = continuous_idle_limits(scenario, profile)
     selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile, **vars(limits)}
+    selected.pop("fixture_rate", None)
+    selected.pop("fixture_rows_per_connection", None)
     if any(selected[k] != v for k, v in fixed.items()):
         raise ValueError(
             f"{scenario} requires six launches, one repetition and ten-second measurements"
@@ -134,14 +135,10 @@ def cycle_profile(scenario, profile):
     cpus = load_cpu_ids(profile, scenario)
     check_cpu_cores(cpus)
     selected.pop("load_cores", None)
-    selected["fixture_rate"] = cycle_fixture_rate(scenario, selected)
-    if scenario in FIXTURE_RECIPES:
-        if selected["concurrency"] * 2 > MAX_CONNECTIONS:
-            raise ValueError(
-                f"{scenario} exceeds the recipe connection limit at double concurrency"
-            )
-        selected.pop("fixture_rows_per_connection", None)
-        selected["fixture_recipe"] = FIXTURE_RECIPES[scenario]
+    if scenario in CONTINUOUS_FIXTURE_RECIPES:
+        if selected["concurrency"] > MAX_CONNECTIONS:
+            raise ValueError(f"{scenario} exceeds the recipe connection limit")
+        selected["fixture_recipe"] = CONTINUOUS_FIXTURE_RECIPES[scenario]
     return {**selected, "load_cpus": cpus}
 
 
@@ -241,7 +238,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
         sum(
             seconds
             for pos, work in enumerate(order)
-            for _, seconds, _ in window_plan(profiles[work], number, pos)
+            for _, seconds in window_plan(profiles[work], number, pos)
         )
         for number, order in enumerate(orders)
     ]

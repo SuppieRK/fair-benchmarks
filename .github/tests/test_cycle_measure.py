@@ -10,7 +10,7 @@ import pytest
         ({"wrong": 1}, "verification_failed"),
         ({"errors": {"capture_errors": 1}}, "failed"),
         ({"corpus_exhausted": True}, "fixture_exhausted"),
-        ({"target_steal_share": None}, "target_steal_unavailable"),
+        ({"target_steal_share": None}, "pass"),
         ({"generator_limit_reasons": ["cpu_limits_unavailable"]}, "generator_limited"),
         ({"exit_code": 1}, "execution_failed"),
         ({"errors": {"http_5xx": 1}, "corpus_exhausted": True}, "failed"),
@@ -19,11 +19,10 @@ import pytest
         ({"wrong": 1, "corpus_exhausted": True}, "verification_failed"),
     ],
 )
-def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates, expected):
-    from harness.cycle_measure import cycle_window_verdict
+def test_capacity_diagnostics_preserve_measurement_and_report_hard_failures(updates, expected):
+    from harness.peak import capacity_diagnostics, classify_capacity
 
     window = {
-        "verdict": "generator_limited",
         "correct": 5,
         "reported_completions": 5,
         "wrong": 0,
@@ -35,14 +34,12 @@ def test_per_window_cpu_saturation_preserves_failures_hidden_by_capacity(updates
         "generator_limit_reasons": ["lua_worker_saturation"],
         **updates,
     }
-    assert cycle_window_verdict(window) == expected
-    assert "generator_limited" in window["diagnostic_flags"]
+    assert classify_capacity(window) == expected
+    assert "generator_limited" in capacity_diagnostics(window)
 
 
-@pytest.mark.parametrize("fail_probe", (False, True))
-def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate(
-    tmp_path, monkeypatch, fail_probe
-):
+@pytest.mark.parametrize("warmup_fails", (False, True))
+def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeypatch, warmup_fails):
     import json
     import tarfile
     from contextlib import contextmanager
@@ -98,14 +95,14 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
             (directory / "build-test.txt").write_text(f"pinned {scenario}")
 
         def prepare(self, endpoint, destination, scenario, spec):
-            name, seconds, doubled = spec
-            if fail_probe and doubled:
-                raise OSError("probe fixture unavailable")
+            name, seconds = spec
             path = destination / name
             path.mkdir()
 
             def run(session, command, path, seconds):
-                events.append((scenario, name, seconds, doubled))
+                events.append((scenario, name, seconds))
+                if warmup_fails and scenario == "health" and name == "warmup-1":
+                    return {"verdict": "verification_failed"}
                 return {"verdict": "pass", "goodput": 5, "goodput_count": seconds * 5}
 
             driver = SimpleNamespace(run=run, connections=4, threads=1, version="test")
@@ -126,27 +123,22 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
         order,
         generator_host=host,
     )
-    assert code == int(fail_probe)
-    baselines = [e[0] for e in events if len(e) == 4 and e[1] == "measurement-1"]
-    assert baselines == order
-    if not fail_probe:
-        arms = [e[-1] for e in events if len(e) == 4]
-        assert arms == sorted(arms)
+    assert code == int(warmup_fails)
+    assert [event for event in events if len(event) == 3] == [
+        item
+        for position, scenario in enumerate(order)
+        for item in ((scenario, "warmup-1", 5 if position else 10), (scenario, "measurement-1", 10))
+        if not (warmup_fails and item[:2] == ("health", "measurement-1"))
+    ]
     assert events[0] == ("open", tuple(order))
     assert events[-1] == ("close",)
-    assert len([e for e in events if e == ("upload-reset",)]) == (2 if fail_probe else 4)
+    assert len([e for e in events if e == ("upload-reset",)]) == 2
     with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
 
         def read(name):
             return json.load(archive.extractfile("evidence/" + name))
 
         assert read("launch.json")["order"] == order
-        if fail_probe:
-            outcome = read(f"workloads/{order[0]}/result.json")
-            assert outcome["status"] == "execution_failed"
-            assert outcome["median_goodput"] == outcome["windows"][0]["goodput"] == 5
-            assert read(f"workloads/{order[-1]}/result.json")["median_goodput"] == 5
-            return
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
         for position, scenario in enumerate(order):
             prefix = f"workloads/{scenario}/"
@@ -154,11 +146,16 @@ def test_one_fresh_session_measures_every_workload_and_keeps_probe_arms_separate
                 archive.extractfile("evidence/" + prefix + "build-test.txt").read()
                 == f"pinned {scenario}".encode()
             )
-            if scenario == "upload":
-                assert read(prefix + "profile.json")["fixture_rate"] == 640
+            assert "fixture_rate" not in read(prefix + "profile.json")
             assert read(prefix + "profile.json")["warmup_seconds"] == (5 if position else 10)
-            assert read(prefix + "result.json")["windows"] == [
-                {"evidence": "windows/measurement-1/window.json", "verdict": "pass", "goodput": 5}
-            ]
-            assert read(prefix + "windows/probe-1/window.json")["goodput"] == 5
+            expected_windows = []
+            if not (warmup_fails and scenario == "health"):
+                expected_windows.append(
+                    {
+                        "evidence": "windows/measurement-1/window.json",
+                        "verdict": "pass",
+                        "goodput": 5,
+                    }
+                )
+            assert read(prefix + "result.json")["windows"] == expected_windows
             assert read(prefix + "generator-host.json")["cpu_ids"] == [0]

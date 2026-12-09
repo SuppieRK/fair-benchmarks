@@ -69,6 +69,51 @@ def test_cycle_qualification_uses_before_control_and_six_launch_scores(tmp_path,
     assert snapshot_scores(snapshot) == {}
 
 
+def test_continuous_cycle_certifies_one_window_per_launch(tmp_path, monkeypatch):
+    def continuous(_, scenario, entries, prefix):
+        entries[prefix + WINDOW]["client_load"] = {"qualified": scenario != "health"}
+
+    snapshot = publish_cycle(tmp_path, monkeypatch, methodology=8, edit=continuous)
+    assert snapshot["methodology_version"] == 8
+    for scenario in SCENARIOS:
+        result = snapshot["scenarios"][scenario]["adapters"][SERVER]
+        assert [window["launch"] for window in result["windows"]] == list(range(1, 7))
+        assert all("concurrency_probe" not in window for window in result["windows"])
+        assert "probe_ratio" not in result["qualification"]
+        assert not result["eligible_windows"]
+    qualify_snapshot(snapshot)
+    assert snapshot_scores(snapshot) == {}
+
+
+@pytest.mark.parametrize("queued", [True, False])
+def test_current_target_contract_replays_and_scores_a_continuous_cycle(
+    tmp_path, monkeypatch, queued
+):
+    cycle_artifacts(tmp_path, contract=6, methodology=8, manifest=True, queued=queued)
+    run = {
+        **RUN,
+        "target_contract_version": 6,
+        "outcomes": {"measurement": "success", "cleanup": "success"},
+    }
+    monkeypatch.setattr(publish_results, "measurement_revision", lambda revision: "b" * 64)
+    monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
+    release = tmp_path / "release"
+    publish_results.prepare_release(
+        tmp_path, release, run, read_json(Path("site/scoring.json")), REVISION, 2
+    )
+    snapshot = read_json(release / "snapshot.json")
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    score = snapshot_scores(snapshot).get(SERVER)
+    assert (score["displayed"] if score else None) == (50.5 if queued else None)
+    health = snapshot["scenarios"]["health"]["adapters"][SERVER]
+    assert health["median_goodput"] == RATES.get("health", 100)
+    assert health["qualification"]["target_pressure_windows"] == (6 if queued else 0)
+    assert health["qualification"]["flags"] == ([] if queued else ["target_capacity_unconfirmed"])
+
+
 @pytest.mark.parametrize(
     ("probes", "flag"),
     [((114, 116), "target_not_saturated"), ((84, 86), None), ((80, 89), "throughput_regressed")],

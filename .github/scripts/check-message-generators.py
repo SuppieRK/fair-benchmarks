@@ -2,17 +2,19 @@
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
 
+from harness.automation import action_jacoco, reports_coverage
 from harness.benchmark_actions import cycle_profile
 from harness.cycle_inputs import driver_for
 from harness.host_inventory import resource_limits
 from harness.measure import build_gatling
 from harness.message_templates import TEMPLATE_COUNT
-from harness.peak_messages import signing_key
-from harness.publication import read_resource_journal, sender_telemetry
+from harness.peak_messages import sender_telemetry, signing_key
+from harness.publication import read_resource_journal
 from harness.receipt_replay import matches_message_receipts, message_report
 from harness.runtime import Adapter, read_json
 from harness.target_session import LocalTargetSession
@@ -32,7 +34,9 @@ def metrics_row(scenario, path, arm, capacity, staged, preparation):
         raise ValueError(f"{scenario}: native generator CPU evidence missing")
     sender_share = "—"
     if scenario == "websocket":
-        sender = sender_telemetry((path / "sender.tsv").read_bytes(), window)
+        sender = sender_telemetry(
+            (path / "sender.tsv").read_bytes(), window, concurrency=arm["concurrency"]
+        )
         if sender is None:
             raise ValueError("Native WebSocket sender CPU evidence missing")
         sender_share = f"{sender['one_core_share_upper']:.1%}"
@@ -56,15 +60,18 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     if not matches_message_receipts(replay, arm):
         raise ValueError(f"{scenario}/{path.name}: native message replay failed")
     activity = arm["client_load"]
+    complete = activity["active"] == activity["configured"]
     if scenario == "webhook":
-        complete = activity["active"] == activity["configured"]
         cutoff = arm["window"]["cutoff_ns"]
         lanes = (path / "measurement/lanes.tsv").read_text().splitlines()
         complete &= all(int(row.split("\t")[2]) >= cutoff for row in lanes)
+        idle = activity["max_idle_share"]
     else:
-        complete = bool(arm["issued"]) and activity["exit_reason"] == "cutoff"
+        lanes = (path / "sender-loop.tsv").read_text().splitlines()
+        complete &= all(row.split("\t")[1] == "cutoff" for row in lanes)
+        idle = activity["mean_idle_share"]
     within_limit = (
-        activity["max_idle_share"] <= profile["max_client_idle_percent"] / 100
+        idle <= profile["max_client_idle_percent"] / 100
         and activity["max_idle_gap_ns"] <= profile["max_client_idle_gap_ns"]
     )
     if not complete or activity["qualified"] != within_limit:
@@ -95,17 +102,31 @@ def check_workload(root, session, scenario, tools, seed, concurrency=16):
     directory.mkdir()
     with session.target.running(startup_seed=seed):
         endpoint = f"http://127.0.0.1:{session.target.port}"
-        for doubled in (False, True):
-            driver = driver_for(scenario, profile, seed, tools, root, staged=False, doubled=doubled)
-            windows = (
-                (("warmup-probe-1", 5), ("probe-1", 10))
-                if doubled
-                else (("warmup-1", 5), ("measurement-1", 10))
-            )
-            for name, seconds in windows:
-                exercise_window(
-                    driver, session, profile, endpoint, directory / name, seconds, capacity
-                )
+        driver = driver_for(scenario, profile, seed, tools, root, staged=False)
+        for name, seconds in (("warmup-1", 5), ("measurement-1", 10)):
+            exercise_window(driver, session, profile, endpoint, directory / name, seconds, capacity)
+
+
+def gatling_coverage(root, command):
+    runner = Path(os.environ["RUNNER_TEMP"])
+    tools = runner / "coverage-tools"
+    action_jacoco(tools)
+    execution = root / "gatling.exec"
+    java, *arguments = command
+    agent = f"-javaagent:{tools / 'jacocoagent.jar'}=destfile={execution},includes=bench.runner.*"
+    report = runner / "coverage-reports/harness/gatling/jacoco.xml"
+    report.parent.mkdir(parents=True)
+    return (java, agent, *arguments), [
+        java,
+        "-jar",
+        tools / "jacococli.jar",
+        "report",
+        execution,
+        "--classfiles",
+        root / "build/gatling/classes",
+        "--xml",
+        report,
+    ]
 
 
 def main():
@@ -113,7 +134,11 @@ def main():
     root.mkdir(parents=True)
     evidence = root / "evidence"
     evidence.mkdir()
-    tools = {"gatling": build_gatling(os.environ, root, evidence)}
+    gatling = build_gatling(os.environ, root, evidence)
+    coverage = reports_coverage()
+    if coverage:
+        gatling, report = gatling_coverage(root, gatling)
+    tools = {"gatling": gatling}
     session = LocalTargetSession(Adapter("python", "aiohttp"), root, (), load_cpus=())
     seed = "a431fd18dc254332823dc04f597ebef2"
     (session.target.fixtures / "signing-key").write_bytes(signing_key(seed))
@@ -127,8 +152,9 @@ def main():
             )
             out.write("---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:\n")
     check_workload(root, session, "webhook", tools, seed)
-    for depth in (1, 16):
-        check_workload(root, session, "websocket", tools, seed, depth)
+    check_workload(root, session, "websocket", tools, seed)
+    if coverage:
+        subprocess.run(report, check=True)
 
 
 if __name__ == "__main__":

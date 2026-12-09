@@ -378,7 +378,6 @@ def message_report(path, name, profile, arm, require_webhook_headers, strict):
             return webhook_report(
                 path,
                 arm["measured_seconds"],
-                closed=True,
                 require_headers=require_webhook_headers,
                 verify_signatures=strict,
                 idle_limits=IdleLimits.from_profile(profile, required=strict),
@@ -386,7 +385,6 @@ def message_report(path, name, profile, arm, require_webhook_headers, strict):
         return room_report(
             path,
             arm["measured_seconds"],
-            closed=True,
             concurrency=arm["concurrency"] if strict else None,
             idle_limits=IdleLimits.from_profile(profile, required=strict),
         )
@@ -424,11 +422,11 @@ def legacy_message_report(path, name, profile, arm, require_webhook_headers):
     if not valid_admissions(admitted, generated, arm["concurrency"], webhook):
         raise ValueError("Native admissions differ from the seeded request sequence")
     if webhook:
-        result = webhook_report(path, seconds, closed=True, require_headers=require_webhook_headers)
+        result = webhook_report(path, seconds, require_headers=require_webhook_headers)
         result["groups"]["invalid"]["planned"] = planned // 5
         result["groups"]["valid"]["planned"] = planned - planned // 5
     else:
-        result = room_report(path, seconds, closed=True)
+        result = room_report(path, seconds)
     result["corpus_exhausted"] = len(admitted) == planned
     return result
 

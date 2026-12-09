@@ -121,11 +121,74 @@ def workspace_storage(path):
     }
 
 
+def public_resource_sample(record):
+    def take(record, fields):
+        return {key: record[key] for key in fields if key in record}
+
+    fields = ("pid", "start_time_ticks", "cpu_seconds", "rss_kib", "peak_rss_kib")
+    values = record.get("values", {})
+    process = take(values.get("workload_process", {}), fields)
+    return {
+        **take(
+            record,
+            ("kind", "phase", "sample_finished_monotonic_ns", "clock_ticks_per_second"),
+        ),
+        "clock": take(record.get("clock", {}), ("monotonic_ns", "utc_ns")),
+        "process": process,
+        "resources": take(
+            values,
+            (
+                "host_cpu_ticks",
+                "allocated_cpu_ticks",
+                "host_memory_bytes",
+                "guest_oom_kill_count",
+                "cgroup_memory.current",
+                "cgroup_memory.peak",
+                "workload_threads",
+                "server_receive_queue",
+                "tcp_counters",
+                "tcp_extended_counters",
+            ),
+        ),
+    }
+
+
+def active_threads(pid):
+    threads = []
+    for task in (PROC / str(pid) / "task").iterdir():
+        try:
+            fields = (task / "stat").read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            continue
+        ticks = int(fields[11]) + int(fields[12])
+        if ticks:
+            threads.append([int(task.name), int(fields[19]), ticks])
+    return sorted(threads, key=lambda row: row[2], reverse=True)[:16]
+
+
+def server_receive_queue(network, port):
+    wanted = f"{port:04X}"
+    queued = connected = 0
+    for family in ("tcp", "tcp6"):
+        try:
+            with (network / family).open() as file:
+                next(file, None)
+                for line in file:
+                    _, local, _, state, queues, *_ = line.split()
+                    if state == "01" and local.rsplit(":", 1)[-1] == wanted:
+                        connected += 1
+                        queued += int(queues.split(":")[1], 16) > 0
+        except FileNotFoundError:
+            continue
+    return [queued, connected]
+
+
 class LinuxResources:
     """Collect cumulative counters in the launch context and one workload process."""
 
     def __init__(self, workspace):
         self.workspace = workspace
+        self.serving_port = None
         try:
             self.mounts = mount_inventory()
         except OSError, ValueError:
@@ -240,6 +303,11 @@ class LinuxResources:
         self.read_cgroup_samples(pid, read, values, unavailable)
         if pid is not None:
             self.read_workload_samples(pid, start_time_ticks, read, values)
+            if self.serving_port is not None:
+                read("workload_threads", lambda: active_threads(pid))
+                read(
+                    "server_receive_queue", lambda: server_receive_queue(network, self.serving_port)
+                )
         return {"values": values, "unavailable": unavailable}
 
 
@@ -283,6 +351,9 @@ class ResourceTimeline:
         self.workload_exit = None
         self.sample_failure = None
         self.file = None
+
+    def track_listener(self, port):
+        self.resources.serving_port = port
 
     def _append(self, kind, details, *, sample=True):
         clock = clock_anchor()

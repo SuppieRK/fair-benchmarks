@@ -27,15 +27,15 @@ def test_catalog_warms_a_different_set_of_queries(tmp_path):
     driver = HttpFixtures("catalog", tmp_path, "01" * 16)
 
     def queries(phase):
-        requests, _, _ = driver.arguments(tmp_path / phase, None)
+        (requests,) = driver.arguments(tmp_path / phase, None)
         return set(requests.read_text().splitlines())
 
-    warm = queries("warmup-probe-1")
+    warm = queries("warmup-1")
     measured = queries("measurement-1")
     assert len(warm) == 256
     assert len(measured) == 1024
     assert warm.isdisjoint(measured)
-    assert queries("probe-1") == measured
+    assert queries("measurement-2") == measured
 
 
 def test_webhook_p95_pools_credited_responses():
