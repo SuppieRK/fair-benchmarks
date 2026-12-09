@@ -8,7 +8,6 @@ import subprocess
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from itertools import chain
-from math import ceil
 from pathlib import Path
 from statistics import median
 from threading import current_thread, main_thread
@@ -30,12 +29,11 @@ from harness.http_window import (
     reconcile_http_window,
 )
 from harness.measure import (
-    LOAD,
     ZRK_LOG,
     ZRK_REPORT,
     build_gatling,
     bundle,
-    gatling_command,
+    webhook_command,
     websocket_endpoint,
 )
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
@@ -47,12 +45,21 @@ from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
 from harness.target_contract import TargetSession
 from harness.target_session import LocalTargetSession
+from harness.verify import SCENARIOS
 from harness.window_quality import steal_shares, steal_verdict
 from harness.zrk_build import checked_zrk
 
 CAPACITY_LIMIT = 0.9
+SATURATION_REASONS = {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
 HTTP_ORIGIN = "${BENCHMARK_HTTP_ORIGIN}"
 RUN_FAILURES = (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+HTTP_ROUTES = {
+    "health": "health",
+    "json": "events",
+    "upload": "uploads",
+    "download": "files",
+    "catalog": "catalog",
+}
 
 
 def integer_list(text):
@@ -63,7 +70,7 @@ def integer_list(text):
 
 
 def add_arguments(command):
-    command.add_argument("--scenario", choices=tuple(LOAD), required=True)
+    command.add_argument("--scenario", choices=SCENARIOS, required=True)
     command.add_argument(
         "--concurrency", type=int, required=True, help="Connections or outstanding publishes"
     )
@@ -79,9 +86,6 @@ def add_arguments(command):
     command.add_argument("--seconds", type=int, default=4)
     command.add_argument("--warmup-seconds", type=int)
     command.add_argument("--repeat", type=int, default=1)
-    command.add_argument(
-        "--fixture-rate", type=int, help="Capacity to prepare unique input fixtures for, per second"
-    )
 
 
 def validate_profile(config):
@@ -91,8 +95,6 @@ def validate_profile(config):
         raise ValueError("Use a measurement window of at least two seconds")
     if config.warmup_seconds is not None and config.warmup_seconds < 1:
         raise ValueError("Use a positive warm-up duration")
-    if config.fixture_rate is not None and config.fixture_rate < 1:
-        raise ValueError("Use a positive --fixture-rate")
 
 
 def launch_generator(command, log, timeout, timeline, phase):
@@ -267,6 +269,7 @@ def finish_window(summary, path):
     goodput_count = summary.setdefault("goodput_count", summary["correct"])
     summary["goodput"] = goodput_count / seconds
     summary["verdict"] = classify_capacity(summary)
+    summary["diagnostic_flags"] = capacity_diagnostics(summary)
     write_json(path / "window.json", summary)
     target_usage = f"{target_busy:.0%}" if target_busy is not None else "unavailable"
     print(
@@ -282,13 +285,11 @@ def window_seed(seed, path):
     return hashlib.sha256(f"{seed}:{path.name}".encode()).hexdigest()[:32]
 
 
-def fixture_rate(config):
-    return config.fixture_rate or {
-        "upload": 4000,
-        "webhook": 36000,
-        "websocket": 40000,
-        "json": 22000,
-    }.get(config.scenario, 1)
+def workload_windows(warmup_seconds, measured_seconds, *, repetition=1):
+    return (
+        (f"warmup-{repetition}", warmup_seconds),
+        (f"measurement-{repetition}", measured_seconds),
+    )
 
 
 def record_window_input(path, command, seed, endpoint):
@@ -322,19 +323,15 @@ class MessageWindows:
         config = self.config
         path.mkdir()
         seed = window_seed(self.seed, path)
-        group_size = 8 if config.scenario == "websocket" else 5
-        input_rate = ceil(fixture_rate(config) / group_size) * group_size
         recipe = WEBSOCKET_RECIPE if config.scenario == "websocket" else MESSAGE_RECIPE
         prepare_templates(
             config.scenario, path, seed, signing_key(self.seed), config.concurrency, recipe
         )
         if config.scenario == "webhook":
-            command = gatling_command(
+            command = webhook_command(
                 self.prefix,
-                config.scenario,
                 endpoint,
                 path,
-                input_rate,
                 seconds=seconds,
                 concurrency=config.concurrency,
             )
@@ -370,7 +367,6 @@ class MessageWindows:
             webhook_report(
                 path,
                 seconds,
-                closed=True,
                 require_headers=True,
                 verify_signatures=True,
                 idle_limits=continuous_idle_limits(config.scenario, vars(config)),
@@ -379,7 +375,6 @@ class MessageWindows:
             else room_report(
                 path,
                 seconds,
-                closed=True,
                 concurrency=config.concurrency,
                 idle_limits=continuous_idle_limits(config.scenario, vars(config)),
             )
@@ -455,7 +450,7 @@ class ZrkWindows:
             args = (corpus / CORPUS_FILE, http_templates.RECIPE, seed)
         elif self.fixtures:
             args = self.fixtures.arguments(path, seed)
-        url = f"{endpoint}/{LOAD[config.scenario][0]}"
+        url = f"{endpoint}/{HTTP_ROUTES[config.scenario]}"
         command = [
             *self.prefix,
             "--plain",
@@ -602,10 +597,24 @@ def window_failure(window):
 def classify_capacity(window):
     if failure := window_failure(window):
         return failure
+    if window.get("corpus_exhausted"):
+        return "fixture_exhausted"
+    reasons = set(window.get("generator_limit_reasons") or ())
+    if window.get("generator_unavailable") or reasons - SATURATION_REASONS:
+        return "generator_limited"
+    if window.get("incomplete_workload_mix"):
+        return "incomplete_workload_mix"
+    if window.get("goodput_count", window["correct"]) == 0:
+        return "no_completions"
+    return "pass"
+
+
+def capacity_diagnostics(window):
+    flags = []
+    if window.get("corpus_exhausted"):
+        flags.append("fixture_exhausted")
     if (
         window.get("generator_limit_reasons")
-        or window.get("corpus_exhausted")
-        or window.get("generator_unavailable")
         or max(
             window.get("measurement_cpu_share_upper_bound", window["generator_busy"]),
             window.get("verification_thread_share", 0),
@@ -613,12 +622,10 @@ def classify_capacity(window):
         )
         >= CAPACITY_LIMIT
     ):
-        return "generator_limited"
-    if window.get("incomplete_workload_mix"):
-        return "incomplete_workload_mix"
-    if window.get("goodput_count", window["correct"]) == 0:
-        return "no_completions"
-    return steal_verdict(window.get("target_steal_share"))
+        flags.append("generator_limited")
+    if (steal := steal_verdict(window.get("target_steal_share"))) != "pass":
+        flags.append(steal)
+    return flags
 
 
 def failure_details(error):
@@ -728,22 +735,19 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
 
 
 def record_pair(session, driver, measurement, warmup, scenario):
-    def run(prepared):
-        if scenario == "download":
-            record_download_cache(session, prepared.path)
-        return record_window(driver, session, prepared)
-
-    warmed = run(warmup)
-    return warmed, run(measurement) if warmed["verdict"] == "pass" else None
+    warmed = workload_window(session, driver, warmup, scenario)
+    if warmed["verdict"] != "pass":
+        return warmed, None
+    return warmed, workload_window(session, driver, measurement, scenario)
 
 
 def prepare_pairs(config, driver, endpoint, windows, warmup_seconds):
     for attempt in range(1, config.repeat + 1):
-        measurement = prepare_window(
-            driver, endpoint, windows / f"measurement-{attempt}", config.seconds
+        warmup, measurement = workload_windows(warmup_seconds, config.seconds, repetition=attempt)
+        yield (
+            prepare_window(driver, endpoint, windows / measurement[0], measurement[1]),
+            prepare_window(driver, endpoint, windows / warmup[0], warmup[1]),
         )
-        warmup = prepare_window(driver, endpoint, windows / f"warmup-{attempt}", warmup_seconds)
-        yield measurement, warmup
 
 
 def collect_windows(pairs, session, driver, scenario, workspace, measurements, warmups):
@@ -856,7 +860,6 @@ def run_peak(adapter, config, workspace, session_factory):
         "mode": "closed-loop",
         "concurrency": config.concurrency,
         **vars(continuous_idle_limits(config.scenario, vars(config))),
-        "fixture_rate": fixture_rate(config),
         "seconds": config.seconds,
         "repetitions": config.repeat,
         "target_cpus": config.target_cpus,

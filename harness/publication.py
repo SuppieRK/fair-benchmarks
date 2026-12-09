@@ -16,7 +16,7 @@ from harness import conformance_evidence, http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.calibration_evidence import calibration_fits
 from harness.client_load import IdleLimits
-from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_fixture_rate, cycle_order
+from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
@@ -708,7 +708,7 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     # Retain invocation-wide warnings for diagnostics. Capacity gates below
     # consume the native interval readings for these metrics.
     diagnostics = set(summary.get("diagnostic_flags", ()))
-    invocation_flags = {"target_cpu_steal"}
+    invocation_flags = {"target_cpu_steal", "target_steal_unavailable"}
     if profile.get("scenario") in ("webhook", "websocket"):
         invocation_flags.add("generator_limited")
         summary["generator_invocation_busy"] = summary.get("generator_busy")
@@ -977,8 +977,9 @@ def expected_load_fields(cohort, profile):
     validate_fixture_recipe(
         scenario, load_profile, profile, cohort.get("target_contract_version", 0)
     )
-    if cohort["methodology_version"] >= 7:
-        rate = cycle_fixture_rate(scenario, load_profile)
+    if cohort["methodology_version"] == 7:
+        rates = {"upload": 640, "json": 9600, "webhook": 8000, "websocket": 8000}
+        rate = load_profile.get("fixture_rate", rates.get(scenario, 1))
         if type(rate) is not int or rate < 1 or type(profile.get("fixture_rate")) is not int:
             raise ValueError(f"Invalid evidence fixture rate for {scenario}")
         expected["fixture_rate"] = rate

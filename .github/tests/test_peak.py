@@ -56,9 +56,11 @@ def test_closed_loop_keeps_latency_as_evidence():
         "target_steal_share": 0.0,
     }
     assert classify_capacity(window) == "pass"
-    assert classify_capacity({**window, "target_steal_share": None}) == "target_steal_unavailable"
+    assert peak.capacity_diagnostics({**window, "target_steal_share": None}) == [
+        "target_steal_unavailable"
+    ]
     assert classify_capacity({**window, "target_overload": True}) == "failed"
-    assert classify_capacity({**window, "corpus_exhausted": True}) == "generator_limited"
+    assert classify_capacity({**window, "corpus_exhausted": True}) == "fixture_exhausted"
 
 
 @pytest.mark.parametrize("has_responses", (False, True))
@@ -328,32 +330,6 @@ def encoded(value):
     return base64.b64encode(json.dumps(value).encode()).decode()
 
 
-def test_webhook_checks_each_signature_class(tmp_path):
-    directory = tmp_path / "measurement"
-    directory.mkdir()
-    accepted = {"accepted": True, "eventId": "valid"}
-    rejected = {"error": "invalid_signature"}
-    write_rows(
-        directory / "corpus.tsv",
-        [
-            ("valid", 200, "signature", json.dumps(accepted), "{}"),
-            ("invalid", 403, "wrong", json.dumps(rejected), "{}"),
-        ],
-    )
-    actual = [
-        ("valid", 200, encoded(accepted), 1000, 1002, 2, "true"),
-        ("invalid", 403, encoded(rejected), 1100, 1114, 14, "true"),
-    ]
-    write_rows(directory / "received.tsv", actual)
-    window = webhook_report(tmp_path, 2)
-    assert (window["correct"], window["wrong"], window["p95_ms"]) == (2, 0, 14)
-
-    actual[1] = ("invalid", 200, encoded(accepted), 1100, 1101, 1, "false")
-    write_rows(directory / "received.tsv", actual)
-    window = webhook_report(tmp_path, 2)
-    assert (window["correct"], window["wrong"]) == (1, 1)
-
-
 def test_closed_webhook_window_reconciles_every_admission(tmp_path):
     directory = tmp_path / "measurement"
     directory.mkdir()
@@ -399,7 +375,7 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
         for id_, status, body, done, ok in cases
     ]
     write_rows(directory / "received.tsv", list(reversed(responses)))
-    report = webhook_report(tmp_path, 2, closed=True)
+    report = webhook_report(tmp_path, 2)
     assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drained}
     # All seven admitted request bodies count. Only the two HTTP responses before cutoff count.
     responses_bytes = sum(len(base64.b64decode(row[2])) for row in responses[:2])
@@ -430,7 +406,7 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
     ]
     for order in (ambiguous, reversed(ambiguous)):
         write_rows(directory / "received.tsv", order)
-        report = webhook_report(tmp_path, 2, closed=True)
+        report = webhook_report(tmp_path, 2)
         assert report["evidence_discrepancies"] == {
             "terminal_without_admission": 1,
             "duplicate_terminal": 1,
@@ -442,7 +418,7 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
 
     write_rows(directory / "admitted.tsv", [("ok", start)])
     write_rows(directory / "received.tsv", responses[:1])
-    report = webhook_report(tmp_path, 2, closed=True)
+    report = webhook_report(tmp_path, 2)
     assert report["incomplete_workload_mix"]
     assert report["goodput_unit"] == "verified_webhooks/s"
     assert peak.classify_capacity({**report, "generator_busy": 0.1}) == "incomplete_workload_mix"
@@ -452,53 +428,13 @@ def test_closed_webhook_window_reconciles_every_admission(tmp_path):
     write_rows(directory / "corpus.tsv", [row for row in fixtures if row[0] in available])
     write_rows(directory / "admitted.tsv", [("ok", start), ("at-cutoff", start)])
     write_rows(directory / "received.tsv", [row for row in responses if row[0] in available])
-    report = webhook_report(tmp_path, 2, closed=True)
+    report = webhook_report(tmp_path, 2)
     assert (report["issued"], report["correct"], report["late_correct"]) == (2, 1, 1)
-    assert peak.classify_capacity({**report, "generator_busy": 0.1}) == "generator_limited"
+    assert peak.classify_capacity({**report, "generator_busy": 0.1}) == "fixture_exhausted"
 
     write_rows(directory / "admitted.tsv", [("ok", cutoff)])
     with pytest.raises(ValueError, match="Unreconciled webhook admission"):
-        webhook_report(tmp_path, 2, closed=True)
-
-
-def test_room_reconciliation_requires_each_recipient_and_catches_leaks(tmp_path):
-    write_rows(tmp_path / "rooms.tsv", [("alpha", "beta", "empty")])
-    write_rows(
-        tmp_path / "subscriptions.tsv",
-        [
-            (peer, encoded({"type": "subscribed", "room": room}))
-            for peer, room in (("a", "alpha"), ("b", "alpha"), ("c", "beta"))
-        ],
-    )
-    publish = {"type": "publish", "room": "alpha", "id": "test", "payload": "body"}
-    write_rows(tmp_path / "closed.tsv", [])
-    write_rows(tmp_path / "corpus.tsv", [("measured", "test", "alpha", json.dumps(publish))])
-    write_rows(tmp_path / "published.tsv", [("test", 1_000_000_000, 1_000_000_000)])
-    message = encoded({**publish, "type": "message"})
-    received = [
-        ("publisher", 1_002_000_000, encoded({"type": "published", "id": "test", "recipients": 2})),
-        ("a", 1_001_000_000, message),
-    ]
-    write_rows(tmp_path / "received.tsv", received)
-    window = room_report(tmp_path, 2)
-    assert (window["correct"], window["wrong"]) == (0, 0)
-    write_rows(tmp_path / "closed.tsv", [("publisher", 1013)])
-    assert room_report(tmp_path, 2)["target_overload"]
-    received.extend((("b", 1_003_000_000, message), ("observer", 1_004_000_000, message)))
-    write_rows(tmp_path / "received.tsv", received)
-    window = room_report(tmp_path, 2)
-    assert (window["correct"], window["wrong"], window["p95_ms"]) == (1, 1, 3)
-    summary = peak.finish_window(
-        {
-            **window,
-            "concurrency": 1,
-            "generator_busy": 0.1,
-            "target_before": {"cpu_seconds": 1, "monotonic_ns": 1_000_000_000},
-            "target_after": {"cpu_seconds": 2, "cpu_capacity": 1, "monotonic_ns": 4_000_000_000},
-        },
-        tmp_path,
-    )
-    assert (summary["goodput_count"], summary["goodput"]) == (2, 1)
+        webhook_report(tmp_path, 2)
 
 
 def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
@@ -564,7 +500,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
         delivery("timed-out", "c", cutoff + 2),
     ]
     write_rows(tmp_path / "received.tsv", receipts)
-    report = room_report(tmp_path, 2, closed=True)
+    report = room_report(tmp_path, 2)
     assert report["window"] == {"start_ns": start, "cutoff_ns": cutoff, "drain_end_ns": drain_end}
     assert (report["issued"], report["correct"], report["late_correct"]) == (5, 0, 3)
     assert (report["outstanding_at_cutoff"], report["missing_after_drain"]) == (5, 2)
@@ -622,7 +558,7 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
             ("publisher", cutoff + 3, base64.b64encode(excessive_nesting.encode()).decode()),
         ],
     )
-    report = room_report(tmp_path, 2, closed=True)
+    report = room_report(tmp_path, 2)
     assert report["correct_completion_share"] is None
     assert report["groups"]["deliveries"]["correct_completion_share"] is None
     assert report["groups"]["deliveries"]["correct"] == 1
@@ -640,13 +576,13 @@ def test_room_report_reconciles_publish_and_delivery_windows(tmp_path):
     with (tmp_path / "received.tsv").open("a") as log:
         payload = base64.b64encode(b"!" * 1024).decode()
         log.write(f"publisher\t{cutoff - 1}\t{payload}\n")
-    malformed = room_report(tmp_path, 2, closed=True)
+    malformed = room_report(tmp_path, 2)
     assert malformed["estimated_transfer_bytes"]["download"] == failed_bytes + 1024 + 4
     assert malformed["wrong"] == report["wrong"] + 1
 
     write_rows(tmp_path / "admitted.tsv", [("boundary", cutoff)])
     with pytest.raises(ValueError, match="Unreconciled WebSocket admission"):
-        room_report(tmp_path, 2, closed=True)
+        room_report(tmp_path, 2)
 
 
 def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path, monkeypatch):

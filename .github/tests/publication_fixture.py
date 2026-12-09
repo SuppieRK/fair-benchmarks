@@ -14,7 +14,16 @@ from unittest.mock import patch
 
 from harness import http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
-from harness.corpus import CORPUS_FILE, FILES, catalog_corpus, catalog_fixture, plan, read_rows
+from harness.corpus import (
+    CORPUS_FILE,
+    FILES,
+    catalog_corpus,
+    catalog_fixture,
+    plan,
+    read_rows,
+    webhook_corpus,
+    websocket_corpus,
+)
 from harness.cycle_inputs import cycle_order
 from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
@@ -23,7 +32,7 @@ from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import WEBSOCKET_RECIPE, prepare_templates, request_id
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
-from harness.peak_messages import prepare_messages, room_report, signing_key, webhook_report
+from harness.peak_messages import room_report, signing_key, webhook_report
 from harness.publication import build_snapshot
 from harness.publish_results import restore_checkpoints
 from harness.runtime import CONTROL_ID, read_json, sha256_file, write_json
@@ -407,8 +416,12 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                 sample["concurrency"],
                 message_recipe(contract, scenario, methodology),
             )
+        elif scenario == "webhook":
+            webhook_corpus(
+                path / "measurement", phase_seed, rate * sec, 0, signing_key(seed), inline=True
+            )
         else:
-            prepare_messages(scenario, path, phase_seed, run_seed=seed, rate=rate, seconds=sec)
+            websocket_corpus(path, phase_seed, rate, warmup=0, seconds=sec)
         dest = path / "measurement" if scenario == "webhook" else path
         rows = read_rows(dest / CORPUS_FILE)
         if contract >= 4:
@@ -514,7 +527,7 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
         )
         if scenario == "webhook":
             params["verify_signatures"] = contract >= 6
-        sample.update(report(path, sec, closed=True, **params))
+        sample.update(report(path, sec, **params))
         return {
             f.relative_to(path).as_posix(): f.read_bytes()
             for f in dest.glob("*.tsv")
@@ -972,7 +985,8 @@ def cycle_artifacts(
         "adapters": [ADAPTER],
         "server_roster": [SERVER],
         "load_profiles": {
-            k: dict(profile) if k == "health" else {**profile, "fixture_rate": 8} for k in SCENARIOS
+            k: {**profile, **({"fixture_rate": 8} if methodology < 8 and k != "health" else {})}
+            for k in SCENARIOS
         },
         "seeds": {key: f"{i:032x}" for i, key in enumerate(SCENARIOS)},
         "order_seed": "c" * 32,
@@ -1230,7 +1244,7 @@ def cycle_artifacts(
                 }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
-                "fixture_rate": 1 if scenario == "health" else 8,
+                **({"fixture_rate": 1 if scenario == "health" else 8} if methodology < 8 else {}),
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(

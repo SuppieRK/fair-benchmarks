@@ -90,12 +90,12 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
 
         def run(self, session, command, path, seconds):
             assert command == [session.endpoint, seconds]
-            assert seconds == (5 if path.name == "warmup" else 10)
+            assert seconds == (5 if path.name == "warmup-1" else 10)
             session.windows.append(path.name)
             if failure == "warmup":
-                assert path.name == "warmup"
+                assert path.name == "warmup-1"
                 return {"verdict": "verification_failed"}
-            if failure == "generator" and path.name == "measurement":
+            if failure == "generator" and path.name == "measurement-1":
                 raise OSError("generator unavailable")
             write_json(path / "generator-invocation.json", {"test_invocation": True})
             traffic = {"upload": 20_000, "download": 30_000}
@@ -184,7 +184,7 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         assert not (report / name / "1/evidence").exists()
     for index in range(0, len(session.windows), 2):
         assert session.windows[index : index + 2] == (
-            ["warmup"] if failure == "warmup" else ["warmup", "measurement"]
+            ["warmup-1"] if failure == "warmup" else ["warmup-1", "measurement-1"]
         )
 
 

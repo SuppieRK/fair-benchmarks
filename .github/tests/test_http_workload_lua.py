@@ -125,8 +125,6 @@ headers["Content-Length"] = "2"
 response(200, headers, "two", 0, 1, "drain", 15000, false)
 """,
         tmp_path / CORPUS_FILE,
-        tmp_path,
-        "sharded",
     )
     assert evidence == {"measured": ["1", "0", "0"], "drain": ["0", "1", "0"]}
 
@@ -142,8 +140,6 @@ assert(request(0, 1) == "/two")
 response(200, json, '{"page":2}', 0, 1, "drain", 12000, false)
 """,
         requests,
-        tmp_path,
-        "sharded",
     )
     assert evidence == {"measured": ["0", "0", "0"], "drain": ["0", "0", "1"]}
     assert (tmp_path / "worker-1.receipts").read_bytes() == b'0\t1\tdrain\t12000\t{"page":2}\0'
@@ -168,7 +164,6 @@ assert(request(2, 1) == nil)
 window_failure(0, 0, "measured", "read_errors")
 response(201, json, '{"id":"third","bytes":5,"sha256":"digest"}', 0, 1, "measured", 12000, false)
 """,
-        tmp_path,
         tmp_path,
         "sharded",
     )
@@ -235,7 +230,7 @@ def test_seeded_upload_digest_matches_the_transmitted_file_after_wrap(tmp_path, 
         script.append(
             f'local f = assert(io.open({path}, "wb")); f:write(request({connection}, {sequence})); f:close()'
         )
-    replay("upload", "\n".join(script), manifest, tmp_path, RECIPE)
+    replay("upload", "\n".join(script), manifest, RECIPE)
     identities, digests = set(), set()
     for index, (connection, sequence) in enumerate(admissions):
         media = rows[cyclic_slot(connection, sequence, TEMPLATES)][1]

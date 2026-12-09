@@ -23,7 +23,6 @@ from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
     check_fixture_disk,
-    cycle_fixture_rate,
     cycle_order,
     prepare_driver,
     stage_inputs,
@@ -102,10 +101,10 @@ def cycle_profile(scenario, profile):
         *fixed,
         *vars(IdleLimits()),
         *CPU_OPTIONS,
-        *({"fixture_rows_per_connection"} if scenario in ("json", "upload") else set()),
         "warmup_seconds",
         "later_warmup_seconds",
         "fixture_rate",
+        "fixture_rows_per_connection",
         "concurrency",
     }
     if (
@@ -118,6 +117,8 @@ def cycle_profile(scenario, profile):
         )
     limits = continuous_idle_limits(scenario, profile)
     selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile, **vars(limits)}
+    selected.pop("fixture_rate", None)
+    selected.pop("fixture_rows_per_connection", None)
     if any(selected[k] != v for k, v in fixed.items()):
         raise ValueError(
             f"{scenario} requires six launches, one repetition and ten-second measurements"
@@ -134,11 +135,9 @@ def cycle_profile(scenario, profile):
     cpus = load_cpu_ids(profile, scenario)
     check_cpu_cores(cpus)
     selected.pop("load_cores", None)
-    selected["fixture_rate"] = cycle_fixture_rate(scenario, selected)
     if scenario in CONTINUOUS_FIXTURE_RECIPES:
         if selected["concurrency"] > MAX_CONNECTIONS:
             raise ValueError(f"{scenario} exceeds the recipe connection limit")
-        selected.pop("fixture_rows_per_connection", None)
         selected["fixture_recipe"] = CONTINUOUS_FIXTURE_RECIPES[scenario]
     return {**selected, "load_cpus": cpus}
 

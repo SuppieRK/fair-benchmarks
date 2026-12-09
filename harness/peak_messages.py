@@ -1,4 +1,4 @@
-"""Prepare and reconcile paced signed webhooks and room deliveries."""
+"""Reconcile continuous signed webhook and WebSocket traffic."""
 
 import base64
 import hashlib
@@ -7,7 +7,7 @@ import json
 from collections import Counter
 
 from harness.client_load import IdleLimits
-from harness.corpus import CORPUS_FILE, iter_rows, read_rows, webhook_corpus, websocket_corpus
+from harness.corpus import CORPUS_FILE, iter_rows, read_rows
 from harness.http import assert_json, unique_object
 from harness.http_window import TrafficEvidenceError
 from harness.measure import latency
@@ -27,15 +27,6 @@ def signing_key(seed):
     return hashlib.sha256(f"reliable-benchmarks:webhook:{seed}".encode()).digest()
 
 
-def prepare_messages(scenario, path, seed, *, run_seed, rate, seconds):
-    if scenario == "webhook":
-        webhook_corpus(
-            path / "measurement", seed, rate * seconds, 0, signing_key(run_seed), inline=True
-        )
-    else:
-        websocket_corpus(path, seed, rate, warmup=0, seconds=seconds)
-
-
 def latency_distribution(values):
     return {
         "latency_ms": latency(values) if values else {},
@@ -45,25 +36,6 @@ def latency_distribution(values):
 
 def measured_group(values, planned):
     return {"planned": planned, "correct": len(values), **latency_distribution(values)}
-
-
-def report(groups, correct, wrong, sent, planned, seconds, *, extra=()):
-    span = (max(sent) - min(sent)) / 1000 if sent else None
-    percentiles = [group["latency_ms"].get("p95") for group in groups.values()]
-    return {
-        "correct": correct,
-        "wrong": wrong,
-        "reported_completions": correct,
-        "p95_ms": max(percentiles) if None not in percentiles else None,
-        "measured_seconds": seconds,
-        "groups": groups,
-        "dispatched": len(sent),
-        "dispatch_span_seconds": span,
-        "pacing_failed": len(sent) >= planned * 0.999
-        and span is not None
-        and abs(span - seconds) > max(0.1, 2 * seconds / planned),
-        **dict(extra),
-    }
 
 
 RECEIVED = "received.tsv"
@@ -294,15 +266,14 @@ def verify_lane_signatures(directory, digests):
         raise TrafficEvidenceError("webhook_signature_mismatch", "Missing webhook lane signatures")
 
 
-def webhook_expectations(fixtures, closed, digests):
+def webhook_expectations(fixtures, digests):
     expected, request_sizes = {}, {}
     for id_, status, signature, receipt, *request in fixtures:
         if id_ in expected or status not in WEBHOOK_CLASSES:
             raise ValueError("Invalid webhook fixture IDs or signature classes")
         expected[id_] = status, json.loads(receipt)
-        if closed:
-            (body,) = request
-            request_sizes[id_] = len(body.encode("utf-8"))
+        (body,) = request
+        request_sizes[id_] = len(body.encode("utf-8"))
         if digests is not None:
             lane = int(id_[-16:-12], 16)
             digests[lane].update(f"{id_}\t{signature}\n".encode())
@@ -313,13 +284,12 @@ def webhook_report(
     path,
     seconds,
     *,
-    closed=False,
     require_headers=False,
     verify_signatures=False,
     idle_limits=IdleLimits(),
 ):
     directory = path / "measurement"
-    templated = closed and (directory / RECIPE_FILE).is_file()
+    templated = (directory / RECIPE_FILE).is_file()
     fixtures = (
         observed_rows(directory, "webhook") if templated else iter_rows(directory / CORPUS_FILE)
     )
@@ -327,56 +297,15 @@ def webhook_report(
     if verify_signatures and templated:
         _, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
         digests = {lane: hashlib.sha256() for lane in range(int(concurrency))}
-    expected, request_sizes = webhook_expectations(fixtures, closed, digests)
+    expected, request_sizes = webhook_expectations(fixtures, digests)
     if digests is not None:
         verify_lane_signatures(directory, digests)
-    if closed:
-        result = closed_webhook_report(
-            directory, seconds, expected, request_sizes, require_headers, idle_limits
-        )
-        if templated:
-            result["corpus_exhausted"] = False
-        return result
-    return paced_webhook_report(directory, seconds, expected)
-
-
-def paced_webhook_report(directory, seconds, expected):
-    planned = Counter(status for status, _ in expected.values())
-    verified = {"200": [], "403": []}
-    seen = set()
-    starts = []
-    wrong = 0
-    received = read_rows(directory / RECEIVED)
-    missing = 0
-    for id_, status, body, start, end, ms, ok in received:
-        if id_ in seen or id_ not in expected:
-            wrong += 1
-            continue
-        seen.add(id_)
-        starts.append(int(start))
-        result, _ = webhook_result(status, body, ok, expected[id_])
-        if result == "terminal_failures":
-            missing += 1
-        elif result == "incorrect":
-            wrong += 1
-        else:
-            verified[status].append(max(int(ms), int(end) - int(start)))
-    groups = {
-        label: measured_group(verified[code], planned[code])
-        for label, code in (("valid", "200"), ("invalid", "403"))
-    }
-    return report(
-        groups,
-        sum(map(len, verified.values())),
-        wrong,
-        starts,
-        len(expected),
-        seconds,
-        extra=(
-            ("errors", {"transport": missing}),
-            ("corpus_exhausted", False),
-        ),
+    result = closed_webhook_report(
+        directory, seconds, expected, request_sizes, require_headers, idle_limits
     )
+    if templated:
+        result["corpus_exhausted"] = False
+    return result
 
 
 def room_window_counts(issued_at, received_at, cutoff, latency_scope):
@@ -864,24 +793,23 @@ def subscribed_rooms(path, lanes=1):
     return rooms
 
 
-def expected_room_fixtures(fixtures, rooms, *, closed, templated):
+def expected_room_fixtures(fixtures, rooms, *, templated):
     expected, publish_sizes = {}, {}
     payloads = {}
     for _, id_, room, raw in fixtures:
         body = json.loads(raw, object_pairs_hook=unique_object)
-        if closed:
-            if (
-                id_ in expected
-                or not isinstance(body, dict)
-                or set(body) != {"type", "id", "room", "payload"}
-                or body["type"] != "publish"
-                or body["id"] != id_
-                or body["room"] != room
-                or room not in rooms
-                or not isinstance(body["payload"], str)
-            ):
-                raise ValueError("Invalid WebSocket fixture IDs or rooms")
-            publish_sizes[id_] = len(raw.encode("utf-8"))
+        if (
+            id_ in expected
+            or not isinstance(body, dict)
+            or set(body) != {"type", "id", "room", "payload"}
+            or body["type"] != "publish"
+            or body["id"] != id_
+            or body["room"] != room
+            or room not in rooms
+            or not isinstance(body["payload"], str)
+        ):
+            raise ValueError("Invalid WebSocket fixture IDs or rooms")
+        publish_sizes[id_] = len(raw.encode("utf-8"))
         if templated:
             # One immutable payload per template; only the identity varies after a wrap.
             body["payload"] = payloads.setdefault(body["payload"], body["payload"])
@@ -889,95 +817,16 @@ def expected_room_fixtures(fixtures, rooms, *, closed, templated):
     return expected, publish_sizes
 
 
-def room_report(path, seconds, *, closed=False, concurrency=None, idle_limits=IdleLimits()):
-    templated = closed and (path / RECIPE_FILE).is_file()
+def room_report(path, seconds, *, concurrency=None, idle_limits=IdleLimits()):
+    templated = (path / RECIPE_FILE).is_file()
     parallel = templated and (path / RECIPE_FILE).read_text().splitlines()[0] == WEBSOCKET_RECIPE
     lanes = len(publisher_depths(concurrency)) if parallel and concurrency else 1
     rooms = subscribed_rooms(path, lanes)
     fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
-    expected, publish_sizes = expected_room_fixtures(
-        fixtures, rooms, closed=closed, templated=templated
+    expected, publish_sizes = expected_room_fixtures(fixtures, rooms, templated=templated)
+    result = closed_room_report(
+        path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits
     )
-    if closed:
-        result = closed_room_report(
-            path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits
-        )
-        if templated:
-            result["corpus_exhausted"] = False
-        return result
-    return paced_room_report(path, seconds, rooms, expected)
-
-
-def paced_room_frames(path, sent, rooms, expected):
-    acknowledged = {}
-    deliveries = {}
-    wrong = 0
-    for socket, time, raw in iter_rows(path / RECEIVED):
-        body = json.loads(base64.b64decode(raw))
-        id_ = body.get("id")
-        if id_ not in sent or id_ not in expected:
-            wrong += 1
-            continue
-        fixture = expected[id_]
-        room = fixture["room"]
-        received_at = int(time)
-        if socket == "publisher":
-            wanted = {"type": "published", "id": id_, "recipients": len(rooms[room])}
-            if id_ not in acknowledged and type(body.get("recipients")) is int and body == wanted:
-                acknowledged[id_] = received_at
-                continue
-        elif socket in rooms[room]:
-            wanted = {**fixture, "type": "message"}
-            peer_deliveries = deliveries.setdefault(id_, {})
-            if socket not in peer_deliveries and body == wanted:
-                peer_deliveries[socket] = received_at
-                continue
-        wrong += 1
-    return acknowledged, deliveries, wrong
-
-
-def paced_room_report(path, seconds, rooms, expected):
-    published = read_rows(path / "published.tsv")
-    peer_closes = dict(read_rows(path / "closed.tsv"))
-    sent = {id_: int(scheduled) for id_, scheduled, _ in published}
-    dispatch_times = [int(actual) / 1e6 for _, _, actual in published]
-    dispatch_lag = [
-        round(max(0, int(actual) - int(scheduled)) / 1e6, 3) for _, scheduled, actual in published
-    ]
-    acknowledged, deliveries, wrong = paced_room_frames(path, sent, rooms, expected)
-    wrong += len(published) - len(sent) + len(sent.keys() - expected.keys())
-    wrong += sum(code not in {"1000", "1001", "1011", "1013"} for code in peer_closes.values())
-    complete = {
-        id_: max((acknowledged[id_], *deliveries.get(id_, {}).values()))
-        for id_, fixture in expected.items()
-        if id_ in acknowledged and len(deliveries.get(id_, ())) == len(rooms[fixture["room"]])
-    }
-    correct = len(complete)
-    acks = [round(max(0, arrived - sent[id_]) / 1e6, 3) for id_, arrived in acknowledged.items()]
-    received = [
-        round(max(0, arrived - sent[id_]) / 1e6, 3)
-        for id_, group in deliveries.items()
-        for arrived in group.values()
-    ]
-    planned = sum(len(rooms[fixture["room"]]) for fixture in expected.values())
-    groups = {
-        "acknowledgments": measured_group(acks, len(expected)),
-        "deliveries": measured_group(received, planned),
-    }
-    return report(
-        groups,
-        correct,
-        wrong,
-        dispatch_times,
-        len(expected),
-        seconds,
-        extra=(
-            ("goodput_count", len(received)),
-            ("verified_deliveries_per_second", len(received) / seconds),
-            ("dispatch_lag_ms", latency(dispatch_lag) if dispatch_lag else {}),
-            ("peer_close_codes", peer_closes),
-            ("target_overload", "1013" in peer_closes.values()),
-            ("errors", {"missing_after_drain": len(sent) - len(complete)}),
-            ("corpus_exhausted", False),
-        ),
-    )
+    if templated:
+        result["corpus_exhausted"] = False
+    return result

@@ -10,7 +10,7 @@ def test_recordable_order_and_workload_timings():
     assert orders == [cycle_order(seed, n) for n in range(7)]
     assert all(set(order) == set(SCENARIOS) for order in orders)
     assert len({tuple(order) for order in orders}) == 7
-    profile = {"warmup_seconds": 10, "later_warmup_seconds": 5, "concurrency": 32}
+    profile = {"warmup_seconds": 10, "later_warmup_seconds": 5, "concurrency": 32, "seconds": 10}
     for launch, order in enumerate(orders):
         for index, _ in enumerate(order):
             windows = window_plan(profile, launch, index)

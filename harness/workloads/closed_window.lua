@@ -6,6 +6,7 @@ local function totals()
 end
 
 function M.open(args, worker)
+    assert(args[1] == "closed-window-v2", "benchmark requires closed-window accounting")
     local self = setmetatable({
         path = args[3],
         connections = assert(tonumber(args[4])),
@@ -19,7 +20,6 @@ function M.open(args, worker)
     for boundary in args[6]:gmatch("%d+") do
         self.bands[#self.bands + 1] = tonumber(boundary)
     end
-    closed_window_v2 = true
     window_done = function() self:finish() end
     local fixtures = {}
     for i = 7, #args do

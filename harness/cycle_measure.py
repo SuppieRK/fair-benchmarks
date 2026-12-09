@@ -1,7 +1,7 @@
 """Measure one fresh external process across the seven staged workloads."""
 
 from harness.client_load import IdleLimits
-from harness.cycle_inputs import cycle_fixture_rate, window_plan
+from harness.cycle_inputs import window_plan
 from harness.host_inventory import (
     allocated_inventories,
     host_inventory,
@@ -12,10 +12,8 @@ from harness.measure import bundle
 from harness.peak import (
     RUN_FAILURES,
     BenchmarkInterrupted,
-    classify_capacity,
     interruption_outcome,
     run_status,
-    window_failure,
     workload_window,
 )
 from harness.process_control import CHILD_SIGNALS, process_transition
@@ -24,38 +22,6 @@ from harness.resource_timeline import phase
 from harness.runtime import read_json, write_json
 
 RESULT_DOCUMENT = "result.json"
-
-
-def cycle_window_verdict(window):
-    """Preserve hard failures even when CPU saturation was the first legacy verdict."""
-    observed = window["verdict"]
-    if window.get("corpus_exhausted"):
-        window.setdefault("diagnostic_flags", []).append("fixture_exhausted")
-    if observed not in {"generator_limited", "target_cpu_steal"}:
-        return observed
-    flags = window.setdefault("diagnostic_flags", [])
-    flags.append(observed)
-    if window.get("corpus_exhausted"):
-        return window_failure(window) or "fixture_exhausted"
-    remaining = classify_capacity(
-        {
-            **window,
-            "generator_limit_reasons": [
-                reason
-                for reason in window.get("generator_limit_reasons", ())
-                if reason not in {"process_cpu_at_or_near_capacity", "lua_worker_saturation"}
-            ],
-            "generator_busy": 0,
-            "measurement_cpu_share_upper_bound": 0,
-            "verification_thread_share": 0,
-            "sender_cpu_share": 0,
-        }
-    )
-    if remaining == "target_cpu_steal":
-        if remaining not in flags:
-            flags.append(remaining)
-        return "pass"
-    return remaining
 
 
 def workload_profile(adapter, scenario, load, seed, specs):
@@ -68,7 +34,6 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "load_cpus": load["load_cpus"],
         "concurrency": load["concurrency"],
         **vars(IdleLimits.from_profile(load)),
-        "fixture_rate": cycle_fixture_rate(scenario, load),
         **({"fixture_recipe": load["fixture_recipe"]} if "fixture_recipe" in load else {}),
         "seconds": specs[1][1],
         "warmup_seconds": specs[0][1],
@@ -91,7 +56,6 @@ def measure_cycle_window(session, driver, prepared, directory, profile, spec):
         )
         write_json(directory / "profile.json", profile)
     window = workload_window(session, driver, prepared, scenario)
-    window["verdict"] = cycle_window_verdict(window)
     if window.get("failure"):
         window["failure"] = {"type": window["failure"]["type"], "stage": name}
     write_json(prepared.path / "window.json", window)
@@ -117,6 +81,8 @@ def measure_workload(session, endpoint, inputs, directory, profile, specs):
                 sample = {"evidence": f"windows/{name}/window.json", "verdict": verdict}
                 if name == "warmup-1":
                     warmups.append(sample)
+                    if verdict != "pass":
+                        break
                 elif name == "measurement-1":
                     measurements.append({**sample, "goodput": window.get("goodput")})
                     if verdict == "pass":
@@ -154,7 +120,7 @@ def measure_launch(
     ssh_config=None,
     generator_host=None,
 ):
-    """Run every arm on one process and checksum the launch evidence on exit."""
+    """Measure every workload on one process and checksum the retained evidence."""
     evidence = workspace / "evidence"
     evidence.mkdir(parents=True)
     profiles = inputs.record["profiles"]

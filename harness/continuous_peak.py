@@ -18,6 +18,7 @@ from harness.peak import (
     prepare_window,
     timestamp,
     workload_window,
+    workload_windows,
 )
 from harness.reference_path import sample_reference
 from harness.runtime import read_json, write_json
@@ -72,6 +73,7 @@ def summarize(windows, *, repetitions):
     verdicts = {window["verdict"] for window in windows} - {"pass"}
     failures = verdicts - INFRASTRUCTURE_LIMITS
     limits = verdicts | {limit for window in windows for limit in window.get("limits", ())}
+    limits.update(limit for window in windows for limit in window.get("diagnostic_flags", ()))
     complete = (
         len(windows) == repetitions
         and not failures
@@ -127,11 +129,12 @@ def reference(target):
 
 
 def workload(session, driver, scenario, root, seconds, warmup_seconds):
+    warmup, measurement = workload_windows(warmup_seconds, seconds)
     with session.running(scenario, seed=driver.seed) as endpoint:
-        measured = prepare_window(driver, endpoint, root / "measurement", seconds)
-        warmup = prepare_window(driver, endpoint, root / "warmup", warmup_seconds)
-        warmed = workload_window(session, driver, warmup, scenario)
-        if warmed["verdict"] not in INFRASTRUCTURE_LIMITS | {"pass"}:
+        measured = prepare_window(driver, endpoint, root / measurement[0], measurement[1])
+        prepared = prepare_window(driver, endpoint, root / warmup[0], warmup[1])
+        warmed = workload_window(session, driver, prepared, scenario)
+        if warmed["verdict"] != "pass":
             return {"verdict": warmed["verdict"], "failure": warmed.get("failure")}
         window = workload_window(session, driver, measured, scenario)
         if window.get("window"):
@@ -155,7 +158,6 @@ def measure_scenario(config, root, session, scenario, cpus, gatling):
         scenario=scenario,
         concurrency=config.concurrency or CONCURRENCY[scenario],
         load_cpus=cpus,
-        fixture_rate=None,
         seconds=config.seconds,
         **vars(continuous_idle_limits(scenario, {})),
     )

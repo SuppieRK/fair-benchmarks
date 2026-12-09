@@ -2,6 +2,8 @@
 
 One manual dispatch of a reviewed commit on `main` measures one server version across seven workloads. A single GitHub-hosted runner generates all traffic. The server has the external Linux target's full CPU and memory allocation. The quantity of interest is **maximum stable verified throughput on that allocation**. Every warmed measurement drives one continuous load for the full window. The actual work correctly completed in that window determines throughput. The profile keeps enough work in flight to exercise the server and is shared by every framework on the board. The published rates apply to the stated resource allocation and traffic path. [Workloads and conformance](../CONTRIBUTING.md#benchmark-api)
 
+Docker and GitHub Actions use the same generator commands, seeded fixture recipes, and response verification. For each workload they prepare one warm-up and one measured window. The measured window starts after the warm-up completes successfully. The hosted cycle applies its qualified runner and target limits to the retained measurements.
+
 ## A dispatch, from startup to shutdown
 
 | Phase | What happens |

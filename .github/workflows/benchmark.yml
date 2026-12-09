@@ -209,7 +209,7 @@ jobs:
           BENCHMARK_SSH_PRIVATE_KEY: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_PRIVATE_KEY || '' }}
           BENCHMARK_SSH_HOST_KEYS: ${{ inputs.target_mode == 'persistent' && secrets.BENCHMARK_SSH_HOST_KEYS || '' }}
         run: python -B -m harness.benchmark_hosting prepare
-      - name: Measure and checkpoint all seven workloads
+      - name: Measure continuous throughput and checkpoint all seven workloads
         id: cycle
         uses: ./.github/benchmark-artifacts
         env:

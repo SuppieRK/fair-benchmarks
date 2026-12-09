@@ -244,14 +244,20 @@ def test_target_revision_and_private_endpoint_validation(runner, tmp_path):
         ("later_warmup_seconds", 4),
         ("launches", 9),
         ("repeat", 3),
-        ("fixture_rate", -1),
     ],
 )
-def test_v7_rejects_ambiguous_measurement_profile(runner, key, value):
+def test_rejects_ambiguous_measurement_profile(runner, key, value):
     profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
     profiles["health"][key] = value
     with pytest.raises(ValueError):
         benchmark_actions.cycle_profiles(json.dumps(profiles))
+
+
+def test_obsolete_fixture_settings_do_not_change_the_load_profile(runner):
+    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
+    expected = benchmark_actions.cycle_profiles(json.dumps(profiles))
+    profiles["upload"].update(fixture_rate=100, fixture_rows_per_connection=200)
+    assert benchmark_actions.cycle_profiles(json.dumps(profiles)) == expected
 
 
 @pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [2, 1]), ([0, 1, 0, 1], [1, 2])])
