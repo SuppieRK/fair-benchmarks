@@ -79,8 +79,8 @@ final class RoomPeak {
         }
 
         void admit(Publish fixture, long admittedAt) {
-            var record = new PendingPublish(fixture, admittedAt, new AtomicInteger());
-            if (pending.putIfAbsent(fixture.id(), record) != null) {
+            var entry = new PendingPublish(fixture, admittedAt, new AtomicInteger());
+            if (pending.putIfAbsent(fixture.id(), entry) != null) {
                 throw new IllegalStateException("Publish ID already pending: " + fixture.id());
             }
         }
@@ -245,29 +245,11 @@ final class RoomPeak {
         if (!Files.isRegularFile(directory.resolve("message-recipe.txt"))) {
             throw new IllegalArgumentException("Expected seeded WebSocket templates");
         }
-        int publishers = Math.ceilDiv(concurrency, 8);
         var peers = new ArrayList<Peer>();
         try (var client = HttpClient.newHttpClient()) {
             try {
                 peers.add(new Peer(client, endpoint, "observer", false, null, 0, directory));
-                var senders = new ArrayList<Sender>();
-                var subscriptionAcks = new ArrayList<String>();
-                for (int lane = 0; lane < publishers; lane++) {
-                    int depth = concurrency / publishers + (lane < concurrency % publishers ? 1 : 0);
-                    var slots = new PublishSlots(depth);
-                    String suffix = publishers == 1 ? "" : "-" + lane;
-                    for (int member = 0; member < 3; member++) {
-                        String name = String.valueOf((char) ('a' + member)) + suffix;
-                        var peer = new Peer(client, endpoint, name, true, slots,
-                                FIRST_SUBSCRIBER << member, directory);
-                        peers.add(peer);
-                        subscriptionAcks.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + suffix));
-                    }
-                    var peer = new Peer(client, endpoint, "publisher-" + lane, false, slots, ACK, directory);
-                    senders.add(new Sender(lane, suffix, peer, slots));
-                    peers.add(peer);
-                }
-                Files.write(directory.resolve("subscriptions.tsv"), subscriptionAcks, UTF_8);
+                var senders = connectSenders(client, endpoint, directory, peers, rooms, concurrency);
                 runSenders(directory, seconds, senders, peers, fixtures);
             } finally {
                 peers.forEach(Peer::seal);
@@ -286,6 +268,31 @@ final class RoomPeak {
                 }
             }
         }
+    }
+
+    private static List<Sender> connectSenders(HttpClient client, URI endpoint, Path directory,
+                                               List<Peer> peers, String[] rooms, int concurrency)
+            throws IOException {
+        int publishers = Math.ceilDiv(concurrency, 8);
+        var senders = new ArrayList<Sender>();
+        var subscriptions = new ArrayList<String>();
+        for (int lane = 0; lane < publishers; lane++) {
+            int depth = concurrency / publishers + (lane < concurrency % publishers ? 1 : 0);
+            var slots = new PublishSlots(depth);
+            String suffix = publishers == 1 ? "" : "-" + lane;
+            for (int member = 0; member < 3; member++) {
+                String name = String.valueOf((char) ('a' + member)) + suffix;
+                var peer = new Peer(client, endpoint, name, true, slots,
+                        FIRST_SUBSCRIBER << member, directory);
+                peers.add(peer);
+                subscriptions.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + suffix));
+            }
+            var peer = new Peer(client, endpoint, "publisher-" + lane, false, slots, ACK, directory);
+            peers.add(peer);
+            senders.add(new Sender(lane, suffix, peer, slots));
+        }
+        Files.write(directory.resolve("subscriptions.tsv"), subscriptions, UTF_8);
+        return senders;
     }
 
     private static void runSenders(Path directory, int seconds, List<Sender> senders, List<Peer> peers,
@@ -340,7 +347,7 @@ final class RoomPeak {
             long sequence = 0;
             String exitReason = "cutoff";
             long finalOperationStart = window.start();
-            while (true) {
+            while (exitReason.equals("cutoff")) {
                 long waiting = System.nanoTime();
                 finalOperationStart = waiting;
                 boolean available = sender.slots().acquireBefore(cutoff);
@@ -360,7 +367,6 @@ final class RoomPeak {
                         + "\t" + writing + "\n");
                 if (!outcome.status().equals("sent")) {
                     exitReason = "send_failed";
-                    break;
                 }
             }
             long loopEnd = System.nanoTime();

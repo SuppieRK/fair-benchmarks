@@ -37,7 +37,8 @@ from harness.zrk_build import build_zrk, checked_zrk
 
 CONTROL = ("127.0.0.1", 19173)
 BACKEND_PORT = 18080
-OUTPUT = Path("/tmp/fair-benchmark")
+CHECKOUT = Path("/checkout")
+OUTPUT = Path("/workspace/benchmark-results/session")
 BUILD = Path("/home/benchmark/benchmark-build")
 ENDPOINT = f"http://127.0.0.1:{BACKEND_PORT}"
 TIMEOUT = 180
@@ -148,12 +149,39 @@ def docker_operation(session, command, request):
     return target_pressure(timeline, cpu["target_interval_ns"], cpu, seconds) if cpu else None
 
 
-def serve_docker(adapter):
-    from harness.measure import bundle
+def serve_reference(reader, writer):
     from harness.reference_path import reference_server
 
+    with reference_server(BACKEND_PORT):
+        send(writer, target_ready(None))
+        if json.loads(reader.readline()) != {"command": "stop"}:
+            raise ValueError("Expected the reference session to stop")
+
+
+def serve_workload(adapter, prepared, request, directory, reader, writer):
+    from harness.measure import bundle
+
+    directory.mkdir()
+    with TemporaryDirectory(dir=OUTPUT) as temporary:
+        workspace = Path(temporary)
+        try:
+            session = LocalTargetSession(
+                adapter, workspace, (), load_cpus=(), bind_port=BACKEND_PORT, prepared=prepared
+            )
+            with session.running(request["scenario"], seed=request["seed"]):
+                serve_target(session, reader, writer, execute=docker_operation)
+        finally:
+            if (evidence := workspace / "evidence").is_dir():
+                archive = bundle(workspace, evidence, compresslevel=1)
+                archive.rename(directory / archive.name)
+                checksum = archive.with_suffix(".gz.sha256")
+                checksum.rename(directory / checksum.name)
+
+
+def serve_docker(adapter):
+    OUTPUT.mkdir(mode=0o700)
     target_root = OUTPUT / "target"
-    target_root.mkdir(parents=True)
+    target_root.mkdir()
     metadata = read_json(BUILD / "server.json")
     environment = java_runtime()[2] if adapter.language == "java" else os.environ.copy()
     environment.pop("BENCHMARK_DOCKER_TOKEN", None)
@@ -173,34 +201,18 @@ def serve_docker(adapter):
                     if not hmac.compare_digest(str(request.get("token", "")), key):
                         raise ValueError("Invalid Docker benchmark controller")
                     if request["command"] == "reference":
-                        with reference_server(BACKEND_PORT):
-                            send(writer, target_ready(None))
-                            if json.loads(reader.readline()) != {"command": "stop"}:
-                                raise ValueError("Expected the reference session to stop")
+                        serve_reference(reader, writer)
                     elif request["command"] == "start" and request.get("scenario") in SCENARIOS:
                         sequence += 1
                         scenario = request["scenario"]
-                        directory = target_root / f"{sequence}-{scenario}"
-                        directory.mkdir()
-                        with TemporaryDirectory(dir=OUTPUT) as temporary:
-                            workspace = Path(temporary)
-                            try:
-                                session = LocalTargetSession(
-                                    adapter,
-                                    workspace,
-                                    (),
-                                    load_cpus=(),
-                                    bind_port=BACKEND_PORT,
-                                    prepared=prepared,
-                                )
-                                with session.running(scenario, seed=request["seed"]):
-                                    serve_target(session, reader, writer, execute=docker_operation)
-                            finally:
-                                if (evidence := workspace / "evidence").is_dir():
-                                    archive = bundle(workspace, evidence, compresslevel=1)
-                                    archive.rename(directory / archive.name)
-                                    checksum = archive.with_suffix(".gz.sha256")
-                                    checksum.rename(directory / checksum.name)
+                        serve_workload(
+                            adapter,
+                            prepared,
+                            request,
+                            target_root / f"{sequence}-{scenario}",
+                            reader,
+                            writer,
+                        )
                     else:
                         raise ValueError("Invalid Docker target session")
                     send(writer, {"stopped": True})
@@ -228,11 +240,11 @@ def container(name, image, cpus, network, build, arguments, *, token=None, tool=
         "--cgroupns",
         "host",
         "--mount",
-        f"type=bind,source={ROOT},target=/workspace,readonly",
+        f"type=bind,source={ROOT},target={CHECKOUT},readonly",
         "--mount",
         f"type=volume,source={build},target={BUILD.parent}" + (",readonly" if token else ""),
         "--workdir",
-        "/workspace",
+        str(CHECKOUT),
         "--cpuset-cpus",
         ",".join(map(str, cpus)),
         "--entrypoint",
@@ -250,7 +262,7 @@ def container(name, image, cpus, network, build, arguments, *, token=None, tool=
                 "--env",
                 "GIT_CONFIG_KEY_0=safe.directory",
                 "--env",
-                "GIT_CONFIG_VALUE_0=/workspace",
+                f"GIT_CONFIG_VALUE_0={CHECKOUT}",
             ]
         )
     if memory:
@@ -290,9 +302,8 @@ def copy_evidence(name, directory, source):
         timeout=180,
         text=True,
     )
-    if result.returncode:
-        if "Could not find the file" not in result.stderr:
-            raise RuntimeError(result.stderr.strip())
+    if result.returncode and "Could not find the file" not in result.stderr:
+        raise RuntimeError(result.stderr.strip())
 
 
 def run_docker(config):
@@ -446,6 +457,7 @@ def main(argv=None):
             return run_docker(config)
     from harness.continuous_peak import run_suite
 
+    OUTPUT.mkdir(mode=0o700)
     driver = BUILD / "generator/command.json"
     with benchmark_interrupts():
         return run_suite(

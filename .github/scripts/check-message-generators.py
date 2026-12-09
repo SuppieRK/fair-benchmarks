@@ -2,10 +2,12 @@
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
 
+from harness.automation import action_jacoco, reports_coverage
 from harness.benchmark_actions import cycle_profile
 from harness.cycle_inputs import driver_for
 from harness.host_inventory import resource_limits
@@ -105,12 +107,38 @@ def check_workload(root, session, scenario, tools, seed, concurrency=16):
             exercise_window(driver, session, profile, endpoint, directory / name, seconds, capacity)
 
 
+def gatling_coverage(root, command):
+    runner = Path(os.environ["RUNNER_TEMP"])
+    tools = runner / "coverage-tools"
+    action_jacoco(tools)
+    execution = root / "gatling.exec"
+    java, *arguments = command
+    agent = f"-javaagent:{tools / 'jacocoagent.jar'}=destfile={execution},includes=bench.runner.*"
+    report = runner / "coverage-reports/harness/gatling/jacoco.xml"
+    report.parent.mkdir(parents=True)
+    return (java, agent, *arguments), [
+        java,
+        "-jar",
+        tools / "jacococli.jar",
+        "report",
+        execution,
+        "--classfiles",
+        root / "build/gatling/classes",
+        "--xml",
+        report,
+    ]
+
+
 def main():
     root = Path(sys.argv[1]).resolve()
     root.mkdir(parents=True)
     evidence = root / "evidence"
     evidence.mkdir()
-    tools = {"gatling": build_gatling(os.environ, root, evidence)}
+    gatling = build_gatling(os.environ, root, evidence)
+    coverage = reports_coverage()
+    if coverage:
+        gatling, report = gatling_coverage(root, gatling)
+    tools = {"gatling": gatling}
     session = LocalTargetSession(Adapter("python", "aiohttp"), root, (), load_cpus=())
     seed = "a431fd18dc254332823dc04f597ebef2"
     (session.target.fixtures / "signing-key").write_bytes(signing_key(seed))
@@ -125,6 +153,8 @@ def main():
             out.write("---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:\n")
     check_workload(root, session, "webhook", tools, seed)
     check_workload(root, session, "websocket", tools, seed)
+    if coverage:
+        subprocess.run(report, check=True)
 
 
 if __name__ == "__main__":

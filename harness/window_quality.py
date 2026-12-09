@@ -414,6 +414,12 @@ def cycle_qualification(windows, *, methodology_version=7):
         if summary["target_pressure_windows"] <= len(windows) // 2:
             flags.append("target_capacity_unconfirmed")
         return summary
+    summarize_legacy_probes(windows, summary)
+    return summary
+
+
+def summarize_legacy_probes(windows, summary):
+    flags = summary["flags"]
     probes = [w.get("concurrency_probe") for w in windows if w["launch"] in (2, 5)]
     if not all(
         probe
@@ -423,7 +429,7 @@ def cycle_qualification(windows, *, methodology_version=7):
         for probe in probes
     ):
         flags.append("concurrency_probe_inconclusive")
-        return summary
+        return
     # All arms run ten seconds. Compare integer counts exactly at the boundaries.
     baseline = sorted(w["goodput_count"] for w in windows)
     denominator = baseline[2] + baseline[3]
@@ -433,7 +439,6 @@ def cycle_qualification(windows, *, methodology_version=7):
         flags.append("target_not_saturated")
     elif 100 * numerator < 85 * denominator:
         flags.append("throughput_regressed")
-    return summary
 
 
 def qualify_window(

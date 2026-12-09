@@ -1,9 +1,14 @@
+from argparse import Namespace
+from contextlib import contextmanager
+
 import pytest
 
+from harness import continuous_peak
 from harness.client_load import IdleLimits
 from harness.continuous_peak import assess_path, summarize
 from harness.message_templates import request_id
 from harness.peak_messages import parallel_sender_load
+from harness.runtime import read_json, write_json
 from harness.window_cpu import target_pressure
 from harness.window_quality import TRANSFER_BLOCK_BYTES
 
@@ -46,8 +51,8 @@ def test_a_failed_or_missing_window_cannot_be_discarded_to_claim_a_peak():
     }
 
 
-def test_passing_path_does_not_add_a_limit():
-    reference = {
+def reference_path():
+    return {
         "small": [100_000] * 5,
         "transfer": {
             side: {
@@ -58,6 +63,10 @@ def test_passing_path_does_not_add_a_limit():
             for side in ("upload", "download")
         },
     }
+
+
+def test_passing_path_does_not_add_a_limit():
+    reference = reference_path()
     result = {
         **window(1000),
         "concurrency": 5,
@@ -66,6 +75,116 @@ def test_passing_path_does_not_add_a_limit():
     }
     assess_path(result, "health", {"before": reference, "after": reference})
     assert result["limits"] == []
+
+
+@pytest.mark.parametrize("failure", (None, "warmup", "generator", "pressure", "reference"))
+def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monkeypatch, failure):
+    class Driver:
+        def __init__(self, config, workspace, *, seed, gatling=None):
+            self.config, self.seed = config, seed
+            assert (gatling is not None) == (config.scenario in ("webhook", "websocket"))
+
+        def prepare(self, endpoint, path, seconds):
+            path.mkdir()
+            return [endpoint, seconds]
+
+        def run(self, session, command, path, seconds):
+            assert command == [session.endpoint, seconds]
+            assert seconds == (5 if path.name == "warmup" else 10)
+            session.windows.append(path.name)
+            if failure == "warmup":
+                assert path.name == "warmup"
+                return {"verdict": "verification_failed"}
+            if failure == "generator" and path.name == "measurement":
+                raise OSError("generator unavailable")
+            write_json(path / "generator-invocation.json", {"test_invocation": True})
+            traffic = {"upload": 20_000, "download": 30_000}
+            return {
+                **window(seconds * 100),
+                "goodput": 100,
+                "correct": 950,
+                "measured_seconds": seconds,
+                "concurrency": self.config.concurrency,
+                "http_message_bytes": traffic,
+                "estimated_transfer_bytes": traffic,
+                "window": {"test_window": True},
+            }
+
+    class Session:
+        endpoint = "http://127.0.0.1:8080"
+
+        def __init__(self):
+            self.windows = []
+
+        @contextmanager
+        def running(self, scenario, *, seed):
+            assert len(seed) == 32
+            yield self.endpoint
+
+        def connection(self, command):
+            assert command == "reference"
+            return self.running("reference", seed=continuous_peak.DEFAULT_SEED)
+
+        def pressure(self, measurement, invocation):
+            assert measurement["window"] == {"test_window": True}
+            assert invocation == {"test_invocation": True}
+            if failure == "pressure":
+                raise OSError("pressure unavailable")
+            return {"observed": True}
+
+        def reset_uploads(self):
+            return {"files_removed": 0}
+
+        def warm_download_cache(self):
+            return {"files": 4, "bytes": 200}
+
+    def sample(endpoint, *, transfer_seconds):
+        assert endpoint == Session.endpoint
+        assert transfer_seconds == 5
+        if failure == "reference":
+            raise OSError("reference unavailable")
+        return reference_path()
+
+    monkeypatch.setattr(continuous_peak, "ZrkWindows", Driver)
+    monkeypatch.setattr(continuous_peak, "MessageWindows", Driver)
+    monkeypatch.setattr(continuous_peak, "sample_reference", sample)
+    monkeypatch.setattr(continuous_peak, "host_inventory", lambda *args, **kwargs: {})
+    config = Namespace(
+        scenario="all" if failure is None else "health",
+        language="java",
+        adapter="javalin",
+        repeat=2,
+        seed=continuous_peak.DEFAULT_SEED,
+        concurrency=None,
+        seconds=10,
+        warmup_seconds=5,
+    )
+    report = tmp_path / "report"
+    session = Session()
+    assert continuous_peak.run_suite(config, report, session, gatling=["java"]) == int(
+        failure is not None
+    )
+    result = read_json(report / "summary.json")["workloads"]
+    assert len(result) == (7 if failure is None else 1)
+    expected = {
+        None: ("measured", []),
+        "warmup": ("incomplete", ["verification_failed"]),
+        "generator": ("incomplete", ["execution_failed"]),
+        "pressure": ("infrastructure_limited", ["target_capacity_unconfirmed"]),
+        "reference": (
+            "infrastructure_limited",
+            ["network_evidence_missing", "rtt_evidence_missing"],
+        ),
+    }[failure]
+    for name, row in result.items():
+        assert (row["status"], row["limits"]) == expected
+        assert len(row["observations"]) == (1 if row["status"] == "incomplete" else 2)
+        assert (report / name / "1/evidence.tar.gz.sha256").is_file()
+        assert not (report / name / "1/evidence").exists()
+    for index in range(0, len(session.windows), 2):
+        assert session.windows[index : index + 2] == (
+            ["warmup"] if failure == "warmup" else ["warmup", "measurement"]
+        )
 
 
 def test_target_pressure_uses_only_samples_inside_the_traffic_window():

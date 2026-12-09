@@ -687,6 +687,27 @@ def parallel_sender_load(path, boundary, issued, outcomes, writes, acks, concurr
     }
 
 
+def checked_sender_load(path, boundary, issued, outcomes, writes, completions, concurrency, limits):
+    recipe = path / RECIPE_FILE
+    lines = recipe.read_text().splitlines() if recipe.is_file() else []
+    if lines and lines[0] == WEBSOCKET_RECIPE:
+        if concurrency is None or lines[1:] != [str(concurrency)]:
+            raise ValueError("WebSocket sender lanes do not match the load profile")
+        load = parallel_sender_load(
+            path, boundary, issued, outcomes, writes, completions, concurrency, limits
+        )
+        publishers = [f"publisher-{lane}" for lane in range(len(publisher_depths(concurrency)))]
+        return publishers, {"client_load": load}
+    if concurrency is None:
+        return ["publisher"], {}
+    start, cutoff, _ = boundary
+    verify_sender_writes(path, start, cutoff, writes, outcomes)
+    load = websocket_sender_load(
+        path, issued, outcomes, writes, completions, boundary, concurrency, limits
+    )
+    return ["publisher"], {"client_load": load}
+
+
 def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
@@ -722,28 +743,10 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrenc
         parallel=parallel,
     )
     complete = completed_publishes(acknowledgments, deliveries, rooms, expected)
-    load = {}
-    if parallel:
-        if concurrency is None or recipe.read_text().splitlines()[1:] != [str(concurrency)]:
-            raise ValueError("WebSocket sender lanes do not match the load profile")
-        load["client_load"] = parallel_sender_load(
-            path, boundary, issued, send_outcomes, writes, complete, concurrency, idle_limits
-        )
-        publishers = [f"publisher-{lane}" for lane in range(len(publisher_depths(concurrency)))]
-    else:
-        publishers = ["publisher"]
-    if not parallel and concurrency is not None:
-        verify_sender_writes(path, start, cutoff, writes, send_outcomes)
-        load["client_load"] = websocket_sender_load(
-            path,
-            issued,
-            send_outcomes,
-            writes,
-            acknowledgments,
-            boundary,
-            concurrency,
-            idle_limits,
-        )
+    completions = complete if parallel else acknowledgments
+    publishers, load = checked_sender_load(
+        path, boundary, issued, send_outcomes, writes, completions, concurrency, idle_limits
+    )
     socket_events = room_socket_events(path, rooms, drain_end, publishers)
 
     publishes = room_window_counts(issued, complete, cutoff, "publish_admission_to_full_fanout")
@@ -773,7 +776,7 @@ def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrenc
     duration = (cutoff - start) / 1e9
     return {
         "issued": len(issued),
-        "peak_pending": peak_pending(issued, complete if parallel else acknowledgments),
+        "peak_pending": peak_pending(issued, completions),
         **load,
         "correct": publishes["correct"],
         "reported_completions": publishes["correct"],
@@ -856,12 +859,7 @@ def subscribed_rooms(path, lanes=1):
     return rooms
 
 
-def room_report(path, seconds, *, closed=False, concurrency=None, idle_limits=IdleLimits()):
-    templated = closed and (path / RECIPE_FILE).is_file()
-    parallel = templated and (path / RECIPE_FILE).read_text().splitlines()[0] == WEBSOCKET_RECIPE
-    lanes = len(publisher_depths(concurrency)) if parallel and concurrency else 1
-    rooms = subscribed_rooms(path, lanes)
-    fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
+def expected_room_fixtures(fixtures, rooms, *, closed, templated):
     expected, publish_sizes = {}, {}
     payloads = {}
     for _, id_, room, raw in fixtures:
@@ -883,6 +881,18 @@ def room_report(path, seconds, *, closed=False, concurrency=None, idle_limits=Id
             # One immutable payload per template; only the identity varies after a wrap.
             body["payload"] = payloads.setdefault(body["payload"], body["payload"])
         expected[id_] = body
+    return expected, publish_sizes
+
+
+def room_report(path, seconds, *, closed=False, concurrency=None, idle_limits=IdleLimits()):
+    templated = closed and (path / RECIPE_FILE).is_file()
+    parallel = templated and (path / RECIPE_FILE).read_text().splitlines()[0] == WEBSOCKET_RECIPE
+    lanes = len(publisher_depths(concurrency)) if parallel and concurrency else 1
+    rooms = subscribed_rooms(path, lanes)
+    fixtures = observed_rows(path, "websocket") if templated else iter_rows(path / CORPUS_FILE)
+    expected, publish_sizes = expected_room_fixtures(
+        fixtures, rooms, closed=closed, templated=templated
+    )
     if closed:
         result = closed_room_report(
             path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits
