@@ -166,7 +166,7 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
     )
     result = read_json(report / "summary.json")["workloads"]
     assert len(result) == (7 if failure is None else 1)
-    expected = {
+    expected_status, expected_limits = {
         None: ("measured", []),
         "warmup": ("incomplete", ["verification_failed"]),
         "generator": ("incomplete", ["execution_failed"]),
@@ -177,7 +177,8 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         ),
     }[failure]
     for name, row in result.items():
-        assert (row["status"], row["limits"]) == expected
+        assert row["status"] == expected_status
+        assert row["limits"] == expected_limits
         assert len(row["observations"]) == (1 if row["status"] == "incomplete" else 2)
         assert (report / name / "1/evidence.tar.gz.sha256").is_file()
         assert not (report / name / "1/evidence").exists()

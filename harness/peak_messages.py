@@ -708,18 +708,23 @@ def checked_sender_load(path, boundary, issued, outcomes, writes, completions, c
     return ["publisher"], {"client_load": load}
 
 
+def room_admissions(path, expected, start, cutoff):
+    issued = {}
+    for id_, raw_time in iter_rows(path):
+        time = int(raw_time)
+        if id_ not in expected or id_ in issued or not start <= time < cutoff:
+            raise ValueError(f"Unreconciled WebSocket admission {id_}")
+        issued[id_] = time
+    return issued
+
+
 def closed_room_report(path, seconds, rooms, expected, publish_sizes, concurrency, idle_limits):
     [boundary] = read_rows(path / "window.tsv")
     start, cutoff, drain_end = map(int, boundary)
     if cutoff - start != seconds * 1_000_000_000 or drain_end - cutoff != 1_000_000_000:
         raise ValueError("Invalid WebSocket cutoff or receive drain")
 
-    issued = {}
-    for id_, raw_time in iter_rows(path / "admitted.tsv"):
-        time = int(raw_time)
-        if id_ not in expected or id_ in issued or not start <= time < cutoff:
-            raise ValueError(f"Unreconciled WebSocket admission {id_}")
-        issued[id_] = time
+    issued = room_admissions(path / "admitted.tsv", expected, start, cutoff)
     send_outcomes, writes = room_send_outcomes(path, issued)
     recipe = path / RECIPE_FILE
     parallel = recipe.is_file() and recipe.read_text().splitlines()[0] == WEBSOCKET_RECIPE
