@@ -381,7 +381,6 @@ def run_docker(config):
                         str(config.repeat),
                         "--seed",
                         config.seed,
-                        *(["--concurrency", str(config.concurrency)] if config.concurrency else []),
                     ],
                     token=secret,
                     tool=binary,
@@ -417,7 +416,6 @@ def add_options(command):
     from harness.continuous_peak import DEFAULT_SEED
 
     command.add_argument("--scenario", choices=(*SCENARIOS, "all"), default="all")
-    command.add_argument("--concurrency", type=int, help="Clients kept busy through every window")
     command.add_argument("--seconds", type=int, default=10)
     command.add_argument("--warmup-seconds", type=int, default=10)
     command.add_argument("--repeat", type=int, default=3)
@@ -450,8 +448,6 @@ def main(argv=None):
         return serve_docker(Adapter(config.language, config.adapter))
     if config.seconds < 2 or config.warmup_seconds < 1 or config.repeat < 1:
         parser.error("Use positive warm-up and repetition counts and at least two measured seconds")
-    if config.concurrency is not None and config.concurrency < 1:
-        parser.error("Use a positive number of clients")
     if config.command == "run":
         with benchmark_interrupts():
             return run_docker(config)

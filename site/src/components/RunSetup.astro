@@ -37,13 +37,13 @@ const missingGenerators = cohorts.filter(([, cohort]) => !cohort.generator_host?
   </section>
   {cohorts.length > 0 && (
     <section class="run-subsection" aria-labelledby="run-load">
-      <h3 id="run-load">Load profiles</h3>
-      <div class="scroll-table" tabindex="0" role="region" aria-label="Load profiles">
+      <h3 id="run-load">Workload settings</h3>
+      <div class="scroll-table" tabindex="0" role="region" aria-label="Workload settings">
         <table class="load-profile-table">
           <thead><tr><th scope="col">Workload</th><th scope="col">Concurrency</th><th scope="col">Warm-up</th><th scope="col">Measurement</th><th scope="col">Launches</th><th scope="col">Windows per launch</th></tr></thead>
           <tbody>
             {cohorts.map(([id, { load_profile: profile }]) => (
-              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency}</td><td>{warmupText(profile)}</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
+              <tr><th scope="row">{scenarios[id].name}</th><td>{profile.concurrency ?? "—"}</td><td>{warmupText(profile)}</td><td>{profile.seconds} s</td><td>{profile.launches ?? "—"}</td><td>{profile.repeat ?? "—"}</td></tr>
             ))}
           </tbody>
         </table>

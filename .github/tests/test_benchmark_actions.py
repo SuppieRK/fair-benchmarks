@@ -17,11 +17,14 @@ from harness.remote_target import TargetProfile
 from harness.runtime import read_json, write_json
 from harness.verify import SCENARIOS
 
-PROFILE = {
-    "load_cpus": [0, 2],
-    "concurrency": 32,
-    "fixture_rate": 2500,
+REFERENCE = {
+    "small": [143_000_000] * 5,
+    "transfer": {
+        direction: {"streams": 4, "verified_bytes": blocks * 2 * 1024**2, "elapsed_ns": 5 * 10**9}
+        for direction, blocks in (("upload", 64), ("download", 32))
+    },
 }
+SOCKET_CAPACITY = {"first_port": 32768, "last_port": 65535, "descriptors": None}
 
 
 @pytest.fixture
@@ -44,7 +47,6 @@ def runner(tmp_path, monkeypatch):
                 for role in ("control", "candidate", "conformance", "jdk", "release")
             }
         ),
-        "BENCHMARK_LOAD_PROFILES": json.dumps({scenario: PROFILE for scenario in SCENARIOS}),
         "BENCHMARK_TARGET_PROFILE": json.dumps(
             {
                 "ssh_destination": "user@old-target",
@@ -67,30 +69,70 @@ def runner(tmp_path, monkeypatch):
     monkeypatch.setattr(
         benchmark_actions,
         "run_reference_check",
-        lambda *_args, **_kwargs: {"small": [1] * 5, "bulk": [2] * 5},
+        lambda *_args, **_kwargs: REFERENCE,
     )
-    monkeypatch.setattr(benchmark_actions, "check_cpu_cores", lambda cpus: None)
+    monkeypatch.setattr(benchmark_actions, "select_guest_cpus", lambda: [0, 2])
+    monkeypatch.setattr(benchmark_actions, "reserve_socket_capacity", lambda: SOCKET_CAPACITY)
+    monkeypatch.setattr(benchmark_actions, "stage_inputs", staged_inputs)
     monkeypatch.setattr(
         benchmark_actions, "host_inventory", lambda _path, cpus, **kwargs: {"cpu_ids": cpus}
     )
     return values
 
 
-def staged_runner(env, runner):
-    inputs = runner / "benchmark-input-bundles"
-    inputs.mkdir()
-    write_json(inputs / "temurin-release.json", {"build": "27.0.2+1"})
+def staged_inputs(runner, profiles, identity):
     stage = runner / "benchmark-stage"
     stage.mkdir()
-    record = {
-        "identity": benchmark_actions.stage_identity(env),
-        "profiles": benchmark_actions.validate_selection(env),
+    return {
+        "identity": identity,
+        "profiles": profiles,
         "order_seed": "f" * 32,
         "seeds": {s: "a" * 32 for s in SCENARIOS},
         "phase": {"start": {"monotonic_ns": int(monotonic() * 1e9)}, "end": {}},
     }
-    write_json(stage / "stage.json", record)
+
+
+def staged_runner(runner):
+    inputs = runner / "benchmark-input-bundles"
+    inputs.mkdir()
+    write_json(inputs / "temurin-release.json", {"build": "27.0.2+1"})
     return runner / "benchmark-evidence/cycle"
+
+
+def test_route_sizing_produces_one_continuous_demand_per_workload():
+    workloads = benchmark_actions.continuous_workloads(REFERENCE, [0, 2], SOCKET_CAPACITY)
+    assert set(workloads) == set(SCENARIOS)
+    assert workloads["health"]["concurrency"] == 7419
+    assert workloads["download"]["concurrency"] == 30
+    assert workloads["upload"]["concurrency"] == 52
+    loopback = {**REFERENCE, "small": [100_000] * 5}
+    assert (
+        benchmark_actions.continuous_workloads(loopback, [0, 2], SOCKET_CAPACITY)["upload"][
+            "concurrency"
+        ]
+        == 9
+    )
+    with pytest.raises(ValueError, match="verified reference route"):
+        benchmark_actions.continuous_workloads(
+            {"small": REFERENCE["small"]}, [0, 2], SOCKET_CAPACITY
+        )
+
+
+def test_reference_failure_retains_the_attempt_without_launching_workers(
+    runner, tmp_path, monkeypatch
+):
+    def reference(*_args, **_kwargs):
+        raise TimeoutError("reference did not complete")
+
+    monkeypatch.setattr(benchmark_actions, "run_reference_check", reference)
+    results = staged_runner(tmp_path)
+    with pytest.raises(TimeoutError):
+        benchmark_actions.run_cycle(runner, results=results, checkpoint=None)
+    cohort = read_json(results / "cohort.json")
+    assert cohort["launches"] == []
+    assert cohort["failure"] == {"type": "TimeoutError", "stage": "setup"}
+    assert cohort["phases"]["reference_before"]["end"]
+    assert "concurrency" not in cohort["load_profiles"]["health"]
 
 
 @pytest.mark.parametrize("failed_launch", [None, 2, 4])
@@ -144,12 +186,12 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     def reference(target, *, environment):
         assert not any(key.startswith("ACTIONS_") or "PRIVATE_KEY" in key for key in environment)
         assert target.is_file()
-        return {"small": [1] * 5}
+        return REFERENCE
 
     monkeypatch.setattr(benchmark_actions, "prepared_target_builds", prepare)
     monkeypatch.setattr(cycle_measure, "measure_launch", measure)
     monkeypatch.setattr(benchmark_actions, "run_reference_check", reference)
-    results = staged_runner(runner, tmp_path)
+    results = staged_runner(tmp_path)
     uploads = []
 
     def checkpoint(root, folder, cohort, markers):
@@ -178,6 +220,11 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
     cohort = read_json(results / "cohort.json")
     assert cohort["target_contract_version"] == 6
+    assert cohort["load_profiles"]["health"]["concurrency"] == 7419
+    assert (
+        cohort["phases"]["reference_before"]["end"]["monotonic_ns"]
+        <= cohort["phases"]["stage"]["start"]["monotonic_ns"]
+    )
     if failed_launch:
         assert cohort["launches"][-1]["failure"] == {"type": "TimeoutError", "stage": "session"}
     assert cohort["conformance_bundle"]["bytes"] == 50
@@ -204,7 +251,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
 def test_dispatch_requires_reviewed_main(runner, key, value):
     runner[key] = value
     with pytest.raises(ValueError, match="Dispatch the benchmark manually"):
-        benchmark_actions.stage(runner)
+        benchmark_actions.run_cycle(runner, results=None, checkpoint=None)
 
 
 @pytest.mark.parametrize(
@@ -233,37 +280,8 @@ def test_target_revision_and_private_endpoint_validation(runner, tmp_path):
     assert "secret-host" not in str(error.value)
 
 
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [
-        ("load_cpus", [0, 0]),
-        ("load_cores", 2),
-        ("concurrency", True),
-        ("seconds", 9),
-        ("warmup_seconds", 9),
-        ("later_warmup_seconds", 4),
-        ("launches", 9),
-        ("repeat", 3),
-    ],
-)
-def test_rejects_ambiguous_measurement_profile(runner, key, value):
-    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
-    profiles["health"][key] = value
-    with pytest.raises(ValueError):
-        benchmark_actions.cycle_profiles(json.dumps(profiles))
-
-
-def test_obsolete_fixture_settings_do_not_change_the_load_profile(runner):
-    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
-    expected = benchmark_actions.cycle_profiles(json.dumps(profiles))
-    profiles["upload"].update(fixture_rate=100, fixture_rows_per_connection=200)
-    assert benchmark_actions.cycle_profiles(json.dumps(profiles)) == expected
-
-
 @pytest.mark.parametrize(("core_ids", "expected"), [([0, 0, 1, 1], [2, 1]), ([0, 1, 0, 1], [1, 2])])
-def test_core_budget_resolves_distinct_cores_on_the_actual_runner(
-    runner, monkeypatch, core_ids, expected
-):
+def test_core_budget_resolves_distinct_cores_on_the_actual_runner(monkeypatch, core_ids, expected):
     topology = {
         cpu: {"physical_package_id": 0, "core_id": core} for cpu, core in enumerate(core_ids)
     }
@@ -271,27 +289,7 @@ def test_core_budget_resolves_distinct_cores_on_the_actual_runner(
     monkeypatch.setattr(
         host_inventory, "cpu_topology", lambda cpus: {cpu: topology[cpu] for cpu in cpus}
     )
-    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
-    profiles["health"].pop("load_cpus")
-    profiles["health"]["load_cores"] = 2
-    resolved = benchmark_actions.cycle_profiles(json.dumps(profiles))["health"]
-
-    assert resolved["load_cpus"] == expected
-    assert "load_cores" not in resolved
-
-
-def test_core_budget_rejects_insufficient_guest_cores(runner, monkeypatch):
-    topology = {
-        0: {"physical_package_id": 0, "core_id": 0},
-        2: {"physical_package_id": 0, "core_id": 0},
-    }
-    monkeypatch.setattr(host_inventory.os, "sched_getaffinity", lambda _: set(topology))
-    monkeypatch.setattr(host_inventory, "cpu_topology", lambda _: topology)
-    profiles = json.loads(runner["BENCHMARK_LOAD_PROFILES"])
-    profiles["health"].pop("load_cpus")
-    profiles["health"]["load_cores"] = 2
-    with pytest.raises(ValueError, match="only 1 distinct guest core"):
-        benchmark_actions.cycle_profiles(json.dumps(profiles))
+    assert host_inventory.select_guest_cpus() == expected
 
 
 def test_managed_run_strips_credentials_and_audits_fallback_manifest(runner, tmp_path, monkeypatch):
@@ -455,7 +453,7 @@ worker = subprocess.Popen([sys.executable, "-c", "from time import sleep; sleep(
 Path(sys.argv[1]).write_text(str(worker.pid))
 sleep(30)
 """
-    # Substitute a slow staging driver. The supervisor still runs the production preparation script.
+    # Substitute a slow provisioner while running the production preparation script.
     driver = tmp_path / "python"
     driver.write_text(
         f"#!{sys.executable}\n"
@@ -466,7 +464,7 @@ sleep(30)
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "BENCHMARK_TARGET_MODE": "external",
+        "BENCHMARK_TARGET_MODE": "disposable",
         "TEST_WORKER_PID": str(pid_file),
         "BENCHMARK_STARTED": str(monotonic() - 2399),
     }
@@ -497,12 +495,12 @@ def test_checkpointing_action_uses_the_same_deadline(tmp_path):
 def test_interrupted_manifest_write_preserves_the_auditable_checkpoint(
     runner, tmp_path, monkeypatch
 ):
-    results = staged_runner(runner, tmp_path)
+    results = staged_runner(tmp_path)
     manifest = results / "cohort.json"
     write_text = Path.write_text
 
     def interrupt_update(path, data, **kwargs):
-        if path.parent == results and manifest.exists():
+        if path.parent == results and manifest.exists() and read_json(manifest)["reference_path"]:
             write_text(path, data[:4], **kwargs)
             raise KeyboardInterrupt
         return write_text(path, data, **kwargs)
@@ -515,7 +513,7 @@ def test_interrupted_manifest_write_preserves_the_auditable_checkpoint(
     with pytest.raises(KeyboardInterrupt):
         benchmark_actions.run_cycle(environment, results=results, checkpoint=lambda *args: None)
 
-    assert read_json(manifest)["reference_path"] == {}
+    assert read_json(manifest)["reference_path"] == {"before": REFERENCE}
     runner["GITHUB_OUTPUT"] = str(tmp_path / "outputs")
     benchmark_hosting.run_action("audit", runner, None)
     assert (tmp_path / "outputs").read_text() == "ready=true\n"

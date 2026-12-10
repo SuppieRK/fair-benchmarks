@@ -6,7 +6,7 @@ from argparse import Namespace
 from hashlib import sha256
 from statistics import median
 
-from harness.client_load import continuous_idle_limits
+from harness.continuous_demand import continuous_workloads, reserve_socket_capacity
 from harness.corpus import fixed_seed
 from harness.host_inventory import host_inventory
 from harness.measure import bundle
@@ -46,16 +46,6 @@ INFRASTRUCTURE_LIMITS = frozenset(
     }
 )
 
-# Connections held busy throughout the window, or outstanding publishes for WebSocket.
-CONCURRENCY = {
-    "health": 64,
-    "json": 64,
-    "catalog": 64,
-    "download": 32,
-    "upload": 32,
-    "webhook": 256,
-    "websocket": 24,
-}
 DEFAULT_SEED = "48b90cc90c4d42158a265b72aa2f85c8"
 
 
@@ -152,14 +142,17 @@ def workload(session, driver, scenario, root, seconds, warmup_seconds):
         return window
 
 
-def measure_scenario(config, root, session, scenario, cpus, gatling):
+def measure_scenario(config, root, session, scenario, settings, gatling):
     seed = sha256(f"{fixed_seed('comparison', config.seed)}/{scenario}".encode()).hexdigest()[:32]
     profile = Namespace(
         scenario=scenario,
-        concurrency=config.concurrency or CONCURRENCY[scenario],
-        load_cpus=cpus,
-        seconds=config.seconds,
-        **vars(continuous_idle_limits(scenario, {})),
+        **{
+            **settings,
+            "seconds": config.seconds,
+            "warmup_seconds": config.warmup_seconds,
+            "later_warmup_seconds": config.warmup_seconds,
+            "launches": config.repeat,
+        },
     )
     write_json(root / "profile.json", {**vars(profile), "seed": seed})
     windows = []
@@ -196,11 +189,24 @@ def run_suite(config, workspace, session, *, gatling):
     scenarios = SCENARIOS if config.scenario == "all" else (config.scenario,)
     references = {"before": reference(session)}
     write_json(workspace / "reference.json", references)
+    receipt = {"server": f"{config.language}/{config.adapter}", "start": starts}
+    try:
+        capacity = reserve_socket_capacity()
+        settings = continuous_workloads(references["before"], cpus, capacity)
+    except (OSError, ValueError) as error:
+        write_json(
+            workspace / "summary.json",
+            {**receipt, "end": timestamp(), "failure": failure_details(error)},
+        )
+        print(str(error), flush=True)
+        return 1
     results = {}
     for scenario in scenarios:
         root = workspace / scenario
         root.mkdir()
-        results[scenario] = measure_scenario(config, root, session, scenario, cpus, gatling)
+        results[scenario] = measure_scenario(
+            config, root, session, scenario, settings[scenario], gatling
+        )
     references["after"] = reference(session)
     write_json(workspace / "reference.json", references)
     output = {}
@@ -219,9 +225,9 @@ def run_suite(config, workspace, session, *, gatling):
     write_json(
         workspace / "summary.json",
         {
-            "server": f"{config.language}/{config.adapter}",
+            **receipt,
             "traffic_path": "Docker loopback with separate CPU allocations",
-            "start": starts,
+            "socket_capacity": capacity,
             "end": timestamp(),
             "workloads": output,
         },

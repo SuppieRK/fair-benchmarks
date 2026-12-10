@@ -221,17 +221,16 @@ def stage_inputs(runner, profiles, identity):
         write_hash_manifest(path / "staged-inputs.sha256", workspace, fixtures)
         for f in fixtures:
             f.chmod(0o444)
-    write_json(
-        root / "stage.json",
-        {
-            "identity": identity,
-            "profiles": profiles,
-            "seeds": seeds,
-            "order_seed": order_seed,
-            "tools": tools,
-            "phase": {"start": started, "end": timestamp()},
-        },
-    )
+    record = {
+        "identity": identity,
+        "profiles": profiles,
+        "seeds": seeds,
+        "order_seed": order_seed,
+        "tools": tools,
+        "phase": {"start": started, "end": timestamp()},
+    }
+    write_json(root / "stage.json", record)
+    return record
 
 
 class StagedInputs:

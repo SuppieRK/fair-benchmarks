@@ -92,12 +92,11 @@ jobs:
         run: |
           : "${GH_TOKEN:?Set BENCHMARK_PUBLISHER_TOKEN in the benchmark-publication environment}"
           python -B -m harness.publish_results check-access
-      - name: Check the pilot load profiles and comparison seed
+      - name: Check the pilot fixture storage and comparison seed
         if: inputs.run_id == 'check-setup'
         env:
           BENCHMARK_SERVER: java/javalin
           BENCHMARK_COMPARISON_SEED: ${{ vars.BENCHMARK_COMPARISON_SEED }}
-          BENCHMARK_LOAD_PROFILES: ${{ vars.BENCHMARK_LOAD_PROFILES }}
         run: |
           if [[ -z "$BENCHMARK_COMPARISON_SEED" ]]; then
             echo "::error::Set BENCHMARK_COMPARISON_SEED to 32 lowercase hexadecimal digits for comparable runs."

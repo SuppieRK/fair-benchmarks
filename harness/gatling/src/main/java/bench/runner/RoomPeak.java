@@ -17,12 +17,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -49,6 +51,8 @@ final class RoomPeak {
     private record SendOutcome(long completedAt, String status) {}
     private record SenderReading(long sampledAt, long cpuNanos) {}
     private record Sender(int lane, String suffix, Peer peer, PublishSlots slots) {}
+    private record Lane(int index, int depth, String suffix) {}
+    private record ConnectedSender(Sender sender, List<String> subscriptions) {}
     private record SenderResult(String resources, String terminal) {}
 
     private static FutureTask<SenderReading> sampleSenderAtCutoff(long cutoff, long sender, long initialCpu) {
@@ -245,7 +249,7 @@ final class RoomPeak {
         if (!Files.isRegularFile(directory.resolve("message-recipe.txt"))) {
             throw new IllegalArgumentException("Expected seeded WebSocket templates");
         }
-        var peers = new ArrayList<Peer>();
+        var peers = new ConcurrentLinkedQueue<Peer>();
         try (var client = HttpClient.newHttpClient()) {
             try {
                 peers.add(new Peer(client, endpoint, "observer", false, null, 0, directory));
@@ -271,31 +275,47 @@ final class RoomPeak {
     }
 
     private static List<Sender> connectSenders(HttpClient client, URI endpoint, Path directory,
-                                               List<Peer> peers, String[] rooms, int concurrency)
-            throws IOException {
+                                               Collection<Peer> peers, String[] rooms, int concurrency)
+            throws IOException, InterruptedException, ExecutionException {
         int publishers = Math.ceilDiv(concurrency, 8);
         var senders = new ArrayList<Sender>();
         var subscriptions = new ArrayList<String>();
-        for (int lane = 0; lane < publishers; lane++) {
-            int depth = concurrency / publishers + (lane < concurrency % publishers ? 1 : 0);
-            var slots = new PublishSlots(depth);
-            String suffix = publishers == 1 ? "" : "-" + lane;
-            for (int member = 0; member < 3; member++) {
-                String name = String.valueOf((char) ('a' + member)) + suffix;
-                var peer = new Peer(client, endpoint, name, true, slots,
-                        FIRST_SUBSCRIBER << member, directory);
-                peers.add(peer);
-                subscriptions.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + suffix));
+        try (var connections = Executors.newFixedThreadPool(Math.min(publishers, 32))) {
+            var pending = new ArrayList<Future<ConnectedSender>>();
+            for (int index = 0; index < publishers; index++) {
+                int depth = concurrency / publishers + (index < concurrency % publishers ? 1 : 0);
+                var lane = new Lane(index, depth, publishers == 1 ? "" : "-" + index);
+                pending.add(connections.submit(
+                        () -> connectSender(client, endpoint, directory, peers, rooms, lane)));
             }
-            var peer = new Peer(client, endpoint, "publisher-" + lane, false, slots, ACK, directory);
-            peers.add(peer);
-            senders.add(new Sender(lane, suffix, peer, slots));
+            for (var future : pending) {
+                var connected = future.get();
+                senders.add(connected.sender());
+                subscriptions.addAll(connected.subscriptions());
+            }
         }
         Files.write(directory.resolve("subscriptions.tsv"), subscriptions, UTF_8);
         return senders;
     }
 
-    private static void runSenders(Path directory, int seconds, List<Sender> senders, List<Peer> peers,
+    private static ConnectedSender connectSender(HttpClient client, URI endpoint, Path directory,
+                                                   Collection<Peer> peers, String[] rooms, Lane lane)
+            throws IOException {
+        var subscriptions = new ArrayList<String>();
+        var slots = new PublishSlots(lane.depth());
+        for (int member = 0; member < 3; member++) {
+            String name = String.valueOf((char) ('a' + member)) + lane.suffix();
+            var peer = new Peer(client, endpoint, name, true, slots,
+                    FIRST_SUBSCRIBER << member, directory);
+            peers.add(peer);
+            subscriptions.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + lane.suffix()));
+        }
+        var peer = new Peer(client, endpoint, "publisher-" + lane.index(), false, slots, ACK, directory);
+        peers.add(peer);
+        return new ConnectedSender(new Sender(lane.index(), lane.suffix(), peer, slots), subscriptions);
+    }
+
+    private static void runSenders(Path directory, int seconds, List<Sender> senders, Collection<Peer> peers,
                                    List<Publish> fixtures)
             throws IOException, InterruptedException, ExecutionException {
         var nativeFiles = Files.createDirectory(directory.resolve("writers"));
@@ -415,7 +435,7 @@ final class RoomPeak {
         }
     }
 
-    private static void writeSocketEvents(Path directory, List<Peer> peers) throws IOException {
+    private static void writeSocketEvents(Path directory, Collection<Peer> peers) throws IOException {
         try (var events = Files.newBufferedWriter(directory.resolve("socket-events.tsv"), UTF_8)) {
             for (var peer : peers) {
                 for (var event : peer.events) {
