@@ -500,7 +500,7 @@ def test_interrupted_manifest_write_preserves_the_auditable_checkpoint(
     write_text = Path.write_text
 
     def interrupt_update(path, data, **kwargs):
-        if path.parent == results and manifest.exists():
+        if path.parent == results and manifest.exists() and read_json(manifest)["reference_path"]:
             write_text(path, data[:4], **kwargs)
             raise KeyboardInterrupt
         return write_text(path, data, **kwargs)

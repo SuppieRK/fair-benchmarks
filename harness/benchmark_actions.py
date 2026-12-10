@@ -203,6 +203,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                 cohort["jdk_build"] = release["build"]
                 cohort["jdk_release"] = release
                 cohort["conformance_bundle"] = metadata["conformance"]
+            write_manifest(manifest, cohort)
             with ExitStack() as stack:
                 with phase(phases, "prepare"):
                     builds = stack.enter_context(
