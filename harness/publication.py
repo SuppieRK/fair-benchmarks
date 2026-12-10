@@ -21,11 +21,14 @@ from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
+    NATIVE_WARMUP_FIELDS,
+    WARMUP_FIELDS,
     TrafficEvidenceError,
     Verification,
     connection_warmup,
     generator_utilization,
     http_client_load,
+    native_connection_warmup,
     read_connection_warmup,
     read_transport,
     verified_phase_counts,
@@ -138,7 +141,6 @@ WINDOW_FIELDS = (
     "generator_limit_reasons",
     "fixture_capacity",
     "client_load",
-    "connection_warmup",
     "measurement_cpu_share_upper_bound",
     "verification_thread_share",
     "diagnostic_flags",
@@ -769,12 +771,16 @@ def summarize_window_cpu(documents, name, window, cpu_context, summary):
 def public_window(documents, name, window, cpu_context):
     summary = take(window, WINDOW_FIELDS)
     summarize_window_cpu(documents, name, window, cpu_context, summary)
-    for field in ("http_message_bytes", "estimated_transfer_bytes"):
-        traffic = window.get(field)
-        if isinstance(traffic, dict):
+    for field, keys in (
+        ("http_message_bytes", ("upload", "download")),
+        ("estimated_transfer_bytes", ("upload", "download")),
+        ("connection_warmup", WARMUP_FIELDS + NATIVE_WARMUP_FIELDS),
+    ):
+        data = window.get(field)
+        if isinstance(data, dict):
             summary[field] = {
                 key: value
-                for key, value in take(traffic, ("upload", "download")).items()
+                for key, value in take(data, keys).items()
                 if type(value) is int and value >= 0
             }
     groups = window.get("groups", {})
@@ -1688,10 +1694,10 @@ def verify_warmed_connections(workload, prefix, arm, scenario, invocation_start,
         directory = prefix + ("measurement/" if scenario == "webhook" else "")
         raw = workload.get(directory + "connection-warmup.tsv")
         proof = read_connection_warmup(raw) if raw else None
+        confirmed = connection_warmup(proof, connections, start, groups=groups)
     else:
         native = document(workload, prefix + "zrk.json")
-        proof = (native.get("closed_window") or {}).get("connection_warmup")
-    confirmed = connection_warmup(proof, connections, start, groups=groups)
+        confirmed = native_connection_warmup(native.get("closed_window") or {}, connections)
     if confirmed != arm.get("connection_warmup") or confirmed["started_ns"] < invocation_start:
         raise TrafficEvidenceError(
             "connection_warmup_invalid", "Connection setup differs from native evidence"

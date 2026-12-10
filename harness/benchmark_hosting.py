@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from harness.bundle_transfer import archive_path, check_metadata
-from harness.evidence_audit import audit_evidence, secret_markers
+from harness.evidence_audit import PrivateConnectionInformation, audit_evidence, secret_markers
 from harness.remote_target import TargetProfile
 from harness.runtime import ROOT, read_json, sha256_file, write_json
 
@@ -133,13 +133,20 @@ def execution_deadline(seconds, message):
         signal.signal(signal.SIGALRM, previous)
 
 
+class UnsafeCheckpoint(ValueError):
+    """A launch archive cannot be retained in the artifact service."""
+
+
 def checkpoint_launch(results, output, cohort, markers, credentials):
     with execution_deadline(
         CHECKPOINT_TIMEOUT, "Evidence checkpoint exceeded its audit and upload budget"
     ):
         files = [results / COHORT_FILE, results / GENERATOR_INVENTORY]
         if output is not None:
-            audit_evidence(output, markers)
+            try:
+                audit_evidence(output, markers)
+            except PrivateConnectionInformation as error:
+                raise UnsafeCheckpoint(str(error)) from None
             files.extend(output / name for name in ("evidence.tar.gz", "evidence.tar.gz.sha256"))
         for path in files[:2]:
             audit_evidence(path, markers)

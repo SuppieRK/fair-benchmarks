@@ -146,7 +146,7 @@ index 832ffea..31f4147 100644
 +    try testing.expect(!stock.closed_window);
 +}
 diff --git a/src/connection.zig b/src/connection.zig
-index 15d34d8..6ecd294 100644
+index 15d34d8..1c514c2 100644
 --- a/src/connection.zig
 +++ b/src/connection.zig
 @@ -20,6 +20,7 @@ const h2conn = @import("h2conn.zig");
@@ -157,7 +157,7 @@ index 15d34d8..6ecd294 100644
  const StatusClass = httpmod.StatusClass;
  
  /// Request counters. The fleet shares these within each statistics shard;
-@@ -114,6 +115,10 @@ pub const Publish = struct {
+@@ -114,6 +115,12 @@ pub const Publish = struct {
  /// `counters` across connections and supplies `stats_mutex` to guard them.
  /// Standalone callers may omit the mutex when these are exclusively owned.
  pub const Params = struct {
@@ -165,10 +165,12 @@ index 15d34d8..6ecd294 100644
 +    closed_window: ?*window.Connection = null,
 +    /// Owned by the runner until run takes it.
 +    warmed_stream: ?net.Stream = null,
++    warmup_attempts: usize = 0,
++    reused_warm_stream: bool = false,
      io: Io,
      address: net.IpAddress,
      host: []const u8,
-@@ -232,6 +237,9 @@ const write_buffer_size = 8 * 1024;
+@@ -232,6 +239,9 @@ const write_buffer_size = 8 * 1024;
  /// failures are folded into `counters` and recovered from by reconnecting.
  pub fn run(p: *Params) void {
      const io = p.io;
@@ -178,11 +180,12 @@ index 15d34d8..6ecd294 100644
  
      // HTTP/3 is not a codec swap. Everything below — the TCP connect, the
      // reader/writer pair, the watchdog that enforces a bound by shutting a
-@@ -295,7 +303,10 @@ pub fn run(p: *Params) void {
+@@ -295,7 +305,11 @@ pub fn run(p: *Params) void {
          const connect_remaining_ns = p.end.nanoseconds - now(io).nanoseconds;
          if (connect_remaining_ns <= 0) return;
          const connect_timeout_ns = deadlineBoundedTimeout(p.timeout_ns, @intCast(connect_remaining_ns));
 -        var stream = connect(io, p.address, connect_timeout_ns) catch |err| {
++        const warmed = p.warmed_stream != null;
 +        var stream = if (p.warmed_stream) |prepared| blk: {
 +            p.warmed_stream = null;
 +            break :blk prepared;
@@ -190,7 +193,7 @@ index 15d34d8..6ecd294 100644
              // A connect cut off by the run's own end deadline is a teardown
              // artifact, not a target failure — don't count it as a connect error.
              if (now(io).nanoseconds >= p.end.nanoseconds) return;
-@@ -444,10 +455,16 @@ pub fn run(p: *Params) void {
+@@ -444,10 +458,16 @@ pub fn run(p: *Params) void {
          var wd_group: Io.Group = .init;
          defer wd_group.cancel(io);
          if (wd_active)
@@ -208,7 +211,7 @@ index 15d34d8..6ecd294 100644
              // Generated before the clock is read, so the generator's cost is
              // never part of a latency: an open-loop send pays it before the
              // pacing wait, which `t` below then measures from, and a
-@@ -455,6 +472,13 @@ pub fn run(p: *Params) void {
+@@ -455,6 +475,13 @@ pub fn run(p: *Params) void {
              // held for this index — generated before a reconnect, or declined
              // and being resent — costs nothing.
              const wire = if (generator) |g| g.at(send_index) catch |err| {
@@ -222,7 +225,7 @@ index 15d34d8..6ecd294 100644
                  failWorkload(p, err);
                  return;
              } else fixed;
-@@ -509,6 +533,14 @@ pub fn run(p: *Params) void {
+@@ -509,6 +536,14 @@ pub fn run(p: *Params) void {
                  io.sleep(wait, .awake) catch return;
                  send_ts = now(io);
              }
@@ -237,7 +240,7 @@ index 15d34d8..6ecd294 100644
              send_index += 1;
  
              // Publish this request's bound to the connection's watcher. Both
-@@ -530,20 +562,41 @@ pub fn run(p: *Params) void {
+@@ -530,20 +565,41 @@ pub fn run(p: *Params) void {
                  co_binds,
              );
  
@@ -285,7 +288,7 @@ index 15d34d8..6ecd294 100644
                      conn_open = false;
                  },
                  // The peer declined the request without processing it, so it
-@@ -553,7 +606,7 @@ pub fn run(p: *Params) void {
+@@ -553,7 +609,7 @@ pub fn run(p: *Params) void {
                      if (deadline_hit) {
                          noteDeadline(p);
                      } else if (timed_out) {
@@ -294,7 +297,13 @@ index 15d34d8..6ecd294 100644
                      } else if (!resending) {
                          send_index -= 1;
                          resending = true;
-@@ -570,17 +623,26 @@ pub fn run(p: *Params) void {
+@@ -567,20 +623,32 @@ pub fn run(p: *Params) void {
+                 },
+                 .ok => |resp| {
+                     resending = false;
++                    if (warmed and terminal != null and terminal.?.outcome == .responses) {
++                        p.reused_warm_stream = true;
++                    }
                      // Coordinated-omission-corrected latency: measured from the
                      // time the request *should* have been sent, not when it
                      // actually went out.
@@ -327,7 +336,7 @@ index 15d34d8..6ecd294 100644
  
                      // A timer may have fired in the same event batch as the
                      // response; the response still counts, but the socket is
-@@ -593,7 +655,7 @@ pub fn run(p: *Params) void {
+@@ -593,7 +661,7 @@ pub fn run(p: *Params) void {
                      // compliant one paid for a connection per request, which
                      // would make the two incomparable in the one mode whose
                      // entire purpose is comparing them.
@@ -336,7 +345,7 @@ index 15d34d8..6ecd294 100644
                          conn_open = false;
                      }
                  },
-@@ -656,6 +718,35 @@ const WorkResult = union(enum) {
+@@ -656,6 +724,35 @@ const WorkResult = union(enum) {
      refused,
  };
  
@@ -372,7 +381,7 @@ index 15d34d8..6ecd294 100644
  /// One connection's wire-timeout/CO-abort state, enforced by a single
  /// long-lived `watchConnection` task instead of a task spawned per request.
  ///
-@@ -670,30 +761,47 @@ const Watchdog = struct {
+@@ -670,30 +767,47 @@ const Watchdog = struct {
      /// Whether `deadline_ns` came from the CO abort bound rather than the wire
      /// timeout, so a fire lands in the right error class.
      co_bound: std.atomic.Value(bool) = .init(false),
@@ -437,7 +446,7 @@ index 15d34d8..6ecd294 100644
      }
  };
  
-@@ -721,17 +829,13 @@ fn watchConnection(
+@@ -721,17 +835,13 @@ fn watchConnection(
      const idle_slice_ns: u64 = @max(timeout_ns / 4, std.time.ns_per_ms);
  
      while (true) {
@@ -459,7 +468,7 @@ index 15d34d8..6ecd294 100644
  
          const remaining: i128 = @as(i128, deadline) - now(io).nanoseconds;
          if (remaining > 0) {
-@@ -741,12 +845,9 @@ fn watchConnection(
+@@ -741,12 +851,9 @@ fn watchConnection(
              if (@as(i128, deadline) > now(io).nanoseconds) continue;
          }
  
@@ -475,7 +484,7 @@ index 15d34d8..6ecd294 100644
          stream.shutdown(io, .both) catch {};
          return;
      }
-@@ -1719,6 +1820,7 @@ fn performWork(
+@@ -1719,6 +1826,7 @@ fn performWork(
      app_writer: *Io.Writer,
      session: ?*h2conn.Session,
      collector: ?*Collector,
@@ -483,7 +492,7 @@ index 15d34d8..6ecd294 100644
  ) WorkResult {
      if (session) |active| {
          const c = collector orelse return performWorkHttp2(wire, active);
-@@ -1735,11 +1837,20 @@ fn performWork(
+@@ -1735,11 +1843,20 @@ fn performWork(
      // encrypted into the socket writer's buffer and needed a second flush
      // behind it.
      app_writer.flush() catch return .write_failed;
@@ -509,7 +518,7 @@ index 15d34d8..6ecd294 100644
  }
  
  /// The HTTP/2 half of `performWork`.
-@@ -1943,6 +2054,41 @@ fn disableNagle(stream: net.Stream) void {
+@@ -1943,6 +2060,42 @@ fn disableNagle(stream: net.Stream) void {
      ) catch {};
  }
  
@@ -521,6 +530,7 @@ index 15d34d8..6ecd294 100644
 +    while (now(io).nanoseconds < deadline) {
 +        const remaining: u64 = @intCast(@max(0, deadline - now(io).nanoseconds));
 +        if (remaining == 0) return;
++        p.warmup_attempts += 1;
 +        p.warmed_stream = healthConnection(io, p.address, request, @min(remaining, p.timeout_ns)) catch {
 +            io.sleep(Io.Duration.fromMilliseconds(10), .awake) catch return;
 +            continue;
@@ -551,7 +561,7 @@ index 15d34d8..6ecd294 100644
  fn connect(io: Io, address: net.IpAddress, timeout_ns: u64) !net.Stream {
      // The response timeout is enforced per-request by `watchTimer`.
      const timeout: Io.Timeout = if (timeout_ns != 0) .{ .duration = .{ .raw = Io.Duration.fromNanoseconds(timeout_ns), .clock = .awake } } else .none;
-@@ -3650,3 +3796,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
+@@ -3650,3 +3803,79 @@ test "a workload's response hook gets every response, on every TCP transport" {
          try testing.expectEqual(@as(u64, 0), responses.repeated);
      }
  }
@@ -748,7 +758,7 @@ index 0478f03..e248c6e 100644
 +    try testing.expectEqual(@as(i64, 0), metrics.get("unresolved_after_drain").?.integer);
 +}
 diff --git a/src/runner.zig b/src/runner.zig
-index 15e4a8e..bc63465 100644
+index 15e4a8e..4ebb458 100644
 --- a/src/runner.zig
 +++ b/src/runner.zig
 @@ -16,6 +16,7 @@ const pace = @import("pace.zig");
@@ -865,7 +875,7 @@ index 15e4a8e..bc63465 100644
      // Signal stop, then cancel: connections idling between paced sends
      // observe `stop`, while any blocked on a stalled server read are
      // interrupted by the cancellation so shutdown never hangs.
-@@ -352,6 +402,22 @@ pub fn run(
+@@ -352,6 +402,26 @@ pub fn run(
      const elapsed_s: f64 = @as(f64, @floatFromInt(elapsed.nanoseconds)) / std.time.ns_per_s;
      fleet.readFinal(&snap);
  
@@ -879,7 +889,11 @@ index 15e4a8e..bc63465 100644
 +        }
 +        summary.issued_by_connection = issued_by_connection;
 +        summary.occupancy_by_connection = occupancy;
-+        summary.connection_warmup = warmup;
++        if (warmup) |prepared| {
++            var evidence = prepared;
++            for (params) |p| evidence.reused_connections += @intFromBool(p.reused_warm_stream);
++            summary.connection_warmup = evidence;
++        }
 +        summary.cpu_start = cpu_start;
 +        summary.cpu_cutoff = cpu_cutoff;
 +        if (workload_timing) |timing_result| summary.measured_max_lua_worker_ns = timing_result.measured_max_worker_ns;
@@ -888,7 +902,7 @@ index 15e4a8e..bc63465 100644
      const tail = tailWindow(rows[0..], row_count, cfg.interval_ns);
      return .{
          .snapshot = snap,
-@@ -366,6 +432,33 @@ pub fn run(
+@@ -366,6 +436,44 @@ pub fn run(
          else
              elapsed_s,
          .workload = workload_timing,
@@ -901,7 +915,6 @@ index 15e4a8e..bc63465 100644
 +    health.url.target = "/health";
 +    health.method = "GET";
 +    health.body = "";
-+    health.headers = &.{};
 +    const request = try httpmod.buildRequest(arena, &health);
 +
 +    const starts = Io.Timestamp.now(io, .awake).nanoseconds;
@@ -913,16 +926,28 @@ index 15e4a8e..bc63465 100644
 +        try openings.concurrent(io, connection.warmConnection, .{ p, request, starts + offset, deadline });
 +    }
 +    try openings.await(io);
-+    for (params) |p| if (p.warmed_stream == null) return error.ConnectionWarmupIncomplete;
++    var attempts: usize = 0;
++    var ready: usize = 0;
++    for (params) |p| {
++        attempts += p.warmup_attempts;
++        ready += @intFromBool(p.warmed_stream != null);
++    }
++    if (ready != params.len) {
++        std.log.err("Connection warm-up established {d} of {d} connections in {d} attempts", .{
++            ready, params.len, attempts,
++        });
++        return error.ConnectionWarmupIncomplete;
++    }
 +    return .{
 +        .started_ns = starts,
 +        .ready_ns = Io.Timestamp.now(io, .awake).nanoseconds,
 +        .spread_ns = cfg.warm_connections_ns,
-+        .connections = params.len,
++        .connections = ready,
++        .attempts = attempts,
      };
  }
  
-@@ -822,3 +915,199 @@ test "a self-timed workload's report covers only the run it ends" {
+@@ -822,3 +930,199 @@ test "a self-timed workload's report covers only the run it ends" {
      try testing.expectEqual(@as(u32, 2), stale.reports);
      try testing.expectEqual(@as(u64, 1), result.workload.?.next.calls);
  }
@@ -1381,10 +1406,10 @@ index 5d10b67..5255411 100644
 +}
 diff --git a/src/window.zig b/src/window.zig
 new file mode 100644
-index 0000000..1cb31c8
+index 0000000..bb2474c
 --- /dev/null
 +++ b/src/window.zig
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,253 @@
 +//! Transport accounting for serial plaintext HTTP/1.1 closed-loop runs.
 +const std = @import("std");
 +
@@ -1526,6 +1551,8 @@ index 0000000..1cb31c8
 +    ready_ns: i128,
 +    spread_ns: u64,
 +    connections: usize,
++    attempts: usize,
++    reused_connections: usize = 0,
 +};
 +
 +pub const Report = struct {

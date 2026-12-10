@@ -103,7 +103,9 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
             def run(session, command, path, seconds):
                 events.append((scenario, name, seconds))
                 if warmup_fails and scenario == "health" and name == "warmup-1":
-                    (path / "zrk.log").write_text("Connection refused by PRIVATE.example.test:8080")
+                    (path / "zrk.log").write_text(
+                        "Connection refused by PRIVATE.\n example.test:8080"
+                    )
                     return {"verdict": "verification_failed"}
                 return {"verdict": "pass", "goodput": 5, "goodput_count": seconds * 5}
 

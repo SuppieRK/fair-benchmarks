@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -11,6 +12,7 @@ from harness.automation import adapter_matrix, select_server
 from harness.benchmark_hosting import (
     COHORT_FILE,
     GENERATOR_INVENTORY,
+    UnsafeCheckpoint,
     budget_launches,
     configure_target,
     run_action,
@@ -136,7 +138,14 @@ def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers
             record_launch_failure(row, "checkpoint"),
             phase(cohort["phases"], f"checkpoint-{name}"),
         ):
-            checkpoint(results, out, cohort, markers)
+            try:
+                checkpoint(results, out, cohort, markers)
+            except UnsafeCheckpoint as error:
+                if name != "control":
+                    raise
+                row.update(exit_code=1, failure={"type": "ValueError", "stage": "checkpoint"})
+                shutil.rmtree(out)
+                print(f"Control checkpoint withheld by the evidence audit. {error}", flush=True)
 
 
 def cycle_schedule(profiles, order_seed):

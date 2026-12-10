@@ -78,10 +78,13 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
             )
             write_rows(
                 window / "received.tsv",
-                [("valid", 400, encoded({}), 1_000_000_000, 1_002_000_000, 2, "false")],
+                [("valid", 400, encoded({}), 5_000_000_000, 5_002_000_000, 2, "false")],
             )
-            write_rows(window / "admitted.tsv", [("valid", 1_000_000_000)])
-            write_rows(window / "window.tsv", [(1_000_000_000, 5_000_000_000, 5_000_000_000)])
+            write_rows(window / "admitted.tsv", [("valid", 5_000_000_000)])
+            write_rows(window / "window.tsv", [(5_000_000_000, 9_000_000_000, 9_000_000_000)])
+            write_rows(
+                window / "connection-warmup.tsv", [(1_000_000_000, 5_000_000_000, 4_000_000_000, 6)]
+            )
         return {
             "exit_code": 1,
             "generator_busy": 0.1,
@@ -613,6 +616,7 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
         "ws://target.example:8080/ws",
         "4",
         "11",
+        "4",
     ]
 
     assert driver.connections == 9

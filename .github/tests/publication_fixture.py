@@ -663,6 +663,8 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             files[directory + "connection-warmup.tsv"] = (
                 "\t".join(str(value) for value in proof.values()) + "\n"
             ).encode()
+        else:
+            proof.update(attempts=connections, reused_connections=connections)
 
     if scenario in ("webhook", "websocket"):
         files.update(

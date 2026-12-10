@@ -11,6 +11,7 @@ from tempfile import TemporaryFile
 from urllib.parse import urlsplit
 
 DIAGNOSTIC_FILES = {"generator.log", "zrk.log", "simulation.log", "receipt-failures.json"}
+WHITESPACE = b" \t\r\n"
 
 
 class PrivateConnectionInformation(ValueError):
@@ -64,7 +65,14 @@ def check_bytes(contents, markers):
 def redact_connection_diagnostics(evidence, markers):
     if not markers:
         return
-    pattern = re.compile(b"|".join(map(re.escape, sorted(markers, key=len, reverse=True))), re.I)
+    alternatives = []
+    for marker in sorted(markers, key=len, reverse=True):
+        if marker == marker.translate(None, WHITESPACE):
+            # The audit also detects secrets whose bytes are split by whitespace.
+            alternatives.append(rb"[ \t\r\n]*".join(re.escape(bytes([byte])) for byte in marker))
+        else:
+            alternatives.append(re.escape(marker))
+    pattern = re.compile(b"|".join(alternatives), re.I)
     for path in evidence.glob("workloads/*/windows/**/*"):
         if path.name in DIAGNOSTIC_FILES and path.is_file() and not path.is_symlink():
             contents = path.read_bytes()
@@ -86,7 +94,7 @@ def audit_bytes(stream, markers, *, prefix=b"", copy=None):
         lower = chunk.lower()
         contents = tail + lower
         check_bytes(contents, markers)
-        compact = compact_tail + (prefix + lower).translate(None, b" \t\r\n")
+        compact = compact_tail + (prefix + lower).translate(None, WHITESPACE)
         prefix = b""
         check_bytes(compact, markers)
         compact_tail = compact[-overlap:] if overlap else b""
@@ -152,7 +160,9 @@ def audit_archive(stream, markers, depth=0):
                     audit_member(member.name, data, markers, depth + 1)
                 except PrivateConnectionInformation as error:
                     # The member name has already passed the same privacy check.
-                    raise ValueError(f"{error} in archive member {member.name!r}") from None
+                    raise PrivateConnectionInformation(
+                        f"{error} in archive member {member.name!r}"
+                    ) from None
 
 
 def audit_evidence(root, markers):

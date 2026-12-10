@@ -77,22 +77,43 @@ def generator_observation():
     }
 
 
-@pytest.mark.parametrize("missing", (None, "closed_window", "worker"))
+def warmed_transport(report):
+    window = report["closed_window"]
+    for bound in ("start_ns", "cutoff_ns", "drain_end_ns"):
+        window[bound] += 4_000_000_000
+    for bound in ("cpu_start", "cpu_cutoff"):
+        window[bound]["monotonic_ns"] += 4_000_000_000
+    connections = report["config"]["launched"]
+    window["connection_warmup"] = {
+        "started_ns": 1_000_000_000,
+        "ready_ns": 5_000_000_000,
+        "spread_ns": 4_000_000_000,
+        "connections": connections,
+        "attempts": connections,
+        "reused_connections": connections,
+    }
+    return report
+
+
+@pytest.mark.parametrize("missing", (None, "closed_window", "worker", "warmup"))
 def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, missing):
     calls = []
     endpoint = "http://target.example:8080"
 
     def run(_session, command, log, _timeout, cpus):
         assert {"--closed", "--closed-window", "-c6", "-t2", "closed-window-v2"} <= set(command)
+        assert command[command.index("--warm-connections") + 1] == "4s"
         assert not any(str(argument).startswith("-R") for argument in command)
         assert cpus == (1, 2)
         duration = next(argument for argument in command if str(argument).startswith("-d"))
         calls.append(duration)
-        report = transport(int(duration[2:-1]), [1] * 6, 6)
+        report = warmed_transport(transport(int(duration[2:-1]), [1] * 6, 6))
         assert f"{endpoint}/health" in command
         report["target"] = {"url": f"{endpoint}/health", "method": "GET"}
         if missing == "closed_window":
             del report["closed_window"]
+        if missing == "warmup":
+            del report["closed_window"]["connection_warmup"]
         write_json(log.parent / peak.ZRK_REPORT, report)
         for worker in range(1, 2 if missing == "worker" else 3):
             write_rows(
@@ -170,7 +191,7 @@ def test_upload_matches_the_right_fixture_after_a_read_error(tmp_path, monkeypat
         report["closed_window"]["admitted_request_bytes"] += first_body_size + body_size
         if short_counter:
             report["closed_window"]["admitted_request_bytes"] = 142
-        write_json(path / peak.ZRK_REPORT, report)
+        write_json(path / peak.ZRK_REPORT, warmed_transport(report))
         expected.append((name, int(size), digest))
         verified_body_bytes.update(upload=int(body_size), download=len(payload))
         return generator_observation()

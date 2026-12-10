@@ -29,6 +29,7 @@ from harness.http_window import (
     FILE_BOUNDS,
     connection_warmup,
     file_admissions,
+    native_connection_warmup,
     read_connection_warmup,
     reconcile_http_window,
 )
@@ -538,10 +539,7 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
                 idle_limits=IdleLimits.from_profile(vars(config)),
             )
-            transport = report["closed_window"]
-            readiness = connection_warmup(
-                transport.get("connection_warmup"), self.connections, transport["start_ns"]
-            )
+            readiness = native_connection_warmup(report["closed_window"], self.connections)
             if config.scenario in {"json", "upload"}:
                 details["fixture_capacity"] = http_templates.capacity(
                     details["issued_by_connection"],
@@ -826,7 +824,8 @@ def run_windows(
         first = next(remaining)
         prep_seconds = monotonic() - started
         required = (
-            config.repeat * (config.seconds + warmup_seconds) + (config.repeat - 1) * prep_seconds
+            config.repeat * (config.seconds + warmup_seconds + 2 * CONNECTION_SETUP_BUDGET)
+            + (config.repeat - 1) * prep_seconds
         )
         staged = chain((first,), remaining)
     opening = monotonic()
