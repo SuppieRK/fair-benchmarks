@@ -48,6 +48,35 @@ def cyclic_slot(connection, sequence, count):
     return (connection * 8 + sequence) % count
 
 
+CONNECTION_SPREAD_SECONDS = 4
+# Reserve time for the last staggered connect and health response to finish.
+CONNECTION_SETUP_BUDGET = CONNECTION_SPREAD_SECONDS + 5
+WARMUP_FIELDS = ("started_ns", "ready_ns", "spread_ns", "connections")
+
+
+def read_connection_warmup(raw):
+    return dict(zip(WARMUP_FIELDS, map(int, raw.split()), strict=True))
+
+
+def connection_warmup(readiness, connections, measured_start, *, groups=None):
+    if not isinstance(readiness, dict):
+        raise TrafficEvidenceError(
+            "connection_warmup_missing", "Missing connection warm-up evidence"
+        )
+    start, ready, spread, opened = (nonnegative(readiness.get(field)) for field in WARMUP_FIELDS)
+    groups = groups or connections
+    if (
+        opened != connections
+        or spread != CONNECTION_SPREAD_SECONDS * 10**9
+        or ready - start < spread * (groups - 1) // groups
+        or not start <= ready <= nonnegative(measured_start)
+    ):
+        raise TrafficEvidenceError(
+            "connection_warmup_invalid", "Connections did not warm before measurement"
+        )
+    return readiness
+
+
 def read_transport(report, seconds, connections):
     transport = report.get("closed_window") if isinstance(report, dict) else None
     if not isinstance(transport, dict) or nonnegative(transport.get("schema")) not in (3, 4):

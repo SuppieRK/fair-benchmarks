@@ -306,7 +306,7 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       const continuous = readSnapshots(external).filter(({methodology_version}) => methodology_version >= 8);
       writeFileSync(input, JSON.stringify(continuous));
       build(input);
-      for (const id of ["130-2", "131-2"]) {
+      for (const id of ["130-2", "131-2", "132-2"]) {
         const page = html("runs",id,"java","javalin");
         assert.match(page, /Launches with target pressure/);
         assert.doesNotMatch(page, /Double-concurrency probe ratio|Round-trip ceiling/);

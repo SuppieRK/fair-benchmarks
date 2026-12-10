@@ -46,6 +46,7 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
     from types import SimpleNamespace
 
     from harness import cycle_measure
+    from harness.evidence_audit import audit_evidence
     from harness.peak import PreparedWindow
     from harness.runtime import Adapter
     from harness.verify import SCENARIOS
@@ -102,6 +103,7 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
             def run(session, command, path, seconds):
                 events.append((scenario, name, seconds))
                 if warmup_fails and scenario == "health" and name == "warmup-1":
+                    (path / "zrk.log").write_text("Connection refused by PRIVATE.example.test:8080")
                     return {"verdict": "verification_failed"}
                 return {"verdict": "pass", "goodput": 5, "goodput_count": seconds * 5}
 
@@ -122,6 +124,7 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
         2,
         order,
         generator_host=host,
+        evidence_markers=(b"private.example.test",),
     )
     assert code == int(warmup_fails)
     assert [event for event in events if len(event) == 3] == [
@@ -133,13 +136,18 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
     assert events[0] == ("open", tuple(order))
     assert events[-1] == ("close",)
     assert len([e for e in events if e == ("upload-reset",)]) == 2
-    with tarfile.open(tmp_path / "evidence.tar.gz") as archive:
+    retained = tmp_path / "evidence.tar.gz"
+    audit_evidence(retained, (b"private.example.test",))
+    with tarfile.open(retained) as archive:
 
         def read(name):
             return json.load(archive.extractfile("evidence/" + name))
 
         assert read("launch.json")["order"] == order
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
+        if warmup_fails:
+            log = archive.extractfile("evidence/workloads/health/windows/warmup-1/zrk.log")
+            assert log.read() == b"Connection refused by [redacted]:8080"
         for position, scenario in enumerate(order):
             prefix = f"workloads/{scenario}/"
             assert (

@@ -106,13 +106,14 @@ def websocket_endpoint(http_origin):
     return http_origin.replace("http://", "ws://", 1)  # NOSONAR(S5332)
 
 
-def webhook_command(prefix, endpoint, path, *, seconds, concurrency):
+def webhook_command(prefix, endpoint, path, *, seconds, concurrency, connection_spread):
     return [
         *prefix,
         f"-Dbench.webhooks.directory={path}",
         f"-Dbench.webhooks.target={endpoint}",
         f"-Dbench.webhooks.seconds={seconds}",
         f"-Dbench.webhooks.concurrency={concurrency}",
+        f"-Dbench.webhooks.connectionSpread={connection_spread}",
         "io.gatling.app.Gatling",
         "-s",
         "bench.runner.WebhookSimulation",

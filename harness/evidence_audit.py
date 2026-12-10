@@ -10,6 +10,12 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from urllib.parse import urlsplit
 
+DIAGNOSTIC_FILES = {"generator.log", "zrk.log", "simulation.log", "receipt-failures.json"}
+
+
+class PrivateConnectionInformation(ValueError):
+    pass
+
 
 def secret_markers(environment):
     try:
@@ -50,7 +56,21 @@ def secret_markers(environment):
 def check_bytes(contents, markers):
     lower = contents.lower()
     if any(marker in lower for marker in markers):
-        raise ValueError("Benchmark evidence contains private connection information")
+        raise PrivateConnectionInformation(
+            "Benchmark evidence contains private connection information"
+        )
+
+
+def redact_connection_diagnostics(evidence, markers):
+    if not markers:
+        return
+    pattern = re.compile(b"|".join(map(re.escape, sorted(markers, key=len, reverse=True))), re.I)
+    for path in evidence.glob("workloads/*/windows/**/*"):
+        if path.name in DIAGNOSTIC_FILES and path.is_file() and not path.is_symlink():
+            contents = path.read_bytes()
+            redacted = pattern.sub(b"[redacted]", contents)
+            if redacted != contents:
+                path.write_bytes(redacted)
 
 
 def audit_bytes(stream, markers, *, prefix=b"", copy=None):
@@ -128,7 +148,11 @@ def audit_archive(stream, markers, depth=0):
             if not member.isfile():
                 continue
             with archive.extractfile(member) as data:
-                audit_member(member.name, data, markers, depth + 1)
+                try:
+                    audit_member(member.name, data, markers, depth + 1)
+                except PrivateConnectionInformation as error:
+                    # The member name has already passed the same privacy check.
+                    raise ValueError(f"{error} in archive member {member.name!r}") from None
 
 
 def audit_evidence(root, markers):

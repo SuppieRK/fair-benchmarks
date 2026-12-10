@@ -24,8 +24,12 @@ from harness.host_inventory import (
     workload_protocol,
 )
 from harness.http_window import (
+    CONNECTION_SETUP_BUDGET,
+    CONNECTION_SPREAD_SECONDS,
     FILE_BOUNDS,
+    connection_warmup,
     file_admissions,
+    read_connection_warmup,
     reconcile_http_window,
 )
 from harness.measure import (
@@ -337,6 +341,7 @@ class MessageWindows:
                 path,
                 seconds=seconds,
                 concurrency=config.concurrency,
+                connection_spread=CONNECTION_SPREAD_SECONDS,
             )
         else:
             command = [
@@ -346,6 +351,7 @@ class MessageWindows:
                 websocket_endpoint(endpoint) + "/ws",
                 str(seconds),
                 str(config.concurrency),
+                str(CONNECTION_SPREAD_SECONDS),
             ]
         record_window_input(path, command, seed, endpoint)
         return command
@@ -385,8 +391,17 @@ class MessageWindows:
         record_native_phase_markers(path, report.get("window"))
         if report["peak_pending"] > config.concurrency:
             report["errors"]["concurrency_exceeded"] = report["peak_pending"] - config.concurrency
+        websocket = config.scenario == "websocket"
+        proof = path if websocket else path / "measurement"
+        readiness = connection_warmup(
+            read_connection_warmup((proof / "connection-warmup.tsv").read_bytes()),
+            self.connections if websocket else config.concurrency,
+            report["window"]["start_ns"],
+            groups=len(publisher_depths(config.concurrency)) if websocket else None,
+        )
         summary = {
             "concurrency": config.concurrency,
+            "connection_warmup": readiness,
             **observed,
             **report,
         }
@@ -461,6 +476,8 @@ class ZrkWindows:
             f"-c{self.connections}",
             "--closed",
             "--closed-window",
+            "--warm-connections",
+            f"{CONNECTION_SPREAD_SECONDS}s",
             f"-d{seconds}s",
             "--timeout",
             "1s",
@@ -492,7 +509,9 @@ class ZrkWindows:
         config = self.config
         log = path / ZRK_LOG
         try:
-            observed = run_generator(session, command, log, seconds + 20, config.load_cpus)
+            observed = run_generator(
+                session, command, log, seconds + CONNECTION_SETUP_BUDGET + 20, config.load_cpus
+            )
             report_path = path / ZRK_REPORT
             if observed["exit_code"] and not report_path.is_file():
                 raise RuntimeError(f"zrk failed with exit {observed['exit_code']}. See {log}")
@@ -519,6 +538,10 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
                 idle_limits=IdleLimits.from_profile(vars(config)),
             )
+            transport = report["closed_window"]
+            readiness = connection_warmup(
+                transport.get("connection_warmup"), self.connections, transport["start_ns"]
+            )
             if config.scenario in {"json", "upload"}:
                 details["fixture_capacity"] = http_templates.capacity(
                     details["issued_by_connection"],
@@ -539,6 +562,7 @@ class ZrkWindows:
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,
+                "connection_warmup": readiness,
                 "generator_invocation_busy": observed["generator_busy"],
                 "generator_resource_limits": self.cpu_limits,
                 **observed,

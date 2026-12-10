@@ -23,8 +23,10 @@ from harness.http import Response, assert_json
 from harness.http_window import (
     TrafficEvidenceError,
     Verification,
+    connection_warmup,
     generator_utilization,
     http_client_load,
+    read_connection_warmup,
     read_transport,
     verified_phase_counts,
     verify_histogram_time,
@@ -35,6 +37,7 @@ from harness.http_window import (
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
+from harness.message_templates import publisher_depths
 from harness.peak import CONTINUOUS_FIXTURE_RECIPES, FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity, verify_request_bytes
 from harness.peak_messages import sender_telemetry
@@ -135,6 +138,7 @@ WINDOW_FIELDS = (
     "generator_limit_reasons",
     "fixture_capacity",
     "client_load",
+    "connection_warmup",
     "measurement_cpu_share_upper_bound",
     "verification_thread_share",
     "diagnostic_flags",
@@ -1391,7 +1395,7 @@ def check_measured_demand(cohort):
 
 def check_cycle(cohort, identity):
     if (
-        cohort.get("methodology_version") not in (7, 8, 9)
+        cohort.get("methodology_version") not in (7, 8, 9, 10)
         or any(cohort.get(key) != value for key, value in identity.items())
         or not SHA256.fullmatch(cohort.get("methodology_sha256", ""))
         or not SHA256.fullmatch(cohort.get("harness_revision", ""))
@@ -1402,7 +1406,7 @@ def check_cycle(cohort, identity):
         or not all(re.fullmatch(r"[0-9a-f]{32}", seed) for seed in cohort["seeds"].values())
     ):
         raise ValueError("Invalid benchmark cycle identity or workload roster")
-    if cohort["methodology_version"] == 9:
+    if cohort["methodology_version"] >= 9:
         check_measured_demand(cohort)
     elif not all(valid_historical_cycle_profile(p) for p in cohort["load_profiles"].values()):
         raise ValueError("Invalid benchmark cycle load profile")
@@ -1447,6 +1451,10 @@ def cycle_document(name):
             or re.fullmatch(
                 r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
                 r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.(?:window|drain)\.tsv|(?:measurement/)?window\.tsv)",
+                parts[2],
+            )
+            or re.fullmatch(
+                r"windows/(?:warmup|measurement)-1/(?:measurement/)?connection-warmup\.tsv",
                 parts[2],
             )
             or re.fullmatch(
@@ -1669,6 +1677,27 @@ def native_message_window(workload, prefix, scenario):
     return observed
 
 
+def verify_warmed_connections(workload, prefix, arm, scenario, invocation_start, start):
+    concurrency = arm["concurrency"]
+    groups = concurrency
+    connections = concurrency
+    if scenario == "websocket":
+        groups = len(publisher_depths(concurrency))
+        connections = 1 + 4 * groups
+    if scenario in ("webhook", "websocket"):
+        directory = prefix + ("measurement/" if scenario == "webhook" else "")
+        raw = workload.get(directory + "connection-warmup.tsv")
+        proof = read_connection_warmup(raw) if raw else None
+    else:
+        native = document(workload, prefix + "zrk.json")
+        proof = (native.get("closed_window") or {}).get("connection_warmup")
+    confirmed = connection_warmup(proof, connections, start, groups=groups)
+    if confirmed != arm.get("connection_warmup") or confirmed["started_ns"] < invocation_start:
+        raise TrafficEvidenceError(
+            "connection_warmup_invalid", "Connection setup differs from native evidence"
+        )
+
+
 def native_window_verified(workload, name, arm, phase, profile):
     prefix = f"windows/{name}/"
     try:
@@ -1693,6 +1722,10 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not observed:
             return False
         start, cutoff, drain = observed
+        if profile["require_connection_warmup"]:
+            verify_warmed_connections(
+                workload, prefix, arm, scenario, invocation["start"]["monotonic_ns"], start
+            )
         return (
             phase["start"]["monotonic_ns"] <= invocation["start"]["monotonic_ns"] <= start
             and cutoff - start == arm["measured_seconds"] * 10**9
@@ -1833,7 +1866,9 @@ def target_window_end(window, lower, upper):
     return clocks[-1]
 
 
-def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=None):
+def cycle_window_phases(
+    workload, process, probe, workload_phase, probe_phase=None, *, require_connection_warmup=False
+):
     if any(
         type(process.get(key)) is not int or process[key] <= 0
         for key in ("pid", "start_time_ticks")
@@ -1851,6 +1886,8 @@ def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=No
     else:
         phases = ordered_phases(intervals, names[:2], parent=workload_phase)
         phases.update(ordered_phases(intervals, names[2:], parent=probe_phase))
+    profile = document(workload, PROFILE_DOCUMENT)
+    profile["require_connection_warmup"] = require_connection_warmup
     for name, phase in phases.items():
         arm = document(workload, f"windows/{name}/window.json")
         seconds = arm.get("measured_seconds")
@@ -1858,9 +1895,7 @@ def cycle_window_phases(workload, process, probe, workload_phase, probe_phase=No
             not phase
             or not nonnegative(seconds)
             or phase["end"]["monotonic_ns"] - phase["start"]["monotonic_ns"] < seconds * 10**9
-            or not native_window_verified(
-                workload, name, arm, phase, document(workload, PROFILE_DOCUMENT)
-            )
+            or not native_window_verified(workload, name, arm, phase, profile)
             or any(
                 take(arm.get(key) or {}, process) != process
                 for key in ("target_before", "target_after")
@@ -2216,7 +2251,14 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
         }
         if probe_phases is not None:
             phases["probe"] = probe_phases.get(scenario)
-        verify_workload_phases(result, workload, process, probe, phases)
+        verify_workload_phases(
+            result,
+            workload,
+            process,
+            probe,
+            phases,
+            require_connection_warmup=cohort["methodology_version"] >= 10,
+        )
         records[scenario] = {**result, "launch": number}
     failure = public_failure(metadata.get("failure")) or public_failure(launch.get("failure"))
     if missing_target:
@@ -2259,10 +2301,15 @@ def record_window_failure(result, error):
         result["status"] = error.code
 
 
-def verify_workload_phases(result, workload, process, probe, phases):
+def verify_workload_phases(result, workload, process, probe, phases, *, require_connection_warmup):
     try:
         phases["windows"] = cycle_window_phases(
-            workload, process, probe, phases["workload"], phases.get("probe")
+            workload,
+            process,
+            probe,
+            phases["workload"],
+            phases.get("probe"),
+            require_connection_warmup=require_connection_warmup,
         )
     except TrafficEvidenceError as error:
         phases["windows"] = None

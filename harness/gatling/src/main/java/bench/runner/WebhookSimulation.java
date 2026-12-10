@@ -47,19 +47,25 @@ public final class WebhookSimulation extends Simulation {
     private final PrintWriter window;
     private final PrintWriter lanes;
     private final PrintWriter signatures;
+    private final Path warmupFile;
     private static final String SIGNATURE_DIGEST = "signatureDigest";
     private static final String LANE = "lane";
     private static final String ENTERED = "entered";
     private final long durationNanos;
+    private final Duration connectionSpread;
+    private final int concurrency;
+    private final AtomicInteger warmedConnections = new AtomicInteger();
     private final AtomicLong startNanos = new AtomicLong(NOT_STARTED);
+    private volatile long openingNanos;
 
     public WebhookSimulation() throws IOException {
         var run = Path.of(System.getProperty("bench.webhooks.directory"));
         var target = System.getProperty("bench.webhooks.target");
         var seconds = Integer.getInteger("bench.webhooks.seconds", 0);
-        var concurrency = Integer.getInteger("bench.webhooks.concurrency", 0);
-        if (seconds < 1 || concurrency < 1) {
-            throw new IllegalArgumentException("Webhook duration and concurrency must be positive");
+        concurrency = Integer.getInteger("bench.webhooks.concurrency", 0);
+        connectionSpread = Duration.ofSeconds(Integer.getInteger("bench.webhooks.connectionSpread", 0));
+        if (seconds < 1 || concurrency < 1 || connectionSpread.isZero() || connectionSpread.isNegative()) {
+            throw new IllegalArgumentException("Webhook duration, concurrency and connection spread must be positive");
         }
         durationNanos = Duration.ofSeconds(seconds).toNanos();
         var measuredDirectory = run.resolve("measurement");
@@ -68,11 +74,17 @@ public final class WebhookSimulation extends Simulation {
         window = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("window.tsv"), UTF_8));
         lanes = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("lanes.tsv"), UTF_8));
         signatures = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("signatures.tsv"), UTF_8));
-        // Start one persistent request loop per client. Each loop sends again after its response.
-        setUp(requests(measuredDirectory).injectOpen(atOnceUsers(concurrency)))
+        warmupFile = measuredDirectory.resolve("connection-warmup.tsv");
+        // Every user primes its own HTTP pool and keeps it throughout the timed loop.
+        setUp(requests(measuredDirectory).injectOpen(rampUsers(concurrency).during(connectionSpread)))
                 .protocols(http.baseUrl(target).acceptEncodingHeader("identity").disableWarmUp()
-                        .disableFollowRedirect().disableCaching().shareConnections())
+                        .disableFollowRedirect().disableCaching())
                 .assertions(global().failedRequests().count().is(0L));
+    }
+
+    @Override
+    public void before() {
+        openingNanos = System.nanoTime();
     }
 
     @Override
@@ -89,14 +101,22 @@ public final class WebhookSimulation extends Simulation {
         if (failed) {
             throw new IllegalStateException("Unable to write webhook evidence");
         }
+        try {
+            Files.writeString(warmupFile, openingNanos + "\t" + startNanos.get() + "\t"
+                    + connectionSpread.toNanos() + "\t" + warmedConnections.get() + "\n", UTF_8);
+        } catch (IOException error) {
+            throw new java.io.UncheckedIOException(error);
+        }
     }
 
     private ScenarioBuilder requests(Path directory) throws IOException {
         var fixtures = readFixtures(directory);
         var signer = MessageTemplate.signer(Files.readString(directory.resolve("signing-key.txt"), UTF_8).strip());
         var nextLane = new AtomicInteger();
-        var users = scenario("measured").exec(session -> session.set(LANE, nextLane.getAndIncrement())
-                .set(ENTERED, System.nanoTime()).set(SIGNATURE_DIGEST, newSignatureDigest()));
+        var users = scenario("measured")
+                .exec(session -> session.set(LANE, nextLane.getAndIncrement())
+                        .set(ENTERED, System.nanoTime()).set(SIGNATURE_DIGEST, newSignatureDigest()))
+                .exec(primeConnection());
         return users.asLongAs(session -> withinWindow(), false).on(
                 exec(session -> admit(session, fixtures, signer))
                         .doIfOrElse(session -> session.contains(ADMITTED_AT))
@@ -110,10 +130,29 @@ public final class WebhookSimulation extends Simulation {
                 });
     }
 
+    private ChainBuilder primeConnection() {
+        return exec(http("connection readiness").get("/health")
+                    .requestTimeout(Duration.ofSeconds(3))
+                    .check(status().is(200), bodyString().is("ok\n"),
+                            headerRegex("Connection", "(?i).*\\bclose\\b.*").notExists()))
+                .exitHereIfFailed()
+                .exec(session -> {
+                    if (warmedConnections.incrementAndGet() == concurrency) {
+                        startNanos.set(System.nanoTime());
+                    }
+                    return session;
+                })
+                .asLongAs(session -> waitingForConnections(), false).on(pause(Duration.ofMillis(10)))
+                .exec(session -> startNanos.get() == NOT_STARTED ? session.markAsFailed() : session)
+                .exitHereIfFailed();
+    }
+
+    private boolean waitingForConnections() {
+        return startNanos.get() == NOT_STARTED
+                && System.nanoTime() - openingNanos < connectionSpread.plusSeconds(5).toNanos();
+    }
+
     private boolean withinWindow() {
-        if (startNanos.get() == NOT_STARTED) {
-            startNanos.compareAndSet(NOT_STARTED, System.nanoTime());
-        }
         return remainingNanos() > 0;
     }
 

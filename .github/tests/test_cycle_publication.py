@@ -25,13 +25,13 @@ from harness.verify import SCENARIOS
 pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
 
 
-def publish_cycle(tmp_path, monkeypatch, **kwargs):
+def publish_cycle(tmp_path, monkeypatch, *, run=RUN, **kwargs):
     cycle_artifacts(tmp_path, **kwargs)
     monkeypatch.setattr(publish_results, "measurement_revision", lambda revision: "b" * 64)
     monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
     release = tmp_path / "release"
     publish_results.prepare_release(
-        tmp_path, release, RUN, read_json(Path("site/scoring.json")), REVISION, 2
+        tmp_path, release, run, read_json(Path("site/scoring.json")), REVISION, 2
     )
     return read_json(release / "snapshot.json")
 
@@ -86,7 +86,7 @@ def test_continuous_cycle_certifies_one_window_per_launch(tmp_path, monkeypatch)
     assert snapshot_scores(snapshot) == {}
 
 
-@pytest.mark.parametrize(("methodology", "queued"), [(8, True), (8, False), (9, True)])
+@pytest.mark.parametrize(("methodology", "queued"), [(8, True), (8, False), (9, True), (10, True)])
 def test_current_target_contract_replays_and_scores_a_continuous_cycle(
     tmp_path, monkeypatch, methodology, queued
 ):
@@ -151,6 +151,40 @@ def test_cycle_can_publish_an_initial_reference_failure(tmp_path):
     assert snapshot["scores"] == {}
     assert snapshot["cycle"]["failure"] == cohort["failure"]
     assert snapshot["scenarios"]["health"]["adapters"][SERVER]["status"] == "missing"
+
+
+@pytest.mark.parametrize("scenario", ["health", "webhook", "websocket"])
+def test_publication_requires_warmed_connections_before_measurement(
+    tmp_path, monkeypatch, scenario
+):
+    def edit(i, key, entries, prefix):
+        if i != 2 or key != scenario:
+            return
+        window = prefix + "windows/measurement-1/"
+        if scenario == "health":
+            entries[window + "zrk.json"]["closed_window"].pop("connection_warmup")
+        else:
+            native = "measurement/" if scenario == "webhook" else ""
+            entries.pop(window + native + "connection-warmup.tsv")
+
+    snapshot = publish_cycle(
+        tmp_path,
+        monkeypatch,
+        run={**RUN, "target_contract_version": 6},
+        contract=6,
+        methodology=10,
+        edit=edit,
+    )
+    result = snapshot["scenarios"][scenario]["adapters"][SERVER]
+    assert result["launches"][1]["window_failure"] == {
+        "window": "measurement-1",
+        "reason": "connection_warmup_missing",
+    }
+    qualify_snapshot(snapshot)
+    snapshot["scoring"]["qualification"]["anchor_build"]["wheelhouse_sha256"] = snapshot["bundles"][
+        "control"
+    ]["wheelhouse_sha256"]
+    assert snapshot_scores(snapshot) == {}
 
 
 @pytest.mark.parametrize(

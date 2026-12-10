@@ -16,7 +16,7 @@ from harness.runtime import ROOT, read_json, require_python, sha256_file, write_
 ZRK_SOURCE = "https://github.com/zoxy-io/zrk.git"
 ZRK_REVISION = "e4c529665a58c340f5020a02730ff66e0ed81e0f"
 DEPENDENCY_MANIFEST_SHA256 = "8b226c405d05879791cdc09b6d0bc08c43cc1c8245f38d0d28e4c0f0cfd1d7bb"
-BINARY_SHA256 = "511baf5407b7adb48a6645d2ac6ec0b9e7b54866acfdf8db130da9f9a9409d1c"
+BINARY_SHA256 = "2da874a00cfd1f59bc61bb46923743ec681edb271ad832ca6ec9ea8404909737"
 ZRK_PATCH = ROOT / "harness/third_party/zrk/closed-window.patch"
 ZIG_VERSION = "0.17.1"
 ZIG_DISTRIBUTION = f"zig-x86_64-linux-{ZIG_VERSION}"

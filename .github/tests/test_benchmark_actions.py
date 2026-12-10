@@ -135,7 +135,7 @@ def test_reference_failure_retains_the_attempt_without_launching_workers(
     assert "concurrency" not in cohort["load_profiles"]["health"]
 
 
-@pytest.mark.parametrize("failed_launch", [None, 2, 4])
+@pytest.mark.parametrize("failed_launch", [None, 0, 2, 4])
 def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     runner, tmp_path, monkeypatch, failed_launch
 ):
@@ -164,8 +164,21 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
             }
         yield builds
 
-    def measure(adapter, work, profile, stage, build, n, order, *, ssh_config, generator_host):
+    def measure(
+        adapter,
+        work,
+        profile,
+        stage,
+        build,
+        n,
+        order,
+        *,
+        ssh_config,
+        generator_host,
+        evidence_markers,
+    ):
         assert ssh_config.is_file()
+        assert b"target.example.test" in evidence_markers
         assert set(order) == set(SCENARIOS)
         assert build is builds[f"{adapter.language}/{adapter.name}"]
         assert generator_host["cpu_ids"] == [0, 2]
@@ -177,7 +190,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
             (work / "evidence").mkdir()
             write_json(
                 work / "evidence/launch.json",
-                {"failure": {"type": "TimeoutError", "stage": "session"}},
+                {"failure": {"type": "TimeoutError", "stage": "health" if n == 0 else "session"}},
             )
         (work / "evidence.tar.gz").write_bytes(b"synthetic archive")
         (work / "evidence.tar.gz.sha256").write_text("checksum")
