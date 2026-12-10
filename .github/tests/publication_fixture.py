@@ -1454,22 +1454,26 @@ if __name__ == "__main__":
             "control"
         ]["wheelhouse_sha256"]
         build_snapshot(cycle, root / "release-cycle", measured, policy, main_sequence=5)
-        continuous = root / "continuous-input"
-        cycle_artifacts(continuous, contract=6, methodology=8)
-        restore_checkpoints(continuous, 2)
-        build_snapshot(
-            continuous,
-            root / "release-continuous",
-            measured,
-            read_json(Path("site/scoring.json")),
-            main_sequence=5,
-        )
+        continuous_runs = []
+        for methodology, run_id in ((8, 130), (9, 131)):
+            continuous = root / f"continuous-{methodology}"
+            release = root / f"release-continuous-{methodology}"
+            cycle_artifacts(continuous, contract=6, methodology=methodology)
+            restore_checkpoints(continuous, 2)
+            build_snapshot(
+                continuous,
+                release,
+                measured,
+                read_json(Path("site/scoring.json")),
+                main_sequence=5,
+            )
+            continuous_runs.append({**read_json(release / "snapshot.json"), "run_id": run_id})
         write_json(
             Path(sys.argv[1]),
             [
                 read_json(root / "release/snapshot.json"),
                 read_json(root / "release-v2/snapshot.json"),
                 read_json(root / "release-cycle/snapshot.json"),
-                {**read_json(root / "release-continuous/snapshot.json"), "run_id": 130},
+                *continuous_runs,
             ],
         )
