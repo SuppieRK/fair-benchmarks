@@ -303,12 +303,14 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
       assert.match(cyclePage, /Launch 3 ·/);
       assert.match(cyclePage, /Launch 4 ·/);
       assert.match(html(), /<span class="sr-only">Rank <\/span>1/);
-      const current = readSnapshots(external).find(({methodology_version}) => methodology_version === 8);
-      writeFileSync(input, JSON.stringify([current]));
+      const continuous = readSnapshots(external).filter(({methodology_version}) => methodology_version >= 8);
+      writeFileSync(input, JSON.stringify(continuous));
       build(input);
-      const currentPage = html("runs","130-2","java","javalin");
-      assert.match(currentPage, /Launches with target pressure/);
-      assert.doesNotMatch(currentPage, /Double-concurrency probe ratio/);
+      for (const id of ["130-2", "131-2"]) {
+        const page = html("runs",id,"java","javalin");
+        assert.match(page, /Launches with target pressure/);
+        assert.doesNotMatch(page, /Double-concurrency probe ratio|Round-trip ceiling/);
+      }
     }
   } finally {
     rmSync(work, { recursive: true, force: true });

@@ -50,6 +50,7 @@ NETWORK_GATES = {
     6: HTTP_BYTES_GATE,
     7: CYCLE_NETWORK_GATE,
     8: CYCLE_NETWORK_GATE,
+    9: CYCLE_NETWORK_GATE,
 }
 
 
@@ -194,18 +195,24 @@ def validate_cpu_floor(value):
     raise ValueError("Set minimum_target_busy to a CPU share strictly between zero and one")
 
 
+def warmed_rtt_samples(reading):
+    samples = reading.get("small") if isinstance(reading, dict) else None
+    if (
+        isinstance(samples, list)
+        and len(samples) == 5
+        and all(type(ns) is int and ns > 0 for ns in samples)
+    ):
+        return samples
+    return None
+
+
 def reference_rtt_ceiling(references, concurrency):
     if type(concurrency) is not int or concurrency <= 0:
         return None
     durations = []
     for phase in ("before", "after"):
-        reading = (references or {}).get(phase)
-        samples = reading.get("small") if isinstance(reading, dict) else None
-        if (
-            not isinstance(samples, list)
-            or len(samples) != 5
-            or any(type(ns) is not int or ns <= 0 for ns in samples)
-        ):
+        samples = warmed_rtt_samples((references or {}).get(phase))
+        if samples is None:
             return None
         durations.extend(samples)
     return concurrency * 1e9 / median(durations)

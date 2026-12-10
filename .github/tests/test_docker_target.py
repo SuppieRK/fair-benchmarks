@@ -58,8 +58,6 @@ def test_docker_cli_uses_private_network_and_cleans_up_its_own_resources(
         "1",
         "--load-cpus",
         "2,3",
-        "--concurrency",
-        "16",
         "--zrk",
         "/tools/zrk",
         "--out",

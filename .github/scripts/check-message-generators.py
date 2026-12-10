@@ -8,9 +8,9 @@ from pathlib import Path
 from time import monotonic
 
 from harness.automation import action_jacoco, reports_coverage
-from harness.benchmark_actions import cycle_profile
+from harness.continuous_demand import workload_settings
 from harness.cycle_inputs import driver_for
-from harness.host_inventory import resource_limits
+from harness.host_inventory import resource_limits, select_guest_cpus
 from harness.measure import build_gatling
 from harness.message_templates import TEMPLATE_COUNT
 from harness.peak_messages import sender_telemetry, signing_key
@@ -93,8 +93,8 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
 
 
 def check_workload(root, session, scenario, tools, seed, concurrency=16):
-    profile = cycle_profile(scenario, {"concurrency": concurrency, "load_cores": 2})
-    profile.update(scenario=scenario, seed=seed)
+    profile = workload_settings(select_guest_cpus(2))[scenario]
+    profile.update(scenario=scenario, seed=seed, concurrency=concurrency)
     capacity = resource_limits(profile["load_cpus"])["cpu_capacity"]
     if capacity is None or capacity <= 0:
         raise ValueError("Generator CPU quota unavailable")
@@ -152,7 +152,7 @@ def main():
             )
             out.write("---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:\n")
     check_workload(root, session, "webhook", tools, seed)
-    check_workload(root, session, "websocket", tools, seed)
+    check_workload(root, session, "websocket", tools, seed, concurrency=64)
     if coverage:
         subprocess.run(report, check=True)
 
