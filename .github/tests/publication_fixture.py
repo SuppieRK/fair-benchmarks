@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from harness import http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
+from harness.continuous_demand import continuous_workloads
 from harness.corpus import (
     CORPUS_FILE,
     FILES,
@@ -1004,6 +1005,12 @@ def cycle_artifacts(
             cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(
                 contract, scenario, methodology
             )
+    if methodology == 9:
+        reference["small"] = [10_000_000] * 5
+        cohort["socket_capacity"] = {"first_port": 32768, "last_port": 32783, "descriptors": None}
+        cohort["load_profiles"] = continuous_workloads(
+            reference, profile["load_cpus"], cohort["socket_capacity"]
+        )
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -1052,11 +1059,18 @@ def cycle_artifacts(
         proof = root / "benchmark-driver-2/generator.json"
         proof.parent.mkdir()
         write_json(proof, driver_record)
-    phases = {
-        "stage": phase_span(0, 1),
-        "prepare": phase_span(1, 2),
-        "reference_before": phase_span(2, 3),
-    }
+    if methodology == 9:
+        phases = {
+            "reference_before": phase_span(0, 11),
+            "stage": phase_span(11, 12),
+            "prepare": phase_span(12, 13),
+        }
+    else:
+        phases = {
+            "stage": phase_span(0, 1),
+            "prepare": phase_span(1, 2),
+            "reference_before": phase_span(2, 3),
+        }
     for i in range(through + 1):
         order = cycle_order(cohort["order_seed"], i)
         launch = {"launch": i, "order": order, "exit_code": 0}
@@ -1070,7 +1084,7 @@ def cycle_artifacts(
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
         if contract >= 6:
-            for side, base in (("before", 2), ("after", start + 361)):
+            for side, base in (("before", 0 if methodology == 9 else 2), ("after", start + 361)):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
                 cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
@@ -1259,8 +1273,10 @@ def cycle_artifacts(
                 "seed": cohort["seeds"][scenario],
             }
             if contract >= 6:
+                configured = cohort["load_profiles"][scenario]
                 entries[prefix + "profile.json"].update(
-                    max_client_idle_percent=20, max_client_idle_gap_ns=250_000_000
+                    max_client_idle_percent=configured["max_client_idle_percent"],
+                    max_client_idle_gap_ns=configured["max_client_idle_gap_ns"],
                 )
             if contract >= 4 and scenario in ("json", "upload"):
                 entries[prefix + "profile.json"]["fixture_recipe"] = http_recipe(contract)
@@ -1369,6 +1385,7 @@ def qualify_snapshot(snapshot):
     contract = snapshot["cycle"].get("target_contract_version", 2)
     policy = snapshot["scoring"]
     policy["methodology_version"] = snapshot["methodology_version"]
+    small_reference = 10_000_000 if snapshot["methodology_version"] == 9 else 100_000
     snapshot["conclusion"] = "success"
     qualification = {
         "harness_revision": snapshot["harness_revision"],
@@ -1380,7 +1397,7 @@ def qualify_snapshot(snapshot):
             for k in SCENARIOS
         },
         "reference_duration_ns": {
-            "small": [99_999, 100_001],
+            "small": [small_reference - 1, small_reference + 1],
             "bulk": [999_999, 1_000_001] if contract >= 6 else [999, 1001],
             "target_cpu": [7_999_999, 8_000_001] if contract >= 6 else [9, 11],
             "generator_cpu": [7_999_999, 8_000_001] if contract >= 6 else [9, 11],

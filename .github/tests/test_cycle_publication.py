@@ -16,9 +16,10 @@ from publication_fixture import (
 )
 
 from harness import publish_results
-from harness.publication import build_snapshot
+from harness.continuous_demand import workload_settings
+from harness.publication import build_snapshot, check_cycle
 from harness.runtime import read_json, sha256_file, write_json
-from harness.scoring import snapshot_scores
+from harness.scoring import comparison_identity, snapshot_scores
 from harness.verify import SCENARIOS
 
 pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
@@ -85,11 +86,13 @@ def test_continuous_cycle_certifies_one_window_per_launch(tmp_path, monkeypatch)
     assert snapshot_scores(snapshot) == {}
 
 
-@pytest.mark.parametrize("queued", [True, False])
+@pytest.mark.parametrize(("methodology", "queued"), [(8, True), (8, False), (9, True)])
 def test_current_target_contract_replays_and_scores_a_continuous_cycle(
-    tmp_path, monkeypatch, queued
+    tmp_path, monkeypatch, methodology, queued
 ):
-    cycle_artifacts(tmp_path, contract=6, methodology=8, manifest=True, queued=queued)
+    cohort = cycle_artifacts(
+        tmp_path, contract=6, methodology=methodology, manifest=True, queued=queued
+    )
     run = {
         **RUN,
         "target_contract_version": 6,
@@ -112,6 +115,42 @@ def test_current_target_contract_replays_and_scores_a_continuous_cycle(
     assert health["median_goodput"] == RATES.get("health", 100)
     assert health["qualification"]["target_pressure_windows"] == (6 if queued else 0)
     assert health["qualification"]["flags"] == ([] if queued else ["target_capacity_unconfirmed"])
+    if methodology == 9:
+        assert snapshot["cycle"]["socket_capacity"] == cohort["socket_capacity"]
+        assert snapshot["cycle"]["phases"]["reference_before"] is not None
+        cohort["load_profiles"]["health"]["concurrency"] = 64
+        with pytest.raises(ValueError, match="measured reference route"):
+            check_cycle(cohort, {})
+        policy = snapshot["scoring"]
+        comparison = comparison_identity(snapshot, policy)
+        assert comparison
+        health_settings = policy["qualification"]["load_profiles"]["health"]
+        health_settings.pop("concurrency")
+        assert comparison_identity(snapshot, policy) == comparison
+        health_settings["demand_policy"] = "different"
+        assert comparison_identity(snapshot, policy) is None
+
+
+def test_cycle_can_publish_an_initial_reference_failure(tmp_path):
+    cohort = cycle_artifacts(tmp_path / "source", contract=6, methodology=9, through=0)
+    cohort.pop("socket_capacity")
+    cohort.update(
+        launches=[],
+        prepared_builds={},
+        load_profiles=workload_settings([0, 1]),
+        reference_path={},
+        failure={"type": "TimeoutError", "stage": "setup"},
+    )
+    saved = tmp_path / "cycle"
+    saved.mkdir()
+    write_json(saved / "cohort.json", cohort)
+    release = tmp_path / "release"
+    run = {**RUN, "target_contract_version": 6}
+    build_snapshot(tmp_path, release, run, read_json(Path("site/scoring.json")), main_sequence=5)
+    snapshot = read_json(release / "snapshot.json")
+    assert snapshot["scores"] == {}
+    assert snapshot["cycle"]["failure"] == cohort["failure"]
+    assert snapshot["scenarios"]["health"]["adapters"][SERVER]["status"] == "missing"
 
 
 @pytest.mark.parametrize(

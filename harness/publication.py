@@ -16,6 +16,7 @@ from harness import conformance_evidence, http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.calibration_evidence import calibration_fits
 from harness.client_load import IdleLimits
+from harness.continuous_demand import continuous_workloads, workload_settings
 from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
@@ -1373,9 +1374,24 @@ def collect_scenario(directory, scenario, identity, release):
     }
 
 
+def check_measured_demand(cohort):
+    profiles = cohort["load_profiles"]
+    cpus = profiles["health"].get("load_cpus")
+    if not cpu_membership(cpus):
+        raise ValueError("Invalid benchmark cycle CPU allocation")
+    capacity = cohort.get("socket_capacity")
+    if capacity is None and not cohort["launches"]:
+        expected = workload_settings(cpus)
+    else:
+        reference = (cohort.get("reference_path") or {}).get("before")
+        expected = continuous_workloads(reference, cpus, capacity)
+    if profiles != expected:
+        raise ValueError("Workload demand differs from the measured reference route")
+
+
 def check_cycle(cohort, identity):
     if (
-        cohort.get("methodology_version") not in (7, 8)
+        cohort.get("methodology_version") not in (7, 8, 9)
         or any(cohort.get(key) != value for key, value in identity.items())
         or not SHA256.fullmatch(cohort.get("methodology_sha256", ""))
         or not SHA256.fullmatch(cohort.get("harness_revision", ""))
@@ -1386,20 +1402,10 @@ def check_cycle(cohort, identity):
         or not all(re.fullmatch(r"[0-9a-f]{32}", seed) for seed in cohort["seeds"].values())
     ):
         raise ValueError("Invalid benchmark cycle identity or workload roster")
-    for profile in cohort["load_profiles"].values():
-        if (
-            profile["launches"] != 6
-            or profile["repeat"] != 1
-            or profile["seconds"] != 10
-            or type(profile.get("warmup_seconds")) is not int
-            or profile["warmup_seconds"] < 10
-            or type(profile.get("later_warmup_seconds")) is not int
-            or profile["later_warmup_seconds"] < 5
-            or type(profile.get("concurrency")) is not int
-            or profile["concurrency"] < 1
-            or not cpu_membership(profile.get("load_cpus"))
-        ):
-            raise ValueError("Invalid benchmark cycle load profile")
+    if cohort["methodology_version"] == 9:
+        check_measured_demand(cohort)
+    elif not all(valid_historical_cycle_profile(p) for p in cohort["load_profiles"].values()):
+        raise ValueError("Invalid benchmark cycle load profile")
     numbers = [launch["launch"] for launch in cohort["launches"]]
     if numbers != sorted(set(numbers)) or any(
         type(record["launch"]) is not int
@@ -1410,6 +1416,21 @@ def check_cycle(cohort, identity):
     ):
         raise ValueError("Invalid benchmark cycle launch schedule")
     return adapter_id(cohort["adapters"][0])
+
+
+def valid_historical_cycle_profile(profile):
+    return (
+        profile["launches"] == 6
+        and profile["repeat"] == 1
+        and profile["seconds"] == 10
+        and type(profile.get("warmup_seconds")) is int
+        and profile["warmup_seconds"] >= 10
+        and type(profile.get("later_warmup_seconds")) is int
+        and profile["later_warmup_seconds"] >= 5
+        and type(profile.get("concurrency")) is int
+        and profile["concurrency"] >= 1
+        and cpu_membership(profile.get("load_cpus"))
+    )
 
 
 def cycle_document(name):
@@ -2031,6 +2052,7 @@ def public_failure(failure):
             "session",
             "checkpoint",
             "budget",
+            "setup",
             "measurement-1",
             "probe-1",
             "warmup-1",
@@ -2478,7 +2500,8 @@ def collect_cycle(directory, identity, release, *, complete=False):
             "adapters": {server: result},
         }
     return scenarios, {
-        **take(cohort, ("target_contract_version", "jdk_build")),
+        **take(cohort, ("target_contract_version", "jdk_build", "socket_capacity")),
+        **({"failure": failure} if (failure := public_failure(cohort.get("failure"))) else {}),
         **proof_digest,
         **({"bundles": bundles} if cohort.get("target_contract_version") in (3, 4, 5, 6) else {}),
         "schedule": public_schedule,
@@ -2488,10 +2511,13 @@ def collect_cycle(directory, identity, release, *, complete=False):
 
 def cycle_schedule_phases(cohort, records):
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
+    setup_order = (
+        ("reference_before", "stage", "prepare")
+        if cohort["methodology_version"] >= 9
+        else ("stage", "prepare", "reference_before")
+    )
     phase_names = (
-        "stage",
-        "prepare",
-        "reference_before",
+        *setup_order,
         *(name for stage in stages for name in (stage, f"checkpoint-{stage}")),
         "reference_after",
     )

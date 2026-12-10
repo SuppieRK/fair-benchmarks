@@ -423,18 +423,30 @@ def comparison_inputs(snapshot):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def workload_qualification_settings(profile, version):
+    settings = dict(profile)
+    if "load_cpus" in settings:
+        settings["load_cores"] = len(settings.pop("load_cpus"))
+    if version >= 9:
+        settings.pop("concurrency", None)
+    return settings
+
+
 def qualified_workload(snapshot, qualification, workload):
     scenario = snapshot["scenarios"][workload]
     if not scenario:
         return False
-    profile = dict(scenario["load_profile"])
-    load_cpus = profile.pop("load_cpus")
-    profile["load_cores"] = len(load_cpus)
+    profile = scenario["load_profile"]
+    load_cpus = profile["load_cpus"]
     expected_runner = qualification.get("runner_profiles", {}).get(workload)
     version = snapshot["methodology_version"]
+    expected_profile = qualification.get("load_profiles", {}).get(workload)
+    if not isinstance(expected_profile, dict):
+        return False
     check_selected_cores = snapshot.get("cycle", {}).get("target_contract_version", 0) >= 4
     return (
-        profile == qualification.get("load_profiles", {}).get(workload)
+        workload_qualification_settings(profile, version)
+        == workload_qualification_settings(expected_profile, version)
         and bool(expected_runner)
         and runner_capability(scenario.get("generator_host") or {}) == expected_runner
         and qualified_anchor(scenario.get("anchor"), qualification, workload, version)
@@ -508,6 +520,11 @@ def comparison_identity(snapshot, policy):
     )
     if snapshot["methodology_version"] >= 7:
         comparison["comparison_inputs_sha256"] = qualification["comparison_inputs_sha256"]
+    if snapshot["methodology_version"] >= 9:
+        comparison["qualification"]["load_profiles"] = {
+            name: workload_qualification_settings(profile, snapshot["methodology_version"])
+            for name, profile in qualification["load_profiles"].items()
+        }
     comparison["exclusions"] = {
         key: sorted(set(names)) for key, names in policy.get("exclusions", {}).items() if names
     }

@@ -18,25 +18,27 @@ from harness.benchmark_hosting import (
 )
 from harness.benchmark_identity import measurement_revision
 from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
-from harness.client_load import IdleLimits, continuous_idle_limits
+from harness.continuous_demand import (
+    continuous_workloads,
+    reserve_socket_capacity,
+    workload_settings,
+)
 from harness.cycle_inputs import (
     CANDIDATE_LAUNCHES,
     StagedInputs,
     check_fixture_disk,
     cycle_order,
+    cycle_seeds,
     prepare_driver,
     stage_inputs,
     window_plan,
 )
 from harness.host_inventory import (
     allocated_inventories,
-    check_cpu_cores,
     host_inventory,
     runner_identity,
     select_guest_cpus,
 )
-from harness.http_templates import MAX_CONNECTIONS
-from harness.peak import CONTINUOUS_FIXTURE_RECIPES
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -49,24 +51,8 @@ from harness.runtime import (
     write_json,
 )
 from harness.target_contract import TARGET_CONTRACT_VERSION
-from harness.verify import SCENARIOS
 
-METHODOLOGY_VERSION = 8
-CPU_OPTIONS = {"load_cpus", "load_cores"}
-
-
-def load_cpu_ids(profile, scenario):
-    if "load_cores" in profile:
-        return select_guest_cpus(profile["load_cores"])
-    cpus = profile["load_cpus"]
-    if (
-        not isinstance(cpus, list)
-        or not cpus
-        or any(type(cpu) is not int or cpu < 0 for cpu in cpus)
-        or len(cpus) != len(set(cpus))
-    ):
-        raise ValueError(f"Select distinct nonnegative runner CPUs for {scenario}")
-    return cpus
+METHODOLOGY_VERSION = 9
 
 
 def check_dispatch(environment):
@@ -88,65 +74,6 @@ def record_launch_failure(row, stage):
         raise
 
 
-def cycle_profiles(raw):
-    profiles = json.loads(raw)
-    if not isinstance(profiles, dict) or set(profiles) != set(SCENARIOS):
-        raise ValueError("Configure all seven workload profiles")
-    return {scenario: cycle_profile(scenario, profile) for scenario, profile in profiles.items()}
-
-
-def cycle_profile(scenario, profile):
-    fixed = {"seconds": 10, "repeat": 1, "launches": CANDIDATE_LAUNCHES}
-    supported = {
-        *fixed,
-        *vars(IdleLimits()),
-        *CPU_OPTIONS,
-        "warmup_seconds",
-        "later_warmup_seconds",
-        "fixture_rate",
-        "fixture_rows_per_connection",
-        "concurrency",
-    }
-    if (
-        not isinstance(profile, dict)
-        or len(profile.keys() & CPU_OPTIONS) != 1
-        or profile.keys() - supported
-    ):
-        raise ValueError(
-            f"Configure one CPU selection and supported profile settings for {scenario}"
-        )
-    limits = continuous_idle_limits(scenario, profile)
-    selected = {**fixed, "warmup_seconds": 10, "later_warmup_seconds": 5, **profile, **vars(limits)}
-    selected.pop("fixture_rate", None)
-    selected.pop("fixture_rows_per_connection", None)
-    if any(selected[k] != v for k, v in fixed.items()):
-        raise ValueError(
-            f"{scenario} requires six launches, one repetition and ten-second measurements"
-        )
-    for key in selected.keys() - CPU_OPTIONS - vars(limits).keys():
-        if type(selected[key]) is not int or selected[key] < 1:
-            raise ValueError(f"{scenario} requires a positive integer for {key}")
-    if (
-        "concurrency" not in profile
-        or selected["warmup_seconds"] < 10
-        or selected["later_warmup_seconds"] < 5
-    ):
-        raise ValueError(f"{scenario} requires concurrency and sufficient warm-up")
-    cpus = load_cpu_ids(profile, scenario)
-    check_cpu_cores(cpus)
-    selected.pop("load_cores", None)
-    if scenario in CONTINUOUS_FIXTURE_RECIPES:
-        if selected["concurrency"] > MAX_CONNECTIONS:
-            raise ValueError(f"{scenario} exceeds the recipe connection limit")
-        selected["fixture_recipe"] = CONTINUOUS_FIXTURE_RECIPES[scenario]
-    return {**selected, "load_cpus": cpus}
-
-
-def validate_selection(environment):
-    select_server(environment["BENCHMARK_SERVER"])
-    return cycle_profiles(environment["BENCHMARK_LOAD_PROFILES"])
-
-
 def stage_identity(environment):
     return {
         key: environment[key]
@@ -154,14 +81,9 @@ def stage_identity(environment):
     }
 
 
-def stage(environment):
-    check_dispatch(environment)
-    stage_inputs(
-        Path(environment["RUNNER_TEMP"]),
-        validate_selection(environment),
-        stage_identity(environment),
-    )
-    return 0
+def preflight(environment):
+    select_server(environment["BENCHMARK_SERVER"])
+    check_fixture_disk(Path(environment["RUNNER_TEMP"]), workload_settings(select_guest_cpus()))
 
 
 def generator_inventory(results, profiles, environment):
@@ -171,7 +93,7 @@ def generator_inventory(results, profiles, environment):
     )
 
 
-def cycle_manifest(environment, selected, profiles, staged, phases):
+def cycle_manifest(environment, selected, profiles, seeds):
     revision = environment["GITHUB_SHA"]
     return {
         "revision": revision,
@@ -187,13 +109,13 @@ def cycle_manifest(environment, selected, profiles, staged, phases):
         "server_roster": sorted(
             f"{a['language']}/{a['adapter']}" for a in adapter_matrix(ROOT)["include"]
         ),
-        "seeds": staged["seeds"],
-        "order_seed": staged["order_seed"],
+        "seeds": {key: seeds[key] for key in profiles},
+        "order_seed": seeds["order"],
         "load_profiles": profiles,
         "launches": [],
         "reference_path": {},
         "prepared_builds": {},
-        "phases": phases,
+        "phases": {},
     }
 
 
@@ -216,24 +138,8 @@ def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers
             checkpoint(results, out, cohort, markers)
 
 
-def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
-    from harness.cycle_measure import measure_launch, retain_recorded_failure
-
-    check_dispatch(environment)
-    profiles = validate_selection(environment)
-    revision = environment["GITHUB_SHA"]
-    runner = Path(environment["RUNNER_TEMP"])
-    selected = select_server(environment["BENCHMARK_SERVER"])
-    candidate = Adapter(selected["language"], selected["adapter"])
-    control = Adapter("python", CONTROL_ADAPTER)
-    root = runner / "benchmark-stage"
-    staged = read_json(root / "stage.json")
-    if staged["identity"] != stage_identity(environment) or staged["profiles"] != profiles:
-        raise ValueError("Staged inputs do not match this dispatch and its profiles")
-    metadata = json.loads(environment["BENCHMARK_BUNDLE_METADATA"])
-    check_metadata(metadata)
-    inputs = StagedInputs(root, staged)
-    orders = [cycle_order(staged["order_seed"], n) for n in range(CANDIDATE_LAUNCHES + 1)]
+def cycle_schedule(profiles, order_seed):
+    orders = [cycle_order(order_seed, n) for n in range(CANDIDATE_LAUNCHES + 1)]
     durations = [
         sum(
             seconds
@@ -242,29 +148,61 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
         )
         for number, order in enumerate(orders)
     ]
+    return orders, durations
+
+
+def stage_cycle(runner, environment, cohort, cpus, target_file, reference_env):
+    phases = cohort["phases"]
+    with phase(phases, "reference_before"):
+        reference = run_reference_check(target_file, environment=reference_env)
+        cohort["reference_path"]["before"] = reference
+    capacity = reserve_socket_capacity()
+    profiles = continuous_workloads(reference, cpus, capacity)
+    cohort.update(load_profiles=profiles, socket_capacity=capacity)
+    with phase(phases, "stage"):
+        staged = stage_inputs(runner, profiles, stage_identity(environment))
+    return StagedInputs(runner / "benchmark-stage", staged)
+
+
+def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
+    from harness.cycle_measure import measure_launch, retain_recorded_failure
+
+    check_dispatch(environment)
+    revision = environment["GITHUB_SHA"]
+    runner = Path(environment["RUNNER_TEMP"])
+    selected = select_server(environment["BENCHMARK_SERVER"])
+    candidate = Adapter(selected["language"], selected["adapter"])
+    control = Adapter("python", CONTROL_ADAPTER)
+    metadata = json.loads(environment["BENCHMARK_BUNDLE_METADATA"])
+    check_metadata(metadata)
+    cpus = select_guest_cpus()
+    profiles = workload_settings(cpus)
+    results.mkdir(parents=True)
+    inventory = generator_inventory(results, profiles, environment)
+    write_json(results / GENERATOR_INVENTORY, inventory)
+    cohort = cycle_manifest(environment, selected, profiles, cycle_seeds(runner))
+    phases = cohort["phases"]
+    manifest = results / COHORT_FILE
+    write_manifest(manifest, cohort)
     with tempfile.TemporaryDirectory(dir=runner, prefix="benchmark-private.") as temporary:
         directory = Path(temporary)
-        profile, target_file, ssh_path, markers = configure_target(environment, directory, revision)
-        job = budget(durations, profile, float(environment["BENCHMARK_STARTED"]))
-        results.mkdir(parents=True)
-        inventory = generator_inventory(results, profiles, environment)
-        write_json(results / GENERATOR_INVENTORY, inventory)
-        phases = {"stage": staged["phase"]}
-        cohort = cycle_manifest(environment, selected, profiles, staged, phases)
-        release = read_json(runner / "benchmark-input-bundles/temurin-release.json")
-        cohort["jdk_build"] = release["build"]
-        cohort["jdk_release"] = release
-        cohort["conformance_bundle"] = metadata["conformance"]
-        manifest = results / COHORT_FILE
-        write_manifest(manifest, cohort)
-        reference_env = {
-            **environment,
-            "BENCHMARK_SSH_CONFIG": str(ssh_path),
-            "BENCHMARK_REFERENCE_CPUS": json.dumps(
-                sorted({cpu for profile in profiles.values() for cpu in profile["load_cpus"]})
-            ),
-        }
         try:
+            with record_launch_failure(cohort, "setup"):
+                profile, target_file, ssh_path, markers = configure_target(
+                    environment, directory, revision
+                )
+                reference_env = {
+                    **environment,
+                    "BENCHMARK_SSH_CONFIG": str(ssh_path),
+                    "BENCHMARK_REFERENCE_CPUS": json.dumps(sorted(cpus)),
+                }
+                inputs = stage_cycle(runner, environment, cohort, cpus, target_file, reference_env)
+                orders, durations = cycle_schedule(cohort["load_profiles"], cohort["order_seed"])
+                job = budget(durations, profile, float(environment["BENCHMARK_STARTED"]))
+                release = read_json(runner / "benchmark-input-bundles/temurin-release.json")
+                cohort["jdk_build"] = release["build"]
+                cohort["jdk_release"] = release
+                cohort["conformance_bundle"] = metadata["conformance"]
             with ExitStack() as stack:
                 with phase(phases, "prepare"):
                     builds = stack.enter_context(
@@ -280,10 +218,6 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                         name: {key: identity[key] for key in PUBLIC_BUILD_FIELDS}
                         for name, identity in builds.items()
                     }
-                with phase(phases, "reference_before"):
-                    cohort["reference_path"]["before"] = run_reference_check(
-                        target_file, environment=reference_env
-                    )
                 write_manifest(manifest, cohort)
                 for number, order in enumerate(orders):
                     name = f"launch-{number}" if number else "control"
@@ -337,8 +271,6 @@ if __name__ == "__main__":
     if action == "build-driver":
         prepare_driver(Path(os.environ["RUNNER_TEMP"]))
     elif action == "preflight":
-        check_fixture_disk(Path(os.environ["RUNNER_TEMP"]), validate_selection(os.environ))
+        preflight(os.environ)
     else:
-        sys.exit(
-            stage(os.environ) if action == "stage" else run_action(action, os.environ, run_cycle)
-        )
+        sys.exit(run_action(action, os.environ, run_cycle))

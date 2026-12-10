@@ -121,8 +121,6 @@ const withUnit = (value, unit, divisor = 1) => Number.isFinite(value) ? `${scale
                   ))}
                   {window.target_steal_share != null && <div><dt>Highest vCPU steal share</dt><dd>{percentage(window.target_steal_share)}</dd></div>}
                   {run.methodology_version >= 7 && <div><dt>vCPU steal range</dt><dd>{stealRange(window.target_steal_bounds)}</dd></div>}
-                  {window.rtt_ceiling_per_second != null && <div><dt>Round-trip ceiling</dt><dd>{format(window.rtt_ceiling_per_second)} {workload === "websocket" ? "acks/s" : "requests/s"}</dd></div>}
-                  {window.rtt_share != null && <div><dt>Share of round-trip ceiling</dt><dd>{percentage(window.rtt_share)}</dd></div>}
                   {window.concurrency_probe && <div>
                     <dt>Goodput at double concurrency</dt>
                     <dd>{window.concurrency_probe.goodput != null ? withUnit(window.concurrency_probe.goodput, info.unit) : "Unavailable"}

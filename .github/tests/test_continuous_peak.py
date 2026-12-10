@@ -155,7 +155,6 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         adapter="javalin",
         repeat=2,
         seed=continuous_peak.DEFAULT_SEED,
-        concurrency=None,
         seconds=10,
         warmup_seconds=5,
     )
@@ -164,17 +163,19 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
     assert continuous_peak.run_suite(config, report, session, gatling=["java"]) == int(
         failure is not None
     )
-    result = read_json(report / "summary.json")["workloads"]
+    summary = read_json(report / "summary.json")
+    if failure == "reference":
+        assert summary["failure"]["type"] == "ValueError"
+        assert session.windows == []
+        assert read_json(report / "reference.json")["before"]["failure"]["type"] == "OSError"
+        return
+    result = summary["workloads"]
     assert len(result) == (7 if failure is None else 1)
     expected_status, expected_limits = {
         None: ("measured", []),
         "warmup": ("incomplete", ["verification_failed"]),
         "generator": ("incomplete", ["execution_failed"]),
         "pressure": ("infrastructure_limited", ["target_capacity_unconfirmed"]),
-        "reference": (
-            "infrastructure_limited",
-            ["network_evidence_missing", "rtt_evidence_missing"],
-        ),
     }[failure]
     for name, row in result.items():
         assert row["status"] == expected_status
