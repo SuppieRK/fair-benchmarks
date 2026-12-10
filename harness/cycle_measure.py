@@ -2,6 +2,7 @@
 
 from harness.client_load import IdleLimits
 from harness.cycle_inputs import window_plan
+from harness.evidence_audit import redact_connection_diagnostics
 from harness.host_inventory import (
     allocated_inventories,
     host_inventory,
@@ -119,6 +120,7 @@ def measure_launch(
     *,
     ssh_config=None,
     generator_host=None,
+    evidence_markers=(),
 ):
     """Measure every workload on one process and checksum the retained evidence."""
     evidence = workspace / "evidence"
@@ -194,5 +196,6 @@ def measure_launch(
         with process_transition(CHILD_SIGNALS):
             launch["exit_code"] = exit_code
             write_json(evidence / "launch.json", launch)
+            redact_connection_diagnostics(evidence, evidence_markers)
             bundle(workspace, evidence, compresslevel=1)
     return exit_code

@@ -30,7 +30,12 @@ from harness.http_window import TERMINALS, cyclic_slot, file_band, shard_slot
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import LEGACY_RECIPE as OLD_MESSAGE_RECIPE
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
-from harness.message_templates import WEBSOCKET_RECIPE, prepare_templates, request_id
+from harness.message_templates import (
+    WEBSOCKET_RECIPE,
+    prepare_templates,
+    publisher_depths,
+    request_id,
+)
 from harness.peak import window_seed
 from harness.peak_http import HttpFixtures
 from harness.peak_messages import room_report, signing_key, webhook_report
@@ -589,6 +594,9 @@ def time_http_fixture(files, sample, scenario, seed, measured):
 
 
 def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
+    opening = at
+    if methodology >= 10:
+        at += 4
     seconds = sample["measured_seconds"]
     end = at + seconds
     start, cutoff, drain = (t * 10**9 for t in (at, end, end + 1))
@@ -612,7 +620,7 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             sample[edge]["host_cpu_ticks"] = {
                 f"cpu{i}": [tick * 100, 0, 0, 0, 0, 0, 0, 0] for i in range(2)
             }
-    invocation = phase_span(at, end + 1)
+    invocation = phase_span(opening, end + 1)
     invocation["target_roundtrips"] = dict.fromkeys(
         ("start", "end"), {"target_minus_controller_monotonic_bounds_ns": [0, 0]}
     )
@@ -621,7 +629,7 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
         invocation.update(
             process=process,
             target_roundtrips={
-                "start": observed_exchange(start - 2),
+                "start": observed_exchange(opening * 10**9 - 2),
                 "end": observed_exchange(drain + 2),
             },
         )
@@ -639,6 +647,24 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             at, end, process, frequency=4 if contract >= 6 else 1
         ),
     }
+    if methodology >= 10:
+        connections = sample["concurrency"]
+        if scenario == "websocket":
+            connections = 1 + 4 * len(publisher_depths(connections))
+        proof = {
+            "started_ns": opening * 10**9,
+            "ready_ns": start,
+            "spread_ns": 4 * 10**9,
+            "connections": connections,
+        }
+        sample["connection_warmup"] = proof
+        if scenario in ("webhook", "websocket"):
+            directory = "measurement/" if scenario == "webhook" else ""
+            files[directory + "connection-warmup.tsv"] = (
+                "\t".join(str(value) for value in proof.values()) + "\n"
+            ).encode()
+        else:
+            proof.update(attempts=connections, reused_connections=connections)
 
     if scenario in ("webhook", "websocket"):
         files.update(
@@ -691,6 +717,10 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
                 "measured_response_bytes": sample["http_message_bytes"]["download"],
             },
         }
+        if methodology >= 10:
+            files["zrk.json"]["closed_window"]["connection_warmup"] = sample[
+                "connection_warmup"
+            ].copy()
         deferred = scenario in ("upload", "catalog")
         sample["p95_ms"] = 0.01
         sample["groups"] = {
@@ -1005,7 +1035,7 @@ def cycle_artifacts(
             cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(
                 contract, scenario, methodology
             )
-    if methodology == 9:
+    if methodology >= 9:
         reference["small"] = [10_000_000] * 5
         cohort["socket_capacity"] = {"first_port": 32768, "last_port": 32783, "descriptors": None}
         cohort["load_profiles"] = continuous_workloads(
@@ -1059,7 +1089,7 @@ def cycle_artifacts(
         proof = root / "benchmark-driver-2/generator.json"
         proof.parent.mkdir()
         write_json(proof, driver_record)
-    if methodology == 9:
+    if methodology >= 9:
         phases = {
             "reference_before": phase_span(0, 11),
             "stage": phase_span(11, 12),
@@ -1084,7 +1114,7 @@ def cycle_artifacts(
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
         if contract >= 6:
-            for side, base in (("before", 0 if methodology == 9 else 2), ("after", start + 361)):
+            for side, base in (("before", 0 if methodology >= 9 else 2), ("after", start + 361)):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
                 cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
@@ -1341,7 +1371,7 @@ def cycle_artifacts(
                     at = probe_starts[scenario]
                 directory_name = prefix + f"windows/{name}/"
                 if sample_window := entries.get(directory_name + "window.json"):
-                    end = at + sample_window["measured_seconds"] + 1
+                    end = at + sample_window["measured_seconds"] + (5 if methodology >= 10 else 1)
                     entries[directory_name + "phase.json"] = phase_span(at, end)
                     for file, value in native_window(
                         scenario,
@@ -1385,7 +1415,7 @@ def qualify_snapshot(snapshot):
     contract = snapshot["cycle"].get("target_contract_version", 2)
     policy = snapshot["scoring"]
     policy["methodology_version"] = snapshot["methodology_version"]
-    small_reference = 10_000_000 if snapshot["methodology_version"] == 9 else 100_000
+    small_reference = 10_000_000 if snapshot["methodology_version"] >= 9 else 100_000
     snapshot["conclusion"] = "success"
     qualification = {
         "harness_revision": snapshot["harness_revision"],
@@ -1455,7 +1485,7 @@ if __name__ == "__main__":
         ]["wheelhouse_sha256"]
         build_snapshot(cycle, root / "release-cycle", measured, policy, main_sequence=5)
         continuous_runs = []
-        for methodology, run_id in ((8, 130), (9, 131)):
+        for methodology, run_id in ((8, 130), (9, 131), (10, 132)):
             continuous = root / f"continuous-{methodology}"
             release = root / f"release-continuous-{methodology}"
             cycle_artifacts(continuous, contract=6, methodology=methodology)
