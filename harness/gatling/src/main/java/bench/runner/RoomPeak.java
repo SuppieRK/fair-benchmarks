@@ -52,6 +52,11 @@ final class RoomPeak {
     private record SenderReading(long sampledAt, long cpuNanos) {}
     private record Sender(int lane, String suffix, Peer peer, PublishSlots slots) {}
     private record Lane(int index, int depth, String suffix) {}
+    private record ConnectionWarmup(long started, long spread) {
+        long opening(int index, int publishers) {
+            return started + spread * index / publishers;
+        }
+    }
     private record ConnectedSender(Sender sender, List<String> subscriptions) {}
     private record SenderResult(String resources, String terminal) {}
 
@@ -239,6 +244,7 @@ final class RoomPeak {
         URI endpoint = URI.create(args[1]);
         int seconds = Integer.parseInt(args[2]);
         int concurrency = Integer.parseInt(args[3]);
+        long spread = TimeUnit.SECONDS.toNanos(Integer.parseInt(args[4]));
         var rooms = Files.readString(directory.resolve("rooms.tsv"), UTF_8).strip().split("\t");
         if (rooms.length != 3 || new HashSet<>(List.of(rooms)).size() != 3) {
             throw new IllegalArgumentException("Expected three distinct WebSocket room names");
@@ -252,8 +258,12 @@ final class RoomPeak {
         var peers = new ConcurrentLinkedQueue<Peer>();
         try (var client = HttpClient.newHttpClient()) {
             try {
+                var warmup = new ConnectionWarmup(System.nanoTime(), spread);
                 peers.add(new Peer(client, endpoint, "observer", false, null, 0, directory));
-                var senders = connectSenders(client, endpoint, directory, peers, rooms, concurrency);
+                var senders = connectSenders(client, endpoint, directory, peers, rooms, concurrency, warmup);
+                Files.writeString(directory.resolve("connection-warmup.tsv"),
+                        warmup.started() + "\t" + System.nanoTime() + "\t" + warmup.spread()
+                                + "\t" + peers.size() + "\n", UTF_8);
                 runSenders(directory, seconds, senders, peers, fixtures);
             } finally {
                 peers.forEach(Peer::seal);
@@ -275,7 +285,8 @@ final class RoomPeak {
     }
 
     private static List<Sender> connectSenders(HttpClient client, URI endpoint, Path directory,
-                                               Collection<Peer> peers, String[] rooms, int concurrency)
+                                               Collection<Peer> peers, String[] rooms, int concurrency,
+                                               ConnectionWarmup warmup)
             throws IOException, InterruptedException, ExecutionException {
         int publishers = Math.ceilDiv(concurrency, 8);
         var senders = new ArrayList<Sender>();
@@ -285,8 +296,10 @@ final class RoomPeak {
             for (int index = 0; index < publishers; index++) {
                 int depth = concurrency / publishers + (index < concurrency % publishers ? 1 : 0);
                 var lane = new Lane(index, depth, publishers == 1 ? "" : "-" + index);
-                pending.add(connections.submit(
-                        () -> connectSender(client, endpoint, directory, peers, rooms, lane)));
+                pending.add(connections.submit(() -> {
+                    await(warmup.opening(lane.index(), publishers));
+                    return connectSender(client, endpoint, directory, peers, rooms, lane);
+                }));
             }
             for (var future : pending) {
                 var connected = future.get();

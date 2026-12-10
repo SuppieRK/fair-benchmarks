@@ -23,6 +23,27 @@ def fixture_storage(path):
     }
 
 
+def check_warmed_health(binary, workspace, cpus, endpoint, session):
+    workspace.mkdir()
+    connections = 1024
+    config = Namespace(scenario="health", concurrency=connections, load_cpus=cpus)
+    driver = ZrkWindows(config, workspace, executable=binary, seed="c7" * 16)
+    prepared = prepare_window(driver, endpoint, workspace / "measurement-1", 5)
+    report = driver.run(session, prepared.command, prepared.path, prepared.seconds)
+    if (
+        report["connection_warmup"]["connections"] != connections
+        or report["client_load"]["active"] != connections
+        or any(report["errors"].values())
+        or report["wrong"]
+    ):
+        raise ValueError(f"Warmed health fleet did not reconcile: {report['errors']}")
+    return {
+        "concurrency": connections,
+        "connection_warmup": report["connection_warmup"],
+        "verified_per_second": report["goodput"],
+    }
+
+
 def exercise(binary, workspace, scenario, cpus, endpoint, session):
     workspace.mkdir()
     config = Namespace(scenario=scenario, concurrency=16, load_cpus=cpus)
@@ -105,6 +126,9 @@ def main():
         )
         with session.target.running(startup_seed="c7" * 16):
             endpoint = f"http://127.0.0.1:{session.target.port}"
+            result["health"] = check_warmed_health(
+                args.zrk, workspace / "health", cpus, endpoint, session
+            )
             for scenario in ("json", "upload"):
                 result[scenario] = exercise(
                     args.zrk, workspace / scenario, scenario, cpus, endpoint, session

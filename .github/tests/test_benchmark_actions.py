@@ -135,9 +135,12 @@ def test_reference_failure_retains_the_attempt_without_launching_workers(
     assert "concurrency" not in cohort["load_profiles"]["health"]
 
 
-@pytest.mark.parametrize("failed_launch", [None, 2, 4])
+@pytest.mark.parametrize(
+    ("failed_launch", "unsafe_control"),
+    [(None, False), (0, False), (2, False), (4, False), (0, True)],
+)
 def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
-    runner, tmp_path, monkeypatch, failed_launch
+    runner, tmp_path, monkeypatch, failed_launch, unsafe_control
 ):
     from harness import cycle_measure
 
@@ -164,8 +167,21 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
             }
         yield builds
 
-    def measure(adapter, work, profile, stage, build, n, order, *, ssh_config, generator_host):
+    def measure(
+        adapter,
+        work,
+        profile,
+        stage,
+        build,
+        n,
+        order,
+        *,
+        ssh_config,
+        generator_host,
+        evidence_markers,
+    ):
         assert ssh_config.is_file()
+        assert b"target.example.test" in evidence_markers
         assert set(order) == set(SCENARIOS)
         assert build is builds[f"{adapter.language}/{adapter.name}"]
         assert generator_host["cpu_ids"] == [0, 2]
@@ -177,7 +193,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
             (work / "evidence").mkdir()
             write_json(
                 work / "evidence/launch.json",
-                {"failure": {"type": "TimeoutError", "stage": "session"}},
+                {"failure": {"type": "TimeoutError", "stage": "health" if n == 0 else "session"}},
             )
         (work / "evidence.tar.gz").write_bytes(b"synthetic archive")
         (work / "evidence.tar.gz.sha256").write_text("checksum")
@@ -198,6 +214,8 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         assert markers
         assert root == results
         assert read_json(root / "cohort.json")["launches"] == cohort["launches"]
+        if unsafe_control and folder.name == "control":
+            raise benchmark_hosting.UnsafeCheckpoint("Private connection information")
         assert folder is None or sorted(p.name for p in folder.iterdir()) == [
             "evidence.tar.gz",
             "evidence.tar.gz.sha256",
@@ -217,8 +235,14 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
     )
     last = failed_launch or 6
     assert observed == [("aiohttp-control", 0), *(("javalin", i) for i in range(1, last + 1))]
-    assert uploads == ["control", *(f"launch-{i}" for i in range(1, last + 1))]
+    assert uploads == [
+        *([] if unsafe_control else ["control"]),
+        *(f"launch-{i}" for i in range(1, last + 1)),
+    ]
     cohort = read_json(results / "cohort.json")
+    if unsafe_control:
+        assert cohort["launches"][0]["failure"] == {"type": "ValueError", "stage": "checkpoint"}
+        assert not (results / "control").exists()
     assert cohort["target_contract_version"] == 6
     assert cohort["load_profiles"]["health"]["concurrency"] == 7419
     assert (

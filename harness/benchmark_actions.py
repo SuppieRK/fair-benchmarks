@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -11,6 +12,7 @@ from harness.automation import adapter_matrix, select_server
 from harness.benchmark_hosting import (
     COHORT_FILE,
     GENERATOR_INVENTORY,
+    UnsafeCheckpoint,
     budget_launches,
     configure_target,
     run_action,
@@ -39,6 +41,7 @@ from harness.host_inventory import (
     runner_identity,
     select_guest_cpus,
 )
+from harness.http_window import CONNECTION_SPREAD_SECONDS
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -52,7 +55,7 @@ from harness.runtime import (
 )
 from harness.target_contract import TARGET_CONTRACT_VERSION
 
-METHODOLOGY_VERSION = 9
+METHODOLOGY_VERSION = 10
 
 
 def check_dispatch(environment):
@@ -135,14 +138,21 @@ def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers
             record_launch_failure(row, "checkpoint"),
             phase(cohort["phases"], f"checkpoint-{name}"),
         ):
-            checkpoint(results, out, cohort, markers)
+            try:
+                checkpoint(results, out, cohort, markers)
+            except UnsafeCheckpoint as error:
+                if name != "control":
+                    raise
+                row.update(exit_code=1, failure={"type": "ValueError", "stage": "checkpoint"})
+                shutil.rmtree(out)
+                print(f"Control checkpoint withheld by the evidence audit. {error}", flush=True)
 
 
 def cycle_schedule(profiles, order_seed):
     orders = [cycle_order(order_seed, n) for n in range(CANDIDATE_LAUNCHES + 1)]
     durations = [
         sum(
-            seconds
+            seconds + CONNECTION_SPREAD_SECONDS
             for pos, work in enumerate(order)
             for _, seconds in window_plan(profiles[work], number, pos)
         )
@@ -246,6 +256,7 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                     order,
                                     ssh_config=ssh_path,
                                     generator_host=inventory,
+                                    evidence_markers=markers,
                                 )
                             if row["exit_code"]:
                                 retain_recorded_failure(row, work / "evidence/launch.json")
@@ -254,7 +265,11 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                             checkpoint_if_retained(
                                 work, results, name, cohort, row, checkpoint, markers
                             )
-                    if row["exit_code"]:
+                    if row["exit_code"] and (
+                        number
+                        or row["exit_code"] != 1
+                        or row.get("failure", {}).get("stage") == "session"
+                    ):
                         break
                 with phase(phases, "reference_after"):
                     cohort["reference_path"]["after"] = run_reference_check(
