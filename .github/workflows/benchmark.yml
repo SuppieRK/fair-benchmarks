@@ -53,7 +53,10 @@ jobs:
       - name: Install Maven for a Java submission
         if: startsWith(inputs.server, 'java/')
         run: |
-          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://archive.apache.org/dist/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz -o "$RUNNER_TEMP/maven.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            --connect-timeout 10 --max-time 60 --retry 3 --retry-max-time 120 \
+            https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.2/apache-maven-3.10.2-bin.tar.gz \
+            -o "$RUNNER_TEMP/maven.tar.gz"
           echo "57d2db6b37e7582119137ade544557bba741b29e62109ef81539a2bdfd6d0e641fdd5d8edb014af1816d0510deac6fac8f347433b3a1aa36316ba85aa77b8119  $RUNNER_TEMP/maven.tar.gz" | sha512sum --check
           tar --no-same-owner -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/apache-maven-3.10.2/bin" >> "$GITHUB_PATH"
