@@ -4,6 +4,7 @@ import re
 from contextlib import AbstractContextManager, closing
 from http.client import HTTPConnection
 from itertools import batched
+from time import sleep
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -132,8 +133,18 @@ class RemoteOperations:
 
     def ready(self):
         endpoint = urlsplit(self.profile.benchmark_endpoint)
-        with closing(HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)) as connection:
-            expect_health(exchange(connection, "GET", "/health"))
+        # This probe runs before the generator and its traffic clock start.
+        for attempt in range(3):
+            try:
+                with closing(
+                    HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+                ) as connection:
+                    expect_health(exchange(connection, "GET", "/health"))
+                return
+            except ConnectionError, TimeoutError:
+                if attempt == 2:
+                    raise
+                sleep(0.1)
 
     def sample(self, phase=None):
         return self.call("sample", phase=phase) if phase else self.call("sample")

@@ -397,7 +397,7 @@ jobs:
         shell: bash
         env:
           PYTHONPATH: .
-        run: python -B .github/scripts/check-message-generators.py "$RUNNER_TEMP/message-generator-check"
+        run: python -B .github/tests/check_message_generators.py "$RUNNER_TEMP/message-generator-check"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: env.REPORT_COVERAGE == 'true'
         with:

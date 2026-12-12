@@ -4,7 +4,13 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager, nullcontext, suppress
+from itertools import count
 from pathlib import Path
+from select import select
+from socket import create_connection
+from socketserver import BaseRequestHandler, ThreadingTCPServer
+from threading import Thread
 from time import monotonic
 
 from harness.automation import action_jacoco, reports_coverage
@@ -19,6 +25,41 @@ from harness.receipt_replay import matches_message_receipts, message_report
 from harness.runtime import Adapter, read_json
 from harness.target_session import LocalTargetSession
 from harness.window_cpu import traffic_cpu_share
+
+
+@contextmanager
+def stall_first_handshake(target_port):
+    connections = count()
+
+    class Relay(BaseRequestHandler):
+        def handle(self):
+            if next(connections) == 0:
+                # Leave the observer's first upgrade unanswered until its deadline.
+                self.request.settimeout(8)
+                with suppress(ConnectionError, TimeoutError):
+                    while self.request.recv(4096):
+                        pass
+                return
+            with create_connection(("127.0.0.1", target_port), timeout=5) as target:
+                target.settimeout(None)
+                peers = {target: self.request, self.request: target}
+                with suppress(ConnectionError):
+                    while True:
+                        for source in select(peers, [], [])[0]:
+                            payload = source.recv(65536)
+                            if not payload:
+                                return
+                            peers[source].sendall(payload)
+
+    with ThreadingTCPServer(("127.0.0.1", 0), Relay) as server:
+        server.daemon_threads = True
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def scratch_bytes(root):
@@ -53,6 +94,12 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     preparation = monotonic() - started
     staged = scratch_bytes(path)
     driver.run(session, command, path, seconds)
+    if (
+        scenario == "websocket"
+        and "Retrying WebSocket observer after handshake timeout"
+        not in (path / "generator.log").read_text()
+    ):
+        raise ValueError("The stalled observer handshake did not exercise the retry")
     arm = read_json(path / "window.json")
     if arm["traffic_warmup"]["responses"] == 0:
         raise ValueError(f"{scenario}: no real traffic completed during warm-up")
@@ -100,11 +147,21 @@ def check_workload(root, session, scenario, tools, seed, concurrency=16):
     directory = root / f"{scenario}-{concurrency}"
     directory.mkdir()
     with session.target.running(startup_seed=seed):
-        endpoint = f"http://127.0.0.1:{session.target.port}"
         driver = driver_for(scenario, profile, seed, tools, root, staged=False)
-        exercise_window(
-            driver, session, profile, endpoint, directory / "measurement-1", 10, capacity
+        base_port = session.target.port
+        endpoint_port = (
+            stall_first_handshake(base_port) if scenario == "websocket" else nullcontext(base_port)
         )
+        with endpoint_port as port:
+            exercise_window(
+                driver,
+                session,
+                profile,
+                f"http://127.0.0.1:{port}",
+                directory / "measurement-1",
+                10,
+                capacity,
+            )
 
 
 def gatling_coverage(root, command):

@@ -10,7 +10,9 @@ if [[ -n "$extended_acl" || $(stat --format=%a -- "$workspace") != 711 ]]; then
   exit 1
 fi
 # systemd owns teardown of all descendants, including disconnected sessions.
+# Leave room for both persistent client sockets and files opened while serving them.
 exec systemd-run --quiet --pipe --wait --collect --service-type=exec \
+  --property=LimitNOFILE=65536 \
   --property=UMask=0022 --property=ProtectSystem=strict --property=ReadWritePaths="$workspace" \
   --property=PrivateTmp=yes --property=PrivateDevices=yes --property=TemporaryFileSystem=/dev/shm \
   --property=NoNewPrivileges=yes --property=RestrictSUIDSGID=yes \
