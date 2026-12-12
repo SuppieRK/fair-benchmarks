@@ -64,7 +64,7 @@ final class RoomPeak {
     private record SenderResult(String resources, String terminal, long warmupAdmissions) {}
     private record RunningSender(ConnectedSender connection, Future<SenderResult> result) {}
 
-    private record RoomConnections(HttpClient client, URI endpoint, Path directory, String[] rooms,
+    private record RoomConnections(HttpClient client, URI endpoint, Path directory, List<String> rooms,
                                    Collection<Peer> peers) {
         ConnectedSender join(Collection<Peer> cohort, Lane lane) throws IOException {
             var subscriptions = new ArrayList<String>();
@@ -74,7 +74,7 @@ final class RoomPeak {
                 var peer = new Peer(client, endpoint, name, true, slots,
                         FIRST_SUBSCRIBER << member, directory);
                 cohort.add(peer);
-                subscriptions.add(peer.subscribe(rooms[member == 2 ? 1 : 0] + lane.suffix()));
+                subscriptions.add(peer.subscribe(rooms.get(member == 2 ? 1 : 0) + lane.suffix()));
             }
             var peer = new Peer(client, endpoint, "publisher-" + lane.index(), false, slots, ACK, directory);
             cohort.add(peer);
@@ -275,12 +275,12 @@ final class RoomPeak {
         int seconds = Integer.parseInt(args[2]);
         int concurrency = Integer.parseInt(args[3]);
         long spread = TimeUnit.SECONDS.toNanos(Integer.parseInt(args[4]));
-        var rooms = Files.readString(directory.resolve("rooms.tsv"), UTF_8).strip().split("\t");
-        if (rooms.length != 3 || new HashSet<>(List.of(rooms)).size() != 3) {
+        var rooms = List.of(Files.readString(directory.resolve("rooms.tsv"), UTF_8).strip().split("\t"));
+        if (rooms.size() != 3 || new HashSet<>(rooms).size() != 3) {
             throw new IllegalArgumentException("Expected three distinct WebSocket room names");
         }
-        var roomMasks = Map.of(rooms[0], FIRST_SUBSCRIBER | (FIRST_SUBSCRIBER << 1),
-                rooms[1], FIRST_SUBSCRIBER << 2, rooms[2], 0);
+        var roomMasks = Map.of(rooms.get(0), FIRST_SUBSCRIBER | (FIRST_SUBSCRIBER << 1),
+                rooms.get(1), FIRST_SUBSCRIBER << 2, rooms.get(2), 0);
         var fixtures = fixtures(directory, roomMasks);
         if (!Files.isRegularFile(directory.resolve("message-recipe.txt"))) {
             throw new IllegalArgumentException("Expected seeded WebSocket templates");
