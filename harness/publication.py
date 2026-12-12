@@ -16,20 +16,16 @@ from harness import conformance_evidence, http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
 from harness.calibration_evidence import calibration_fits
 from harness.client_load import IdleLimits
-from harness.continuous_demand import continuous_workloads, workload_settings
+from harness.continuous_demand import METHODOLOGY_VERSION, workload_settings
 from harness.cycle_inputs import GATLING_ENTRYPOINTS, cycle_order
 from harness.host_inventory import workload_inventory
 from harness.http import Response, assert_json
 from harness.http_window import (
-    NATIVE_WARMUP_FIELDS,
-    WARMUP_FIELDS,
     TrafficEvidenceError,
     Verification,
-    connection_warmup,
     generator_utilization,
     http_client_load,
-    native_connection_warmup,
-    read_connection_warmup,
+    native_traffic_warmup,
     read_transport,
     verified_phase_counts,
     verify_histogram_time,
@@ -40,10 +36,9 @@ from harness.http_window import (
 from harness.jdk import BUILD_PATTERN, runtime_build
 from harness.lifecycle import STARTUP_TIMEOUT_NS, startup_events
 from harness.message_templates import RECIPES as MESSAGE_RECIPES
-from harness.message_templates import publisher_depths
 from harness.peak import CONTINUOUS_FIXTURE_RECIPES, FIXTURE_RECIPES, window_seed
 from harness.peak_http import fixture_capacity, verify_request_bytes
-from harness.peak_messages import sender_telemetry
+from harness.peak_messages import message_traffic_warmup, sender_telemetry
 from harness.receipt_replay import (
     latency_matches,
     native_replays,
@@ -612,12 +607,11 @@ def check_window_boundaries(workload, target):
         window = document(workload, path)
         invocation = document(workload, prefix + INVOCATION_DOCUMENT)
         exchanges = invocation.get("target_roundtrips")
-        phase = "warmup" if prefix.startswith("windows/warmup") else "measurement"
         for edge, key in (("start", "target_before"), ("end", "target_after")):
             if not matches_phase_sample(
                 window.get(key),
                 exchanges.get(edge) if isinstance(exchanges, dict) else None,
-                f"{phase}-{edge}",
+                f"measurement-{edge}",
                 target.get("target_timeline", ()),
                 target.get("target", {}).get("cpu_ids"),
             ):
@@ -703,11 +697,15 @@ def native_resource_shares(documents, name, window, context, invocation, summary
     shares = native_target_steal(context, window, interval, summary)
     profile = document(documents, PROFILE_DOCUMENT)
     if context.get("target_contract_version", 0) >= 4 and profile.get("scenario") == "websocket":
+        rows = (documents.get(prefix + "sender.tsv") or b"").splitlines()
         sender = sender_telemetry(
             documents.get(prefix + "sender.tsv") or b"",
             native,
             concurrency=profile["concurrency"]
             if profile.get("fixture_recipe") == CONTINUOUS_FIXTURE_RECIPES["websocket"]
+            else None,
+            active_lanes=[int(row.split(b"\t", 1)[0]) for row in rows]
+            if prefix + "traffic-warmup.tsv" in documents
             else None,
         )
         summary["sender"] = sender
@@ -774,7 +772,18 @@ def public_window(documents, name, window, cpu_context):
     for field, keys in (
         ("http_message_bytes", ("upload", "download")),
         ("estimated_transfer_bytes", ("upload", "download")),
-        ("connection_warmup", WARMUP_FIELDS + NATIVE_WARMUP_FIELDS),
+        (
+            "traffic_warmup",
+            (
+                "start_ns",
+                "admissions",
+                "responses",
+                "connect_failures",
+                "connections",
+                "carry_in_request_bytes",
+                "carry_in_response_bytes",
+            ),
+        ),
     ):
         data = window.get(field)
         if isinstance(data, dict):
@@ -817,13 +826,14 @@ def public_window(documents, name, window, cpu_context):
     return summary
 
 
-def measured_windows(documents, result, repeat, cpu_context=None):
+def measured_windows(documents, result, repeat, cpu_context=None, *, continuous=False):
     samples = result["windows"]
     warmups = result["warmups"]
     sequence = [f"windows/measurement-{index}/window.json" for index in range(1, len(samples) + 1)]
     if (
         [sample["evidence"] for sample in samples] != sequence
-        or not len(samples) <= len(warmups) <= repeat
+        or (bool(warmups) if continuous else not len(samples) <= len(warmups) <= repeat)
+        or len(samples) > repeat
         or result["status"] == "measured"
         and (len(samples) != repeat or any(sample["verdict"] != "pass" for sample in warmups))
     ):
@@ -921,7 +931,7 @@ def write_public_documents(path, documents):
 
 
 def qualify_measurement_windows(windows, cohort, target, *, control):
-    if cohort["methodology_version"] < 3:
+    if cohort["methodology_version"] < 3 and not cohort.get("target_contract_version"):
         return
     cpu_keys = {f"cpu{i}" for i in target.get("cpu_ids", [])}
     for window in windows:
@@ -969,7 +979,8 @@ def expected_load_fields(cohort, profile):
     scenario = cohort["scenario"]
     load_profile = cohort["load_profile"]
     legacy_fields = {"fixture_rate", "fixture_rows_per_connection"}
-    if cohort["methodology_version"] >= 8 and legacy_fields & (
+    continuous = load_profile.get("demand_policy") == "continuous-v1"
+    if (continuous or cohort["methodology_version"] >= 8) and legacy_fields & (
         load_profile.keys() | profile.keys()
     ):
         raise ValueError(f"Retired fixture settings in continuous load evidence for {scenario}")
@@ -982,7 +993,11 @@ def expected_load_fields(cohort, profile):
     }
     if cohort.get("target_contract_version", 0) >= 6:
         expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
-    recipes = CONTINUOUS_FIXTURE_RECIPES if cohort["methodology_version"] >= 8 else FIXTURE_RECIPES
+    recipes = (
+        CONTINUOUS_FIXTURE_RECIPES
+        if continuous or cohort["methodology_version"] >= 8
+        else FIXTURE_RECIPES
+    )
     if cohort.get("target_contract_version", 0) >= 5 and scenario in recipes:
         required = recipes[scenario]
         if (
@@ -1004,10 +1019,11 @@ def expected_load_fields(cohort, profile):
 
 def validate_evidence_profile(cohort, profile, deployment, result):
     scenario, revision = cohort["scenario"], cohort["revision"]
+    continuous = cohort["load_profile"].get("demand_policy") == "continuous-v1"
     if (
         profile.get("scenario") != scenario
         or profile.get("target_mode") != "external"
-        or (deployment or cohort["methodology_version"] < 7)
+        or (deployment or (not continuous and cohort["methodology_version"] < 7))
         and deployment.get("revision") != revision
         or not result
     ):
@@ -1022,7 +1038,7 @@ def validate_evidence_profile(cohort, profile, deployment, result):
     if cpu_mismatch or any(profile.get(key) != value for key, value in expected.items()):
         raise ValueError(mismatch)
     measured = result["status"] == "measured" or (
-        cohort["methodology_version"] >= 6 and result["windows"]
+        (continuous or cohort["methodology_version"] >= 6) and result["windows"]
     )
     if measured and profile.get("seed") != cohort["seed"]:
         raise ValueError(mismatch)
@@ -1063,26 +1079,32 @@ def read_evidence(path, cohort, *, control=False):
     return workload_result(documents, details, digest, cohort, control=control)
 
 
-def workload_result(documents, details, digest, cohort, *, control, include_probe=True):
+def workload_result(documents, details, digest, cohort, *, control):
     profile = document(documents, PROFILE_DOCUMENT)
     deployment = document(documents, REMOTE_TARGET)
     result = document(documents, RESULT_DOCUMENT)
     validate_evidence_profile(cohort, profile, deployment, result)
     load_profile = cohort["load_profile"]
+    continuous = load_profile.get("demand_policy") == "continuous-v1"
     cpu_context = {**details, "target_contract_version": cohort.get("target_contract_version")}
     windows = measured_windows(
         documents,
         result,
         load_profile["repeat"],
-        cpu_context if cohort["methodology_version"] >= 5 else None,
+        cpu_context if continuous or cohort["methodology_version"] >= 5 else None,
+        continuous=continuous,
     )
-    if cohort["methodology_version"] >= 6:
+    if continuous:
+        for window in windows:
+            warmup = window.get("traffic_warmup") or {}
+            window["warmup_verdict"] = "pass" if warmup.get("responses", 0) else "missing"
+    elif cohort["methodology_version"] >= 6:
         attach_pair_evidence(
             windows,
             documents,
             cpu_context,
             load_profile,
-            control or not include_probe,
+            control,
             cycle=cohort["methodology_version"] >= 7,
         )
     checked_median(windows, result.get("median_goodput"))
@@ -1126,6 +1148,7 @@ def combine_launches(launches, codes, expected_launches):
         for index, window in enumerate(launch["windows"], start=1)
     ]
     passing = [window["goodput"] for window in windows if window["verdict"] == "pass"]
+    observed = [window["goodput"] for window in windows if window.get("verified")]
     per_launch = [
         launch["median_goodput"] for launch in launches if launch["median_goodput"] is not None
     ]
@@ -1137,6 +1160,7 @@ def combine_launches(launches, codes, expected_launches):
         "status": "measured" if success else "incomplete_launches",
         "exit_code": 0 if success else next((code for code in codes.values() if code), None),
         "median_goodput": median(passing) if passing else None,
+        "observed_goodput": median(observed) if observed else None,
         "goodput_range": [min(passing), max(passing)] if passing else None,
         "launch_interval": median_interval(per_launch),
         "windows": windows,
@@ -1237,7 +1261,7 @@ def collect_launches(directory, cohort, adapters, expected_launches):
 
 def publish_launches(release, asset, cohort, launches, codes, expected_launches, control=None):
     result = combine_launches(launches, codes, expected_launches)
-    if cohort["methodology_version"] >= 7 and control is None:
+    if cohort.get("target_contract_version") and control is None:
         result["qualification"] = cycle_qualification(
             result["windows"], methodology_version=cohort["methodology_version"]
         )
@@ -1295,7 +1319,9 @@ def control_status(identifier, record, code, boots, targets):
         or boots != {record["target_boot_sha256"]}
     ):
         status = "target_mismatch"
-    elif code != 0 or any(window["verdict"] != "pass" for window in record["windows"]):
+    elif status == "measured" and (
+        code != 0 or any(window["verdict"] != "pass" for window in record["windows"])
+    ):
         status = "failed"
     return status
 
@@ -1393,15 +1419,14 @@ def check_measured_demand(cohort):
     if capacity is None and not cohort["launches"]:
         expected = workload_settings(cpus)
     else:
-        reference = (cohort.get("reference_path") or {}).get("before")
-        expected = continuous_workloads(reference, cpus, capacity)
+        expected = workload_settings(cpus, capacity)
     if profiles != expected:
-        raise ValueError("Workload demand differs from the measured reference route")
+        raise ValueError("Workload demand differs from the recorded socket budget")
 
 
 def check_cycle(cohort, identity):
     if (
-        cohort.get("methodology_version") not in (7, 8, 9, 10)
+        cohort.get("methodology_version") != METHODOLOGY_VERSION
         or any(cohort.get(key) != value for key, value in identity.items())
         or not SHA256.fullmatch(cohort.get("methodology_sha256", ""))
         or not SHA256.fullmatch(cohort.get("harness_revision", ""))
@@ -1412,10 +1437,7 @@ def check_cycle(cohort, identity):
         or not all(re.fullmatch(r"[0-9a-f]{32}", seed) for seed in cohort["seeds"].values())
     ):
         raise ValueError("Invalid benchmark cycle identity or workload roster")
-    if cohort["methodology_version"] >= 9:
-        check_measured_demand(cohort)
-    elif not all(valid_historical_cycle_profile(p) for p in cohort["load_profiles"].values()):
-        raise ValueError("Invalid benchmark cycle load profile")
+    check_measured_demand(cohort)
     numbers = [launch["launch"] for launch in cohort["launches"]]
     if numbers != sorted(set(numbers)) or any(
         type(record["launch"]) is not int
@@ -1426,21 +1448,6 @@ def check_cycle(cohort, identity):
     ):
         raise ValueError("Invalid benchmark cycle launch schedule")
     return adapter_id(cohort["adapters"][0])
-
-
-def valid_historical_cycle_profile(profile):
-    return (
-        profile["launches"] == 6
-        and profile["repeat"] == 1
-        and profile["seconds"] == 10
-        and type(profile.get("warmup_seconds")) is int
-        and profile["warmup_seconds"] >= 10
-        and type(profile.get("later_warmup_seconds")) is int
-        and profile["later_warmup_seconds"] >= 5
-        and type(profile.get("concurrency")) is int
-        and profile["concurrency"] >= 1
-        and cpu_membership(profile.get("load_cpus"))
-    )
 
 
 def cycle_document(name):
@@ -1455,17 +1462,15 @@ def cycle_document(name):
             workload_document(parts[2])
             or parts[2] in {NATIVE_GENERATOR_DOCUMENT, GENERATOR_DOCUMENT}
             or re.fullmatch(
-                r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/"
+                r"windows/measurement-1/"
                 r"(?:generator-invocation\.json|sender\.tsv|zrk\.json|worker-[1-9]\d*\.(?:window|drain)\.tsv|(?:measurement/)?window\.tsv)",
                 parts[2],
             )
             or re.fullmatch(
-                r"windows/(?:warmup|measurement)-1/(?:measurement/)?connection-warmup\.tsv",
+                r"windows/measurement-1/(?:measurement/)?traffic-warmup\.tsv",
                 parts[2],
             )
-            or re.fullmatch(
-                r"windows/(?:warmup(?:-probe)?|measurement|probe)-1/phase\.json", parts[2]
-            )
+            or re.fullmatch(r"windows/measurement-1/phase\.json", parts[2])
         )
     )
 
@@ -1492,7 +1497,7 @@ def cycle_generator(workload, scenario, zrk_pins):
                 for key, pin in zrk_pins.items()
             )
             or type(record.get("window_schema")) is not int
-            or record["window_schema"] not in (3, 4)
+            or record["window_schema"] not in (3, 4, 5)
             or not re.fullmatch(r"[a-f0-9]{40}", record.get("revision", ""))
         ):
             return None
@@ -1567,25 +1572,26 @@ def native_http_responses(workload, prefix, workers, profile, transport, arm):
 
 def native_generator_matches(workload, report, transport, arm, workers):
     capacity = document(workload, GENERATOR_HOST)["resource_limits"].get("cpu_capacity")
+    recorded_capacity = arm.get("generator_capacity") or {}
     if (
         not nonnegative(capacity)
         or capacity == 0
         or capacity != arm["generator_resource_limits"].get("cpu_capacity")
         or report["config"].get("launched") != arm["concurrency"]
-        or report["errors"].get("connect") != 0
-        or transport["watchdog_unavailable"]
+        or report["errors"].get("connect") != (arm.get("errors") or {}).get("connect", 0)
+        or transport["watchdog_unavailable"] != recorded_capacity.get("watchdogs_unavailable", 0)
         or transport["input_exhausted_connections"]
-        or transport["unresolved_after_drain"]
+        != recorded_capacity.get("exhausted_connections", 0)
+        or transport["unresolved_after_drain"] != arm.get("unresolved_after_drain", 0)
     ):
         return False
     if any(
-        value
-        for phase in ("measured", "drain")
-        for key, value in transport[phase].items()
-        if key != "responses"
+        transport["measured"][key] + transport["drain"][key]
+        != (arm.get("errors") or {}).get(key, 0)
+        for key in ("write_errors", "read_errors", "timeouts", "capture_errors")
     ):
         return False
-    usage = generator_utilization(transport, min(workers, capacity))
+    usage = generator_utilization(transport, min(workers, capacity), cpu_width=workers)
     return all(
         arm.get(key) == usage[key]
         for key in (
@@ -1626,10 +1632,10 @@ def capacity_matches(prefix, profile, arm, transport, workers, *, strict):
 
 
 def verify_native_http_load(transport, arm, profile, prefix):
-    if not all(transport["issued_by_connection"]):
+    if transport["schema"] < 5 and not all(transport["issued_by_connection"]):
         raise TrafficEvidenceError("inactive_http_connection", "Missing HTTP connection admissions")
     load = http_client_load(transport, IdleLimits.from_profile(profile, required=True))
-    if not load["qualified"]:
+    if transport["schema"] < 5 and not load["qualified"]:
         raise TrafficEvidenceError(
             "insufficient_client_load", "HTTP connections did not sustain the declared load"
         )
@@ -1683,24 +1689,21 @@ def native_message_window(workload, prefix, scenario):
     return observed
 
 
-def verify_warmed_connections(workload, prefix, arm, scenario, invocation_start, start):
-    concurrency = arm["concurrency"]
-    groups = concurrency
-    connections = concurrency
-    if scenario == "websocket":
-        groups = len(publisher_depths(concurrency))
-        connections = 1 + 4 * groups
+def verify_live_warmup(workload, prefix, arm, profile, invocation_start, start):
+    scenario = profile["scenario"]
+    seconds = profile["warmup_seconds"]
     if scenario in ("webhook", "websocket"):
         directory = prefix + ("measurement/" if scenario == "webhook" else "")
-        raw = workload.get(directory + "connection-warmup.tsv")
-        proof = read_connection_warmup(raw) if raw else None
-        confirmed = connection_warmup(proof, connections, start, groups=groups)
+        raw = workload.get(directory + "traffic-warmup.tsv")
+        if not raw:
+            raise TrafficEvidenceError("traffic_warmup_missing", "Missing live workload warm-up")
+        confirmed = message_traffic_warmup(raw, start, seconds, arm["client_load"]["configured"])
     else:
         native = document(workload, prefix + "zrk.json")
-        confirmed = native_connection_warmup(native.get("closed_window") or {}, connections)
-    if confirmed != arm.get("connection_warmup") or confirmed["started_ns"] < invocation_start:
+        confirmed = native_traffic_warmup(native.get("closed_window") or {}, seconds)
+    if confirmed != arm.get("traffic_warmup") or confirmed["start_ns"] < invocation_start:
         raise TrafficEvidenceError(
-            "connection_warmup_invalid", "Connection setup differs from native evidence"
+            "traffic_warmup_invalid", "Live workload warm-up differs from native evidence"
         )
 
 
@@ -1715,8 +1718,6 @@ def native_window_verified(workload, name, arm, phase, profile):
             prefix + "native-failure"
         ):
             raise TrafficEvidenceError(failure, "Native receipt replay failed")
-        if (arm.get("client_load") or {}).get("qualified") is False:
-            return False
         if scenario in {"catalog", "upload", "webhook", "websocket"} and not workload.get(
             prefix + "native-verified"
         ):
@@ -1728,10 +1729,9 @@ def native_window_verified(workload, name, arm, phase, profile):
         if not observed:
             return False
         start, cutoff, drain = observed
-        if profile["require_connection_warmup"]:
-            verify_warmed_connections(
-                workload, prefix, arm, scenario, invocation["start"]["monotonic_ns"], start
-            )
+        verify_live_warmup(
+            workload, prefix, arm, profile, invocation["start"]["monotonic_ns"], start
+        )
         return (
             phase["start"]["monotonic_ns"] <= invocation["start"]["monotonic_ns"] <= start
             and cutoff - start == arm["measured_seconds"] * 10**9
@@ -1830,22 +1830,14 @@ def cycle_target_phases(record, expected):
     return phases
 
 
-def ordered_target_samples(documents, order, target_phases, probe, split):
+def ordered_target_samples(documents, order, target_phases):
     """Check all observed window samples on the serving machine's own monotonic clock."""
     if not target_phases:
         return False
-    baseline = ("warmup-1", "measurement-1")
-    doubled = ("warmup-probe-1", "probe-1") if probe else ()
-    passes = (baseline, doubled) if split else (baseline + doubled,)
     lower = target_phases["preflight"]["finished_monotonic_ns"]
     upper = target_phases["postflight"]["started_monotonic_ns"]
-    windows = (
-        f"workloads/{scenario}/windows/{name}/window.json"
-        for names in passes
-        for scenario in order
-        for name in names
-    )
-    for path in windows:
+    for scenario in order:
+        path = f"workloads/{scenario}/windows/measurement-1/window.json"
         if window := document(documents, path):
             lower = target_window_end(window, lower, upper)
             if lower is None:
@@ -1872,46 +1864,39 @@ def target_window_end(window, lower, upper):
     return clocks[-1]
 
 
-def cycle_window_phases(
-    workload, process, probe, workload_phase, probe_phase=None, *, require_connection_warmup=False
-):
+def cycle_window_phases(workload, process, workload_phase):
     if any(
         type(process.get(key)) is not int or process[key] <= 0
         for key in ("pid", "start_time_ticks")
     ):
         return None
-    names = ["warmup-1", "measurement-1"]
-    if probe:
-        names += ["warmup-probe-1", "probe-1"]
+    name = "measurement-1"
+    prefix = f"windows/{name}/"
     raw_names = {name for name in workload if name.endswith("/window.json")}
-    if raw_names != {f"windows/{name}/window.json" for name in names}:
+    if raw_names != {prefix + WINDOW_DOCUMENT}:
         return None
-    intervals = {name: document(workload, f"windows/{name}/phase.json") for name in names}
-    if probe_phase is None:
-        phases = ordered_phases(intervals, names, parent=workload_phase)
-    else:
-        phases = ordered_phases(intervals, names[:2], parent=workload_phase)
-        phases.update(ordered_phases(intervals, names[2:], parent=probe_phase))
+    intervals = {name: document(workload, prefix + "phase.json")}
+    phases = ordered_phases(intervals, [name], parent=workload_phase)
+    window_phase = phases[name]
     profile = document(workload, PROFILE_DOCUMENT)
-    profile["require_connection_warmup"] = require_connection_warmup
-    for name, phase in phases.items():
-        arm = document(workload, f"windows/{name}/window.json")
-        seconds = arm.get("measured_seconds")
-        if (
-            not phase
-            or not nonnegative(seconds)
-            or phase["end"]["monotonic_ns"] - phase["start"]["monotonic_ns"] < seconds * 10**9
-            or not native_window_verified(workload, name, arm, phase, profile)
-            or any(
-                take(arm.get(key) or {}, process) != process
-                for key in ("target_before", "target_after")
-            )
-        ):
-            error = TrafficEvidenceError(
-                "cycle_evidence_unverified", "Window or process evidence is inconsistent"
-            )
-            error.window = name
-            raise error
+    arm = document(workload, prefix + WINDOW_DOCUMENT)
+    seconds = arm.get("measured_seconds")
+    if (
+        not window_phase
+        or not nonnegative(seconds)
+        or window_phase["end"]["monotonic_ns"] - window_phase["start"]["monotonic_ns"]
+        < seconds * 10**9
+        or not native_window_verified(workload, name, arm, window_phase, profile)
+        or any(
+            take(arm.get(key) or {}, process) != process
+            for key in ("target_before", "target_after")
+        )
+    ):
+        error = TrafficEvidenceError(
+            "cycle_evidence_unverified", "Window or process evidence is inconsistent"
+        )
+        error.window = name
+        raise error
     return phases
 
 
@@ -1996,17 +1981,12 @@ def cycle_workload_documents(documents, scenario, target, contract):
     return workload
 
 
-def cycle_workload_profile(cohort, scenario, position, control):
-    profile = cohort["load_profiles"][scenario].copy()
-    if control:
-        profile.update(seconds=5, warmup_seconds=5)
-    elif position:
-        profile["warmup_seconds"] = profile["later_warmup_seconds"]
+def cycle_workload_profile(cohort, scenario):
     return {
         **cohort,
         "scenario": scenario,
         "seed": cohort["seeds"][scenario],
-        "load_profile": profile,
+        "load_profile": cohort["load_profiles"][scenario],
     }
 
 
@@ -2170,19 +2150,13 @@ def verify_measured_package(cohort, documents, bundles, control, prepared, deplo
             verify_launch_jdk(cohort, target, bundle)
 
 
-def cycle_generator_phases(metadata, cohort, launch, probe):
+def cycle_generator_phases(metadata, cohort, launch):
     phases = metadata.get("phases") or {}
     order = launch["order"]
     launch_phase = phase_times(cohort.get("phases", {}).get(cycle_stage(launch["launch"])))
     session = ordered_phases(phases, ["session"], parent=launch_phase)["session"]
     workloads = ordered_phases(phases.get("workloads") or {}, order, parent=session)
-    if not probe or cohort.get("target_contract_version") not in (3, 4, 5, 6):
-        return session, workloads, None
-    probes = {}
-    if session and all(workloads.values()):
-        parent = {**session, "start": workloads[order[-1]]["end"]}
-        probes = ordered_phases(phases.get("probes") or {}, order, parent=parent)
-    return session, workloads, probes
+    return session, workloads
 
 
 def read_cycle_launch(path, cohort, launch, server, host, processes, generators, bundles, zrk_pins):
@@ -2212,26 +2186,19 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
     target_phases = recorded_target_phases(
         target, deployment, cohort, launch, expected, prepared, process
     )
-    probe = cohort["methodology_version"] == 7 and number in (2, 5)
-    session_phase, workload_phases, probe_phases = cycle_generator_phases(
-        metadata, cohort, launch, probe
-    )
-    if not ordered_target_samples(
-        documents, launch["order"], target_phases, probe, probe_phases is not None
-    ):
+    session_phase, workload_phases = cycle_generator_phases(metadata, cohort, launch)
+    if not ordered_target_samples(documents, launch["order"], target_phases):
         target_phases = None
     records = {}
-    for position, scenario in enumerate(launch["order"]):
+    for scenario in launch["order"]:
         workload = cycle_workload_documents(
             documents, scenario, target, cohort.get("target_contract_version", 2)
         )
         if not workload:
             continue
         workload_host = checked_workload_host(workload, host, generator, scenario)
-        arm = cycle_workload_profile(cohort, scenario, position, control)
-        adapter, result = workload_result(
-            workload, target, digest, arm, control=control, include_probe=probe
-        )
+        arm = cycle_workload_profile(cohort, scenario)
+        adapter, result = workload_result(workload, target, digest, arm, control=control)
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")
         result["failure"] = result["failure"] or public_failure(metadata.get("failure"))
@@ -2249,22 +2216,14 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             generator_boot,
             cohort,
             matching_cycle_generator(workload, scenario, generators, zrk_pins, cohort),
+            measured=bool(result["windows"]),
         )
         phases = {
             "session": session_phase,
             "workload": workload_phases[scenario],
             "target": target_phases,
         }
-        if probe_phases is not None:
-            phases["probe"] = probe_phases.get(scenario)
-        verify_workload_phases(
-            result,
-            workload,
-            process,
-            probe,
-            phases,
-            require_connection_warmup=cohort["methodology_version"] >= 10,
-        )
+        verify_workload_phases(result, workload, process, phases)
         records[scenario] = {**result, "launch": number}
     failure = public_failure(metadata.get("failure")) or public_failure(launch.get("failure"))
     if missing_target:
@@ -2284,12 +2243,12 @@ def discard_unverified_measurements(records, failure):
         )
 
 
-def verified_generator_status(status, target, generator_boot, cohort, same_generator):
+def verified_generator_status(status, target, generator_boot, cohort, same_generator, *, measured):
     if cohort.get("target_contract_version", 0) >= 6 and (
         not target.get("target_boot_sha256") or target["target_boot_sha256"] == generator_boot
     ):
         return "target_identity_unverified"
-    if status == "measured" and not same_generator:
+    if measured and not same_generator:
         return "generator_build_unverified"
     return status
 
@@ -2298,31 +2257,36 @@ def record_window_failure(result, error):
     name = error.window
     result["window_failure"] = {"window": name, "reason": error.code}
     if result["windows"]:
-        baseline = result["windows"][0]
-        failed = baseline.get("concurrency_probe") if "probe" in name else baseline
-        if failed is not None:
-            failed["warmup_verdict" if "warmup" in name else "verdict"] = error.code
-            failed.pop("goodput_ratio", None)
+        result["windows"][0]["verdict"] = error.code
     if result["status"] == "measured":
         result["status"] = error.code
 
 
-def verify_workload_phases(result, workload, process, probe, phases, *, require_connection_warmup):
+def verify_workload_phases(result, workload, process, phases):
     try:
-        phases["windows"] = cycle_window_phases(
-            workload,
-            process,
-            probe,
-            phases["workload"],
-            phases.get("probe"),
-            require_connection_warmup=require_connection_warmup,
-        )
+        phases["windows"] = cycle_window_phases(workload, process, phases["workload"])
     except TrafficEvidenceError as error:
         phases["windows"] = None
         record_window_failure(result, error)
     result["phases"] = phases
-    if result["status"] == "measured" and not all(phases.values()):
+    has_phases = all(phases.values())
+    if has_phases and result["status"] not in {
+        "target_identity_unverified",
+        "generator_build_unverified",
+        "target_evidence_missing",
+    }:
+        for window in result["windows"]:
+            seconds = window.get("measured_seconds")
+            count = window.get("goodput_count")
+            if seconds and type(count) is int and count >= 0:
+                window["verified"] = window.get("goodput") == count / seconds
+        return
+    if result["status"] == "measured" and not has_phases:
         result["status"] = "cycle_evidence_unverified"
+    for window in result["windows"]:
+        if window["verdict"] == "pass":
+            window["verdict"] = result["status"]
+    result.update(median_goodput=None, goodput_range=None)
 
 
 def checked_workload_host(workload, host, generator, scenario):
@@ -2440,13 +2404,7 @@ def publish_cycle_control(directory, release, scenario, control, code, launches,
             ),
         }
         document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
-        control_arm = {
-            **arm,
-            "load_profile": {**arm["load_profile"], "seconds": 5, "warmup_seconds": 5},
-        }
-        published = publish_launches(
-            release, asset, control_arm, [control], {0: code}, 1, document_info
-        )
+        published = publish_launches(release, asset, arm, [control], {0: code}, 1, document_info)
         before.update(take(published, ("asset", "sha256")))
     else:
         before = {"status": "missing", "exit_code": code}
@@ -2564,13 +2522,10 @@ def collect_cycle(directory, identity, release, *, complete=False):
 
 def cycle_schedule_phases(cohort, records):
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
-    setup_order = (
-        ("reference_before", "stage", "prepare")
-        if cohort["methodology_version"] >= 9
-        else ("stage", "prepare", "reference_before")
-    )
     phase_names = (
-        *setup_order,
+        "reference_before",
+        "stage",
+        "prepare",
         *(name for stage in stages for name in (stage, f"checkpoint-{stage}")),
         "reference_after",
     )

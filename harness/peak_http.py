@@ -152,7 +152,7 @@ class HttpFixtures:
             return [scratch / CORPUS_FILE, RECIPE]
         if self.scenario == "download":
             return [self.base / CORPUS_FILE]
-        return [self.catalog_inputs(path) / "requests.txt"]
+        return [self.catalog_inputs(path) / "requests.txt", self.base / "warmup/requests.txt"]
 
     def upload_shard(self, directory, seed, worker, count):
         records = []

@@ -223,7 +223,7 @@ def verified_download_drain(seed, worker, workers, issued, drain_ids, rows):
 RECORD = re.compile(
     r"evidence/workloads/(catalog|upload|webhook|websocket)/windows/"
     r"(warmup-1|measurement-1|warmup-probe-1|probe-1)/"
-    r"((?:measurement/)?(?:admitted|received|lanes|signatures|window)\.tsv|"
+    r"((?:measurement/)?(?:admitted|received|lanes|signatures|window|traffic-warmup|warmup-admitted|warmup-terminals)\.tsv|"
     r"(?:subscriptions|sender|sender-loop|send-outcomes|socket-events|files-on-disk)\.tsv|worker-[1-9]\d*\.receipts)"
 )
 
@@ -444,7 +444,11 @@ def valid_admissions(observed, fixtures, clients, webhook):
 
 def replay_messages(path, name, profile, arm, require_webhook_headers, *, strict=False):
     result = message_report(path, name, profile, arm, require_webhook_headers, strict)
-    if strict and (result.get("client_load") or {}).get("qualified") is False:
+    if (
+        strict
+        and (result.get("client_load") or {}).get("qualified") is False
+        and ("traffic_warmup" not in arm or (arm.get("client_load") or {}).get("qualified") is True)
+    ):
         raise TrafficEvidenceError(
             "insufficient_client_load", "Sender did not sustain the declared load"
         )
@@ -464,8 +468,8 @@ def matches_message_receipts(result, arm):
         and pending <= arm["concurrency"]
         and not result["wrong"]
         and not result["corpus_exhausted"]
-        and not result.get("incomplete_workload_mix")
-        and not any(result["errors"].values())
+        and ("traffic_warmup" in arm or not result.get("incomplete_workload_mix"))
+        and ("traffic_warmup" in arm or not any(result["errors"].values()))
         and all(arm.get(key) == value for key, value in json.loads(json.dumps(result)).items())
     )
 

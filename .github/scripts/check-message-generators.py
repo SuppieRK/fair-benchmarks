@@ -54,6 +54,8 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     staged = scratch_bytes(path)
     driver.run(session, command, path, seconds)
     arm = read_json(path / "window.json")
+    if arm["traffic_warmup"]["responses"] == 0:
+        raise ValueError(f"{scenario}: no real traffic completed during warm-up")
     replay = message_report(
         path, path.name, profile, arm, require_webhook_headers=True, strict=True
     )
@@ -77,9 +79,6 @@ def exercise_window(driver, session, profile, endpoint, path, seconds, capacity)
     if not complete or activity["qualified"] != within_limit:
         raise ValueError(f"{scenario}/{path.name}: inconsistent sender qualification {activity}")
     print(f"{scenario}/{path.name} client load: {activity}", flush=True)
-    if path.name.startswith("warmup"):
-        shutil.rmtree(path)
-        return
     directory = path / "measurement" if scenario == "webhook" else path
     with (directory / "admitted.tsv").open() as file:
         if not any(int(line.split("\t", 1)[0][-12:], 16) >= TEMPLATE_COUNT for line in file):
@@ -103,8 +102,9 @@ def check_workload(root, session, scenario, tools, seed, concurrency=16):
     with session.target.running(startup_seed=seed):
         endpoint = f"http://127.0.0.1:{session.target.port}"
         driver = driver_for(scenario, profile, seed, tools, root, staged=False)
-        for name, seconds in (("warmup-1", 5), ("measurement-1", 10)):
-            exercise_window(driver, session, profile, endpoint, directory / name, seconds, capacity)
+        exercise_window(
+            driver, session, profile, endpoint, directory / "measurement-1", 10, capacity
+        )
 
 
 def gatling_coverage(root, command):

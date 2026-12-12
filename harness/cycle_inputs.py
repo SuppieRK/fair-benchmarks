@@ -19,7 +19,6 @@ from harness.peak import (
     prepare_window,
     record_window_input,
     timestamp,
-    workload_windows,
 )
 from harness.runtime import ROOT, read_json, sha256_file, write_hash_manifest, write_json
 from harness.verify import SCENARIOS
@@ -38,9 +37,8 @@ def cycle_order(seed, launch):
     return order
 
 
-def window_plan(profile, launch, position):
-    warmup = profile["warmup_seconds"] if position == 0 else profile["later_warmup_seconds"]
-    return workload_windows(5, 5) if launch == 0 else workload_windows(warmup, profile["seconds"])
+def window_plan(profile):
+    return "measurement-1", profile["seconds"]
 
 
 def staged_bytes(scenario):
@@ -68,19 +66,12 @@ def cycle_seeds(runner):
     }
 
 
-def staged_schedule(profiles, order_seed):
-    variants = set()
-    for launch in range(CANDIDATE_LAUNCHES + 1):
-        for position, scenario in enumerate(cycle_order(order_seed, launch)):
-            if scenario in profiles:
-                variants.update(
-                    (scenario, *spec) for spec in window_plan(profiles[scenario], launch, position)
-                )
-    return sorted(variants)
+def staged_schedule(profiles):
+    return [(scenario, *window_plan(profile)) for scenario, profile in sorted(profiles.items())]
 
 
 def check_fixture_disk(runner, profiles):
-    schedule = staged_schedule(profiles, cycle_seeds(runner)["order"])
+    schedule = staged_schedule(profiles)
     required = sum(staged_bytes(scenario) for scenario, _, _ in schedule)
     available = shutil.disk_usage(runner).free
     if available < required:
@@ -190,7 +181,7 @@ def stage_inputs(runner, profiles, identity):
     tools = cycle_tools(runner)
     seeds = cycle_seeds(runner)
     order_seed = seeds.pop("order")
-    for scenario, name, seconds in staged_schedule(profiles, order_seed):
+    for scenario, name, seconds in staged_schedule(profiles):
         workspace = root / stage_key(scenario, name, seconds)
         evidence = workspace / "evidence"
         evidence.mkdir(parents=True)

@@ -166,7 +166,7 @@ def qualified_score(results, policy):
             )
         )
     ]
-    if policy["methodology_version"] >= 7:
+    if policy["methodology_version"] == 1 or policy["methodology_version"] >= 7:
         return cycle_score(results, startup, policy)
     return score_across_windows(results, startup, policy)
 
@@ -293,7 +293,7 @@ def stable_target_environment(scenario):
 def bounded_reference(scenario, bounds, methodology_version, generator_cpus=None):
     readings = scenario.get("reference_path")
     cpus = None
-    if methodology_version >= 3:
+    if methodology_version == 1 or methodology_version >= 3:
         candidate = next(iter(scenario["adapters"].values()))
         cpus = (candidate.get("target") or {}).get("cpu_ids") or []
     if not isinstance(readings, dict) or set(readings) != {"before", "after"}:
@@ -317,6 +317,7 @@ def qualified_anchor(records, qualification, workload, version):
     identity = qualification.get("anchor_build") or {}
     limits = qualification.get("anchor_goodput", {}).get(workload)
     drift = qualification.get("anchor_max_relative_drift")
+    one_control = version == 1 or version >= 7
     if (
         identity.get("id") != CONTROL_ID
         or not all(
@@ -324,25 +325,27 @@ def qualified_anchor(records, qualification, workload, version):
             for key in ("build_sha256", "dependencies_sha256")
         )
         or not valid_band(limits)
-        or version < 7
+        or not one_control
         and not nonnegative(drift)
         or not records
-        or set(records) != ({"before"} if version >= 7 else {"before", "after"})
+        or set(records) != ({"before"} if one_control else {"before", "after"})
     ):
         return False
-    rates = []
-    for record in records.values():
-        if (
-            not record
-            or record.get("status") != "measured"
-            or any(record.get(key) != value for key, value in identity.items())
-        ):
-            return False
-        rate = record.get("goodput")
-        if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
-            return False
-        rates.append(rate)
-    return version >= 7 or max(rates) - min(rates) <= drift * min(rates)
+    rates = [qualified_control_rate(record, identity, limits) for record in records.values()]
+    if None in rates:
+        return False
+    return one_control or max(rates) - min(rates) <= drift * min(rates)
+
+
+def qualified_control_rate(record, identity, limits):
+    if (
+        not record
+        or record.get("status") != "measured"
+        or any(record.get(key) != value for key, value in identity.items())
+    ):
+        return None
+    rate = record.get("goodput")
+    return rate if nonnegative(rate) and rate > 0 and limits[0] <= rate <= limits[1] else None
 
 
 def runner_capability(host):
@@ -380,7 +383,7 @@ def matches_measurement_policy(snapshot, qualification):
         stable_target_environment(scenario or {}) for scenario in snapshot["scenarios"].values()
     ):
         return False
-    if snapshot["methodology_version"] >= 7:
+    if snapshot["methodology_version"] == 1 or snapshot["methodology_version"] >= 7:
         if (
             minimum != 6
             or not measurement_succeeded(snapshot)
@@ -427,7 +430,7 @@ def workload_qualification_settings(profile, version):
     settings = dict(profile)
     if "load_cpus" in settings:
         settings["load_cores"] = len(settings.pop("load_cpus"))
-    if version >= 9:
+    if version == 1 or version >= 9:
         settings.pop("concurrency", None)
     return settings
 
@@ -469,7 +472,7 @@ def qualified_environment(snapshot, qualification):
             for key, scenario in scenarios.items()
         )
     version = snapshot["methodology_version"]
-    if version >= 7 and (
+    if (version == 1 or version >= 7) and (
         not (digest := comparison_inputs(snapshot))
         or digest != qualification.get("comparison_inputs_sha256")
     ):
@@ -518,9 +521,9 @@ def comparison_identity(snapshot, policy):
             )
         },
     )
-    if snapshot["methodology_version"] >= 7:
+    if snapshot["methodology_version"] == 1 or snapshot["methodology_version"] >= 7:
         comparison["comparison_inputs_sha256"] = qualification["comparison_inputs_sha256"]
-    if snapshot["methodology_version"] >= 9:
+    if snapshot["methodology_version"] == 1 or snapshot["methodology_version"] >= 9:
         comparison["qualification"]["load_profiles"] = {
             name: workload_qualification_settings(profile, snapshot["methodology_version"])
             for name, profile in qualification["load_profiles"].items()

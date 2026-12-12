@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from harness import http_templates
 from harness.benchmark_identity import measured_gatling_sources, measured_zrk_pins
-from harness.continuous_demand import continuous_workloads
+from harness.continuous_demand import workload_settings
 from harness.corpus import (
     CORPUS_FILE,
     FILES,
@@ -402,7 +402,7 @@ def http_recipe(contract):
 
 
 def message_recipe(contract, scenario=None, methodology=7):
-    if scenario == "websocket" and methodology >= 8:
+    if scenario == "websocket" and (methodology == 1 or methodology >= 8):
         return WEBSOCKET_RECIPE
     return MESSAGE_RECIPE if contract >= 5 else OLD_MESSAGE_RECIPE
 
@@ -449,8 +449,8 @@ def message_fixture(scenario, seed, name, sample, start, cutoff, drain, contract
                     row[3] = row[3].replace(original, id_)
         admissions, frames, sent = [], [], []
         if scenario == "websocket":
-            publisher = "publisher-0" if methodology >= 8 else "publisher"
-            sender_tag = "0\t" if methodology >= 8 else ""
+            publisher = "publisher-0" if methodology == 1 or methodology >= 8 else "publisher"
+            sender_tag = "0\t" if methodology == 1 or methodology >= 8 else ""
             alpha, beta, empty = read_rows(path / "rooms.tsv")[0]
             peers = {alpha: ["a", "b"], beta: ["c"], empty: []}
             (dest / "subscriptions.tsv").write_text(
@@ -595,7 +595,9 @@ def time_http_fixture(files, sample, scenario, seed, measured):
 
 def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
     opening = at
-    if methodology >= 10:
+    if methodology == 1:
+        at += 10
+    elif methodology >= 10:
         at += 4
     seconds = sample["measured_seconds"]
     end = at + seconds
@@ -630,7 +632,7 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             process=process,
             target_roundtrips={
                 "start": observed_exchange(opening * 10**9 - 2),
-                "end": observed_exchange(drain + 2),
+                "end": observed_exchange(drain + 2_000_000),
             },
         )
         for side, key in (("start", "target_before"), ("end", "target_after")):
@@ -647,7 +649,27 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             at, end, process, frequency=4 if contract >= 6 else 1
         ),
     }
-    if methodology >= 10:
+    if methodology == 1:
+        connections = sample["concurrency"]
+        if scenario == "websocket":
+            connections = len(publisher_depths(connections))
+        sample["traffic_warmup"] = {
+            "start_ns": opening * 10**9,
+            "admissions": connections * 3,
+            "responses": connections * 3,
+            "connect_failures": 0,
+            "connections": connections,
+        }
+        if scenario in ("webhook", "websocket"):
+            directory = "measurement/" if scenario == "webhook" else ""
+            files[directory + "traffic-warmup.tsv"] = (
+                f"{opening * 10**9}\t{connections * 3}\t{connections * 3}\t0\n".encode()
+            )
+        if scenario == "websocket":
+            files["warmup-admitted.tsv"] = b""
+        if scenario not in ("webhook", "websocket"):
+            sample["traffic_warmup"].update(carry_in_request_bytes=0, carry_in_response_bytes=0)
+    elif methodology >= 10:
         connections = sample["concurrency"]
         if scenario == "websocket":
             connections = 1 + 4 * len(publisher_depths(connections))
@@ -759,7 +781,11 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
             ).encode()
         if contract >= 6:
             transport = files["zrk.json"]["closed_window"]
-            transport["schema"] = 4
+            transport["schema"] = 5 if methodology == 1 else 4
+            if methodology == 1:
+                proof = {**sample["traffic_warmup"], "active": [True] * conns}
+                del proof["connections"]
+                transport["traffic_warmup"] = proof
             transport["occupancy_by_connection"] = [
                 {"idle_ns": 10, "longest_gap_ns": 10, "through_cutoff": True} for _ in issued
             ]
@@ -952,9 +978,11 @@ def cycle_artifacts(
     bundles=False,
     contract=None,
     manifest=False,
-    methodology=7,
+    methodology=1,
     queued=True,
 ):
+    if methodology == 1:
+        contract = 6
     bundles = bundles or contract in (3, 4, 5, 6)
     contract = contract or (3 if bundles else 2)
     directory, original, _ = evidence_tree(root / "legacy", versioned=True)
@@ -1035,12 +1063,10 @@ def cycle_artifacts(
             cohort["load_profiles"][scenario]["fixture_recipe"] = message_recipe(
                 contract, scenario, methodology
             )
-    if methodology >= 9:
+    if methodology == 1 or methodology >= 9:
         reference["small"] = [10_000_000] * 5
         cohort["socket_capacity"] = {"first_port": 32768, "last_port": 32783, "descriptors": None}
-        cohort["load_profiles"] = continuous_workloads(
-            reference, profile["load_cpus"], cohort["socket_capacity"]
-        )
+        cohort["load_profiles"] = workload_settings(profile["load_cpus"], cohort["socket_capacity"])
     manifests = {}
     if bundles:
         cohort["target_contract_version"] = contract
@@ -1089,7 +1115,7 @@ def cycle_artifacts(
         proof = root / "benchmark-driver-2/generator.json"
         proof.parent.mkdir()
         write_json(proof, driver_record)
-    if methodology >= 9:
+    if methodology == 1 or methodology >= 9:
         phases = {
             "reference_before": phase_span(0, 11),
             "stage": phase_span(11, 12),
@@ -1114,7 +1140,10 @@ def cycle_artifacts(
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
         if contract >= 6:
-            for side, base in (("before", 0 if methodology >= 9 else 2), ("after", start + 361)):
+            for side, base in (
+                ("before", 0 if methodology == 1 or methodology >= 9 else 2),
+                ("after", start + 361),
+            ):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
                 cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
@@ -1277,18 +1306,22 @@ def cycle_artifacts(
         for scenario in order:
             prefix = f"workloads/{scenario}/"
             adapter = CONTROL_ID if i == 0 else SERVER
-            seconds = 5 if i == 0 else 10
-            warmup = 10 if i and order[0] == scenario else 5
+            seconds = 10 if methodology == 1 or i else 5
+            warmup = 10 if methodology == 1 or i and order[0] == scenario else 5
             if scenario in ("webhook", "websocket"):
                 entries[prefix + "generator.json"] = json.loads(json.dumps(driver_record))
             else:
                 entries[prefix + "generator-build.json"] = {
                     **ZRK_BUILD,
-                    "window_schema": 4 if contract >= 6 else 3,
+                    "window_schema": 5 if methodology == 1 else 4 if contract >= 6 else 3,
                 }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
-                **({"fixture_rate": 1 if scenario == "health" else 8} if methodology < 8 else {}),
+                **(
+                    {"fixture_rate": 1 if scenario == "health" else 8}
+                    if 7 <= methodology < 8
+                    else {}
+                ),
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(
@@ -1318,7 +1351,9 @@ def cycle_artifacts(
             entries[prefix + "result.json"] = {
                 "status": "measured",
                 "median_goodput": baseline_rate,
-                "warmups": [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
+                "warmups": []
+                if methodology == 1
+                else [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
                 "windows": [{"verdict": "pass", "goodput": baseline_rate, "evidence": WINDOW}],
             }
             entries[prefix + "generator-host.json"] = host
@@ -1346,11 +1381,12 @@ def cycle_artifacts(
                     },
                 }
             entries[prefix + WINDOW] = sample
-            entries[prefix + "windows/warmup-1/window.json"] = {
-                **sample,
-                "measured_seconds": warmup,
-                "goodput_count": int(baseline_rate * warmup),
-            }
+            if methodology != 1:
+                entries[prefix + "windows/warmup-1/window.json"] = {
+                    **sample,
+                    "measured_seconds": warmup,
+                    "goodput_count": int(baseline_rate * warmup),
+                }
             if methodology == 7 and i in (2, 5):
                 rate = probes[0 if i == 2 else 1] if scenario == "health" else baseline_rate
                 entries[prefix + "windows/probe-1/window.json"] = {
@@ -1371,7 +1407,11 @@ def cycle_artifacts(
                     at = probe_starts[scenario]
                 directory_name = prefix + f"windows/{name}/"
                 if sample_window := entries.get(directory_name + "window.json"):
-                    end = at + sample_window["measured_seconds"] + (5 if methodology >= 10 else 1)
+                    end = (
+                        at
+                        + sample_window["measured_seconds"]
+                        + (11 if methodology == 1 else 5 if methodology >= 10 else 1)
+                    )
                     entries[directory_name + "phase.json"] = phase_span(at, end)
                     for file, value in native_window(
                         scenario,
@@ -1387,7 +1427,9 @@ def cycle_artifacts(
         if contract >= 6:
             journal = "target/target-resources.ndjson"
             target[journal] = with_phase_markers(
-                target[journal], entries, queued=queued if methodology >= 8 else None
+                target[journal],
+                entries,
+                queued=queued if methodology == 1 or methodology >= 8 else None,
             )
             entries["remote-target.tar.gz"] = packed(target)
         if edit:
@@ -1415,8 +1457,10 @@ def qualify_snapshot(snapshot):
     contract = snapshot["cycle"].get("target_contract_version", 2)
     policy = snapshot["scoring"]
     policy["methodology_version"] = snapshot["methodology_version"]
-    small_reference = 10_000_000 if snapshot["methodology_version"] >= 9 else 100_000
+    small_reference = 10_000_000 if snapshot["methodology_version"] in (1, 9, 10) else 100_000
     snapshot["conclusion"] = "success"
+    if contract == 6:
+        snapshot["outcomes"] = {**snapshot.get("outcomes", {}), "measurement": "success"}
     qualification = {
         "harness_revision": snapshot["harness_revision"],
         "comparison_inputs_sha256": comparison_inputs(snapshot),
@@ -1448,6 +1492,8 @@ def qualify_snapshot(snapshot):
     qualification["anchor_build"] = {
         key: control[key] for key in ("id", "build_sha256", "dependencies_sha256")
     }
+    if bundles := snapshot.get("bundles"):
+        qualification["anchor_build"]["wheelhouse_sha256"] = bundles["control"]["wheelhouse_sha256"]
     qualification["load_profiles"] = {}
     for key, scenario in snapshot["scenarios"].items():
         profile = scenario["load_profile"].copy()
@@ -1459,11 +1505,6 @@ def qualify_snapshot(snapshot):
 if __name__ == "__main__":
     with TemporaryDirectory() as temporary, measured_fixture_tree():
         root = Path(temporary)
-        evidence_tree(root)
-        build_snapshot(root, root / "release", RUN)
-        versioned = root / "versioned"
-        evidence_tree(versioned, versioned=True)
-        build_snapshot(versioned, root / "release-v2", {**RUN, "id": 128}, main_sequence=5)
         cycle = root / "cycle-input"
         cycle_artifacts(cycle, contract=6)
         restore_checkpoints(cycle, 2)
@@ -1484,26 +1525,4 @@ if __name__ == "__main__":
             "control"
         ]["wheelhouse_sha256"]
         build_snapshot(cycle, root / "release-cycle", measured, policy, main_sequence=5)
-        continuous_runs = []
-        for methodology, run_id in ((8, 130), (9, 131), (10, 132)):
-            continuous = root / f"continuous-{methodology}"
-            release = root / f"release-continuous-{methodology}"
-            cycle_artifacts(continuous, contract=6, methodology=methodology)
-            restore_checkpoints(continuous, 2)
-            build_snapshot(
-                continuous,
-                release,
-                measured,
-                read_json(Path("site/scoring.json")),
-                main_sequence=5,
-            )
-            continuous_runs.append({**read_json(release / "snapshot.json"), "run_id": run_id})
-        write_json(
-            Path(sys.argv[1]),
-            [
-                read_json(root / "release/snapshot.json"),
-                read_json(root / "release-v2/snapshot.json"),
-                read_json(root / "release-cycle/snapshot.json"),
-                *continuous_runs,
-            ],
-        )
+        write_json(Path(sys.argv[1]), [read_json(root / "release-cycle/snapshot.json")])

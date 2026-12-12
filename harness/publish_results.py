@@ -611,6 +611,8 @@ def publish(repository, run_id, attempt, policy_file, revision):
             *(option for asset in matching for option in ("--pattern", asset["name"])),
         )
         prepare_release(artifacts, release, run, scoring, revision, attempt)
+        if not read_json(release / SNAPSHOT).get("cycle"):
+            raise ValueError("This attempt predates continuous benchmark version 1")
         if existing is None:
             github(
                 "release",

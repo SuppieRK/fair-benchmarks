@@ -49,15 +49,16 @@ export function workloadStatus(run, workload, id, result) {
   if (excludedFromScoring(run, workload, id)) return "Excluded";
   if (!result || result.status === "missing") return "Missing";
   return {
-    measured: result.eligible_windows === true && ((run.methodology_version ?? 0) < 7 || run.comparison_id) ? "Measured" : "Unqualified",
-    incomplete_launches: Number.isFinite(result.median_goodput) ? "Incomplete" : "Failed",
+    measured: result.eligible_windows === true && run.comparison_id ? "Measured" : "Unqualified",
+    incomplete_launches: Number.isFinite(result.median_goodput ?? result.observed_goodput) ? "Incomplete" : "Failed",
   }[result.status] ?? result.status.replaceAll("_", " ");
 }
 
 export function workloadRanking(run, workload) {
   const entries = adaptersFor(run).map((id) => {
     const result = run.scenarios[workload]?.adapters[id];
-    const value = Number.isFinite(result?.median_goodput) ? result.median_goodput : null;
+    const goodput = result?.median_goodput ?? result?.observed_goodput;
+    const value = Number.isFinite(goodput) ? goodput : null;
     const status = workloadStatus(run, workload, id, result);
     return { id, result, value, ranked: value !== null && status === "Measured", status };
   });
@@ -117,7 +118,7 @@ export function scoreBreakdown(run, id, comparison = run) {
     const ranking = workloadRanking(comparison, key);
     const entry = ranking.find((row) => row.id === id);
     const part = score?.workload.find((value) => value.id === key);
-    const value = result?.median_goodput ?? part?.measurement;
+    const value = result?.median_goodput ?? result?.observed_goodput ?? part?.measurement;
     return {
       label: info.name,
       unit: info.unit,

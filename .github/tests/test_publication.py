@@ -280,22 +280,27 @@ def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
         )
 
 
-@pytest.mark.parametrize(
-    ("draft", "cycle"), [(None, False), (True, False), (False, False), (None, True)]
-)
+@pytest.mark.parametrize(("draft", "cycle"), [(None, True), (True, True), (False, False)])
 def test_release_retry_reuses_draft_or_completed_release(
     monkeypatch, tmp_path, evidence, draft, cycle
 ):
-    monkeypatch.setattr(publish_results, "measured_target_contract", lambda revision: 2)
+    monkeypatch.setattr(
+        publish_results, "measured_target_contract", lambda revision: 6 if cycle else 2
+    )
     seen = []
     _, archive, _ = evidence
     cycle_paths = []
     if cycle:
         root = tmp_path / "source"
         cycle_artifacts(root)
-        cycle_paths = sorted(root.glob("benchmark-cycle-*"))
+        cycle_paths = sorted(root.glob("benchmark-*"))
         monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
         monkeypatch.setattr(publish_results, "measurement_revision", lambda revision: "b" * 64)
+        monkeypatch.setattr(
+            publish_results,
+            "attempt_outcomes",
+            lambda *args: {"measurement": "failure", "cleanup": "success"},
+        )
     tag = "benchmark-128-2"
     release = None
     snapshot = None
@@ -425,9 +430,9 @@ def test_release_retry_reuses_draft_or_completed_release(
     assert (("release", "create") in seen) == (draft is None)
     if draft is not False:
         assert ("release", "edit") in seen
-        assert seen.count(("release", "upload")) == (15 if cycle else 2)
+        assert seen.count(("release", "upload")) == (17 if cycle else 2)
         if cycle:
-            assert json.loads(snapshot)["methodology_version"] == 7
+            assert json.loads(snapshot)["methodology_version"] == 1
     else:
         assert ("run", "download") not in seen
 

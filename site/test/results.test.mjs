@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { collectReleases, fetchCatalog, snapshotWriter } from "../scripts/fetch-results.mjs";
 import { frameworkProfile, leaderboard, scoreBreakdown, workloadRanking } from "../src/lib/presentation.mjs";
 import {
-  adaptersFor, complete, format, keyFor, latestServerRuns, mib, percentage, qualifiedBoards, rankings, readSnapshots, scenarios,
+  adaptersFor, complete, format, keyFor, latestObservedServerRuns, latestServerRuns, mib, percentage, qualifiedBoards, rankings, readSnapshots, scenarios,
   passingStats, scoreFor, startupFor, validateSnapshot,
 } from "../src/lib/results.mjs";
 
@@ -18,7 +18,7 @@ const revision = "a".repeat(40);
 
 function snapshot() {
   return {
-    schema: 1, run_id: 128, attempt: 2, revision, started_at: "2026-12-05T10:00:00Z",
+    schema: 1, comparison_id: digest, run_id: 128, attempt: 2, revision, started_at: "2026-12-05T10:00:00Z",
     conclusion: "success",
     scoring: {
       version: "fixture-v1", precision: 1,
@@ -59,9 +59,10 @@ function serverSnapshot(id, version, sequence, comparison = digest, harness = di
   const run = snapshot();
   for (const scenario of Object.values(run.scenarios)) {
     scenario.adapters = { [id]: scenario.adapters[id] };
+    scenario.load_profile.demand_policy = "continuous-v1";
   }
   return {
-    ...run, schema: 2, run_id: 128 + sequence, main_sequence: sequence, harness_revision: harness,
+    ...run, schema: 2, methodology_version: 1, cycle: {}, run_id: 128 + sequence, main_sequence: sequence, harness_revision: harness,
     server: { id, version, build_sha256: digest, dependencies_sha256: digest },
     server_roster: ["java/javalin", "python/aiohttp"],
     comparison_id: comparison, scores: { [id]: run.scores[id] },
@@ -241,76 +242,19 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
     const methodology = html("methodology");
     assert.match(methodology, /whole machine/i);
     assert.match(methodology, /Start six fresh candidate processes/);
-    assert.match(methodology, /Clients keep offering work throughout the window/);
-    assert.doesNotMatch(methodology, /doubl(?:ed|e)[ -](?:load|concurrency)/i);
-    assert.match(methodology, /lowest and highest give the 95% interval/);
-    assert.match(html("methodology"), /id="workloads"/);
-    assert.match(html("methodology"), /verified subscriber deliveries per second/);
-    const run = snapshot();
-    run.scenarios.health.adapters["java/javalin"].launches = [
-      { launch: 2, window_failure: { window: "probe-1", reason: "request_framing_missing" } },
-    ];
-    run.scenarios.health.anchor = { after: {status: "failed", asset: "anchor-after--health.tar.gz", sha256: digest} };
+    assert.match(methodology, /same clients keep sending/);
+    assert.match(methodology, /id="workloads"/);
     const external = process.env.BENCHMARK_SCHEMA_FIXTURE;
     if (external) {
-      const fixture = readSnapshots(external).find(({ schema, cycle }) => schema === 2 && !cycle);
-      assert.equal(fixture.server.version, "7.0.0");
-      assert.deepEqual(latestServerRuns([fixture]), []);
-    }
-    const later = external
-      ? { ...readSnapshots(external)[0], run_id: 129 }
-      : { ...snapshot(), run_id: 129, conclusion: "failure" };
-    later.scenarios.json = null;
-    later.scores = {};
-    const cycle = external && readSnapshots(external).find(({methodology_version}) => methodology_version === 7);
-    writeFileSync(input, JSON.stringify([run, later]));
-    assert.equal(keyFor(readSnapshots(input)[0]), "129-2");
-    build(input);
-    assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/compare\/"/);
-    assert.match(html(), /href="\/fair-benchmarks\/runs\/128-2\/#run-details"/);
-    assert.match(html(), /href="\/fair-benchmarks\/methodology\/#workloads"/);
-    assert.doesNotMatch(html(), /For benchmark developers|What the workloads measure/);
-    assert.match(html(), /Run 129-2/);
-    assert.match(html(), /<details open[^>]+data-score-details/);
-    assert.match(html(), /9\.09<small> of 18<\/small>/);
-    assert.match(html("runs", "128-2", "compare"), /startup peak RSS/);
-    assert.match(html("runs", "128-2", "compare"), /Passing windows \(median\)/);
-    assert.match(html("runs", "128-2", "compare"), /80–120/);
-    const detail = html("runs", "128-2", "java", "javalin");
-    assert.match(detail, /benchmark-128-2\/anchor-after--health\.tar\.gz/);
-    assert.match(detail, /benchmark-128-2\/health--java--javalin\.tar\.gz/);
-    assert.match(detail, /9\.09<small> of 18<\/small>/);
-    assert.match(detail, /8\.8–9\.4/);
-    assert.match(detail, /<details id="health" open/);
-    assert.match(detail, /Launch 2 double-load probe failed — HTTP request bytes below minimum/);
-    assert.match(html("runs", "129-2", "java", "javalin"), /no published evidence/);
-    const runDetail = html("runs", "128-2");
-    assert.match(runDetail, /id="run-details"/);
-    assert.match(runDetail, /id="run-load"/);
-    assert.match(runDetail, /id="run-machines"/);
-    assert.match(runDetail, /benchmark-128-2\/snapshot\.json/);
-    assert.match(runDetail, /blob\/a{40}\/site\/METHODOLOGY\.md/);
-    if (cycle) {
-      writeFileSync(input, JSON.stringify([{...cycle, run_id: 127}]));
-      build(input);
-      const cyclePage = html("runs","127-2","java","javalin");
-      assert.match(cyclePage, /Not run/);
-      assert.match(cyclePage, /Double-concurrency probe ratio/);
-      assert.equal(cycle.cycle.target_contract_version, 6);
-      assert.match(cyclePage, /Load driver activity/);
-      assert.equal(cycle.scores["java/javalin"].displayed, 50.5);
-      assert.match(cyclePage, /Six-launch median/);
-      assert.match(cyclePage, /Launch 3 ·/);
-      assert.match(cyclePage, /Launch 4 ·/);
+      const [run] = readSnapshots(external);
+      assert.equal(run.methodology_version, 1);
+      assert.equal(run.cycle.target_contract_version, 6);
+      assert.equal(run.scores["java/javalin"].displayed, 50.5);
+      build(external);
+      const detail = html("runs", keyFor(run), "java", "javalin");
+      assert.match(detail, /Load driver activity/);
+      assert.match(detail, /Launches with target pressure/);
       assert.match(html(), /<span class="sr-only">Rank <\/span>1/);
-      const continuous = readSnapshots(external).filter(({methodology_version}) => methodology_version >= 8);
-      writeFileSync(input, JSON.stringify(continuous));
-      build(input);
-      for (const id of ["130-2", "131-2", "132-2"]) {
-        const page = html("runs",id,"java","javalin");
-        assert.match(page, /Launches with target pressure/);
-        assert.doesNotMatch(page, /Double-concurrency probe ratio|Round-trip ceiling/);
-      }
     }
   } finally {
     rmSync(work, { recursive: true, force: true });
@@ -318,51 +262,33 @@ test("builds empty Pages and populated, revision-linked comparison and detail ro
 });
 
 
-test("renders frozen releases from each historical snapshot schema and methodology", () => {
-  const site = fileURLToPath(new URL("../", import.meta.url));
-  const testResults = join(site, "test-results");
-  mkdirSync(testResults, { recursive: true });
-  const work = mkdtempSync(join(testResults, "history-"));
-  const out = join(work, "dist");
-  const input = join(work, "catalog.json");
-  const formats = [
-    [1, 1, "Fixture CPU"],
-    [2, 1, "7.0.0"],
-    [2, 2, "wrong anchor"],
-    [2, 3, "network limited"],
-    [2, 4, "share of reference throughput (estimated)"],
-    [2, 5, "Required target CPU share"],
-    [2, 6, "Goodput at double concurrency"],
-    [2, 7, "Double-concurrency probe ratio"],
-  ];
+test("keeps retired runs off the active version one site", () => {
+  const directory = mkdtempSync(join(process.cwd(), ".v1-site-"));
   try {
-    const runs = formats.map(([schema, method]) => {
-      const file = join(site, "test", "fixtures", `schema-${schema}-methodology-${method}.json`);
-      const run = JSON.parse(readFileSync(file, "utf8"));
-      assert.deepEqual([run.schema, run.methodology_version], [schema, method]);
-      return run;
-    });
-    const qualified = JSON.parse(readFileSync(join(site, "test/fixtures/qualified-schema-2-methodology-2.json"), "utf8"));
-    writeFileSync(input, JSON.stringify([...runs, qualified]));
-    execFileSync(process.execPath, ["node_modules/astro/bin/astro.mjs", "build", "--outDir", out], {
-      cwd: site, env: { ...process.env, BENCHMARK_SNAPSHOTS: input, ASTRO_TELEMETRY_DISABLED: "1", NODE_V8_COVERAGE: "" },
-    });
-    for (const [index, run] of runs.entries()) {
-      const directory = join(out, "runs", keyFor(run));
-      const overview = readFileSync(join(directory, "index.html"), "utf8");
-      assert.ok(overview.includes(`Methodology v${run.methodology_version} at this revision`));
-      const detail = readFileSync(join(directory, "java/javalin/index.html"), "utf8");
-      assert.ok(detail.includes(`/releases/download/benchmark-${keyFor(run)}/`));
-      assert.ok(detail.includes(formats[index][2]), `Missing historical evidence for run ${keyFor(run)}`);
-    }
-    const board = readFileSync(join(out, "leaderboards", qualified.comparison_id, "index.html"), "utf8");
-    assert.match(board, /href="\/fair-benchmarks\/runs\/208-2\/java\/javalin\/"/);
-    assert.match(board, /Rank <\/span>1<\/span>/);
-    assert.match(board, /Overall score <\/span><strong>50\.50<\/strong>/);
-    assert.match(board, /95% CI 50\.5–50\.5/);
+    const legacy = JSON.parse(readFileSync(new URL("./fixtures/schema-2-methodology-1.json", import.meta.url)));
+    const current = serverSnapshot("java/javalin", "7.0.0", 3);
+    const withdrawn = {...serverSnapshot("python/aiohttp", "4.0", 4), withdrawal: {reason: "Recheck"}};
+    const path = join(directory, "snapshot.json");
+    writeFileSync(path, JSON.stringify([legacy, current, withdrawn]));
+    assert.deepEqual(readSnapshots(path).map(keyFor), [keyFor(withdrawn), keyFor(current)]);
+    assert.deepEqual(latestServerRuns(readSnapshots(path)).map(keyFor), [keyFor(current)]);
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("keeps a verified rate from an incomplete attempt available beside rankings", () => {
+  const ranked = serverSnapshot("java/javalin", "7.0.0", 3);
+  const partial = serverSnapshot("java/javalin", "7.0.1", 4);
+  partial.conclusion = "failure";
+  partial.scores = {};
+  partial.scenarios.health.adapters[partial.server.id] = {
+    status: "incomplete_launches", median_goodput: null, observed_goodput: 200,
+  };
+  assert.deepEqual(latestObservedServerRuns([ranked, partial]), [partial]);
+  assert.deepEqual(latestServerRuns([ranked, partial]), [ranked]);
+  partial.scenarios.health.adapters[partial.server.id].observed_goodput = "200";
+  assert.throws(() => validateSnapshot(partial), /Invalid observed goodput/);
 });
 
 test("renders the first server publication and picks up a second release on rebuild", () => {
@@ -384,7 +310,7 @@ test("renders the first server publication and picks up a second release on rebu
     const first = serverSnapshot("java/javalin", "7.0.0", 3);
     const second = serverSnapshot("python/aiohttp", "4.0", 4);
     Object.assign(first, {
-      methodology_version: 7, conclusion: "failure", cycle: { target_contract_version: 3, jdk_build: "27+1" },
+      methodology_version: 1, conclusion: "failure", cycle: { target_contract_version: 3, jdk_build: "27+1" },
       outcomes: { measurement: "success", cleanup: "failure" },
       bundles: {
         candidate: { asset: "candidate.tar.gz", sha256: digest, bytes: 42, server: first.server.id, version: "7.0.0" },
@@ -410,11 +336,9 @@ test("renders the first server publication and picks up a second release on rebu
     assert.match(setup, /href="https:\/\/api.github.com\/repos\/SuppieRK\/fair-benchmarks\/actions\/runs\/131\/attempts\/2\/jobs"/);
     assert.doesNotMatch(evidence, /Share of best measured result/);
     assert.match(evidence, /Worst signature-class p95/);
-    assert.match(evidence, /Not run/);
     assert.match(evidence, /Median vCPU steal range<\/dt><dd>2%–6%/);
     assert.match(page, /max="200"/);
     assert.match(evidence, /\/ 200<\/small>/);
-    assert.match(evidence, /Double-concurrency probe ratio/);
     assert.match(evidence, /target not saturated/i);
     assert.match(page, /java · 7\.0\.0/);
     assert.match(page, /<span class="sr-only">Rank <\/span>1/);
@@ -430,7 +354,7 @@ test("renders the first server publication and picks up a second release on rebu
       scenarios: { ...second.scenarios, health: null },
       cycle: { ...second.cycle, schedule: [{launch: 4, exit_code: 1, failure: {type: "TimeoutError", stage: "session"}}] },
     };
-    page = build([snapshot(), failed]);
+    page = build([first, failed]);
     assert.match(page, /data-rankings/);
     assert.match(page, /Published attempts/);
     assert.match(page, /Run 132-2 · Incomplete/);
@@ -522,14 +446,12 @@ test("downloads the publisher's compact snapshot for a 1,536-CPU target", {
   const folder = mkdtempSync(join(process.cwd(), ".catalog-test-"));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
   const path = join(folder, "catalog.json");
-  index[0].withdrawal = { date: "2026-12-06", reason: "Recheck the target" };
   const records = await collectReleases([release], () => content, tag, index, snapshotWriter(path));
   assert.deepEqual(records, index);
   assert.ok(JSON.stringify({ records: Array(150).fill(records[0]) }).length < 100_000);
   writeFileSync(path, JSON.stringify({records}));
   assert.deepEqual(readFileSync(path + ".records/" + digest.slice(7)), content);
   const [downloaded] = readSnapshots(path);
-  assert.deepEqual(downloaded.withdrawal, index[0].withdrawal);
   for (const scenario of Object.values(downloaded.scenarios)) {
     const adapter = scenario.adapters[server];
     assert.deepEqual(adapter.target.cpu_ids, cpus);
