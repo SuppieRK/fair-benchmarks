@@ -12,10 +12,12 @@ import java.io.PrintWriter;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpTimeoutException;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
@@ -184,7 +186,8 @@ final class RoomPeak {
             this.completionBit = completionBit;
             awaitingSubscription = subscriber;
             try {
-                socket = client.newWebSocketBuilder().buildAsync(uri, this).orTimeout(5, TimeUnit.SECONDS).join();
+                socket = client.newWebSocketBuilder().connectTimeout(Duration.ofSeconds(5))
+                        .buildAsync(uri, this).join();
             } catch (RuntimeException failure) {
                 receipts.close();
                 throw failure;
@@ -269,6 +272,18 @@ final class RoomPeak {
         }
     }
 
+    private static Peer connectObserver(HttpClient client, URI endpoint, Path directory) throws IOException {
+        try {
+            return new Peer(client, endpoint, "observer", false, null, 0, directory);
+        } catch (CompletionException failure) {
+            if (!(failure.getCause() instanceof HttpTimeoutException)) {
+                throw failure;
+            }
+            LOG.log(System.Logger.Level.WARNING, "Retrying WebSocket observer after handshake timeout");
+            return new Peer(client, endpoint, "observer", false, null, 0, directory);
+        }
+    }
+
     public static void main(String[] args) throws IOException, InterruptedException, ExecutionException {
         Path directory = Path.of(args[0]);
         URI endpoint = URI.create(args[1]);
@@ -288,13 +303,13 @@ final class RoomPeak {
         var peers = new ConcurrentLinkedQueue<Peer>();
         try (var client = HttpClient.newHttpClient()) {
             try {
+                var observer = connectObserver(client, endpoint, directory);
+                peers.add(observer);
                 var warmup = new ConnectionWarmup(System.nanoTime(), spread, new AtomicLong());
                 var start = warmup.started() + warmup.spread();
                 var cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
                 var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
-                var observer = new Peer(client, endpoint, "observer", false, null, 0, directory);
                 observer.capture(window);
-                peers.add(observer);
                 var connections = new RoomConnections(client, endpoint, directory, rooms, peers);
                 runSenders(connections, concurrency, fixtures, warmup, window);
             } finally {

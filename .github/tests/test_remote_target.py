@@ -6,9 +6,12 @@ import os
 import shlex
 import signal
 import socket
+import struct
 import sys
 import tarfile
 from contextlib import nullcontext
+from socketserver import StreamRequestHandler, TCPServer
+from threading import Thread
 from types import SimpleNamespace
 
 import pytest
@@ -93,6 +96,52 @@ def test_profile_requires_a_plain_http_origin(tmp_path, endpoint):
     write_json(path, {**PROFILE, "benchmark_endpoint": endpoint})
     with pytest.raises(ValueError, match="benchmark_endpoint"):
         TargetProfile.read(path)
+
+
+@pytest.mark.parametrize("outcome", ("recovered", "unreachable", "incorrect"))
+def test_remote_readiness_retries_transport_failures_only(outcome):
+    probes = []
+
+    class HealthHandler(StreamRequestHandler):
+        def handle(self):
+            self.request.settimeout(2)
+            assert self.rfile.readline() == b"GET /health HTTP/1.1\r\n"
+            probes.append(self.client_address)
+            if outcome == "unreachable" or (outcome == "recovered" and len(probes) == 1):
+                self.request.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                )
+                self.rfile.close()
+                self.request.close()
+                return
+            body = b"bad" if outcome == "incorrect" else b"ok\n"
+            self.request.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                b"Cache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\n" + body
+            )
+
+    with TCPServer(("127.0.0.1", 0), HealthHandler) as server:
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            target = target_contract.RemoteOperations()
+            target.profile = SimpleNamespace(
+                benchmark_endpoint=f"http://127.0.0.1:{server.server_address[1]}"
+            )
+            if outcome == "recovered":
+                target.ready()
+                assert len(probes) == 2
+            elif outcome == "unreachable":
+                with pytest.raises(ConnectionResetError):
+                    target.ready()
+                assert len(probes) == 3
+            else:
+                with pytest.raises(AssertionError, match="bad"):
+                    target.ready()
+                assert len(probes) == 1
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 @pytest.mark.parametrize(
