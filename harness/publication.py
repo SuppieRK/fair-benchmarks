@@ -2269,29 +2269,24 @@ def verify_workload_phases(result, workload, process, phases):
         phases["windows"] = None
         record_window_failure(result, error)
     result["phases"] = phases
-    verified = (
-        phases["windows"]
-        and all(phases.values())
-        and result["status"]
-        not in {
-            "target_identity_unverified",
-            "generator_build_unverified",
-            "target_evidence_missing",
-        }
-    )
-    if verified:
+    has_phases = all(phases.values())
+    if has_phases and result["status"] not in {
+        "target_identity_unverified",
+        "generator_build_unverified",
+        "target_evidence_missing",
+    }:
         for window in result["windows"]:
             seconds = window.get("measured_seconds")
             count = window.get("goodput_count")
             if seconds and type(count) is int and count >= 0:
                 window["verified"] = window.get("goodput") == count / seconds
-    if result["status"] == "measured" and not all(phases.values()):
+        return
+    if result["status"] == "measured" and not has_phases:
         result["status"] = "cycle_evidence_unverified"
-    if not verified:
-        for window in result["windows"]:
-            if window["verdict"] == "pass":
-                window["verdict"] = result["status"]
-        result.update(median_goodput=None, goodput_range=None)
+    for window in result["windows"]:
+        if window["verdict"] == "pass":
+            window["verdict"] = result["status"]
+    result.update(median_goodput=None, goodput_range=None)
 
 
 def checked_workload_host(workload, host, generator, scenario):

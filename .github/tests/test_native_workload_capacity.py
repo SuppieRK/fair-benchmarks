@@ -113,6 +113,25 @@ def test_window_fully_occupied_at_cutoff_and_underdriven_webhook_lanes(tmp_path)
     assert not replay()["qualified"]
 
 
+def test_webhook_warmup_terminals_account_for_bytes_inside_the_measured_window(tmp_path):
+    from harness.peak_messages import webhook_carry_in
+    from harness.window_quality import http_transfer_bytes
+
+    start, cutoff, drained = 100, 200, 300
+    ids = [f"{lane:04x}{1 << 47:012x}" for lane in (0, 1)]
+    rows = f"{ids[0]}\t90\t125\t21\t13\n{ids[1]}\t95\t250\t31\t17\n"
+    evidence = tmp_path / "warmup-terminals.tsv"
+    evidence.write_text(rows)
+
+    lanes, traffic = webhook_carry_in(tmp_path, start, cutoff, drained)
+    assert lanes == {0: 125, 1: 250}
+    assert traffic == http_transfer_bytes(1, 21, 1, 13)
+
+    evidence.write_text(rows + f"{ids[0]}\t90\t126\t21\t13\n")
+    with pytest.raises(ValueError, match="crossing the measurement marker"):
+        webhook_carry_in(tmp_path, start, cutoff, drained)
+
+
 def test_json_admitted_bytes_match_serialized_corpus_across_wraps(tmp_path):
     from harness.corpus import CORPUS_FILE
     from harness.http_templates import admitted_json_bytes, json_templates
@@ -465,6 +484,46 @@ def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_pa
     assert not acks
     assert not deliveries
     assert discrepancies == {"frame_before_write": 1}
+
+
+def test_websocket_replay_accounts_for_warmup_frames_without_measuring_them(tmp_path):
+    import base64
+    import json
+
+    from harness.peak_messages import receive_room_frames, websocket_frame_bytes
+
+    id_ = f"0000{1 << 47:012x}"
+    (tmp_path / "traffic-warmup.tsv").touch()
+    admissions = tmp_path / "warmup-admitted.tsv"
+    admissions.write_text(f"{id_}\t90\n")
+    ack = json.dumps({"type": "published", "id": id_, "recipients": 1}).encode()
+    delivery = json.dumps({"type": "message", "id": id_, "room": "r", "payload": "event"}).encode()
+    replies = [(89, "publisher-0", ack), (130, "publisher-0", ack), (140, "a", delivery)]
+    (tmp_path / "received.tsv").write_text(
+        "".join(
+            f"{peer}\t{at}\t{base64.b64encode(frame).decode()}\n" for at, peer, frame in replies
+        )
+    )
+    acks, deliveries, discrepancies, transferred, carry = receive_room_frames(
+        tmp_path,
+        (100, 200, 300),
+        {},
+        {"r": ["a"]},
+        {},
+        {},
+        parallel=True,
+    )
+    assert not acks
+    assert not deliveries
+    assert discrepancies == {"frame_before_warmup_admission": 1}
+    assert transferred == sum(
+        websocket_frame_bytes(len(frame), masked=False) for frame in (ack, delivery)
+    )
+    assert carry == {id_: 140}
+
+    admissions.write_text(f"{id_}\t100\n")
+    with pytest.raises(ValueError, match="Invalid WebSocket warm-up admission"):
+        receive_room_frames(tmp_path, (100, 200, 300), {}, {"r": ["a"]}, {}, {}, parallel=True)
 
 
 @pytest.mark.parametrize("bucket", [100_000, 1])

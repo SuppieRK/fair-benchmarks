@@ -106,6 +106,24 @@ def read_transport(report, seconds, connections):
     return transport
 
 
+def connection_occupancy(lane, requests, duration, *, live_warmup, warmed):
+    if not isinstance(lane, dict) or type(lane.get("through_cutoff")) is not bool:
+        raise ValueError("Invalid HTTP connection lifecycle")
+    idle = nonnegative(lane.get("idle_ns"))
+    gap = nonnegative(lane.get("longest_gap_ns"))
+    carry_in = nonnegative(lane.get("carry_in_ns", 0)) if live_warmup else 0
+    if not requests and not (live_warmup and warmed) and (gap, idle) != (duration, duration):
+        raise ValueError("Inactive HTTP connection does not account for the whole window")
+    if (
+        not gap <= idle <= duration
+        or idle > gap * (requests + 1)
+        or carry_in > duration - idle
+        or (carry_in and not warmed)
+    ):
+        raise ValueError("Impossible HTTP idle intervals")
+    return idle, gap
+
+
 def http_client_load(transport, limits):
     issued = transport["issued_by_connection"]
     lanes = transport.get("occupancy_by_connection")
@@ -116,28 +134,12 @@ def http_client_load(transport, limits):
         )
     longest = worst_idle = 0
     sustained = True
-    active = (
-        transport["traffic_warmup"]["active"] if transport["schema"] == 5 else [True] * len(issued)
-    )
+    live_warmup = transport["schema"] == 5
+    active = transport["traffic_warmup"]["active"] if live_warmup else [True] * len(issued)
     for requests, lane, warmed in zip(issued, lanes, active, strict=True):
-        if not isinstance(lane, dict) or type(lane.get("through_cutoff")) is not bool:
-            raise ValueError("Invalid HTTP connection lifecycle")
-        idle = nonnegative(lane.get("idle_ns"))
-        gap = nonnegative(lane.get("longest_gap_ns"))
-        carry_in = nonnegative(lane.get("carry_in_ns", 0)) if transport["schema"] == 5 else 0
-        if (
-            not requests
-            and (transport["schema"] < 5 or not warmed)
-            and (gap != duration or idle != duration)
-        ):
-            raise ValueError("Inactive HTTP connection does not account for the whole window")
-        if (
-            not gap <= idle <= duration
-            or idle > gap * (requests + 1)
-            or carry_in > duration - idle
-            or (carry_in and not warmed)
-        ):
-            raise ValueError("Impossible HTTP idle intervals")
+        idle, gap = connection_occupancy(
+            lane, requests, duration, live_warmup=live_warmup, warmed=warmed
+        )
         if warmed:
             sustained &= requests > 0 and lane["through_cutoff"]
             longest = max(longest, gap)

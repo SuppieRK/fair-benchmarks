@@ -125,7 +125,7 @@ public final class WebhookSimulation extends Simulation {
         return users.asLongAs(this::hasWork, false).on(
                 exec(session -> admit(session, fixtures, signer))
                         .doIfOrElse(session -> session.contains(ADMITTED_AT))
-                        .then(sendWebhook().doIf(session -> session.isFailed()).then(pause(Duration.ofMillis(100))))
+                        .then(sendWebhook().doIf(Session::isFailed).then(pause(Duration.ofMillis(100))))
                         .orElse(pause(Duration.ofMillis(10))))
                 .exec(session -> {
                     if (session.contains(READY)) {
@@ -228,17 +228,7 @@ public final class WebhookSimulation extends Simulation {
         if (session.getBoolean(OPENING)) openingSlots.release();
         session = session.contains(ACTUAL_STATUS) ? session.set(CONNECTED, true) : session.remove(CONNECTED);
         if (session.getBoolean(WARMING)) {
-            if (session.contains(ACTUAL_STATUS)) warmupResponses.incrementAndGet();
-            if (recordedAt >= startNanos) {
-                byte[] body = session.contains(ACTUAL_BODY) ? session.get(ACTUAL_BODY) : new byte[0];
-                warmupTerminals.println(session.getString(REQUEST_ID) + "\t" + issuedAt + "\t" + recordedAt
-                        + "\t" + session.getString(RAW_BODY).getBytes(UTF_8).length + "\t" + body.length);
-            }
-            if (!session.isFailed() && recordedAt < startNanos) return session.set(READY, true);
-            if (session.getBoolean(OPENING) && !session.contains(ACTUAL_STATUS)) {
-                warmupConnectFailures.incrementAndGet();
-            }
-            return session;
+            return recordWarmupResponse(session, issuedAt, recordedAt);
         }
         if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
             measuredResponses.println(session.getString(REQUEST_ID) + "\t-\t\t"
@@ -250,6 +240,20 @@ public final class WebhookSimulation extends Simulation {
                 + "\t" + issuedAt + "\t" + recordedAt + "\t" + session.getInt(LATENCY_MILLIS)
                 + "\t" + !session.isFailed() + "\t" + headerProof(session));
         return session;
+    }
+
+    private Session recordWarmupResponse(Session session, long issuedAt, long recordedAt) {
+        if (session.contains(ACTUAL_STATUS)) {
+            warmupResponses.incrementAndGet();
+        } else if (session.getBoolean(OPENING)) {
+            warmupConnectFailures.incrementAndGet();
+        }
+        if (recordedAt >= startNanos) {
+            byte[] body = session.contains(ACTUAL_BODY) ? session.get(ACTUAL_BODY) : new byte[0];
+            warmupTerminals.println(session.getString(REQUEST_ID) + "\t" + issuedAt + "\t" + recordedAt
+                    + "\t" + session.getString(RAW_BODY).getBytes(UTF_8).length + "\t" + body.length);
+        }
+        return !session.isFailed() && recordedAt < startNanos ? session.set(READY, true) : session;
     }
 
     private static String headerProof(Session session) {

@@ -331,19 +331,21 @@ def qualified_anchor(records, qualification, workload, version):
         or set(records) != ({"before"} if one_control else {"before", "after"})
     ):
         return False
-    rates = []
-    for record in records.values():
-        if (
-            not record
-            or record.get("status") != "measured"
-            or any(record.get(key) != value for key, value in identity.items())
-        ):
-            return False
-        rate = record.get("goodput")
-        if not nonnegative(rate) or rate <= 0 or not limits[0] <= rate <= limits[1]:
-            return False
-        rates.append(rate)
+    rates = [qualified_control_rate(record, identity, limits) for record in records.values()]
+    if None in rates:
+        return False
     return one_control or max(rates) - min(rates) <= drift * min(rates)
+
+
+def qualified_control_rate(record, identity, limits):
+    if (
+        not record
+        or record.get("status") != "measured"
+        or any(record.get(key) != value for key, value in identity.items())
+    ):
+        return None
+    rate = record.get("goodput")
+    return rate if nonnegative(rate) and rate > 0 and limits[0] <= rate <= limits[1] else None
 
 
 def runner_capability(host):

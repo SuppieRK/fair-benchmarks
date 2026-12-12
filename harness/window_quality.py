@@ -348,6 +348,16 @@ def generator_cpu_verdict(window, scenario):
     return "generator_limited" if window["generator_share"] >= GENERATOR_SHARE_LIMIT else "pass"
 
 
+def fixture_verdict(window):
+    verdict = window.get("verdict")
+    reasons = set(window.get("generator_limit_reasons") or [])
+    if verdict == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
+        return "fixture_exhausted"
+    if verdict == "generator_limited" or reasons - SATURATION_REASONS:
+        return "generator_evidence_invalid"
+    return "pass"
+
+
 def qualify_cycle_arm(window, scenario, references, profile, *, methodology_version=7):
     verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
     if methodology_version == 1 and any((window.get("errors") or {}).values()):
@@ -361,11 +371,7 @@ def qualify_cycle_arm(window, scenario, references, profile, *, methodology_vers
         and client_load.get("qualified") is not True
     ):
         verdicts.append("insufficient_client_load")
-    reasons = set(window.get("generator_limit_reasons") or [])
-    if window.get("verdict") == "fixture_exhausted" or "fixture_corpus_exhausted" in reasons:
-        verdicts.append("fixture_exhausted")
-    elif window.get("verdict") == "generator_limited" or reasons - SATURATION_REASONS:
-        verdicts.append("generator_evidence_invalid")
+    verdicts.append(fixture_verdict(window))
     if window.get("warmup_verdict") != "pass":
         verdicts.append("warmup_unverified")
     if not verified_count(window, profile["seconds"], profile["concurrency"]):
@@ -469,15 +475,19 @@ def summarize_legacy_probes(windows, summary):
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
-    if methodology_version == 1 or methodology_version >= 7:
-        qualify_cycle_arm(
-            window, scenario, references, profile, methodology_version=methodology_version
-        )
-        if methodology_version == 7 and (probe := window.get("concurrency_probe")):
-            qualify_cycle_arm(
-                probe, scenario, references, {**profile, "concurrency": 2 * profile["concurrency"]}
-            )
+    if methodology_version != 1 and methodology_version < 7:
+        qualify_legacy_window(window, scenario, references, methodology_version, profile, control)
         return
+    qualify_cycle_arm(
+        window, scenario, references, profile, methodology_version=methodology_version
+    )
+    if methodology_version == 7 and (probe := window.get("concurrency_probe")):
+        qualify_cycle_arm(
+            probe, scenario, references, {**profile, "concurrency": 2 * profile["concurrency"]}
+        )
+
+
+def qualify_legacy_window(window, scenario, references, methodology_version, profile, control):
     initial = window["verdict"]
     if initial != "pass" and (methodology_version < 5 or window.get("goodput") is None):
         return

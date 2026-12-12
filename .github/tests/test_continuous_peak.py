@@ -91,7 +91,8 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
 
         def run(self, session, command, path, seconds):
             assert command == [session.endpoint, seconds]
-            assert path.name == "measurement-1" and seconds == 10
+            assert path.name == "measurement-1"
+            assert seconds == 10
             session.windows.append(path.name)
             if failure == "warmup":
                 return {"verdict": "verification_failed"}

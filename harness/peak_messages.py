@@ -58,6 +58,8 @@ def measured_group(values, planned):
 
 
 RECEIVED = "received.tsv"
+SENDER_JOURNAL = "sender.tsv"
+TRAFFIC_WARMUP = "traffic-warmup.tsv"
 WEBHOOK_COUNTS = (
     "issued",
     "correct",
@@ -213,7 +215,7 @@ def webhook_client_load(
         last[lane] = terminal
         busy[lane] += min(cutoff, terminal) - at
     duration = cutoff - start
-    active = spans.keys() if (directory / "traffic-warmup.tsv").is_file() else range(concurrency)
+    active = spans.keys() if (directory / TRAFFIC_WARMUP).is_file() else range(concurrency)
     for lane in active:
         longest = max(longest, cutoff - last.get(lane, start))
     idle = max((duration - busy[lane] for lane in active), default=duration)
@@ -348,7 +350,7 @@ def webhook_report(
         _, concurrency = (directory / RECIPE_FILE).read_text().splitlines()
         lanes = (
             [int(row[0]) for row in iter_rows(directory / "lanes.tsv")]
-            if (directory / "traffic-warmup.tsv").is_file()
+            if (directory / TRAFFIC_WARMUP).is_file()
             else range(int(concurrency))
         )
         digests = {lane: hashlib.sha256() for lane in lanes}
@@ -447,6 +449,10 @@ def record_room_ack(id_, time, body, recipients, acknowledgments, discrepancies)
     acknowledgments[id_] = min(time, acknowledgments.get(id_, time))
 
 
+def is_publisher(peer, id_, parallel):
+    return peer == (f"publisher-{message_lane(id_)}" if parallel else "publisher")
+
+
 def room_frame_discrepancy(body, time, issued, writes):
     if body is None:
         return "malformed_frame"
@@ -458,6 +464,32 @@ def room_frame_discrepancy(body, time, issued, writes):
     return None
 
 
+def room_warmup_admissions(path, start):
+    admissions = {}
+    if not (path / TRAFFIC_WARMUP).is_file():
+        return admissions
+    for id_, raw_time in iter_rows(path / "warmup-admitted.tsv"):
+        at = int(raw_time)
+        if id_ in admissions or at >= start or int(id_[-12:], 16) < 1 << 47:
+            raise ValueError("Invalid WebSocket warm-up admission")
+        admissions[id_] = at
+    return admissions
+
+
+def record_warmup_frame(id_, time, start, admitted, body, peer, rooms, terminals, discrepancies):
+    if time <= admitted:
+        discrepancies["frame_before_warmup_admission"] += 1
+        return
+    kind = body.get("type")
+    if kind == "published":
+        matched_peer = is_publisher(peer, id_, True)
+    else:
+        matched_peer = kind == "message" and peer in rooms.get(body.get("room"), ())
+    if time >= start and matched_peer:
+        # A retained frame establishes that the warm-up slot remained occupied.
+        terminals[id_] = max(time, terminals.get(id_, start))
+
+
 def receive_room_frames(
     path, boundary, issued, rooms, expected, wanted_deliveries, *, writes=None, parallel=False
 ):
@@ -466,14 +498,8 @@ def receive_room_frames(
     acknowledgments = {}
     deliveries = {}
     discrepancies = Counter()
-    warmup = {}
+    warmup = room_warmup_admissions(path, start)
     warmup_terminals = {}
-    if (path / "traffic-warmup.tsv").is_file():
-        for id_, raw_time in iter_rows(path / "warmup-admitted.tsv"):
-            at = int(raw_time)
-            if id_ in warmup or at >= start or int(id_[-12:], 16) < 1 << 47:
-                raise ValueError("Invalid WebSocket warm-up admission")
-            warmup[id_] = at
     for peer, raw_time, raw in iter_rows(path / RECEIVED):
         time = int(raw_time)
         if time >= drain_end:
@@ -482,29 +508,20 @@ def receive_room_frames(
         body, size = decode_room_frame(raw)
         if start <= time < cutoff and size is not None:
             download_bytes += websocket_frame_bytes(size, masked=False)
-        if body and isinstance(body.get("id"), str) and body["id"] in warmup:
-            id_ = body["id"]
-            if time <= warmup[id_]:
-                discrepancies["frame_before_warmup_admission"] += 1
-            elif start <= time and (
-                body.get("type") == "published"
-                and peer == f"publisher-{message_lane(id_)}"
-                or body.get("type") == "message"
-                and peer in rooms.get(body.get("room"), ())
-            ):
-                # This publish occupied a slot at the marker. Only retained
-                # frames can establish how long it continued to hold that slot.
-                warmup_terminals[id_] = max(time, warmup_terminals.get(id_, start))
+        id_ = (body or {}).get("id")
+        if id_ in warmup:
+            record_warmup_frame(
+                id_, time, start, warmup[id_], body, peer, rooms, warmup_terminals, discrepancies
+            )
             continue
         if problem := room_frame_discrepancy(body, time, issued, writes):
             discrepancies[problem] += 1
             continue
-        id_ = body["id"]
         if body.get("type") == "message":
             record_room_delivery(
                 (id_, peer), time, body, expected, wanted_deliveries, deliveries, discrepancies
             )
-        elif peer == (f"publisher-{message_lane(id_)}" if parallel else "publisher"):
+        elif is_publisher(peer, id_, parallel):
             record_room_ack(
                 id_, time, body, len(rooms[expected[id_]["room"]]), acknowledgments, discrepancies
             )
@@ -603,7 +620,7 @@ def websocket_sender_load(
 
 def verify_sender_writes(path, start, cutoff, writes, outcomes, *, sample=None):
     if sample is None:
-        [sample] = read_rows(path / "sender.tsv")
+        [sample] = read_rows(path / SENDER_JOURNAL)
     observed_start, observed_cutoff, _, _, write_wait, _ = map(int, sample)
     elapsed = sum(max(0, min(cutoff, outcomes[id_][0]) - begin) for id_, begin in writes.items())
     if (observed_start, observed_cutoff, write_wait) != (start, cutoff, elapsed):
@@ -659,9 +676,9 @@ def sender_rows(path, name, lanes):
 
 def socket_lanes(path, concurrency):
     limit = len(publisher_depths(concurrency))
-    if not (path / "traffic-warmup.tsv").is_file():
+    if not (path / TRAFFIC_WARMUP).is_file():
         return list(range(limit))
-    lanes = [int(row[0]) for row in iter_rows(path / "sender.tsv")]
+    lanes = [int(row[0]) for row in iter_rows(path / SENDER_JOURNAL)]
     if lanes != sorted(set(lanes)) or any(not 0 <= lane < limit for lane in lanes):
         raise ValueError("Invalid active WebSocket senders")
     return lanes
@@ -672,7 +689,7 @@ def parallel_sender_load(
 ):
     depths = publisher_depths(concurrency)
     active_lanes = socket_lanes(path, concurrency)
-    samples = sender_rows(path, "sender.tsv", active_lanes)
+    samples = sender_rows(path, SENDER_JOURNAL, active_lanes)
     terminals = sender_rows(path, "sender-loop.tsv", active_lanes)
     lanes = {lane: {} for lane in active_lanes}
     for id_, time in issued.items():
