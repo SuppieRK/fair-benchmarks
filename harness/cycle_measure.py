@@ -55,7 +55,9 @@ def measure_workload(session, endpoint, inputs, directory, profile):
     try:
         driver, prepared = inputs.prepare(endpoint, windows, scenario, (name, seconds))
         try:
-            profile.update(generator=driver.version, workers=driver.threads, connections=driver.connections)
+            profile.update(
+                generator=driver.version, workers=driver.threads, connections=driver.connections
+            )
             write_json(directory / "profile.json", profile)
             window = workload_window(session, driver, prepared, scenario)
             if window.get("failure"):
@@ -67,9 +69,13 @@ def measure_workload(session, endpoint, inputs, directory, profile):
             inputs.release(scenario, prepared)
         verdict = window["verdict"]
         goodput = window.get("goodput")
-        outcome["windows"].append({
-            "evidence": f"windows/{name}/window.json", "verdict": verdict, "goodput": goodput,
-        })
+        outcome["windows"].append(
+            {
+                "evidence": f"windows/{name}/window.json",
+                "verdict": verdict,
+                "goodput": goodput,
+            }
+        )
         if verdict == "pass":
             outcome.update(status="measured", median_goodput=goodput)
         else:
@@ -128,9 +134,7 @@ def measure_launch(
             directory = evidence / "workloads" / scenario
             directory.mkdir(parents=True)
             inputs.export_generator_evidence(scenario, directory)
-            workload = workload_profile(
-                adapter, scenario, profiles[scenario], seeds[scenario]
-            )
+            workload = workload_profile(adapter, scenario, profiles[scenario], seeds[scenario])
             write_json(directory / "profile.json", workload)
             write_json(
                 directory / "generator-host.json", workload_inventory(generator_host, scenario)
@@ -160,7 +164,9 @@ def measure_launch(
                     stage = scenario
                     with phase(phases["workloads"], scenario):
                         try:
-                            passed = measure_workload(session, endpoint, inputs, directory, workload)
+                            passed = measure_workload(
+                                session, endpoint, inputs, directory, workload
+                            )
                         except RUN_FAILURES:
                             stage = "session"
                             session.ready()

@@ -172,7 +172,8 @@ def webhook_carry_in(directory, start, cutoff, drained):
             lane = message_lane(id_)
             admitted, completed, sent, received = map(int, (admitted, completed, sent, received))
             if (
-                lane in last or int(id_[-12:], 16) < 1 << 47
+                lane in last
+                or int(id_[-12:], 16) < 1 << 47
                 or not 0 <= admitted < start <= completed <= drained
                 or min(sent, received) < 0
             ):
@@ -221,7 +222,8 @@ def webhook_client_load(
         "active": len(issued_lanes),
         "max_idle_gap_ns": longest,
         "max_idle_share": idle / duration,
-        "qualified": bool(issued_lanes) and len(issued_lanes) == len(active)
+        "qualified": bool(issued_lanes)
+        and len(issued_lanes) == len(active)
         and all(exit_ns >= cutoff for _, exit_ns in spans.values())
         and limits.accepts(idle, longest, duration),
     }
@@ -485,8 +487,10 @@ def receive_room_frames(
             if time <= warmup[id_]:
                 discrepancies["frame_before_warmup_admission"] += 1
             elif start <= time and (
-                body.get("type") == "published" and peer == f"publisher-{message_lane(id_)}"
-                or body.get("type") == "message" and peer in rooms.get(body.get("room"), ())
+                body.get("type") == "published"
+                and peer == f"publisher-{message_lane(id_)}"
+                or body.get("type") == "message"
+                and peer in rooms.get(body.get("room"), ())
             ):
                 # This publish occupied a slot at the marker. Only retained
                 # frames can establish how long it continued to hold that slot.
@@ -663,7 +667,9 @@ def socket_lanes(path, concurrency):
     return lanes
 
 
-def parallel_sender_load(path, boundary, issued, outcomes, writes, acks, concurrency, limits, warmup):
+def parallel_sender_load(
+    path, boundary, issued, outcomes, writes, acks, concurrency, limits, warmup
+):
     depths = publisher_depths(concurrency)
     active_lanes = socket_lanes(path, concurrency)
     samples = sender_rows(path, "sender.tsv", active_lanes)
@@ -702,14 +708,17 @@ def parallel_sender_load(path, boundary, issued, outcomes, writes, acks, concurr
         "max_idle_gap_ns": gap,
         "max_idle_share": max((row["max_idle_share"] for row in result), default=1),
         "mean_idle_share": mean_idle,
-        "qualified": bool(active) and active == len(lanes)
+        "qualified": bool(active)
+        and active == len(lanes)
         and all(row["exit_reason"] == "cutoff" for row in result)
         and gap <= limits.max_client_idle_gap_ns
         and mean_idle <= limits.max_client_idle_percent / 100,
     }
 
 
-def checked_sender_load(path, boundary, issued, outcomes, writes, completions, concurrency, limits, warmup):
+def checked_sender_load(
+    path, boundary, issued, outcomes, writes, completions, concurrency, limits, warmup
+):
     recipe = path / RECIPE_FILE
     lines = recipe.read_text().splitlines() if recipe.is_file() else []
     if lines and lines[0] == WEBSOCKET_RECIPE:

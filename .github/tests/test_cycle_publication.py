@@ -545,7 +545,13 @@ def test_controller_cannot_record_reference_after_during_last_launch(tmp_path):
     write_json(final, cohort)
     publish_results.restore_checkpoints(tmp_path, 2)
     release = tmp_path / "release"
-    build_snapshot(tmp_path, release, {**RUN, "target_contract_version": 6}, read_json(Path("site/scoring.json")), main_sequence=5)
+    build_snapshot(
+        tmp_path,
+        release,
+        {**RUN, "target_contract_version": 6},
+        read_json(Path("site/scoring.json")),
+        main_sequence=5,
+    )
     snapshot = read_json(release / "snapshot.json")
     qualify_snapshot(snapshot)
     assert snapshot_scores(snapshot) == {}
@@ -563,8 +569,12 @@ def test_manifest_without_any_launch_reports_missing_attempt(tmp_path, monkeypat
     )
     monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
     publish_results.prepare_release(
-        tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6},
-        read_json(Path("site/scoring.json")), REVISION, 2
+        tmp_path,
+        tmp_path / "release",
+        {**RUN, "target_contract_version": 6},
+        read_json(Path("site/scoring.json")),
+        REVISION,
+        2,
     )
     snapshot = read_json(tmp_path / "release/snapshot.json")
     assert snapshot["server"]["version"] is None
@@ -588,7 +598,9 @@ def test_consistent_launch_and_manifest_must_match_seeded_order(tmp_path):
     archive.with_suffix(".gz.sha256").write_text(f"{sha256_file(archive)}  evidence.tar.gz\n")
     publish_results.restore_checkpoints(tmp_path, 2)
     with pytest.raises(ValueError, match="launch schedule"):
-        build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5)
+        build_snapshot(
+            tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5
+        )
 
 
 def test_snapshot_rejects_mixed_cycle_and_scenario_evidence(tmp_path):
@@ -617,7 +629,9 @@ def test_corrupt_cycle_checksum_stops_publication(tmp_path):
     publish_results.restore_checkpoints(tmp_path, 2)
 
     with pytest.raises(ValueError, match="checksum mismatch"):
-        build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5)
+        build_snapshot(
+            tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5
+        )
 
 
 def test_cycle_start_failure_before_target_connection_keeps_every_not_run_workload(
@@ -653,7 +667,9 @@ def test_cycle_rejects_incomplete_http_and_warmup_support(tmp_path, monkeypatch,
         if i != 2 or key != "health":
             return
         if reason == "warmup_proof":
-            del entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"]["traffic_warmup"]
+            del entries[prefix + "windows/measurement-1/zrk.json"]["closed_window"][
+                "traffic_warmup"
+            ]
         elif reason == "cpu":
             del entries[prefix + WINDOW]["measurement_cpu_share_upper_bound"]
         else:

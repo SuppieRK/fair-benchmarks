@@ -444,8 +444,10 @@ def valid_admissions(observed, fixtures, clients, webhook):
 
 def replay_messages(path, name, profile, arm, require_webhook_headers, *, strict=False):
     result = message_report(path, name, profile, arm, require_webhook_headers, strict)
-    if strict and (result.get("client_load") or {}).get("qualified") is False and (
-        "traffic_warmup" not in arm or (arm.get("client_load") or {}).get("qualified") is True
+    if (
+        strict
+        and (result.get("client_load") or {}).get("qualified") is False
+        and ("traffic_warmup" not in arm or (arm.get("client_load") or {}).get("qualified") is True)
     ):
         raise TrafficEvidenceError(
             "insufficient_client_load", "Sender did not sustain the declared load"

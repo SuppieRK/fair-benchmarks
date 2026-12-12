@@ -172,7 +172,10 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         "warmup": ("incomplete", ["verification_failed"]),
         "generator": ("incomplete", ["execution_failed"]),
         "pressure": ("infrastructure_limited", ["target_capacity_unconfirmed"]),
-        "reference": ("infrastructure_limited", ["network_evidence_missing", "rtt_evidence_missing"]),
+        "reference": (
+            "infrastructure_limited",
+            ["network_evidence_missing", "rtt_evidence_missing"],
+        ),
     }[failure]
     for name, row in result.items():
         assert row["status"] == expected_status

@@ -705,7 +705,8 @@ def native_resource_shares(documents, name, window, context, invocation, summary
             if profile.get("fixture_recipe") == CONTINUOUS_FIXTURE_RECIPES["websocket"]
             else None,
             active_lanes=[int(row.split(b"\t", 1)[0]) for row in rows]
-            if prefix + "traffic-warmup.tsv" in documents else None,
+            if prefix + "traffic-warmup.tsv" in documents
+            else None,
         )
         summary["sender"] = sender
         summary["sender_cpu_share"] = sender["one_core_share_upper"] if sender else None
@@ -771,10 +772,18 @@ def public_window(documents, name, window, cpu_context):
     for field, keys in (
         ("http_message_bytes", ("upload", "download")),
         ("estimated_transfer_bytes", ("upload", "download")),
-        ("traffic_warmup", (
-            "start_ns", "admissions", "responses", "connect_failures", "connections",
-            "carry_in_request_bytes", "carry_in_response_bytes",
-        )),
+        (
+            "traffic_warmup",
+            (
+                "start_ns",
+                "admissions",
+                "responses",
+                "connect_failures",
+                "connections",
+                "carry_in_request_bytes",
+                "carry_in_response_bytes",
+            ),
+        ),
     ):
         data = window.get(field)
         if isinstance(data, dict):
@@ -984,7 +993,11 @@ def expected_load_fields(cohort, profile):
     }
     if cohort.get("target_contract_version", 0) >= 6:
         expected.update(vars(IdleLimits.from_profile(load_profile, required=True)))
-    recipes = CONTINUOUS_FIXTURE_RECIPES if continuous or cohort["methodology_version"] >= 8 else FIXTURE_RECIPES
+    recipes = (
+        CONTINUOUS_FIXTURE_RECIPES
+        if continuous or cohort["methodology_version"] >= 8
+        else FIXTURE_RECIPES
+    )
     if cohort.get("target_contract_version", 0) >= 5 and scenario in recipes:
         required = recipes[scenario]
         if (
@@ -1457,9 +1470,7 @@ def cycle_document(name):
                 r"windows/measurement-1/(?:measurement/)?traffic-warmup\.tsv",
                 parts[2],
             )
-            or re.fullmatch(
-                r"windows/measurement-1/phase\.json", parts[2]
-            )
+            or re.fullmatch(r"windows/measurement-1/phase\.json", parts[2])
         )
     )
 
@@ -1569,12 +1580,14 @@ def native_generator_matches(workload, report, transport, arm, workers):
         or report["config"].get("launched") != arm["concurrency"]
         or report["errors"].get("connect") != (arm.get("errors") or {}).get("connect", 0)
         or transport["watchdog_unavailable"] != recorded_capacity.get("watchdogs_unavailable", 0)
-        or transport["input_exhausted_connections"] != recorded_capacity.get("exhausted_connections", 0)
+        or transport["input_exhausted_connections"]
+        != recorded_capacity.get("exhausted_connections", 0)
         or transport["unresolved_after_drain"] != arm.get("unresolved_after_drain", 0)
     ):
         return False
     if any(
-        transport["measured"][key] + transport["drain"][key] != (arm.get("errors") or {}).get(key, 0)
+        transport["measured"][key] + transport["drain"][key]
+        != (arm.get("errors") or {}).get(key, 0)
         for key in ("write_errors", "read_errors", "timeouts", "capture_errors")
     ):
         return False
@@ -1871,9 +1884,13 @@ def cycle_window_phases(workload, process, workload_phase):
     if (
         not window_phase
         or not nonnegative(seconds)
-        or window_phase["end"]["monotonic_ns"] - window_phase["start"]["monotonic_ns"] < seconds * 10**9
+        or window_phase["end"]["monotonic_ns"] - window_phase["start"]["monotonic_ns"]
+        < seconds * 10**9
         or not native_window_verified(workload, name, arm, window_phase, profile)
-        or any(take(arm.get(key) or {}, process) != process for key in ("target_before", "target_after"))
+        or any(
+            take(arm.get(key) or {}, process) != process
+            for key in ("target_before", "target_after")
+        )
     ):
         error = TrafficEvidenceError(
             "cycle_evidence_unverified", "Window or process evidence is inconsistent"
@@ -2181,9 +2198,7 @@ def read_cycle_launch(path, cohort, launch, server, host, processes, generators,
             continue
         workload_host = checked_workload_host(workload, host, generator, scenario)
         arm = cycle_workload_profile(cohort, scenario)
-        adapter, result = workload_result(
-            workload, target, digest, arm, control=control
-        )
+        adapter, result = workload_result(workload, target, digest, arm, control=control)
         if adapter != expected:
             raise ValueError("Unexpected adapter in cycle launch evidence")
         result["failure"] = result["failure"] or public_failure(metadata.get("failure"))
@@ -2254,9 +2269,16 @@ def verify_workload_phases(result, workload, process, phases):
         phases["windows"] = None
         record_window_failure(result, error)
     result["phases"] = phases
-    verified = phases["windows"] and all(phases.values()) and result["status"] not in {
-        "target_identity_unverified", "generator_build_unverified", "target_evidence_missing",
-    }
+    verified = (
+        phases["windows"]
+        and all(phases.values())
+        and result["status"]
+        not in {
+            "target_identity_unverified",
+            "generator_build_unverified",
+            "target_evidence_missing",
+        }
+    )
     if verified:
         for window in result["windows"]:
             seconds = window.get("measured_seconds")
@@ -2387,9 +2409,7 @@ def publish_cycle_control(directory, release, scenario, control, code, launches,
             ),
         }
         document_info = {**before, "phase": "before", "expected_id": CONTROL_ID}
-        published = publish_launches(
-            release, asset, arm, [control], {0: code}, 1, document_info
-        )
+        published = publish_launches(release, asset, arm, [control], {0: code}, 1, document_info)
         before.update(take(published, ("asset", "sha256")))
     else:
         before = {"status": "missing", "exit_code": code}
@@ -2508,7 +2528,9 @@ def collect_cycle(directory, identity, release, *, complete=False):
 def cycle_schedule_phases(cohort, records):
     stages = ("control", *(f"launch-{i}" for i in range(1, 7)))
     phase_names = (
-        "reference_before", "stage", "prepare",
+        "reference_before",
+        "stage",
+        "prepare",
         *(name for stage in stages for name in (stage, f"checkpoint-{stage}")),
         "reference_after",
     )

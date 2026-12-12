@@ -82,9 +82,7 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
             )
             write_rows(window / "admitted.tsv", [("valid", 5_000_000_000)])
             write_rows(window / "window.tsv", [(5_000_000_000, 9_000_000_000, 9_000_000_000)])
-            write_rows(
-                window / "traffic-warmup.tsv", [(1_000_000_000, 6, 6, 0)]
-            )
+            write_rows(window / "traffic-warmup.tsv", [(1_000_000_000, 6, 6, 0)])
         return {
             "exit_code": 1,
             "generator_busy": 0.1,
@@ -95,9 +93,14 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java",))
     monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(peak, "webhook_report", lambda *args, **kwargs: {
-        **webhook_report(*args, **kwargs), "client_load": {"configured": 6},
-    })
+    monkeypatch.setattr(
+        peak,
+        "webhook_report",
+        lambda *args, **kwargs: {
+            **webhook_report(*args, **kwargs),
+            "client_load": {"configured": 6},
+        },
+    )
     monkeypatch.setattr(peak, "run_generator", run)
     config = SimpleNamespace(scenario="webhook", load_cpus=(1,), concurrency=6, warmup_seconds=4)
     driver = peak.MessageWindows(config, tmp_path)
@@ -623,7 +626,9 @@ def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
     )
 
 
-def test_remote_prepares_one_measurement_at_a_time_and_checks_remaining_lease(tmp_path, monkeypatch):
+def test_remote_prepares_one_measurement_at_a_time_and_checks_remaining_lease(
+    tmp_path, monkeypatch
+):
     endpoint = "http://target.example:8080"
     active = False
     events = []

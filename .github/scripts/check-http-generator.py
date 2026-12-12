@@ -62,7 +62,7 @@ def check_partial_health_pool(binary, workspace, cpus, session):
                         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
                         b"Cache-Control: no-store\r\nContent-Length: 3\r\n\r\nok\n"
                     )
-            except (BrokenPipeError, ConnectionResetError):
+            except BrokenPipeError, ConnectionResetError:
                 return
             finally:
                 slots.release()
@@ -149,7 +149,11 @@ def check_seeded_reads(binary, workspace, scenario, cpus, session):
     with session.running(scenario, seed=seed) as endpoint:
         prepared = prepare_window(driver, endpoint, workspace / "measurement-1", 5)
         report = workload_window(session, driver, prepared, scenario)
-    if report.get("wrong") or not report.get("correct") or not report["traffic_warmup"]["responses"]:
+    if (
+        report.get("wrong")
+        or not report.get("correct")
+        or not report["traffic_warmup"]["responses"]
+    ):
         raise ValueError(f"{scenario} did not verify real traffic in both phases")
     return {"verified_per_second": report["goodput"], "traffic_warmup": report["traffic_warmup"]}
 
@@ -189,7 +193,9 @@ def main():
                 )
                 write_json(runner_temp / "http-generator.json", result)
         for scenario in ("catalog", "download"):
-            result[scenario] = check_seeded_reads(args.zrk, workspace / scenario, scenario, cpus, session)
+            result[scenario] = check_seeded_reads(
+                args.zrk, workspace / scenario, scenario, cpus, session
+            )
         write_json(runner_temp / "http-generator.json", result)
 
 

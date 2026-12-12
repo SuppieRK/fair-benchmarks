@@ -159,9 +159,7 @@ def measure_scenario(config, root, session, scenario, settings, gatling):
                 if scenario in ("webhook", "websocket")
                 else ZrkWindows(profile, run, seed=seed)
             )
-            window = workload(
-                session, driver, scenario, evidence, profile.seconds
-            )
+            window = workload(session, driver, scenario, evidence, profile.seconds)
         except RUN_FAILURES as error:
             window = {"verdict": "execution_failed", "failure": failure_details(error)}
         windows.append(window)

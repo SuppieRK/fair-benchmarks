@@ -405,7 +405,9 @@ class MessageWindows:
         }
         if websocket and report["client_load"]["configured"]:
             sender = sender_telemetry(
-                (path / "sender.tsv").read_bytes(), report["window"], concurrency=config.concurrency,
+                (path / "sender.tsv").read_bytes(),
+                report["window"],
+                concurrency=config.concurrency,
                 active_lanes=socket_lanes(path, config.concurrency),
             )
             if sender is None:
@@ -509,7 +511,11 @@ class ZrkWindows:
         log = path / ZRK_LOG
         try:
             observed = run_generator(
-                session, command, log, seconds + getattr(config, "warmup_seconds", 10) + 20, config.load_cpus
+                session,
+                command,
+                log,
+                seconds + getattr(config, "warmup_seconds", 10) + 20,
+                config.load_cpus,
             )
             report_path = path / ZRK_REPORT
             if observed["exit_code"] and not report_path.is_file():
@@ -770,20 +776,27 @@ def run_windows(config, workspace, session, driver, measurements, *, target=None
         started = monotonic()
         staged = prepare(target.benchmark_endpoint, 1)
         prep_seconds = monotonic() - started
-        required = config.repeat * (config.seconds + config.warmup_seconds + 20) + (config.repeat - 1) * prep_seconds
+        required = (
+            config.repeat * (config.seconds + config.warmup_seconds + 20)
+            + (config.repeat - 1) * prep_seconds
+        )
     opening = monotonic()
     with session.running(config.scenario, seed=driver.seed) as endpoint:
         if target and required + (monotonic() - opening) + 120 >= target.lease_seconds:
-            raise ValueError("Measured setup and fixture preparation leave insufficient target lease")
+            raise ValueError(
+                "Measured setup and fixture preparation leave insufficient target lease"
+            )
         for attempt in range(1, config.repeat + 1):
             prepared = staged if attempt == 1 and staged is not None else prepare(endpoint, attempt)
             window = workload_window(session, driver, prepared, config.scenario)
-            measurements.append({
-                "evidence": f"windows/{prepared.path.name}/window.json",
-                "verdict": window["verdict"],
-                "goodput": window.get("goodput"),
-                "diagnostic_flags": window.get("diagnostic_flags", []),
-            })
+            measurements.append(
+                {
+                    "evidence": f"windows/{prepared.path.name}/window.json",
+                    "verdict": window["verdict"],
+                    "goodput": window.get("goodput"),
+                    "diagnostic_flags": window.get("diagnostic_flags", []),
+                }
+            )
             if window["verdict"] == "execution_failed":
                 break
 

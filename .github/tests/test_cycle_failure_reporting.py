@@ -26,7 +26,9 @@ def test_cycle_exposes_only_the_public_failure_from_launch_four(tmp_path, retain
         shutil.rmtree(last / "launch-4")
     write_json(last / "cohort.json", cohort)
     restore_checkpoints(tmp_path, 2)
-    build_snapshot(tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5)
+    build_snapshot(
+        tmp_path, tmp_path / "release", {**RUN, "target_contract_version": 6}, main_sequence=5
+    )
     snapshot = read_json(tmp_path / "release/snapshot.json")
     record = snapshot["cycle"]["schedule"][-1]
     assert record["launch"] == 4

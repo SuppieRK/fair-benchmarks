@@ -106,7 +106,13 @@ def network_share(window, scenario, references, gate):
             transfer_rate((references or {}).get(phase), direction, gate.minimum_seconds)
             for phase in ("before", "after")
         ]
-        if type(count) is not int or count <= 0 or type(carry_in) is not int or carry_in < 0 or None in rates:
+        if (
+            type(count) is not int
+            or count <= 0
+            or type(carry_in) is not int
+            or carry_in < 0
+            or None in rates
+        ):
             return None
         shares[direction] = (count + carry_in) / seconds / min(rates)
     return shares
@@ -234,7 +240,9 @@ def rtt_verdict(window, scenario, references, profile, *, methodology_version=7)
     rate = window.get("goodput")
     if scenario == "websocket":
         completions = window.get(
-            "correct" if methodology_version == 1 or methodology_version >= 8 else "publisher_acknowledgments"
+            "correct"
+            if methodology_version == 1 or methodology_version >= 8
+            else "publisher_acknowledgments"
         )
         seconds = window.get("measured_seconds")
         rate = (
@@ -349,7 +357,8 @@ def qualify_cycle_arm(window, scenario, references, profile, *, methodology_vers
     verdicts.append(generator_cpu_verdict(window, scenario))
     client_load = window.get("client_load") or {}
     if client_load.get("qualified") is False or (
-        (methodology_version == 1 or methodology_version >= 8) and client_load.get("qualified") is not True
+        (methodology_version == 1 or methodology_version >= 8)
+        and client_load.get("qualified") is not True
     ):
         verdicts.append("insufficient_client_load")
     reasons = set(window.get("generator_limit_reasons") or [])

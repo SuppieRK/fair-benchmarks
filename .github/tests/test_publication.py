@@ -280,13 +280,13 @@ def test_rejects_bad_attempt_identifier_and_wrong_dispatch_ref():
         )
 
 
-@pytest.mark.parametrize(
-    ("draft", "cycle"), [(None, True), (True, True), (False, False)]
-)
+@pytest.mark.parametrize(("draft", "cycle"), [(None, True), (True, True), (False, False)])
 def test_release_retry_reuses_draft_or_completed_release(
     monkeypatch, tmp_path, evidence, draft, cycle
 ):
-    monkeypatch.setattr(publish_results, "measured_target_contract", lambda revision: 6 if cycle else 2)
+    monkeypatch.setattr(
+        publish_results, "measured_target_contract", lambda revision: 6 if cycle else 2
+    )
     seen = []
     _, archive, _ = evidence
     cycle_paths = []
@@ -297,7 +297,8 @@ def test_release_retry_reuses_draft_or_completed_release(
         monkeypatch.setattr(publish_results, "main_sequence", lambda revision: 5)
         monkeypatch.setattr(publish_results, "measurement_revision", lambda revision: "b" * 64)
         monkeypatch.setattr(
-            publish_results, "attempt_outcomes",
+            publish_results,
+            "attempt_outcomes",
             lambda *args: {"measurement": "failure", "cleanup": "success"},
         )
     tag = "benchmark-128-2"

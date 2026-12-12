@@ -102,7 +102,9 @@ def check_workload(root, session, scenario, tools, seed, concurrency=16):
     with session.target.running(startup_seed=seed):
         endpoint = f"http://127.0.0.1:{session.target.port}"
         driver = driver_for(scenario, profile, seed, tools, root, staged=False)
-        exercise_window(driver, session, profile, endpoint, directory / "measurement-1", 10, capacity)
+        exercise_window(
+            driver, session, profile, endpoint, directory / "measurement-1", 10, capacity
+        )
 
 
 def gatling_coverage(root, command):

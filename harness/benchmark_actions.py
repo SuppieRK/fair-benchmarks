@@ -147,7 +147,9 @@ def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers
 
 def cycle_schedule(profiles, order_seed):
     orders = [cycle_order(order_seed, n) for n in range(CANDIDATE_LAUNCHES + 1)]
-    launch_seconds = sum(profile["seconds"] + profile["warmup_seconds"] for profile in profiles.values())
+    launch_seconds = sum(
+        profile["seconds"] + profile["warmup_seconds"] for profile in profiles.values()
+    )
     durations = [launch_seconds] * len(orders)
     return orders, durations
 
@@ -264,12 +266,13 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                 work, results, name, cohort, row, checkpoint, markers
                             )
                     if row["exit_code"] and (
-                        row["exit_code"] != 1
-                        or row.get("failure", {}).get("stage") == "session"
+                        row["exit_code"] != 1 or row.get("failure", {}).get("stage") == "session"
                     ):
                         break
                 with phase(phases, "reference_after"):
-                    cohort["reference_path"]["after"] = reference_evidence(target_file, reference_env)
+                    cohort["reference_path"]["after"] = reference_evidence(
+                        target_file, reference_env
+                    )
         finally:
             write_manifest(manifest, cohort)
             # The post-run Actions step audits and retains this last manifest, even on failure.

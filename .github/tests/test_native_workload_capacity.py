@@ -65,7 +65,9 @@ def test_published_message_workloads_identify_the_recipe_used_for_replay(tmp_pat
     snapshot = publish_cycle(tmp_path, monkeypatch, contract=4)
     for key in ("webhook", "websocket"):
         scenario = snapshot["scenarios"][key]
-        assert scenario["load_profile"]["fixture_recipe"] == (WEBSOCKET_RECIPE if key == "websocket" else MESSAGE_RECIPE)
+        assert scenario["load_profile"]["fixture_recipe"] == (
+            WEBSOCKET_RECIPE if key == "websocket" else MESSAGE_RECIPE
+        )
         assert scenario["adapters"][SERVER]["eligible_windows"]
 
 
@@ -269,8 +271,13 @@ def test_warmup_publish_holds_its_slot_at_the_measurement_marker(tmp_path):
     start, cutoff, drain = 0, 10_000_000_000, 11_000_000_000
     ready = 335_000_000
     args = (
-        tmp_path, {"measured": ready}, {"measured": (ready + 10, "sent")},
-        {"measured": ready}, {"measured": cutoff + 1}, (start, cutoff, drain), 1,
+        tmp_path,
+        {"measured": ready},
+        {"measured": (ready + 10, "sent")},
+        {"measured": ready},
+        {"measured": cutoff + 1},
+        (start, cutoff, drain),
+        1,
     )
     terminal = ("cutoff", ready + 10, cutoff)
     assert websocket_sender_load(*args, terminal=terminal)["max_idle_gap_ns"] == ready
@@ -618,7 +625,9 @@ def test_boundary_sample_must_match_exchange_and_journal(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("shifted", [False, True])
-def test_measurement_cannot_hide_steal_by_substituting_a_later_sample(tmp_path, monkeypatch, shifted):
+def test_measurement_cannot_hide_steal_by_substituting_a_later_sample(
+    tmp_path, monkeypatch, shifted
+):
     import json
 
     from publication_fixture import packed, unpack

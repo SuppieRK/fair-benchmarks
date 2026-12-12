@@ -107,13 +107,12 @@ def test_one_workload_policy_uses_socket_budget_independent_of_reference_route()
     assert {profile["seconds"] for profile in workloads.values()} == {10}
 
 
-def test_reference_failure_does_not_prevent_preparation(
-    runner, tmp_path, monkeypatch
-):
+def test_reference_failure_does_not_prevent_preparation(runner, tmp_path, monkeypatch):
     def reference(*_args, **_kwargs):
         raise TimeoutError("reference did not complete")
 
     monkeypatch.setattr(benchmark_actions, "run_reference_check", reference)
+
     def prepare(*_args, **_kwargs):
         raise ValueError("stop after staging")
 
@@ -123,7 +122,10 @@ def test_reference_failure_does_not_prevent_preparation(
         benchmark_actions.run_cycle(runner, results=results, checkpoint=None)
     cohort = read_json(results / "cohort.json")
     assert cohort["launches"] == []
-    assert cohort["reference_path"]["before"]["failure"] == {"type": "TimeoutError", "stage": "reference"}
+    assert cohort["reference_path"]["before"]["failure"] == {
+        "type": "TimeoutError",
+        "stage": "reference",
+    }
     assert cohort["phases"]["reference_before"]["end"]
     assert cohort["load_profiles"]["health"]["concurrency"] == 8192
 

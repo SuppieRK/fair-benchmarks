@@ -654,8 +654,11 @@ def native_window(scenario, sample, at, name, seed, contract=2, methodology=7):
         if scenario == "websocket":
             connections = len(publisher_depths(connections))
         sample["traffic_warmup"] = {
-            "start_ns": opening * 10**9, "admissions": connections * 3,
-            "responses": connections * 3, "connect_failures": 0, "connections": connections,
+            "start_ns": opening * 10**9,
+            "admissions": connections * 3,
+            "responses": connections * 3,
+            "connect_failures": 0,
+            "connections": connections,
         }
         if scenario in ("webhook", "websocket"):
             directory = "measurement/" if scenario == "webhook" else ""
@@ -1137,7 +1140,10 @@ def cycle_artifacts(
         phases[f"checkpoint-{stage}"] = phase_span(start + 360, start + 361)
         cohort["phases"] = {**phases, "reference_after": phase_span(start + 361, start + 362)}
         if contract >= 6:
-            for side, base in (("before", 0 if methodology == 1 or methodology >= 9 else 2), ("after", start + 361)):
+            for side, base in (
+                ("before", 0 if methodology == 1 or methodology >= 9 else 2),
+                ("after", start + 361),
+            ):
                 cohort["phases"]["reference_" + side] = phase_span(base, base + 11)
                 cohort["reference_path"][side] = reference_fixture(base, reference)
         workload_starts = {key: start + 5 + pos * 50 for pos, key in enumerate(order)}
@@ -1311,7 +1317,11 @@ def cycle_artifacts(
                 }
             entries[prefix + "profile.json"] = {
                 "scenario": scenario,
-                **({"fixture_rate": 1 if scenario == "health" else 8} if 7 <= methodology < 8 else {}),
+                **(
+                    {"fixture_rate": 1 if scenario == "health" else 8}
+                    if 7 <= methodology < 8
+                    else {}
+                ),
                 "adapter": adapter,
                 "target_mode": "external",
                 "generator": {"webhook": "Gatling 3.16.1", "websocket": "JDK WebSocket client"}.get(
@@ -1341,7 +1351,9 @@ def cycle_artifacts(
             entries[prefix + "result.json"] = {
                 "status": "measured",
                 "median_goodput": baseline_rate,
-                "warmups": [] if methodology == 1 else [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
+                "warmups": []
+                if methodology == 1
+                else [{"verdict": "pass", "evidence": "windows/warmup-1/window.json"}],
                 "windows": [{"verdict": "pass", "goodput": baseline_rate, "evidence": WINDOW}],
             }
             entries[prefix + "generator-host.json"] = host
@@ -1395,7 +1407,11 @@ def cycle_artifacts(
                     at = probe_starts[scenario]
                 directory_name = prefix + f"windows/{name}/"
                 if sample_window := entries.get(directory_name + "window.json"):
-                    end = at + sample_window["measured_seconds"] + (11 if methodology == 1 else 5 if methodology >= 10 else 1)
+                    end = (
+                        at
+                        + sample_window["measured_seconds"]
+                        + (11 if methodology == 1 else 5 if methodology >= 10 else 1)
+                    )
                     entries[directory_name + "phase.json"] = phase_span(at, end)
                     for file, value in native_window(
                         scenario,
@@ -1411,7 +1427,9 @@ def cycle_artifacts(
         if contract >= 6:
             journal = "target/target-resources.ndjson"
             target[journal] = with_phase_markers(
-                target[journal], entries, queued=queued if methodology == 1 or methodology >= 8 else None
+                target[journal],
+                entries,
+                queued=queued if methodology == 1 or methodology >= 8 else None,
             )
             entries["remote-target.tar.gz"] = packed(target)
         if edit:

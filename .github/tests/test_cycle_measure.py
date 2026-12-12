@@ -156,9 +156,11 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
             assert "fixture_rate" not in read(prefix + "profile.json")
             assert read(prefix + "profile.json")["warmup_seconds"] == 10
             failed = window_fails and scenario == "health"
-            assert read(prefix + "result.json")["windows"] == [{
-                "evidence": "windows/measurement-1/window.json",
-                "verdict": "verification_failed" if failed else "pass",
-                "goodput": None if failed else 5,
-            }]
+            assert read(prefix + "result.json")["windows"] == [
+                {
+                    "evidence": "windows/measurement-1/window.json",
+                    "verdict": "verification_failed" if failed else "pass",
+                    "goodput": None if failed else 5,
+                }
+            ]
             assert read(prefix + "generator-host.json")["cpu_ids"] == [0]
