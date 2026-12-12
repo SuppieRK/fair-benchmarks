@@ -2,7 +2,8 @@ import pytest
 from publication_fixture import RUN, SERVER, WINDOW, qualify_snapshot
 from test_cycle_publication import publish_cycle
 
-from harness.message_templates import LEGACY_RECIPE as MESSAGE_RECIPE
+from harness.message_templates import RECIPE as MESSAGE_RECIPE
+from harness.message_templates import WEBSOCKET_RECIPE
 from harness.scoring import snapshot_scores
 
 pytestmark = pytest.mark.usefixtures("synthetic_zrk_pins")
@@ -60,11 +61,13 @@ def test_native_download_bytes_and_completions_must_match_seeded_files(
 
 
 def test_published_message_workloads_identify_the_recipe_used_for_replay(tmp_path, monkeypatch):
-    monkeypatch.setitem(RUN, "target_contract_version", 4)
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, contract=4)
     for key in ("webhook", "websocket"):
         scenario = snapshot["scenarios"][key]
-        assert scenario["load_profile"]["fixture_recipe"] == MESSAGE_RECIPE
+        assert scenario["load_profile"]["fixture_recipe"] == (
+            WEBSOCKET_RECIPE if key == "websocket" else MESSAGE_RECIPE
+        )
         assert scenario["adapters"][SERVER]["eligible_windows"]
 
 
@@ -83,7 +86,7 @@ def test_understated_json_bytes_leave_no_scored_window(tmp_path, monkeypatch, bo
             transport["admitted_request_bytes"] = value
             entries[prefix + WINDOW]["http_message_bytes"]["upload"] = value
 
-    monkeypatch.setitem(RUN, "target_contract_version", 5)
+    monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=5)
     assert not snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
     assert snapshot["scenarios"]["webhook"]["adapters"][SERVER]["eligible_windows"]
@@ -110,6 +113,25 @@ def test_window_fully_occupied_at_cutoff_and_underdriven_webhook_lanes(tmp_path)
     assert not replay()["qualified"]
 
 
+def test_webhook_warmup_terminals_account_for_bytes_inside_the_measured_window(tmp_path):
+    from harness.peak_messages import webhook_carry_in
+    from harness.window_quality import http_transfer_bytes
+
+    start, cutoff, drained = 100, 200, 300
+    ids = [f"{lane:04x}{1 << 47:012x}" for lane in (0, 1)]
+    rows = f"{ids[0]}\t90\t125\t21\t13\n{ids[1]}\t95\t250\t31\t17\n"
+    evidence = tmp_path / "warmup-terminals.tsv"
+    evidence.write_text(rows)
+
+    lanes, traffic = webhook_carry_in(tmp_path, start, cutoff, drained)
+    assert lanes == {0: 125, 1: 250}
+    assert traffic == http_transfer_bytes(1, 21, 1, 13)
+
+    evidence.write_text(rows + f"{ids[0]}\t90\t126\t21\t13\n")
+    with pytest.raises(ValueError, match="crossing the measurement marker"):
+        webhook_carry_in(tmp_path, start, cutoff, drained)
+
+
 def test_json_admitted_bytes_match_serialized_corpus_across_wraps(tmp_path):
     from harness.corpus import CORPUS_FILE
     from harness.http_templates import admitted_json_bytes, json_templates
@@ -134,7 +156,7 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
     def edit(i, key, entries, prefix):
         if i != 2 or key != "health":
             return
-        path = prefix + "windows/probe-1/"
+        path = prefix + "windows/measurement-1/"
         transport = entries[path + "zrk.json"]["closed_window"]
         arm = entries[path + "window.json"]
         if change == "silent_lane":
@@ -161,19 +183,17 @@ def test_claimed_health_capacity_requires_participation_and_framing(tmp_path, mo
     health = snapshot["scenarios"]["health"]["adapters"][SERVER]
     assert not health["eligible_windows"]
     expected = {
-        "silent_lane": "inactive_http_connection",
+        "silent_lane": "http_occupancy_mismatch",
         "worker_without_admissions": "worker_admissions_mismatch",
         "request_bytes": "request_framing_missing",
         "response_bytes": "response_framing_missing",
     }
     assert health["launches"][1]["status"] == expected[change]
     assert health["launches"][1]["window_failure"] == {
-        "window": "probe-1",
+        "window": "measurement-1",
         "reason": expected[change],
     }
-    assert health["windows"][1]["verdict"] == "pass"
-    assert health["windows"][1]["concurrency_probe"]["verdict"] == expected[change]
-    assert health["qualification"]["probe_ratio"] is None
+    assert health["windows"][1]["verdict"] == expected[change]
     assert snapshot["scenarios"]["json"]["adapters"][SERVER]["eligible_windows"]
 
 
@@ -210,29 +230,6 @@ def test_http_request_floor_matches_serialized_workload(scenario):
     verify_request_bytes(scenario, [2], total, seed=seed, queries=queries)
     with pytest.raises(ValueError, match="admitted HTTP request bytes"):
         verify_request_bytes(scenario, [2], total - 1, seed=seed, queries=queries)
-
-
-def test_historical_json_and_download_keep_their_contract_framing(tmp_path, monkeypatch):
-    def edit(i, key, entries, prefix):
-        if i != 1 or key not in {"json", "download"}:
-            return
-        path = prefix + "windows/measurement-1/"
-        transport = entries[path + "zrk.json"]["closed_window"]
-        wire = entries[path + "window.json"]["http_message_bytes"]
-        if key == "json":
-            count = transport["issued"]
-            transport["admitted_request_bytes"] -= count * (100 - len(b"GET / HTTP/1.1\r\n\r\n"))
-            wire["upload"] = transport["admitted_request_bytes"]
-        else:
-            count = transport["measured"]["responses"]
-            wire["download"] = transport["measured_response_bytes"] = (
-                transport["measured_response_body_bytes"] + count
-            )
-
-    monkeypatch.setitem(RUN, "target_contract_version", 5)
-    snapshot = publish_cycle(tmp_path, monkeypatch, edit=edit, contract=5)
-    for key in ("json", "download"):
-        assert snapshot["scenarios"][key]["adapters"][SERVER]["eligible_windows"]
 
 
 @pytest.mark.parametrize(
@@ -287,11 +284,32 @@ def test_sender_requires_activity_until_cutoff(tmp_path):
     assert not replay(cutoff + 1, 1)["qualified"]
 
 
+def test_warmup_publish_holds_its_slot_at_the_measurement_marker(tmp_path):
+    from harness.peak_messages import websocket_sender_load
+
+    start, cutoff, drain = 0, 10_000_000_000, 11_000_000_000
+    ready = 335_000_000
+    args = (
+        tmp_path,
+        {"measured": ready},
+        {"measured": (ready + 10, "sent")},
+        {"measured": ready},
+        {"measured": cutoff + 1},
+        (start, cutoff, drain),
+        1,
+    )
+    terminal = ("cutoff", ready + 10, cutoff)
+    assert websocket_sender_load(*args, terminal=terminal)["max_idle_gap_ns"] == ready
+    replay = websocket_sender_load(*args, terminal=terminal, carry_in=(ready,))
+    assert replay["max_idle_gap_ns"] == 0
+    assert replay["qualified"]
+
+
 def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_path, monkeypatch):
     def edit(i, key, entries, prefix):
         if i != 2 or key != "websocket":
             return
-        path = prefix + "windows/probe-1/"
+        path = prefix + "windows/measurement-1/"
         start = entries[path + "window.json"]["window"]["start_ns"]
         for file, indexes in (
             ("admitted.tsv", (1,)),
@@ -307,7 +325,7 @@ def test_publisher_requires_websocket_sender_and_receipts_through_cutoff(tmp_pat
             entries[path + file] = ("\n".join(rows) + "\n").encode()
         writes = entries[path + "send-outcomes.tsv"].splitlines()
         sample = entries[path + "sender.tsv"].decode().split()
-        sample[4] = str(sum(int(row.split()[1]) - int(row.split()[3]) for row in writes))
+        sample[5] = str(sum(int(row.split()[1]) - int(row.split()[3]) for row in writes))
         entries[path + "sender.tsv"] = ("\t".join(sample) + "\n").encode()
 
     monkeypatch.setitem(RUN, "target_contract_version", 6)
@@ -400,7 +418,7 @@ def test_websocket_replay_measures_continuous_and_accumulated_sender_idle(tmp_pa
 @pytest.mark.parametrize(
     ("scenario", "file", "expected"),
     [
-        ("download", "zrk.json", "insufficient_client_load"),
+        ("download", "zrk.json", "http_occupancy_mismatch"),
         ("json", "zrk.json", "missing_http_occupancy"),
         ("webhook", "measurement/signatures.tsv", "webhook_signature_mismatch"),
         ("websocket", "sender.tsv", "websocket_write_wait_mismatch"),
@@ -412,7 +430,7 @@ def test_current_publisher_replays_occupancy_and_webhook_signatures(
     def edit(i, key, entries, prefix):
         if i != 2 or key != scenario:
             return
-        path = prefix + "windows/probe-1/" + file
+        path = prefix + "windows/measurement-1/" + file
         if key == "download":
             # Other lanes and the optimistic summary still claim full participation.
             lane = entries[path]["closed_window"]["occupancy_by_connection"][0]
@@ -421,7 +439,7 @@ def test_current_publisher_replays_occupancy_and_webhook_signatures(
             del entries[path]["closed_window"]["occupancy_by_connection"]
         elif key == "websocket":
             sample = entries[path].decode().split()
-            sample[4] = "0"
+            sample[5] = "0"
             entries[path] = ("\t".join(sample) + "\n").encode()
         else:
             body = entries[path].decode().splitlines()
@@ -454,7 +472,7 @@ def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_pa
     )
     raw = base64.b64encode(json.dumps(frame).encode()).decode()
     (tmp_path / "received.tsv").write_text(f"{peer}\t{when}\t{raw}\n")
-    acks, deliveries, discrepancies, _ = receive_room_frames(
+    acks, deliveries, discrepancies, _, _ = receive_room_frames(
         tmp_path,
         (0, 100, 200),
         {"p": 70},
@@ -466,6 +484,46 @@ def test_websocket_frame_cannot_precede_its_write_in_measurement_or_drain(tmp_pa
     assert not acks
     assert not deliveries
     assert discrepancies == {"frame_before_write": 1}
+
+
+def test_websocket_replay_accounts_for_warmup_frames_without_measuring_them(tmp_path):
+    import base64
+    import json
+
+    from harness.peak_messages import receive_room_frames, websocket_frame_bytes
+
+    id_ = f"0000{1 << 47:012x}"
+    (tmp_path / "traffic-warmup.tsv").touch()
+    admissions = tmp_path / "warmup-admitted.tsv"
+    admissions.write_text(f"{id_}\t90\n")
+    ack = json.dumps({"type": "published", "id": id_, "recipients": 1}).encode()
+    delivery = json.dumps({"type": "message", "id": id_, "room": "r", "payload": "event"}).encode()
+    replies = [(89, "publisher-0", ack), (130, "publisher-0", ack), (140, "a", delivery)]
+    (tmp_path / "received.tsv").write_text(
+        "".join(
+            f"{peer}\t{at}\t{base64.b64encode(frame).decode()}\n" for at, peer, frame in replies
+        )
+    )
+    acks, deliveries, discrepancies, transferred, carry = receive_room_frames(
+        tmp_path,
+        (100, 200, 300),
+        {},
+        {"r": ["a"]},
+        {},
+        {},
+        parallel=True,
+    )
+    assert not acks
+    assert not deliveries
+    assert discrepancies == {"frame_before_warmup_admission": 1}
+    assert transferred == sum(
+        websocket_frame_bytes(len(frame), masked=False) for frame in (ack, delivery)
+    )
+    assert carry == {id_: 140}
+
+    admissions.write_text(f"{id_}\t100\n")
+    with pytest.raises(ValueError, match="Invalid WebSocket warm-up admission"):
+        receive_room_frames(tmp_path, (100, 200, 300), {}, {"r": ["a"]}, {}, {}, parallel=True)
 
 
 @pytest.mark.parametrize("bucket", [100_000, 1])
@@ -586,7 +644,7 @@ def test_boundary_sample_must_match_exchange_and_journal(tmp_path, monkeypatch, 
     def edit(i, key, entries, prefix):
         if i != 2 or key != "health":
             return
-        sample = entries[prefix + "windows/probe-1/window.json"][
+        sample = entries[prefix + "windows/measurement-1/window.json"][
             "target_after" if side == "end" else "target_before"
         ]
         if change == "malformed_marker":
@@ -618,15 +676,17 @@ def test_boundary_sample_must_match_exchange_and_journal(tmp_path, monkeypatch, 
     snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, edit=edit)
     health = snapshot["scenarios"]["health"]["adapters"][SERVER]
     assert health["launches"][1]["window_failure"] == {
-        "window": "probe-1",
+        "window": "measurement-1",
         "reason": f"target_{side}_sample_mismatch",
     }
     assert not health["eligible_windows"]
-    assert health["windows"][1]["concurrency_probe"]["target_steal_bounds"] is None
+    assert health["windows"][1]["target_steal_bounds"] is None
 
 
 @pytest.mark.parametrize("shifted", [False, True])
-def test_probe_cannot_hide_steal_by_substituting_a_later_sample(tmp_path, monkeypatch, shifted):
+def test_measurement_cannot_hide_steal_by_substituting_a_later_sample(
+    tmp_path, monkeypatch, shifted
+):
     import json
 
     from publication_fixture import packed, unpack
@@ -636,7 +696,7 @@ def test_probe_cannot_hide_steal_by_substituting_a_later_sample(tmp_path, monkey
     def edit(i, key, entries, prefix):
         if i != 2 or key != "health":
             return
-        probe = entries[prefix + "windows/probe-1/window.json"]
+        probe = entries[prefix + "windows/measurement-1/window.json"]
         start = probe["window"]["start_ns"]
         target = unpack(entries["remote-target.tar.gz"])
         name = "target/target-resources.ndjson"
@@ -681,13 +741,13 @@ def test_probe_cannot_hide_steal_by_substituting_a_later_sample(tmp_path, monkey
     monkeypatch.setitem(RUN, "target_contract_version", 6)
     snapshot = publish_cycle(tmp_path, monkeypatch, contract=6, edit=edit)
     health = snapshot["scenarios"]["health"]["adapters"][SERVER]
-    probe = health["windows"][1]["concurrency_probe"]
+    window = health["windows"][1]
     if shifted:
-        assert probe["verdict"] == "target_start_sample_mismatch"
-        assert probe["target_steal_bounds"] is None
+        assert window["verdict"] == "target_start_sample_mismatch"
+        assert window["target_steal_bounds"] is None
     else:
-        assert probe["target_steal_bounds"]["upper"] == pytest.approx(60 / 900)
-    assert not health["eligible_windows"]
+        assert window["target_steal_bounds"]["upper"] == pytest.approx(60 / 900)
+    assert health["eligible_windows"] is not shifted
 
 
 def test_single_response_must_match_an_observed_histogram_bucket():

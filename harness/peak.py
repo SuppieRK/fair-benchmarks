@@ -7,7 +7,6 @@ import signal
 import subprocess
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from itertools import chain
 from pathlib import Path
 from statistics import median
 from threading import current_thread, main_thread
@@ -24,13 +23,9 @@ from harness.host_inventory import (
     workload_protocol,
 )
 from harness.http_window import (
-    CONNECTION_SETUP_BUDGET,
-    CONNECTION_SPREAD_SECONDS,
     FILE_BOUNDS,
-    connection_warmup,
     file_admissions,
-    native_connection_warmup,
-    read_connection_warmup,
+    native_traffic_warmup,
     reconcile_http_window,
 )
 from harness.measure import (
@@ -44,7 +39,14 @@ from harness.measure import (
 from harness.message_templates import RECIPE as MESSAGE_RECIPE
 from harness.message_templates import WEBSOCKET_RECIPE, prepare_templates, publisher_depths
 from harness.peak_http import HttpFixtures, offered_json, verify_request_bytes
-from harness.peak_messages import room_report, sender_telemetry, signing_key, webhook_report
+from harness.peak_messages import (
+    message_traffic_warmup,
+    room_report,
+    sender_telemetry,
+    signing_key,
+    socket_lanes,
+    webhook_report,
+)
 from harness.process_control import CHILD_SIGNALS, ObservedChild, process_transition
 from harness.resource_timeline import ResourceTimeline, clock_anchor
 from harness.runtime import ROOT, read_json, write_hash_manifest, write_json
@@ -280,8 +282,9 @@ def finish_window(summary, path):
     summary["diagnostic_flags"] = capacity_diagnostics(summary)
     write_json(path / "window.json", summary)
     target_usage = f"{target_busy:.0%}" if target_busy is not None else "unavailable"
+    clients = (summary.get("client_load") or {}).get("active", "unavailable")
     print(
-        f"{path.name}: concurrency {summary['concurrency']}, {summary['goodput']:,.2f}/s verified, "
+        f"{path.name}: {clients} active clients, {summary['goodput']:,.2f}/s verified, "
         f"p95 {summary['p95_ms']} ms, target {target_usage}, "
         f"generator {summary['generator_busy']:.0%}, {summary['verdict']}",
         flush=True,
@@ -291,13 +294,6 @@ def finish_window(summary, path):
 
 def window_seed(seed, path):
     return hashlib.sha256(f"{seed}:{path.name}".encode()).hexdigest()[:32]
-
-
-def workload_windows(warmup_seconds, measured_seconds, *, repetition=1):
-    return (
-        (f"warmup-{repetition}", warmup_seconds),
-        (f"measurement-{repetition}", measured_seconds),
-    )
 
 
 def record_window_input(path, command, seed, endpoint):
@@ -342,7 +338,7 @@ class MessageWindows:
                 path,
                 seconds=seconds,
                 concurrency=config.concurrency,
-                connection_spread=CONNECTION_SPREAD_SECONDS,
+                warmup_seconds=getattr(config, "warmup_seconds", 10),
             )
         else:
             command = [
@@ -352,7 +348,7 @@ class MessageWindows:
                 websocket_endpoint(endpoint) + "/ws",
                 str(seconds),
                 str(config.concurrency),
-                str(CONNECTION_SPREAD_SECONDS),
+                str(getattr(config, "warmup_seconds", 10)),
             ]
         record_window_input(path, command, seed, endpoint)
         return command
@@ -360,7 +356,8 @@ class MessageWindows:
     def run(self, session, command, path, seconds):
         config = self.config
         log = path / "generator.log"
-        observed = run_generator(session, command, log, seconds + 35, config.load_cpus)
+        warmup = getattr(config, "warmup_seconds", 10)
+        observed = run_generator(session, command, log, seconds + warmup + 25, config.load_cpus)
         webhook_evidence = (
             config.scenario == "webhook"
             and (path / "measurement/received.tsv").is_file()
@@ -394,21 +391,24 @@ class MessageWindows:
             report["errors"]["concurrency_exceeded"] = report["peak_pending"] - config.concurrency
         websocket = config.scenario == "websocket"
         proof = path if websocket else path / "measurement"
-        readiness = connection_warmup(
-            read_connection_warmup((proof / "connection-warmup.tsv").read_bytes()),
-            self.connections if websocket else config.concurrency,
+        readiness = message_traffic_warmup(
+            (proof / "traffic-warmup.tsv").read_bytes(),
             report["window"]["start_ns"],
-            groups=len(publisher_depths(config.concurrency)) if websocket else None,
+            warmup,
+            report["client_load"]["configured"],
         )
         summary = {
             "concurrency": config.concurrency,
-            "connection_warmup": readiness,
+            "traffic_warmup": readiness,
             **observed,
             **report,
         }
-        if config.scenario == "websocket":
+        if websocket and report["client_load"]["configured"]:
             sender = sender_telemetry(
-                (path / "sender.tsv").read_bytes(), report["window"], concurrency=config.concurrency
+                (path / "sender.tsv").read_bytes(),
+                report["window"],
+                concurrency=config.concurrency,
+                active_lanes=socket_lanes(path, config.concurrency),
             )
             if sender is None:
                 raise ValueError("Missing WebSocket sender CPU evidence")
@@ -477,8 +477,8 @@ class ZrkWindows:
             f"-c{self.connections}",
             "--closed",
             "--closed-window",
-            "--warm-connections",
-            f"{CONNECTION_SPREAD_SECONDS}s",
+            "--warmup",
+            f"{getattr(config, 'warmup_seconds', 10)}s",
             f"-d{seconds}s",
             "--timeout",
             "1s",
@@ -511,7 +511,11 @@ class ZrkWindows:
         log = path / ZRK_LOG
         try:
             observed = run_generator(
-                session, command, log, seconds + CONNECTION_SETUP_BUDGET + 20, config.load_cpus
+                session,
+                command,
+                log,
+                seconds + getattr(config, "warmup_seconds", 10) + 20,
+                config.load_cpus,
             )
             report_path = path / ZRK_REPORT
             if observed["exit_code"] and not report_path.is_file():
@@ -539,7 +543,9 @@ class ZrkWindows:
                 cpu_capacity=self.cpu_capacity,
                 idle_limits=IdleLimits.from_profile(vars(config)),
             )
-            readiness = native_connection_warmup(report["closed_window"], self.connections)
+            readiness = native_traffic_warmup(
+                report["closed_window"], getattr(config, "warmup_seconds", 10)
+            )
             if config.scenario in {"json", "upload"}:
                 details["fixture_capacity"] = http_templates.capacity(
                     details["issued_by_connection"],
@@ -560,7 +566,7 @@ class ZrkWindows:
             summary = {
                 "concurrency": self.connections,
                 "workers": self.threads,
-                "connection_warmup": readiness,
+                "traffic_warmup": readiness,
                 "generator_invocation_busy": observed["generator_busy"],
                 "generator_resource_limits": self.cpu_limits,
                 **observed,
@@ -760,95 +766,48 @@ def measure_peak(adapter, config, workspace, *, session_factory=LocalTargetSessi
         return exit_code
 
 
-def record_pair(session, driver, measurement, warmup, scenario):
-    warmed = workload_window(session, driver, warmup, scenario)
-    if warmed["verdict"] != "pass":
-        return warmed, None
-    return warmed, workload_window(session, driver, measurement, scenario)
-
-
-def prepare_pairs(config, driver, endpoint, windows, warmup_seconds):
-    for attempt in range(1, config.repeat + 1):
-        warmup, measurement = workload_windows(warmup_seconds, config.seconds, repetition=attempt)
-        yield (
-            prepare_window(driver, endpoint, windows / measurement[0], measurement[1]),
-            prepare_window(driver, endpoint, windows / warmup[0], warmup[1]),
-        )
-
-
-def collect_windows(pairs, session, driver, scenario, workspace, measurements, warmups):
-    for measurement, prepared_warmup in pairs:
-        warmed, window = record_pair(session, driver, measurement, prepared_warmup, scenario)
-        if window is None:
-            release_prepared_inputs(workspace)
-        warmups.append(
-            {
-                "evidence": f"windows/{prepared_warmup.path.name}/window.json",
-                "verdict": warmed["verdict"],
-            }
-        )
-        if window is None:
-            break
-        measurements.append(
-            {
-                "evidence": f"windows/{measurement.path.name}/window.json",
-                "verdict": window["verdict"],
-                "goodput": window["goodput"],
-                "diagnostic_flags": window.get("diagnostic_flags", []),
-            }
-        )
-        if window["verdict"] == "execution_failed":
-            break
-
-
-def run_windows(
-    config,
-    workspace,
-    session,
-    driver,
-    warmup_seconds,
-    measurements,
-    warmups,
-    *,
-    target=None,
-):
-    def pairs(endpoint):
-        return prepare_pairs(
-            config, driver, endpoint, workspace / "evidence/windows", warmup_seconds
-        )
+def run_windows(config, workspace, session, driver, measurements, *, target=None):
+    def prepare(endpoint, attempt):
+        path = workspace / "evidence" / "windows" / f"measurement-{attempt}"
+        return prepare_window(driver, endpoint, path, config.seconds)
 
     staged = None
     if target:
         started = monotonic()
-        remaining = pairs(target.benchmark_endpoint)
-        first = next(remaining)
+        staged = prepare(target.benchmark_endpoint, 1)
         prep_seconds = monotonic() - started
         required = (
-            config.repeat * (config.seconds + warmup_seconds + 2 * CONNECTION_SETUP_BUDGET)
+            config.repeat * (config.seconds + config.warmup_seconds + 20)
             + (config.repeat - 1) * prep_seconds
         )
-        staged = chain((first,), remaining)
     opening = monotonic()
     with session.running(config.scenario, seed=driver.seed) as endpoint:
         if target and required + (monotonic() - opening) + 120 >= target.lease_seconds:
             raise ValueError(
                 "Measured setup and fixture preparation leave insufficient target lease"
             )
-        prepared = staged if staged is not None else pairs(endpoint)
-        collect_windows(
-            prepared, session, driver, config.scenario, workspace, measurements, warmups
-        )
+        for attempt in range(1, config.repeat + 1):
+            prepared = staged if attempt == 1 and staged is not None else prepare(endpoint, attempt)
+            window = workload_window(session, driver, prepared, config.scenario)
+            measurements.append(
+                {
+                    "evidence": f"windows/{prepared.path.name}/window.json",
+                    "verdict": window["verdict"],
+                    "goodput": window.get("goodput"),
+                    "diagnostic_flags": window.get("diagnostic_flags", []),
+                }
+            )
+            if window["verdict"] == "execution_failed":
+                break
 
 
-def run_status(measurements, warmups, valid, failure, interruption_status):
+def run_status(measurements, valid, failure, interruption_status):
     verdicts = {window["verdict"] for window in measurements}
 
     if interruption_status is not None:
         status = "interrupted"
     elif failure is not None or "execution_failed" in verdicts:
         status = "execution_failed"
-    elif any(warmup["verdict"] != "pass" for warmup in warmups):
-        status = "warmup_failed"
     elif "verification_failed" in verdicts:
         status = "verification_failed"
     elif valid and any(window.get("diagnostic_flags") for window in measurements):
@@ -881,7 +840,7 @@ def run_peak(adapter, config, workspace, session_factory):
     windows = evidence / "windows"
     windows.mkdir(parents=True)
     generator = MessageWindows if config.scenario in {"webhook", "websocket"} else ZrkWindows
-    warmup_seconds = config.warmup_seconds or (12 if config.scenario == "json" else 3)
+    config.warmup_seconds = config.warmup_seconds or 10
     external = getattr(config, "target_profile", None) is not None
     profile = {
         "schema": 1,
@@ -894,7 +853,7 @@ def run_peak(adapter, config, workspace, session_factory):
         "repetitions": config.repeat,
         "target_cpus": config.target_cpus,
         "load_cpus": config.load_cpus,
-        "warmup_seconds": warmup_seconds,
+        "warmup_seconds": config.warmup_seconds,
         "rank_eligible": False,
         "target_mode": "external" if external else "local",
         "traffic_protocol": workload_protocol(config.scenario),
@@ -905,7 +864,7 @@ def run_peak(adapter, config, workspace, session_factory):
         profile["fixture_recipe"] = CONTINUOUS_FIXTURE_RECIPES[config.scenario]
     profile_path = evidence / "profile.json"
     write_json(profile_path, profile)
-    measurements, warmups = [], []
+    measurements = []
     failure = None
     interruption_status = None
     try:
@@ -952,9 +911,7 @@ def run_peak(adapter, config, workspace, session_factory):
             workspace,
             session,
             driver,
-            warmup_seconds,
             measurements,
-            warmups,
             target=target if external else None,
         )
     except (KeyboardInterrupt, BenchmarkInterrupted) as error:
@@ -967,11 +924,11 @@ def run_peak(adapter, config, workspace, session_factory):
     archive = workspace / "evidence.tar.gz"
     with process_transition((signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
         valid = [window["goodput"] for window in measurements if window["verdict"] == "pass"]
-        status = run_status(measurements, warmups, valid, failure, interruption_status)
+        status = run_status(measurements, valid, failure, interruption_status)
         limits = sorted({flag for window in measurements for flag in window["diagnostic_flags"]})
         outcome = {
             "status": status,
-            "warmups": warmups,
+            "warmups": [],
             "windows": measurements,
             "median_goodput": median(valid) if valid else None,
             "limits": limits,

@@ -70,6 +70,7 @@ def test_passing_path_does_not_add_a_limit():
     result = {
         **window(1000),
         "concurrency": 5,
+        "client_load": {"active": 5},
         "goodput": 100,
         "http_message_bytes": {"upload": 20_000, "download": 30_000},
     }
@@ -90,10 +91,10 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
 
         def run(self, session, command, path, seconds):
             assert command == [session.endpoint, seconds]
-            assert seconds == (5 if path.name == "warmup-1" else 10)
+            assert path.name == "measurement-1"
+            assert seconds == 10
             session.windows.append(path.name)
             if failure == "warmup":
-                assert path.name == "warmup-1"
                 return {"verdict": "verification_failed"}
             if failure == "generator" and path.name == "measurement-1":
                 raise OSError("generator unavailable")
@@ -105,6 +106,7 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
                 "correct": 950,
                 "measured_seconds": seconds,
                 "concurrency": self.config.concurrency,
+                "client_load": {"active": 16},
                 "http_message_bytes": traffic,
                 "estimated_transfer_bytes": traffic,
                 "window": {"test_window": True},
@@ -164,11 +166,6 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         failure is not None
     )
     summary = read_json(report / "summary.json")
-    if failure == "reference":
-        assert summary["failure"]["type"] == "ValueError"
-        assert session.windows == []
-        assert read_json(report / "reference.json")["before"]["failure"]["type"] == "OSError"
-        return
     result = summary["workloads"]
     assert len(result) == (7 if failure is None else 1)
     expected_status, expected_limits = {
@@ -176,6 +173,10 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         "warmup": ("incomplete", ["verification_failed"]),
         "generator": ("incomplete", ["execution_failed"]),
         "pressure": ("infrastructure_limited", ["target_capacity_unconfirmed"]),
+        "reference": (
+            "infrastructure_limited",
+            ["network_evidence_missing", "rtt_evidence_missing"],
+        ),
     }[failure]
     for name, row in result.items():
         assert row["status"] == expected_status
@@ -183,10 +184,7 @@ def test_suite_counts_verified_work_and_keeps_evidence_on_failure(tmp_path, monk
         assert len(row["observations"]) == (1 if row["status"] == "incomplete" else 2)
         assert (report / name / "1/evidence.tar.gz.sha256").is_file()
         assert not (report / name / "1/evidence").exists()
-    for index in range(0, len(session.windows), 2):
-        assert session.windows[index : index + 2] == (
-            ["warmup-1"] if failure == "warmup" else ["warmup-1", "measurement-1"]
-        )
+    assert set(session.windows) == {"measurement-1"}
 
 
 def test_target_pressure_uses_only_samples_inside_the_traffic_window():
@@ -219,7 +217,7 @@ def test_websocket_slot_stays_occupied_until_the_complete_fanout(tmp_path):
 
     def replay(completed):
         return parallel_sender_load(
-            tmp_path, (0, 100, 110), admissions, outcomes, writes, completed, 1, IdleLimits()
+            tmp_path, (0, 100, 110), admissions, outcomes, writes, completed, 1, IdleLimits(), {}
         )
 
     assert replay({first: 50, second: 100})["qualified"]

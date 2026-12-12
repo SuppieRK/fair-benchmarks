@@ -1,6 +1,6 @@
 """One server process serves every workload in a launch."""
 
-from harness.benchmark_actions import cycle_order, window_plan
+from harness.cycle_inputs import cycle_order, window_plan
 from harness.verify import SCENARIOS
 
 
@@ -10,11 +10,4 @@ def test_recordable_order_and_workload_timings():
     assert orders == [cycle_order(seed, n) for n in range(7)]
     assert all(set(order) == set(SCENARIOS) for order in orders)
     assert len({tuple(order) for order in orders}) == 7
-    profile = {"warmup_seconds": 10, "later_warmup_seconds": 5, "concurrency": 32, "seconds": 10}
-    for launch, order in enumerate(orders):
-        for index, _ in enumerate(order):
-            windows = window_plan(profile, launch, index)
-            assert windows == (
-                ("warmup-1", 5 if launch == 0 or index else 10),
-                ("measurement-1", 5 if launch == 0 else 10),
-            )
+    assert window_plan({"warmup_seconds": 10, "seconds": 10}) == ("measurement-1", 10)

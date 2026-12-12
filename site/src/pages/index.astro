@@ -3,53 +3,42 @@ import LaunchFailures from "../components/LaunchFailures.astro";
 import Site from "../layouts/Site.astro";
 import WithdrawalNotice from "../components/WithdrawalNotice.astro";
 import RunOverview from "../components/RunOverview.astro";
-import { complete, completionLabel, format, formatDate, keyFor, latestServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
+import { complete, completionLabel, format, formatDate, keyFor, latestObservedServerRuns, qualifiedBoards, readSnapshots, route, runPath, scenarios } from "../lib/results.mjs";
 const runs = readSnapshots();
 const boards = qualifiedBoards(runs);
 const board = boards[0];
-const currentRuns = runs.filter((run) => !run.withdrawal);
-const versioned = currentRuns.some((run) => run.schema === 2);
-const legacy = currentRuns.filter((run) => run.schema === 1);
-const latest = legacy.find(complete) ?? legacy[0];
-const otherRuns = versioned ? runs : runs.filter((run) => run !== latest);
-const previews = latestServerRuns(runs);
+const previews = latestObservedServerRuns(runs).filter((run) => board?.origins.get(run.server.id) !== run);
 ---
 <Site title="HTTP framework results">
   <div class="page-intro">
     <h1>HTTP framework results</h1>
     <p class="page-description"><a href={route("methodology/#workloads")}>Seven workloads</a> on the same machine.</p>
   </div>
-  {board ? (
-    <RunOverview run={board.run} board={board} showRunId={false} />
-  ) : previews.length || (versioned && !legacy.some(complete)) ? (
+  {board && <RunOverview run={board.run} board={board} showRunId={false} />}
+  {previews.length > 0 && (
     <section class="panel notice" aria-labelledby="latest-releases">
       <h2 id="latest-releases">Latest measured versions</h2>
       <p>Ranks appear when measurements qualify for comparison.</p>
-      {previews.length ? <ul>
+      <ul>
         {previews.map((run) => (
           <li><a href={route(`${runPath(run)}${run.server.id}/`)}>{run.server.id} {run.server.version}</a>
-            <small class="metric-note">{formatDate(run.started_at)} UTC</small>
+            <small class="metric-note">{formatDate(run.started_at)} UTC · {completionLabel(run)}</small>
             <dl>
               {Object.entries(scenarios).map(([id, info]) => {
-                const value = run.scenarios[id]?.adapters[run.server.id]?.median_goodput;
-                return <div><dt>{info.name}</dt><dd>{format(value)} {info.unit}</dd></div>;
+                const result = run.scenarios[id]?.adapters[run.server.id];
+                const value = result?.observed_goodput ?? result?.median_goodput;
+                return Number.isFinite(value) && <div><dt>{info.name}</dt><dd>{format(value)} {info.unit}</dd></div>;
               })}
             </dl>
           </li>
         ))}
-      </ul> : <p>Complete measurements are pending.</p>}
+      </ul>
     </section>
-  ) : latest ? (
-    <>
-      <RunOverview run={latest} hasNewerRuns={latest !== currentRuns[0]} />
-      <p class="run-details-link">
-        <a href={route(`${runPath(latest)}#run-details`)}>Run details and evidence <span aria-hidden="true">→</span></a>
-      </p>
-    </>
-  ) : (
+  )}
+  {!board && !previews.length && (
     <section class="panel notice" aria-labelledby="results">
       <h2 id="results">{runs.length ? "No current results" : "Results are pending"}</h2>
-      {!runs.length && <p>The first run will appear here after the dedicated machine has been qualified and its results are published.</p>}
+      <p>Published version 1 measurements will appear here.</p>
     </section>
   )}
   {boards.length > 1 && (
@@ -62,11 +51,11 @@ const previews = latestServerRuns(runs);
       </ul>
     </details>
   )}
-  {otherRuns.length > 0 && (
+  {runs.length > 0 && (
     <details open data-collapsed class="disclosure">
-      <summary>{versioned ? "Published attempts" : latest === runs[0] ? "Earlier runs" : "Other runs"} <small>{otherRuns.length}</small></summary>
+      <summary>Published attempts <small>{runs.length}</small></summary>
       <ul class="cards disclosure-body">
-        {otherRuns.map((run) => (
+        {runs.map((run) => (
           <li class="panel card">
             <strong><a href={route(runPath(run))}>{run.server && `${run.server.id} ${run.server.version ?? "version unavailable"} · `}{formatDate(run.started_at)}</a></strong>
             <span>Run {keyFor(run)} · {completionLabel(run)} · UTC</span>

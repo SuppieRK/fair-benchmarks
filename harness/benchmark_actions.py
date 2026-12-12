@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -21,7 +22,7 @@ from harness.benchmark_hosting import (
 from harness.benchmark_identity import measurement_revision
 from harness.bundle_transfer import PUBLIC_BUILD_FIELDS, check_metadata
 from harness.continuous_demand import (
-    continuous_workloads,
+    METHODOLOGY_VERSION,
     reserve_socket_capacity,
     workload_settings,
 )
@@ -33,7 +34,6 @@ from harness.cycle_inputs import (
     cycle_seeds,
     prepare_driver,
     stage_inputs,
-    window_plan,
 )
 from harness.host_inventory import (
     allocated_inventories,
@@ -41,7 +41,6 @@ from harness.host_inventory import (
     runner_identity,
     select_guest_cpus,
 )
-from harness.http_window import CONNECTION_SPREAD_SECONDS
 from harness.remote_target import prepared_target_builds
 from harness.resource_timeline import phase
 from harness.runtime import (
@@ -54,8 +53,6 @@ from harness.runtime import (
     write_json,
 )
 from harness.target_contract import TARGET_CONTRACT_VERSION
-
-METHODOLOGY_VERSION = 10
 
 
 def check_dispatch(environment):
@@ -150,28 +147,31 @@ def checkpoint_if_retained(work, results, name, cohort, row, checkpoint, markers
 
 def cycle_schedule(profiles, order_seed):
     orders = [cycle_order(order_seed, n) for n in range(CANDIDATE_LAUNCHES + 1)]
-    durations = [
-        sum(
-            seconds + CONNECTION_SPREAD_SECONDS
-            for pos, work in enumerate(order)
-            for _, seconds in window_plan(profiles[work], number, pos)
-        )
-        for number, order in enumerate(orders)
-    ]
+    launch_seconds = sum(
+        profile["seconds"] + profile["warmup_seconds"] for profile in profiles.values()
+    )
+    durations = [launch_seconds] * len(orders)
     return orders, durations
 
 
 def stage_cycle(runner, environment, cohort, cpus, target_file, reference_env):
     phases = cohort["phases"]
     with phase(phases, "reference_before"):
-        reference = run_reference_check(target_file, environment=reference_env)
+        reference = reference_evidence(target_file, reference_env)
         cohort["reference_path"]["before"] = reference
     capacity = reserve_socket_capacity()
-    profiles = continuous_workloads(reference, cpus, capacity)
+    profiles = workload_settings(cpus, capacity)
     cohort.update(load_profiles=profiles, socket_capacity=capacity)
     with phase(phases, "stage"):
         staged = stage_inputs(runner, profiles, stage_identity(environment))
     return StagedInputs(runner / "benchmark-stage", staged)
+
+
+def reference_evidence(target_file, environment):
+    try:
+        return run_reference_check(target_file, environment=environment)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"failure": {"type": type(error).__name__, "stage": "reference"}}
 
 
 def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
@@ -266,14 +266,12 @@ def run_cycle(environment, *, results, checkpoint, budget=budget_launches):
                                 work, results, name, cohort, row, checkpoint, markers
                             )
                     if row["exit_code"] and (
-                        number
-                        or row["exit_code"] != 1
-                        or row.get("failure", {}).get("stage") == "session"
+                        row["exit_code"] != 1 or row.get("failure", {}).get("stage") == "session"
                     ):
                         break
                 with phase(phases, "reference_after"):
-                    cohort["reference_path"]["after"] = run_reference_check(
-                        target_file, environment=reference_env
+                    cohort["reference_path"]["after"] = reference_evidence(
+                        target_file, reference_env
                     )
         finally:
             write_manifest(manifest, cohort)

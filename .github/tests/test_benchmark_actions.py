@@ -99,40 +99,35 @@ def staged_runner(runner):
     return runner / "benchmark-evidence/cycle"
 
 
-def test_route_sizing_produces_one_continuous_demand_per_workload():
-    workloads = benchmark_actions.continuous_workloads(REFERENCE, [0, 2], SOCKET_CAPACITY)
+def test_one_workload_policy_uses_socket_budget_independent_of_reference_route():
+    workloads = benchmark_actions.workload_settings([0, 2], SOCKET_CAPACITY)
     assert set(workloads) == set(SCENARIOS)
-    assert workloads["health"]["concurrency"] == 7419
-    assert workloads["download"]["concurrency"] == 30
-    assert workloads["upload"]["concurrency"] == 52
-    loopback = {**REFERENCE, "small": [100_000] * 5}
-    assert (
-        benchmark_actions.continuous_workloads(loopback, [0, 2], SOCKET_CAPACITY)["upload"][
-            "concurrency"
-        ]
-        == 9
-    )
-    with pytest.raises(ValueError, match="verified reference route"):
-        benchmark_actions.continuous_workloads(
-            {"small": REFERENCE["small"]}, [0, 2], SOCKET_CAPACITY
-        )
+    assert {profile["concurrency"] for profile in workloads.values()} == {8192}
+    assert {profile["warmup_seconds"] for profile in workloads.values()} == {10}
+    assert {profile["seconds"] for profile in workloads.values()} == {10}
 
 
-def test_reference_failure_retains_the_attempt_without_launching_workers(
-    runner, tmp_path, monkeypatch
-):
+def test_reference_failure_does_not_prevent_preparation(runner, tmp_path, monkeypatch):
     def reference(*_args, **_kwargs):
         raise TimeoutError("reference did not complete")
 
     monkeypatch.setattr(benchmark_actions, "run_reference_check", reference)
+
+    def prepare(*_args, **_kwargs):
+        raise ValueError("stop after staging")
+
+    monkeypatch.setattr(benchmark_actions, "prepared_target_builds", prepare)
     results = staged_runner(tmp_path)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(ValueError, match="stop after staging"):
         benchmark_actions.run_cycle(runner, results=results, checkpoint=None)
     cohort = read_json(results / "cohort.json")
     assert cohort["launches"] == []
-    assert cohort["failure"] == {"type": "TimeoutError", "stage": "setup"}
+    assert cohort["reference_path"]["before"]["failure"] == {
+        "type": "TimeoutError",
+        "stage": "reference",
+    }
     assert cohort["phases"]["reference_before"]["end"]
-    assert "concurrency" not in cohort["load_profiles"]["health"]
+    assert cohort["load_profiles"]["health"]["concurrency"] == 8192
 
 
 @pytest.mark.parametrize(
@@ -244,7 +239,7 @@ def test_one_runner_starts_fresh_processes_from_one_build_and_checkpoints_each(
         assert cohort["launches"][0]["failure"] == {"type": "ValueError", "stage": "checkpoint"}
         assert not (results / "control").exists()
     assert cohort["target_contract_version"] == 6
-    assert cohort["load_profiles"]["health"]["concurrency"] == 7419
+    assert cohort["load_profiles"]["health"]["concurrency"] == 8192
     assert (
         cohort["phases"]["reference_before"]["end"]["monotonic_ns"]
         <= cohort["phases"]["stage"]["start"]["monotonic_ns"]

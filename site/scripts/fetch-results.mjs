@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { keyFor, validateSnapshot } from "../src/lib/results.mjs";
+import { isActiveSnapshot, keyFor, validateSnapshot } from "../src/lib/results.mjs";
 
 const releaseTag = /^benchmark-[1-9]\d*-[1-9]\d*$/;
 const indexFields = { tag: releaseTag, revision: /^[0-9a-f]{40}$/, digest: /^sha256:[0-9a-f]{64}$/ };
@@ -36,12 +36,12 @@ function releaseIndex(index) {
   return expected;
 }
 
-function readSnapshot(contents, tag) {
+function readSnapshot(contents, tag, { activeOnly = false } = {}) {
   try {
-    const run = validateSnapshot(JSON.parse(new TextDecoder().decode(Buffer.from(contents))));
+    const raw = JSON.parse(new TextDecoder().decode(Buffer.from(contents)));
     // A withdrawal is a later index decision. Only the protected index can declare one.
-    delete run.withdrawal;
-    return run;
+    if (raw && typeof raw === "object") delete raw.withdrawal;
+    return activeOnly && !isActiveSnapshot(raw) ? null : validateSnapshot(raw);
   } catch (error) {
     throw new Error(`Cannot read ${tag}: ${error.message}`, { cause: error });
   }
@@ -94,23 +94,28 @@ export async function collectReleases(releases, download, requiredTag, index, re
   }
   const unindexed = index && published.find((release) => !expected.has(release.tag_name));
   if (unindexed) throw new MembershipError(`The release ${unindexed.tag_name} is absent from the committed index`);
-  return downloadSnapshots(published, async (release) => {
+  const snapshots = await downloadSnapshots(published, async (release) => {
     if (release.immutable !== true) throw new Error(`The release ${release.tag_name} is mutable`);
     const manifest = release.assets.find((asset) => asset.name === "snapshot.json");
     if (!manifest || manifest.size > 10 * 1024 ** 2) throw new Error(`Invalid snapshot asset on ${release.tag_name}`);
     if (!indexFields.digest.test(manifest.digest)) throw new Error(`Invalid snapshot digest on ${release.tag_name}`);
     const contents = await download(manifest.id, release.tag_name, manifest.digest);
     if (contents.length > 10 * 1024 ** 2 || digestOf(contents) !== manifest.digest) throw new Error(`Snapshot checksum mismatch on ${release.tag_name}`);
-    const run = readSnapshot(contents, release.tag_name);
-    if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
     const record = expected.get(release.tag_name);
-    if (record && (record.revision !== run.revision || record.digest !== manifest.digest)) {
+    if (record && record.digest !== manifest.digest) {
+      throw new Error(`The release ${release.tag_name} differs from the committed index`);
+    }
+    const run = readSnapshot(contents, release.tag_name, { activeOnly: !!retain });
+    if (!run) return null;
+    if (release.tag_name !== `benchmark-${keyFor(run)}`) throw new Error("Run identity does not match release");
+    if (record && record.revision !== run.revision) {
       throw new Error(`The release ${release.tag_name} differs from the committed index`);
     }
     verifyAssets(release, run);
     if (retain) return retain(contents, record);
     return record?.withdrawal ? { ...run, withdrawal: record.withdrawal } : run;
   });
+  return snapshots.filter(Boolean);
 }
 
 async function rateLimitDelay(response, attempt) {

@@ -48,53 +48,39 @@ def cyclic_slot(connection, sequence, count):
     return (connection * 8 + sequence) % count
 
 
-CONNECTION_SPREAD_SECONDS = 4
-# Reserve time for the last staggered connect and health response to finish.
-CONNECTION_SETUP_BUDGET = CONNECTION_SPREAD_SECONDS + 5
-WARMUP_FIELDS = ("started_ns", "ready_ns", "spread_ns", "connections")
-NATIVE_WARMUP_FIELDS = ("attempts", "reused_connections")
-
-
-def read_connection_warmup(raw):
-    return dict(zip(WARMUP_FIELDS, map(int, raw.split()), strict=True))
-
-
-def connection_warmup(readiness, connections, measured_start, *, groups=None):
-    if not isinstance(readiness, dict):
-        raise TrafficEvidenceError(
-            "connection_warmup_missing", "Missing connection warm-up evidence"
-        )
-    start, ready, spread, opened = (nonnegative(readiness.get(field)) for field in WARMUP_FIELDS)
-    groups = groups or connections
+def native_traffic_warmup(transport, seconds):
+    proof = transport.get("traffic_warmup")
+    if not isinstance(proof, dict):
+        raise TrafficEvidenceError("traffic_warmup_missing", "Missing live workload warm-up")
+    start, admissions, responses, failures = (
+        nonnegative(proof.get(key))
+        for key in ("start_ns", "admissions", "responses", "connect_failures")
+    )
+    active = proof.get("active")
+    issued = transport["issued_by_connection"]
     if (
-        opened != connections
-        or spread != CONNECTION_SPREAD_SECONDS * 10**9
-        or ready - start < spread * (groups - 1) // groups
-        or not start
-        <= ready
-        <= nonnegative(measured_start)
-        <= start + CONNECTION_SETUP_BUDGET * 10**9
+        transport["start_ns"] - start != seconds * 10**9
+        or not isinstance(active, list)
+        or len(active) != len(issued)
+        or any(type(warmed) is not bool for warmed in active)
+        or any(count and not warmed for count, warmed in zip(issued, active, strict=True))
+        or not sum(active) <= responses <= admissions
     ):
-        raise TrafficEvidenceError(
-            "connection_warmup_invalid", "Connections did not warm before measurement"
-        )
-    return dict(zip(WARMUP_FIELDS, (start, ready, spread, opened), strict=True))
-
-
-def native_connection_warmup(transport, connections):
-    observed = transport.get("connection_warmup")
-    readiness = connection_warmup(observed, connections, transport.get("start_ns"))
-    attempts, reused = (nonnegative(observed.get(key)) for key in NATIVE_WARMUP_FIELDS)
-    if reused != connections or attempts < connections:
-        raise TrafficEvidenceError(
-            "connection_warmup_invalid", "The timed HTTP fleet did not reuse its warmed connections"
-        )
-    return {**readiness, "attempts": attempts, "reused_connections": reused}
+        raise TrafficEvidenceError("traffic_warmup_invalid", "Invalid live workload warm-up")
+    return {
+        "start_ns": start,
+        "admissions": admissions,
+        "responses": responses,
+        "connect_failures": failures,
+        "connections": sum(active),
+        "carry_in_request_bytes": nonnegative(proof.get("carry_in_request_bytes")),
+        "carry_in_response_bytes": nonnegative(proof.get("carry_in_response_bytes")),
+    }
 
 
 def read_transport(report, seconds, connections):
     transport = report.get("closed_window") if isinstance(report, dict) else None
-    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) not in (3, 4):
+    if not isinstance(transport, dict) or nonnegative(transport.get("schema")) not in (3, 4, 5):
         raise ValueError("Missing supported zrk closed-window evidence")
     start, cutoff, drain_end = (
         nonnegative(transport.get(key)) for key in ("start_ns", "cutoff_ns", "drain_end_ns")
@@ -115,37 +101,55 @@ def read_transport(report, seconds, connections):
     request_bytes = nonnegative(transport.get("admitted_request_bytes"))
     if request_bytes < issued or bool(request_bytes) != bool(issued):
         raise ValueError("Invalid zrk admitted HTTP message bytes")
+    if transport["schema"] == 5 and not isinstance(transport.get("traffic_warmup"), dict):
+        raise TrafficEvidenceError("traffic_warmup_missing", "Missing live workload warm-up")
     return transport
+
+
+def connection_occupancy(lane, requests, duration, *, live_warmup, warmed):
+    if not isinstance(lane, dict) or type(lane.get("through_cutoff")) is not bool:
+        raise ValueError("Invalid HTTP connection lifecycle")
+    idle = nonnegative(lane.get("idle_ns"))
+    gap = nonnegative(lane.get("longest_gap_ns"))
+    carry_in = nonnegative(lane.get("carry_in_ns", 0)) if live_warmup else 0
+    if not requests and not (live_warmup and warmed) and (gap, idle) != (duration, duration):
+        raise ValueError("Inactive HTTP connection does not account for the whole window")
+    if (
+        not gap <= idle <= duration
+        or idle > gap * (requests + 1)
+        or carry_in > duration - idle
+        or (carry_in and not warmed)
+    ):
+        raise ValueError("Impossible HTTP idle intervals")
+    return idle, gap
 
 
 def http_client_load(transport, limits):
     issued = transport["issued_by_connection"]
     lanes = transport.get("occupancy_by_connection")
     duration = transport["cutoff_ns"] - transport["start_ns"]
-    if transport["schema"] != 4 or not isinstance(lanes, list) or len(lanes) != len(issued):
+    if transport["schema"] < 4 or not isinstance(lanes, list) or len(lanes) != len(issued):
         raise TrafficEvidenceError(
             "missing_http_occupancy", "Missing per-connection scheduling evidence"
         )
     longest = worst_idle = 0
     sustained = True
-    for requests, lane in zip(issued, lanes, strict=True):
-        if not isinstance(lane, dict) or type(lane.get("through_cutoff")) is not bool:
-            raise ValueError("Invalid HTTP connection lifecycle")
-        idle = nonnegative(lane.get("idle_ns"))
-        gap = nonnegative(lane.get("longest_gap_ns"))
-        if not requests and (gap != duration or idle != duration):
-            raise ValueError("Inactive HTTP connection does not account for the whole window")
-        if not gap <= idle <= duration or idle > gap * (requests + 1):
-            raise ValueError("Impossible HTTP idle intervals")
-        sustained &= lane["through_cutoff"]
-        longest = max(longest, gap)
-        worst_idle = max(worst_idle, idle)
+    live_warmup = transport["schema"] == 5
+    active = transport["traffic_warmup"]["active"] if live_warmup else [True] * len(issued)
+    for requests, lane, warmed in zip(issued, lanes, active, strict=True):
+        idle, gap = connection_occupancy(
+            lane, requests, duration, live_warmup=live_warmup, warmed=warmed
+        )
+        if warmed:
+            sustained &= requests > 0 and lane["through_cutoff"]
+            longest = max(longest, gap)
+            worst_idle = max(worst_idle, idle)
     return {
-        "configured": len(issued),
+        "configured": sum(active),
         "active": sum(n > 0 for n in issued),
         "max_idle_share": worst_idle / duration,
         "max_idle_gap_ns": longest,
-        "qualified": all(issued) and sustained and limits.accepts(worst_idle, longest, duration),
+        "qualified": any(issued) and sustained and limits.accepts(worst_idle, longest, duration),
     }
 
 
@@ -328,9 +332,10 @@ class ConnectionTime:
     def verify(self, transport, lanes):
         duration = transport["cutoff_ns"] - transport["start_ns"]
         admitted = sum(transport["issued_by_connection"][lane] for lane in lanes)
-        busy = sum(
-            duration - transport["occupancy_by_connection"][lane]["idle_ns"] for lane in lanes
-        )
+        occupancy = [transport["occupancy_by_connection"][lane] for lane in lanes]
+        busy = sum(duration - lane["idle_ns"] for lane in occupancy)
+        if transport["schema"] == 5:
+            busy -= sum(lane.get("carry_in_ns", 0) for lane in occupancy)
         if (
             self.late > len(lanes)
             or self.minimum > busy
@@ -403,7 +408,7 @@ def read_keyed_receipts(path, worker, workers, issued, expected, latency_limits)
         raise ValueError(f"HTTP receipt file does not reconcile for worker {worker}")
 
 
-def generator_utilization(transport, cpu_capacity):
+def generator_utilization(transport, cpu_capacity, *, cpu_width=None):
     start, cutoff = (transport.get(key) for key in ("cpu_start", "cpu_cutoff"))
     if not isinstance(start, dict) or not isinstance(cutoff, dict):
         raise ValueError("Missing zrk CPU boundary samples")
@@ -413,17 +418,22 @@ def generator_utilization(transport, cpu_capacity):
     measured_ns = transport["cutoff_ns"] - transport["start_ns"]
     lua_ns = nonnegative(transport.get("measured_max_lua_worker_ns"))
     if (
-        start_ns != transport["start_ns"]
+        (start_ns != transport["start_ns"] and transport["schema"] < 5)
         or cutoff_ns <= start_ns
+        or start_ns >= transport["cutoff_ns"]
         or cpu_ns < 0
         or lua_ns > measured_ns
         or (transport["drain_complete"] and cutoff_ns < transport["cutoff_ns"])
     ):
         raise ValueError("Invalid zrk CPU boundary samples")
     cutoff_offset = cutoff_ns - transport["cutoff_ns"]
+    # A late sample omits part of the window. Charge the gap at the available
+    # CPU width and then divide by the quota used for the utilization limit.
+    uncovered = max(0, start_ns - transport["start_ns"])
+    upper_cpu_ns = cpu_ns + uncovered * (cpu_width or ceil(cpu_capacity))
     return {
         "generator_busy": cpu_ns / ((cutoff_ns - start_ns) * cpu_capacity),
-        "measurement_cpu_share_upper_bound": cpu_ns / (measured_ns * cpu_capacity),
+        "measurement_cpu_share_upper_bound": upper_cpu_ns / (measured_ns * cpu_capacity),
         "verification_thread_share": lua_ns / measured_ns,
         "process_cpu_seconds_through_boundary_sample": cpu_ns / 1e9,
         "cpu_sample_interval_seconds": (cutoff_ns - start_ns) / 1e9,
@@ -618,10 +628,10 @@ def reconcile_http_window(
     elif scenario == "json":
         verified_body_bytes["upload"] = measured["verified_request_bytes"]
     return {
-        **generator_utilization(transport, cpu_capacity or workers),
+        **generator_utilization(transport, cpu_capacity or workers, cpu_width=workers),
         **(
             {"client_load": http_client_load(transport, idle_limits)}
-            if transport["schema"] == 4
+            if transport["schema"] >= 4
             else {}
         ),
         "measured_seconds": seconds,
@@ -662,7 +672,7 @@ def reconcile_http_window(
             "exhausted_connections": transport["input_exhausted_connections"],
         },
         "generator_unavailable": launched != connections
-        or not all(issued)
+        or (transport["schema"] < 5 and not all(issued))
         or bool(worker_failures),
         "corpus_exhausted": bool(transport["input_exhausted_connections"]),
     }

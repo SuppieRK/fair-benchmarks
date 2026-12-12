@@ -80,18 +80,28 @@ def generator_observation():
 def warmed_transport(report):
     window = report["closed_window"]
     for bound in ("start_ns", "cutoff_ns", "drain_end_ns"):
-        window[bound] += 4_000_000_000
+        window[bound] += 10_000_000_000
     for bound in ("cpu_start", "cpu_cutoff"):
-        window[bound]["monotonic_ns"] += 4_000_000_000
+        window[bound]["monotonic_ns"] += 10_000_000_000
     connections = report["config"]["launched"]
-    window["connection_warmup"] = {
-        "started_ns": 1_000_000_000,
-        "ready_ns": 5_000_000_000,
-        "spread_ns": 4_000_000_000,
-        "connections": connections,
-        "attempts": connections,
-        "reused_connections": connections,
+    window["schema"] = 5
+    window["traffic_warmup"] = {
+        "start_ns": window["start_ns"] - 10_000_000_000,
+        "active": [True] * connections,
+        "admissions": connections,
+        "responses": connections,
+        "connect_failures": 0,
+        "carry_in_request_bytes": 0,
+        "carry_in_response_bytes": 0,
     }
+    window["occupancy_by_connection"] = [
+        {
+            "idle_ns": window["cutoff_ns"] - window["start_ns"] - 1_000_000,
+            "longest_gap_ns": window["cutoff_ns"] - window["start_ns"] - 1_000_000,
+            "through_cutoff": True,
+        }
+        for _ in range(connections)
+    ]
     return report
 
 
@@ -102,7 +112,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
 
     def run(_session, command, log, _timeout, cpus):
         assert {"--closed", "--closed-window", "-c6", "-t2", "closed-window-v2"} <= set(command)
-        assert command[command.index("--warm-connections") + 1] == "4s"
+        assert command[command.index("--warmup") + 1] == "10s"
         assert not any(str(argument).startswith("-R") for argument in command)
         assert cpus == (1, 2)
         duration = next(argument for argument in command if str(argument).startswith("-d"))
@@ -113,7 +123,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
         if missing == "closed_window":
             del report["closed_window"]
         if missing == "warmup":
-            del report["closed_window"]["connection_warmup"]
+            del report["closed_window"]["traffic_warmup"]
         write_json(log.parent / peak.ZRK_REPORT, report)
         for worker in range(1, 2 if missing == "worker" else 3):
             write_rows(
@@ -137,7 +147,7 @@ def test_http_driver_passes_the_fixed_profile_to_zrk(tmp_path, monkeypatch, miss
             assert result["verdict"] == "execution_failed"
             assert result["goodput"] is None
         else:
-            assert result["verdict"] == "pass"
+            assert result["verdict"] == "insufficient_client_load"
             assert result["http_message_bytes"] == {"upload": 6 * 220, "download": 6 * 152}
             assert result["goodput"] == 6 / seconds
             assert result["p95_ms"] == 1

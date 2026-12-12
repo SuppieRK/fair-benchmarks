@@ -6,7 +6,7 @@ from argparse import Namespace
 from hashlib import sha256
 from statistics import median
 
-from harness.continuous_demand import continuous_workloads, reserve_socket_capacity
+from harness.continuous_demand import reserve_socket_capacity, workload_settings
 from harness.corpus import fixed_seed
 from harness.host_inventory import host_inventory
 from harness.measure import bundle
@@ -18,13 +18,12 @@ from harness.peak import (
     prepare_window,
     timestamp,
     workload_window,
-    workload_windows,
 )
 from harness.reference_path import sample_reference
 from harness.runtime import read_json, write_json
 from harness.verify import SCENARIOS
 from harness.window_quality import (
-    NETWORK_GATES,
+    CYCLE_NETWORK_GATE,
     TRANSFER_SECONDS,
     bandwidth_verdict,
     rtt_verdict,
@@ -50,10 +49,10 @@ DEFAULT_SEED = "48b90cc90c4d42158a265b72aa2f85c8"
 
 
 def assess_path(window, scenario, references):
-    verdict = bandwidth_verdict(window, scenario, references, NETWORK_GATES[8])
+    verdict = bandwidth_verdict(window, scenario, references, CYCLE_NETWORK_GATE)
     if verdict not in (None, "pass"):
         window.setdefault("limits", []).append(verdict)
-    verdict = rtt_verdict(window, scenario, references, window, methodology_version=8)
+    verdict = rtt_verdict(window, scenario, references, window, methodology_version=1)
     if verdict != "pass":
         window.setdefault("limits", []).append(verdict)
 
@@ -118,14 +117,9 @@ def reference(target):
         return {"failure": failure_details(error)}
 
 
-def workload(session, driver, scenario, root, seconds, warmup_seconds):
-    warmup, measurement = workload_windows(warmup_seconds, seconds)
+def workload(session, driver, scenario, root, seconds):
     with session.running(scenario, seed=driver.seed) as endpoint:
-        measured = prepare_window(driver, endpoint, root / measurement[0], measurement[1])
-        prepared = prepare_window(driver, endpoint, root / warmup[0], warmup[1])
-        warmed = workload_window(session, driver, prepared, scenario)
-        if warmed["verdict"] != "pass":
-            return {"verdict": warmed["verdict"], "failure": warmed.get("failure")}
+        measured = prepare_window(driver, endpoint, root / "measurement-1", seconds)
         window = workload_window(session, driver, measured, scenario)
         if window.get("window"):
             try:
@@ -150,7 +144,6 @@ def measure_scenario(config, root, session, scenario, settings, gatling):
             **settings,
             "seconds": config.seconds,
             "warmup_seconds": config.warmup_seconds,
-            "later_warmup_seconds": config.warmup_seconds,
             "launches": config.repeat,
         },
     )
@@ -166,9 +159,7 @@ def measure_scenario(config, root, session, scenario, settings, gatling):
                 if scenario in ("webhook", "websocket")
                 else ZrkWindows(profile, run, seed=seed)
             )
-            window = workload(
-                session, driver, scenario, evidence, profile.seconds, config.warmup_seconds
-            )
+            window = workload(session, driver, scenario, evidence, profile.seconds)
         except RUN_FAILURES as error:
             window = {"verdict": "execution_failed", "failure": failure_details(error)}
         windows.append(window)
@@ -192,7 +183,7 @@ def run_suite(config, workspace, session, *, gatling):
     receipt = {"server": f"{config.language}/{config.adapter}", "start": starts}
     try:
         capacity = reserve_socket_capacity()
-        settings = continuous_workloads(references["before"], cpus, capacity)
+        settings = workload_settings(cpus, capacity)
     except (OSError, ValueError) as error:
         write_json(
             workspace / "summary.json",

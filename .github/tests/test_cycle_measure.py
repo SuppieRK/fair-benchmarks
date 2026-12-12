@@ -38,8 +38,8 @@ def test_capacity_diagnostics_preserve_measurement_and_report_hard_failures(upda
     assert "generator_limited" in capacity_diagnostics(window)
 
 
-@pytest.mark.parametrize("warmup_fails", (False, True))
-def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeypatch, warmup_fails):
+@pytest.mark.parametrize("window_fails", (False, True))
+def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeypatch, window_fails):
     import json
     import tarfile
     from contextlib import contextmanager
@@ -102,7 +102,7 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
 
             def run(session, command, path, seconds):
                 events.append((scenario, name, seconds))
-                if warmup_fails and scenario == "health" and name == "warmup-1":
+                if window_fails and scenario == "health":
                     (path / "zrk.log").write_text(
                         "Connection refused by PRIVATE.\n example.test:8080"
                     )
@@ -128,16 +128,13 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
         generator_host=host,
         evidence_markers=(b"private.example.test",),
     )
-    assert code == int(warmup_fails)
+    assert code == int(window_fails)
     assert [event for event in events if len(event) == 3] == [
-        item
-        for position, scenario in enumerate(order)
-        for item in ((scenario, "warmup-1", 5 if position else 10), (scenario, "measurement-1", 10))
-        if not (warmup_fails and item[:2] == ("health", "measurement-1"))
+        (scenario, "measurement-1", 10) for scenario in order
     ]
     assert events[0] == ("open", tuple(order))
     assert events[-1] == ("close",)
-    assert len([e for e in events if e == ("upload-reset",)]) == 2
+    assert events.count(("upload-reset",)) == 1
     retained = tmp_path / "evidence.tar.gz"
     audit_evidence(retained, (b"private.example.test",))
     with tarfile.open(retained) as archive:
@@ -147,25 +144,23 @@ def test_one_fresh_session_measures_every_workload_at_one_load(tmp_path, monkeyp
 
         assert read("launch.json")["order"] == order
         assert set(read("launch.json")["phases"]["workloads"]) == set(order)
-        if warmup_fails:
-            log = archive.extractfile("evidence/workloads/health/windows/warmup-1/zrk.log")
+        if window_fails:
+            log = archive.extractfile("evidence/workloads/health/windows/measurement-1/zrk.log")
             assert log.read() == b"Connection refused by [redacted]:8080"
-        for position, scenario in enumerate(order):
+        for scenario in order:
             prefix = f"workloads/{scenario}/"
             assert (
                 archive.extractfile("evidence/" + prefix + "build-test.txt").read()
                 == f"pinned {scenario}".encode()
             )
             assert "fixture_rate" not in read(prefix + "profile.json")
-            assert read(prefix + "profile.json")["warmup_seconds"] == (5 if position else 10)
-            expected_windows = []
-            if not (warmup_fails and scenario == "health"):
-                expected_windows.append(
-                    {
-                        "evidence": "windows/measurement-1/window.json",
-                        "verdict": "pass",
-                        "goodput": 5,
-                    }
-                )
-            assert read(prefix + "result.json")["windows"] == expected_windows
+            assert read(prefix + "profile.json")["warmup_seconds"] == 10
+            failed = window_fails and scenario == "health"
+            assert read(prefix + "result.json")["windows"] == [
+                {
+                    "evidence": "windows/measurement-1/window.json",
+                    "verdict": "verification_failed" if failed else "pass",
+                    "goodput": None if failed else 5,
+                }
+            ]
             assert read(prefix + "generator-host.json")["cpu_ids"] == [0]

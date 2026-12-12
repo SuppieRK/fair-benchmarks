@@ -6,17 +6,23 @@ function setup(thread)
     thread:set("workerId", workers)
 end
 
+local function read_requests(file)
+    local result = {}
+    for path in io.lines(file) do
+        result[#result + 1] = wrk.format("GET", path, {["Accept-Encoding"] = "identity"})
+    end
+    return result
+end
+
 function init(args)
     window, args = dofile(args[2]).open(args, workerId)
-    local paths = assert(args[1], "pass the catalog request paths after the URL")
-    requests = {}
-    for path in io.lines(paths) do
-        requests[#requests + 1] = wrk.format("GET", path, {["Accept-Encoding"] = "identity"})
-    end
+    requests = read_requests(assert(args[1], "pass the catalog request paths after the URL"))
+    warmup = args[2] and read_requests(args[2]) or requests
 end
 
 function request(connection, sequence)
-    return requests[window.cyclic_slot(connection, sequence, #requests)]
+    local source = sequence >= 2147483648 and warmup or requests
+    return source[window.cyclic_slot(connection, sequence, #source)]
 end
 
 function response(status, headers, body, connection, sequence, phase, latency_ns, duplicates)
