@@ -34,9 +34,10 @@ proof.write_text("original")
 metadata = proof.stat()
 assert metadata.st_uid == 0 and not metadata.st_mode & 0o022, (metadata, os.listxattr(proof))
 code = """
-import os, sys
+import os, resource, sys
 from pathlib import Path
 assert os.geteuid() == 1
+assert resource.getrlimit(resource.RLIMIT_NOFILE) == (65536, 65536)
 root = Path(sys.argv[1])
 (root / "state/spool/upload").write_text("adapter")
 for path in [root / "checkout-proof", root / "target_isolation.py", root / "state/harness-evidence"]:
