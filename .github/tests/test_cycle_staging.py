@@ -102,9 +102,9 @@ def test_preflight_reserves_only_variants_on_the_recorded_schedule(tmp_path, mon
     monkeypatch.setattr(cycle_inputs, "staged_bytes", record)
     monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=100))
     cycle_inputs.check_fixture_disk(tmp_path, profiles)
-    schedule = cycle_inputs.staged_schedule(profiles, cycle_inputs.cycle_seeds(tmp_path)["order"])
+    schedule = cycle_inputs.staged_schedule(profiles)
     assert ("catalog", "warmup-1", 10) not in schedule
-    assert ("health", "warmup-1", 10) in schedule
+    assert ("health", "measurement-1", 10) in schedule
     assert visits == [scenario for scenario, _, _ in schedule]
 
 

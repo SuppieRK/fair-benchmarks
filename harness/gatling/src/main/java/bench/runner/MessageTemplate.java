@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class MessageTemplate {
+    static final long WARMUP_SEQUENCE = 1L << 47;
     private static final HexFormat HEX = HexFormat.of();
 
     private MessageTemplate() {}
@@ -18,6 +19,10 @@ final class MessageTemplate {
         }
         return source.substring(0, source.length() - 16) + HEX.toHexDigits((short) lane)
                 + HEX.toHexDigits(sequence, 12);
+    }
+
+    static boolean isWarmup(String id) {
+        return Character.digit(id.charAt(id.length() - 12), 16) >= 8;
     }
 
     static ThreadLocal<Mac> signer(String keyHex) {

@@ -83,7 +83,7 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
             write_rows(window / "admitted.tsv", [("valid", 5_000_000_000)])
             write_rows(window / "window.tsv", [(5_000_000_000, 9_000_000_000, 9_000_000_000)])
             write_rows(
-                window / "connection-warmup.tsv", [(1_000_000_000, 5_000_000_000, 4_000_000_000, 6)]
+                window / "traffic-warmup.tsv", [(1_000_000_000, 6, 6, 0)]
             )
         return {
             "exit_code": 1,
@@ -95,8 +95,11 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
     monkeypatch.setattr(peak, "check_cpu_cores", lambda _: None)
     monkeypatch.setattr(peak, "build_gatling", lambda *_: ("java",))
     monkeypatch.setattr(peak, "prepare_templates", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(peak, "webhook_report", lambda *args, **kwargs: {
+        **webhook_report(*args, **kwargs), "client_load": {"configured": 6},
+    })
     monkeypatch.setattr(peak, "run_generator", run)
-    config = SimpleNamespace(scenario="webhook", load_cpus=(1,), concurrency=6, fixture_rate=10)
+    config = SimpleNamespace(scenario="webhook", load_cpus=(1,), concurrency=6, warmup_seconds=4)
     driver = peak.MessageWindows(config, tmp_path)
     window = tmp_path / "measurement"
 
@@ -118,31 +121,27 @@ def test_webhook_generator_failure_with_a_log_is_preserved(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("generator_at_capacity", (False, True))
 @pytest.mark.parametrize(
-    ("warmup_verdict", "measurements", "postflight_fails", "expected_status", "expected_goodput"),
+    ("measurements", "postflight_fails", "expected_status", "expected_goodput"),
     [
         (
-            "pass",
             (("pass", 100), ("generator_limited", 999), ("pass", 120)),
             False,
             "measured",
             110,
         ),
         (
-            "pass",
             (("pass", 100), ("verification_failed", 999), ("pass", 120)),
             False,
             "verification_failed",
             110,
         ),
-        ("pass", (("pass", 100), ("execution_failed", None)), False, "execution_failed", 100),
-        ("pass", (("pass", 100), ("pass", 110), ("pass", 130)), True, "execution_failed", 110),
-        ("generator_limited", (), False, "warmup_failed", None),
+        ((("pass", 100), ("execution_failed", None)), False, "execution_failed", 100),
+        ((("pass", 100), ("pass", 110), ("pass", 130)), True, "execution_failed", 110),
     ],
 )
 def test_run_warms_and_measures_one_profile(
     tmp_path,
     monkeypatch,
-    warmup_verdict,
     measurements,
     postflight_fails,
     expected_status,
@@ -179,10 +178,7 @@ def test_run_warms_and_measures_one_profile(
             assert isinstance(target, Session)
             assert command == (path.name, seconds)
             calls.append(("run", path.name, seconds))
-            if path.name.startswith("warmup-"):
-                verdict, goodput = warmup_verdict, 9_000
-            else:
-                verdict, goodput = measurements[int(path.name.split("-")[-1]) - 1]
+            verdict, goodput = measurements[int(path.name.split("-")[-1]) - 1]
             if verdict == "execution_failed":
                 raise subprocess.TimeoutExpired("generator", seconds)
             window = {"verdict": verdict, "goodput": goodput}
@@ -203,17 +199,11 @@ def test_run_warms_and_measures_one_profile(
     if expected_status == "measured" and generator_at_capacity:
         expected_status = "infrastructure_limited"
     assert result == int(expected_status != "measured")
-    expected_calls = []
-    for attempt in range(1, max(1, len(measurements)) + 1):
-        expected_calls.extend(
-            [
-                ("prepare", f"measurement-{attempt}", 4),
-                ("prepare", f"warmup-{attempt}", 5),
-                ("run", f"warmup-{attempt}", 5),
-            ]
-        )
-        if measurements:
-            expected_calls.append(("run", f"measurement-{attempt}", 4))
+    expected_calls = [
+        (action, f"measurement-{attempt}", 4)
+        for attempt in range(1, len(measurements) + 1)
+        for action in ("prepare", "run")
+    ]
     assert calls == expected_calls
     (report_path,) = tmp_path.glob("*/evidence/result.json")
     outcome = json.loads(report_path.read_bytes())
@@ -227,12 +217,9 @@ def test_run_warms_and_measures_one_profile(
     for attempt in range(1, len(measurements) + 1):
         windows = report_path.parent / "windows"
         measured = windows / f"measurement-{attempt}"
-        warmup = windows / f"warmup-{attempt}"
         prepared = json.loads((measured / "preparation.json").read_bytes())["end"]
-        warmup_times = json.loads((warmup / "phase.json").read_bytes())
-        measurement_start = json.loads((measured / "phase.json").read_bytes())["start"]
-        assert prepared["monotonic_ns"] <= warmup_times["start"]["monotonic_ns"]
-        assert warmup_times["end"]["monotonic_ns"] <= measurement_start["monotonic_ns"]
+        invoked = json.loads((measured / "phase.json").read_bytes())["start"]
+        assert prepared["monotonic_ns"] <= invoked["monotonic_ns"]
     if postflight_fails:
         assert outcome["failure"]["message"] == "postflight failed"
     assert (report_path.parent.parent / "evidence.tar.gz").is_file()
@@ -325,16 +312,15 @@ def test_download_reads_its_corpus_before_each_phase(tmp_path, monkeypatch, miss
         ["run", *RUN_ARGUMENTS, "--scenario", "download", "--repeat", "1", "--out", str(tmp_path)]
     )
     assert result == int(missing)
-    assert calls[:3] == ["prepare measurement-1", "prepare warmup-1", "cache"]
-    (report,) = tmp_path.glob("*/evidence/windows/warmup-1/download-cache.json")
+    assert calls[:2] == ["prepare measurement-1", "cache"]
+    (report,) = tmp_path.glob("*/evidence/windows/measurement-1/download-cache.json")
     cache = json.loads(report.read_bytes())
     assert cache["start"]["monotonic_ns"] <= cache["end"]["monotonic_ns"]
     if missing:
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert cache["failure"]["type"] == "FileNotFoundError"
     else:
-        assert calls[3:] == ["run warmup-1", "cache", "run measurement-1"]
-        assert (report.parent.parent / "measurement-1/download-cache.json").is_file()
+        assert calls[2:] == ["run measurement-1"]
         assert (cache["files"], cache["bytes"]) == (1, 3)
 
 
@@ -616,7 +602,7 @@ def test_websocket_driver_uses_built_cli_and_fixed_acknowledgment_depth(tmp_path
         "ws://target.example:8080/ws",
         "4",
         "11",
-        "4",
+        "10",
     ]
 
     assert driver.connections == 9
@@ -637,7 +623,7 @@ def test_websocket_verdict_uses_deliveries_as_the_scored_unit():
     )
 
 
-def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path, monkeypatch):
+def test_remote_prepares_one_measurement_at_a_time_and_checks_remaining_lease(tmp_path, monkeypatch):
     endpoint = "http://target.example:8080"
     active = False
     events = []
@@ -664,21 +650,17 @@ def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path,
         events.append(path.name)
         return {"verdict": "pass", "goodput": 12}
 
-    config = SimpleNamespace(scenario="health", repeat=2, seconds=10)
+    config = SimpleNamespace(scenario="health", repeat=2, seconds=10, warmup_seconds=15)
     windows = SimpleNamespace(prepare=prepare, run=measured, seed="fixed")
     profile = SimpleNamespace(benchmark_endpoint=endpoint, lease_seconds=900)
     target = SimpleNamespace(running=running)
     (tmp_path / "evidence/windows").mkdir(parents=True)
-    peak.run_windows(config, tmp_path, target, windows, 15, [], [], target=profile)
+    peak.run_windows(config, tmp_path, target, windows, [], target=profile)
     assert events == [
         ("measurement-1", False),
-        ("warmup-1", False),
         "ready",
-        "warmup-1",
         "measurement-1",
         ("measurement-2", True),
-        ("warmup-2", True),
-        "warmup-2",
         "measurement-2",
     ]
     retry = tmp_path / "short-lease"
@@ -688,5 +670,5 @@ def test_remote_prepares_one_pair_at_a_time_and_checks_remaining_lease(tmp_path,
     monkeypatch.setattr(peak, "monotonic", lambda: next(times))
     profile.lease_seconds = 250
     with pytest.raises(ValueError, match="fixture preparation"):
-        peak.run_windows(config, retry, target, windows, 15, [], [], target=profile)
-    assert events == [("measurement-1", False), ("warmup-1", False), "ready"]
+        peak.run_windows(config, retry, target, windows, [], target=profile)
+    assert events == [("measurement-1", False), "ready"]

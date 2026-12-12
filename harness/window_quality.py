@@ -44,6 +44,7 @@ CYCLE_NETWORK_GATE = NetworkGate(
 )
 
 NETWORK_GATES = {
+    1: CYCLE_NETWORK_GATE,
     3: NetworkGate(30, "verified_body_bytes", V3_DIRECTIONS),
     4: NetworkGate(15, "estimated_transfer_bytes"),
     5: HTTP_BYTES_GATE,
@@ -98,13 +99,16 @@ def network_share(window, scenario, references, gate):
     shares = {}
     for direction in gate.directions(scenario):
         count = traffic.get(direction)
+        carry_in = (window.get("traffic_warmup") or {}).get(
+            "carry_in_request_bytes" if direction == "upload" else "carry_in_response_bytes", 0
+        )
         rates = [
             transfer_rate((references or {}).get(phase), direction, gate.minimum_seconds)
             for phase in ("before", "after")
         ]
-        if type(count) is not int or count <= 0 or None in rates:
+        if type(count) is not int or count <= 0 or type(carry_in) is not int or carry_in < 0 or None in rates:
             return None
-        shares[direction] = count / seconds / min(rates)
+        shares[direction] = (count + carry_in) / seconds / min(rates)
     return shares
 
 
@@ -220,12 +224,17 @@ def reference_rtt_ceiling(references, concurrency):
 
 
 def rtt_verdict(window, scenario, references, profile, *, methodology_version=7):
-    ceiling = reference_rtt_ceiling(references, profile.get("concurrency"))
+    concurrency = profile.get("concurrency")
+    if methodology_version == 1:
+        concurrency = (window.get("client_load") or {}).get("active")
+        if scenario == "websocket" and type(concurrency) is int:
+            concurrency = min(profile["concurrency"], concurrency * 8)
+    ceiling = reference_rtt_ceiling(references, concurrency)
     window["rtt_ceiling_per_second"] = ceiling
     rate = window.get("goodput")
     if scenario == "websocket":
         completions = window.get(
-            "correct" if methodology_version >= 8 else "publisher_acknowledgments"
+            "correct" if methodology_version == 1 or methodology_version >= 8 else "publisher_acknowledgments"
         )
         seconds = window.get("measured_seconds")
         rate = (
@@ -266,7 +275,7 @@ def capacity_verdicts(window, scenario, references, version, profile):
         bandwidth_verdict(window, scenario, references, NETWORK_GATES[version]),
         steal_verdict(window.get("target_steal_share")),
     ]
-    if version >= 5:
+    if version == 1 or version >= 5:
         verdicts.append(
             rtt_verdict(window, scenario, references, profile, methodology_version=version)
         )
@@ -333,12 +342,14 @@ def generator_cpu_verdict(window, scenario):
 
 def qualify_cycle_arm(window, scenario, references, profile, *, methodology_version=7):
     verdicts = capacity_verdicts(window, scenario, references, methodology_version, profile)
+    if methodology_version == 1 and any((window.get("errors") or {}).values()):
+        verdicts.append("transport_errors")
     if "target_steal_bounds" in window:
         verdicts.append(steal_bound_verdict(window["target_steal_bounds"]))
     verdicts.append(generator_cpu_verdict(window, scenario))
     client_load = window.get("client_load") or {}
     if client_load.get("qualified") is False or (
-        methodology_version >= 8 and client_load.get("qualified") is not True
+        (methodology_version == 1 or methodology_version >= 8) and client_load.get("qualified") is not True
     ):
         verdicts.append("insufficient_client_load")
     reasons = set(window.get("generator_limit_reasons") or [])
@@ -412,7 +423,7 @@ def cycle_qualification(windows, *, methodology_version=7):
         )
         return summary
     summarize_baseline_capacity(windows, summary)
-    if methodology_version >= 8:
+    if methodology_version == 1 or methodology_version >= 8:
         summary["target_pressure_windows"] = sum(
             (window.get("target_pressure") or {}).get("observed") is True for window in windows
         )
@@ -449,7 +460,7 @@ def summarize_legacy_probes(windows, summary):
 def qualify_window(
     window, scenario, references, methodology_version, *, profile=None, control=False
 ):
-    if methodology_version >= 7:
+    if methodology_version == 1 or methodology_version >= 7:
         qualify_cycle_arm(
             window, scenario, references, profile, methodology_version=methodology_version
         )

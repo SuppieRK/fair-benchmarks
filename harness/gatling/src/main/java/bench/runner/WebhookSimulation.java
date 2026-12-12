@@ -17,6 +17,7 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,22 +41,30 @@ public final class WebhookSimulation extends Simulation {
     private static final String ACTUAL_BODY = "actualBody";
     private static final String LATENCY_MILLIS = "latencyMillis";
     private static final String ADMITTED_AT = "admittedAt";
-    private static final long NOT_STARTED = Long.MIN_VALUE;
+    private static final String WARMUP_SEQUENCE = "warmupSequence";
+    private static final String WARMING = "warming";
+    private static final String READY = "ready";
+    private static final String OPENING = "opening";
+    private static final String CONNECTED = "connected";
 
     private final PrintWriter measuredResponses;
     private final PrintWriter admissions;
     private final PrintWriter window;
     private final PrintWriter lanes;
     private final PrintWriter signatures;
+    private final PrintWriter warmupTerminals;
     private final Path warmupFile;
     private static final String SIGNATURE_DIGEST = "signatureDigest";
     private static final String LANE = "lane";
     private static final String ENTERED = "entered";
     private final long durationNanos;
-    private final Duration connectionSpread;
+    private final Duration warmupDuration;
     private final int concurrency;
-    private final AtomicInteger warmedConnections = new AtomicInteger();
-    private final AtomicLong startNanos = new AtomicLong(NOT_STARTED);
+    private final Semaphore openingSlots = new Semaphore(64);
+    private final AtomicLong warmupAdmissions = new AtomicLong();
+    private final AtomicLong warmupResponses = new AtomicLong();
+    private final AtomicInteger warmupConnectFailures = new AtomicInteger();
+    private volatile long startNanos;
     private volatile long openingNanos;
 
     public WebhookSimulation() throws IOException {
@@ -63,9 +72,9 @@ public final class WebhookSimulation extends Simulation {
         var target = System.getProperty("bench.webhooks.target");
         var seconds = Integer.getInteger("bench.webhooks.seconds", 0);
         concurrency = Integer.getInteger("bench.webhooks.concurrency", 0);
-        connectionSpread = Duration.ofSeconds(Integer.getInteger("bench.webhooks.connectionSpread", 0));
-        if (seconds < 1 || concurrency < 1 || connectionSpread.isZero() || connectionSpread.isNegative()) {
-            throw new IllegalArgumentException("Webhook duration, concurrency and connection spread must be positive");
+        warmupDuration = Duration.ofSeconds(Integer.getInteger("bench.webhooks.warmupSeconds", 0));
+        if (seconds < 1 || concurrency < 1 || warmupDuration.isZero() || warmupDuration.isNegative()) {
+            throw new IllegalArgumentException("Webhook duration, client budget and warm-up must be positive");
         }
         durationNanos = Duration.ofSeconds(seconds).toNanos();
         var measuredDirectory = run.resolve("measurement");
@@ -74,27 +83,24 @@ public final class WebhookSimulation extends Simulation {
         window = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("window.tsv"), UTF_8));
         lanes = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("lanes.tsv"), UTF_8));
         signatures = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("signatures.tsv"), UTF_8));
-        warmupFile = measuredDirectory.resolve("connection-warmup.tsv");
-        // Every user primes its own HTTP pool and keeps it throughout the timed loop.
-        setUp(requests(measuredDirectory).injectOpen(rampUsers(concurrency).during(connectionSpread)))
+        warmupTerminals = new PrintWriter(Files.newBufferedWriter(measuredDirectory.resolve("warmup-terminals.tsv"), UTF_8));
+        warmupFile = measuredDirectory.resolve("traffic-warmup.tsv");
+        setUp(requests(measuredDirectory).injectOpen(rampUsers(concurrency).during(warmupDuration)))
                 .protocols(http.baseUrl(target).acceptEncodingHeader("identity").disableWarmUp()
-                        .disableFollowRedirect().disableCaching())
-                .assertions(global().failedRequests().count().is(0L));
+                        .disableFollowRedirect().disableCaching());
     }
 
     @Override
     public void before() {
         openingNanos = System.nanoTime();
+        startNanos = openingNanos + warmupDuration.toNanos();
     }
 
     @Override
     public void after() {
-        if (startNanos.get() != NOT_STARTED) {
-            var start = startNanos.get();
-            window.println(start + "\t" + (start + durationNanos) + "\t" + System.nanoTime());
-        }
+        window.println(startNanos + "\t" + (startNanos + durationNanos) + "\t" + System.nanoTime());
         var failed = false;
-        for (var writer : new PrintWriter[]{measuredResponses, admissions, window, lanes, signatures}) {
+        for (var writer : new PrintWriter[]{measuredResponses, admissions, window, lanes, signatures, warmupTerminals}) {
             writer.close();
             failed |= writer.checkError();
         }
@@ -102,8 +108,8 @@ public final class WebhookSimulation extends Simulation {
             throw new IllegalStateException("Unable to write webhook evidence");
         }
         try {
-            Files.writeString(warmupFile, openingNanos + "\t" + startNanos.get() + "\t"
-                    + connectionSpread.toNanos() + "\t" + warmedConnections.get() + "\n", UTF_8);
+            Files.writeString(warmupFile, openingNanos + "\t" + warmupAdmissions.get() + "\t"
+                    + warmupResponses.get() + "\t" + warmupConnectFailures.get() + "\n", UTF_8);
         } catch (IOException error) {
             throw new java.io.UncheckedIOException(error);
         }
@@ -115,67 +121,55 @@ public final class WebhookSimulation extends Simulation {
         var nextLane = new AtomicInteger();
         var users = scenario("measured")
                 .exec(session -> session.set(LANE, nextLane.getAndIncrement())
-                        .set(ENTERED, System.nanoTime()).set(SIGNATURE_DIGEST, newSignatureDigest()))
-                .exec(primeConnection());
-        return users.asLongAs(session -> withinWindow(), false).on(
+                        .set(ENTERED, System.nanoTime()).set(SIGNATURE_DIGEST, newSignatureDigest()));
+        return users.asLongAs(this::hasWork, false).on(
                 exec(session -> admit(session, fixtures, signer))
                         .doIfOrElse(session -> session.contains(ADMITTED_AT))
-                        .then(sendWebhook())
-                        .orElse(pause(session -> Duration.ofNanos(Math.max(0, remainingNanos())))))
+                        .then(sendWebhook().doIf(session -> session.isFailed()).then(pause(Duration.ofMillis(100))))
+                        .orElse(pause(Duration.ofMillis(10))))
                 .exec(session -> {
-                    MessageDigest digest = session.get(SIGNATURE_DIGEST);
-                    signatures.println(session.getInt(LANE) + "\t" + HexFormat.of().formatHex(digest.digest()));
-                    lanes.println(session.getInt(LANE) + "\t" + session.getLong(ENTERED) + "\t" + System.nanoTime());
+                    if (session.contains(READY)) {
+                        MessageDigest digest = session.get(SIGNATURE_DIGEST);
+                        signatures.println(session.getInt(LANE) + "\t" + HexFormat.of().formatHex(digest.digest()));
+                        lanes.println(session.getInt(LANE) + "\t" + session.getLong(ENTERED) + "\t" + System.nanoTime());
+                    }
                     return session;
                 });
     }
 
-    private ChainBuilder primeConnection() {
-        return exec(http("connection readiness").get("/health")
-                    .requestTimeout(Duration.ofSeconds(3))
-                    .check(status().is(200), bodyString().is("ok\n"),
-                            headerRegex("Connection", "(?i).*\\bclose\\b.*").notExists()))
-                .exitHereIfFailed()
-                .exec(session -> {
-                    if (warmedConnections.incrementAndGet() == concurrency) {
-                        startNanos.set(System.nanoTime());
-                    }
-                    return session;
-                })
-                .asLongAs(session -> waitingForConnections(), false).on(pause(Duration.ofMillis(10)))
-                .exec(session -> startNanos.get() == NOT_STARTED ? session.markAsFailed() : session)
-                .exitHereIfFailed();
-    }
-
-    private boolean waitingForConnections() {
-        return startNanos.get() == NOT_STARTED
-                && System.nanoTime() - openingNanos < connectionSpread.plusSeconds(5).toNanos();
-    }
-
-    private boolean withinWindow() {
-        return remainingNanos() > 0;
-    }
-
-    private long remainingNanos() {
-        return durationNanos - (System.nanoTime() - startNanos.get());
+    private boolean hasWork(Session session) {
+        long now = System.nanoTime();
+        return now < startNanos || session.contains(READY) && now < startNanos + durationNanos;
     }
 
     private Session admit(Session session, List<Map<String, Object>> fixtures, ThreadLocal<javax.crypto.Mac> signer) {
         var clean = session.removeAll(HEADER_COUNTS).removeAll(ADMITTED_AT, ACTUAL_BODY, ACTUAL_STATUS, LATENCY_MILLIS).markAsSucceeded();
+        long cutoff = startNanos + durationNanos;
+        long started = System.nanoTime();
+        boolean warming = started < startNanos;
+        if (started >= cutoff || (!warming && !clean.contains(READY))) return clean;
+        boolean opening = !clean.contains(CONNECTED);
+        if (opening && !openingSlots.tryAcquire()) return clean;
         int lane = clean.getInt(LANE);
-        long sequence = clean.contains(SEQUENCE) ? clean.getLong(SEQUENCE) : 0;
+        String counter = warming ? WARMUP_SEQUENCE : SEQUENCE;
+        long sequence = clean.contains(counter) ? clean.getLong(counter) : 0;
         var template = fixtures.get((int) ((lane * 8L + sequence) % fixtures.size()));
         var original = (String) template.get(REQUEST_ID);
-        var id = MessageTemplate.id(original, lane, sequence);
+        var id = MessageTemplate.id(original, lane, sequence + (warming ? MessageTemplate.WARMUP_SEQUENCE : 0));
         var body = ((String) template.get(RAW_BODY)).replace(original, id);
         var status = (int) template.get(EXPECTED_STATUS);
         var fixture = Map.of(REQUEST_ID, id, RAW_BODY, body, SIGNATURE,
                 MessageTemplate.signature(signer.get(), body, status == 200),
-                EXPECTED_STATUS, status, REQUEST_NAME, template.get(REQUEST_NAME));
+                EXPECTED_STATUS, status, REQUEST_NAME, warming ? "warmup" : template.get(REQUEST_NAME));
         var now = System.nanoTime();
-        if (now - startNanos.get() >= durationNanos) return clean;
-        admissions.println(id + "\t" + now);
-        return clean.setAll(fixture).set(SEQUENCE, sequence + 1).set(ADMITTED_AT, now);
+        if (warming != (now < startNanos) || now >= cutoff) {
+            if (opening) openingSlots.release();
+            return clean;
+        }
+        if (warming) warmupAdmissions.incrementAndGet();
+        else admissions.println(id + "\t" + now);
+        return clean.setAll(fixture).set(counter, sequence + 1).set(ADMITTED_AT, now)
+                .set(WARMING, warming).set(OPENING, opening);
     }
 
     private static MessageDigest newSignatureDigest() {
@@ -189,7 +183,9 @@ public final class WebhookSimulation extends Simulation {
     private static String signatureHeader(Session session) {
         String signature = session.getString(SIGNATURE);
         MessageDigest digest = session.get(SIGNATURE_DIGEST);
-        digest.update((session.getString(REQUEST_ID) + "\t" + signature + "\n").getBytes(UTF_8));
+        if (!session.getBoolean(WARMING)) {
+            digest.update((session.getString(REQUEST_ID) + "\t" + signature + "\n").getBytes(UTF_8));
+        }
         return signature;
     }
 
@@ -229,6 +225,21 @@ public final class WebhookSimulation extends Simulation {
     private Session recordResponse(Session session) {
         var recordedAt = System.nanoTime();
         var issuedAt = session.getLong(ADMITTED_AT);
+        if (session.getBoolean(OPENING)) openingSlots.release();
+        session = session.contains(ACTUAL_STATUS) ? session.set(CONNECTED, true) : session.remove(CONNECTED);
+        if (session.getBoolean(WARMING)) {
+            if (session.contains(ACTUAL_STATUS)) warmupResponses.incrementAndGet();
+            if (recordedAt >= startNanos) {
+                byte[] body = session.contains(ACTUAL_BODY) ? session.get(ACTUAL_BODY) : new byte[0];
+                warmupTerminals.println(session.getString(REQUEST_ID) + "\t" + issuedAt + "\t" + recordedAt
+                        + "\t" + session.getString(RAW_BODY).getBytes(UTF_8).length + "\t" + body.length);
+            }
+            if (!session.isFailed() && recordedAt < startNanos) return session.set(READY, true);
+            if (session.getBoolean(OPENING) && !session.contains(ACTUAL_STATUS)) {
+                warmupConnectFailures.incrementAndGet();
+            }
+            return session;
+        }
         if (!session.contains(ACTUAL_BODY) || !session.contains(ACTUAL_STATUS) || !session.contains(LATENCY_MILLIS)) {
             measuredResponses.println(session.getString(REQUEST_ID) + "\t-\t\t"
                     + issuedAt + "\t" + recordedAt + "\t0\tfalse\t" + headerProof(session));

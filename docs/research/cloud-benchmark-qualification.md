@@ -1,6 +1,10 @@
 # Cloud benchmark qualification and dispatch
 
-## Qualification for methodology 9
+## Qualification for continuous benchmark version 1
+
+The Actions runner applies continuous workload traffic while it opens connections during warm-up. It measures on the same live connections. Local socket resources bound connection allocation. The route probes provide context for the measured goodput and any qualification flags. Use the same target allocation, traffic path, seeded workloads and continuous demand policy for each candidate. Compare independent dispatches under those settings to quantify drift between days. The six-launch score interval describes within-dispatch variation only. [Measurement sequence and gate boundaries](../../site/METHODOLOGY.md)
+
+## Historical experiments with methodologies 9 and 10
 
 Use the same target allocation, traffic path, seeded workloads and continuous demand policy for every candidate. The runner sizes the in-flight work from the initial warmed round trips and directional transfers. Observe continuous demand after warm-up and retain the correctly completed work, client capacity, route bandwidth and target pressure data. Freeze the measurement settings, controls, references and capability before ranking. Compare independent dispatches under those settings to quantify drift between days. The six-launch score interval describes within-dispatch variation only. [Measurement sequence and gate boundaries](../../site/METHODOLOGY.md)
 

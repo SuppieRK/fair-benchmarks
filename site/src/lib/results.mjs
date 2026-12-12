@@ -41,18 +41,24 @@ export const duration = (run) => {
   return nonnegative(minutes) ? `${format(minutes)} min` : "Unavailable";
 };
 
+export function isActiveSnapshot(run) {
+  return run?.schema === 2 && run.methodology_version === 1 && !!run.cycle &&
+    Object.values(run.scenarios ?? {}).some((scenario) => scenario?.load_profile?.demand_policy === "continuous-v1");
+}
+
 export function readSnapshots(path = process.env.BENCHMARK_SNAPSHOTS) {
   const catalog = path ? JSON.parse(readFileSync(path, "utf8")) : [];
-  const runs = Array.isArray(catalog) ? catalog.map(validateSnapshot) : catalog.records.map((record) => {
+  const runs = Array.isArray(catalog) ? catalog.filter(isActiveSnapshot).map(validateSnapshot) : catalog.records.flatMap((record) => {
     if (!/^sha256:[a-f0-9]{64}$/.test(record.digest)) throw new Error("Invalid snapshot digest");
     const bytes = readFileSync(path + ".records/" + record.digest.slice(7));
     if ("sha256:" + createHash("sha256").update(bytes).digest("hex") !== record.digest) {
       throw new Error("Snapshot checksum mismatch in local catalog");
     }
-    const run = validateSnapshot(JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, "")));
-    delete run.withdrawal;
-    if (record.withdrawal) run.withdrawal = record.withdrawal;
-    return run;
+    const raw = JSON.parse(bytes.toString("utf8").replace(/^\uFEFF/, ""));
+    if (!isActiveSnapshot(raw)) return [];
+    delete raw.withdrawal;
+    if (record.withdrawal) raw.withdrawal = record.withdrawal;
+    return [validateSnapshot(raw)];
   });
   return runs.toSorted((a, b) => b.run_id - a.run_id || b.attempt - a.attempt);
 }
@@ -74,6 +80,9 @@ function validateAdapter(id, adapter, result) {
   validateEvidence(result, `${id}--${parts.join("--")}.tar.gz`);
   if (result.median_goodput != null && !nonnegative(result.median_goodput)) {
     throw new Error(`Invalid median goodput for ${id}/${adapter}`);
+  }
+  if (result.observed_goodput != null && !nonnegative(result.observed_goodput)) {
+    throw new Error(`Invalid observed goodput for ${id}/${adapter}`);
   }
   if (result.windows !== undefined && (!Array.isArray(result.windows) ||
     result.windows.some((window) => !object(window) ||
@@ -209,8 +218,8 @@ export function complete(run) {
   ) && adaptersFor(run).length > 0;
 }
 
-export function latestServerRuns(runs) {
-  const versions = runs.filter((run) => run.schema === 2 && !run.withdrawal && complete(run)).toSorted(
+function latestByServer(runs) {
+  const versions = runs.filter((run) => run.schema === 2 && !run.withdrawal).toSorted(
     (a, b) => b.main_sequence - a.main_sequence || b.run_id - a.run_id || b.attempt - a.attempt,
   );
   const latest = new Map();
@@ -218,6 +227,17 @@ export function latestServerRuns(runs) {
     if (!latest.has(run.server.id)) latest.set(run.server.id, run);
   }
   return [...latest.values()];
+}
+
+export function latestServerRuns(runs) {
+  return latestByServer(runs.filter(complete));
+}
+
+export function latestObservedServerRuns(runs) {
+  return latestByServer(runs.filter((run) => Object.values(run.scenarios).some((scenario) => {
+    const result = scenario?.adapters[run.server?.id];
+    return Number.isFinite(result?.observed_goodput ?? result?.median_goodput);
+  })));
 }
 
 function qualifiedBoard(id, group) {

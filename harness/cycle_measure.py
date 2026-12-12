@@ -14,7 +14,6 @@ from harness.peak import (
     RUN_FAILURES,
     BenchmarkInterrupted,
     interruption_outcome,
-    run_status,
     workload_window,
 )
 from harness.process_control import CHILD_SIGNALS, process_transition
@@ -25,7 +24,7 @@ from harness.runtime import read_json, write_json
 RESULT_DOCUMENT = "result.json"
 
 
-def workload_profile(adapter, scenario, load, seed, specs):
+def workload_profile(adapter, scenario, load, seed):
     return {
         "schema": 1,
         "scenario": scenario,
@@ -36,8 +35,8 @@ def workload_profile(adapter, scenario, load, seed, specs):
         "concurrency": load["concurrency"],
         **vars(IdleLimits.from_profile(load)),
         **({"fixture_recipe": load["fixture_recipe"]} if "fixture_recipe" in load else {}),
-        "seconds": specs[1][1],
-        "warmup_seconds": specs[0][1],
+        "seconds": load["seconds"],
+        "warmup_seconds": load["warmup_seconds"],
         "repetitions": 1,
         "mode": "closed-loop",
         "rank_eligible": False,
@@ -46,54 +45,36 @@ def workload_profile(adapter, scenario, load, seed, specs):
     }
 
 
-def measure_cycle_window(session, driver, prepared, directory, profile, spec):
-    scenario = profile["scenario"]
-    name, _ = spec
-    if name == "warmup-1":
-        profile.update(
-            generator=driver.version,
-            workers=driver.threads,
-            connections=driver.connections,
-        )
-        write_json(directory / "profile.json", profile)
-    window = workload_window(session, driver, prepared, scenario)
-    if window.get("failure"):
-        window["failure"] = {"type": window["failure"]["type"], "stage": name}
-    write_json(prepared.path / "window.json", window)
-    return window
-
-
-def measure_workload(session, endpoint, inputs, directory, profile, specs):
+def measure_workload(session, endpoint, inputs, directory, profile):
     scenario = profile["scenario"]
     outcome = read_json(directory / RESULT_DOCUMENT)
-    warmups, measurements = outcome["warmups"], outcome["windows"]
     outcome["status"] = "execution_failed"
     windows = directory / "windows"
-    windows.mkdir(exist_ok=True)
+    windows.mkdir()
+    name, seconds = window_plan(profile)
     try:
-        for spec in specs:
-            name = spec[0]
-            driver, prepared = inputs.prepare(endpoint, windows, scenario, spec)
-            try:
-                window = measure_cycle_window(session, driver, prepared, directory, profile, spec)
-                verdict = window["verdict"]
-                if window.get("failure") and not outcome.get("failure"):
-                    outcome["failure"] = {"type": window["failure"]["type"], "stage": scenario}
-                sample = {"evidence": f"windows/{name}/window.json", "verdict": verdict}
-                if name == "warmup-1":
-                    warmups.append(sample)
-                    if verdict != "pass":
-                        break
-                elif name == "measurement-1":
-                    measurements.append({**sample, "goodput": window.get("goodput")})
-                    if verdict == "pass":
-                        outcome["median_goodput"] = window["goodput"]
-            finally:
-                inputs.release(scenario, prepared)
-        valid = [sample["goodput"] for sample in measurements if sample["verdict"] == "pass"]
-        status = run_status(measurements, warmups, valid, None, None)
-        outcome["status"] = status
-        return status == "measured"
+        driver, prepared = inputs.prepare(endpoint, windows, scenario, (name, seconds))
+        try:
+            profile.update(generator=driver.version, workers=driver.threads, connections=driver.connections)
+            write_json(directory / "profile.json", profile)
+            window = workload_window(session, driver, prepared, scenario)
+            if window.get("failure"):
+                reason = window["failure"]["type"]
+                window["failure"] = {"type": reason, "stage": name}
+                outcome["failure"] = {"type": reason, "stage": scenario}
+            write_json(prepared.path / "window.json", window)
+        finally:
+            inputs.release(scenario, prepared)
+        verdict = window["verdict"]
+        goodput = window.get("goodput")
+        outcome["windows"].append({
+            "evidence": f"windows/{name}/window.json", "verdict": verdict, "goodput": goodput,
+        })
+        if verdict == "pass":
+            outcome.update(status="measured", median_goodput=goodput)
+        else:
+            outcome["status"] = verdict
+        return verdict == "pass"
     except (KeyboardInterrupt, BenchmarkInterrupted, *RUN_FAILURES) as error:
         outcome["failure"] = {"type": type(error).__name__, "stage": scenario}
         raise
@@ -143,13 +124,12 @@ def measure_launch(
             )
         write_json(evidence / "generator-host.json", generator_host)
         workloads = []
-        for position, scenario in enumerate(order):
+        for scenario in order:
             directory = evidence / "workloads" / scenario
             directory.mkdir(parents=True)
             inputs.export_generator_evidence(scenario, directory)
-            specs = window_plan(profiles[scenario], launch_number, position)
             workload = workload_profile(
-                adapter, scenario, profiles[scenario], seeds[scenario], specs
+                adapter, scenario, profiles[scenario], seeds[scenario]
             )
             write_json(directory / "profile.json", workload)
             write_json(
@@ -165,7 +145,7 @@ def measure_launch(
                     "failure": None,
                 },
             )
-            workloads.append((scenario, directory, workload, specs))
+            workloads.append((scenario, directory, workload))
         with phase(phases, "session"):
             session = RemoteTargetSession(
                 adapter,
@@ -176,12 +156,16 @@ def measure_launch(
             )
             with session.running_cycle(order, seeds, prepared_build, launch_number) as endpoint:
                 ok = True
-                for scenario, directory, workload, specs in workloads:
+                for scenario, directory, workload in workloads:
                     stage = scenario
                     with phase(phases["workloads"], scenario):
-                        passed = measure_workload(
-                            session, endpoint, inputs, directory, workload, specs
-                        )
+                        try:
+                            passed = measure_workload(session, endpoint, inputs, directory, workload)
+                        except RUN_FAILURES:
+                            stage = "session"
+                            session.ready()
+                            stage = scenario
+                            passed = False
                         if not passed:
                             retain_recorded_failure(launch, directory / RESULT_DOCUMENT)
                         ok = ok and passed

@@ -33,6 +33,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.locks.LockSupport;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -58,14 +60,19 @@ final class RoomPeak {
         }
     }
     private record ConnectedSender(Sender sender, List<String> subscriptions) {}
-    private record SenderResult(String resources, String terminal) {}
+    private record SenderResult(String resources, String terminal, long warmupAdmissions) {}
+    private record RunningSender(ConnectedSender connection, Future<SenderResult> result) {}
 
-    private static FutureTask<SenderReading> sampleSenderAtCutoff(long cutoff, long sender, long initialCpu) {
+    private static FutureTask<SenderReading> sampleSender(Window window, long sender) {
         var metrics = ManagementFactory.getThreadMXBean();
         var sample = new FutureTask<>(() -> {
-            await(cutoff);
+            await(window.start());
+            long atStart = System.nanoTime();
+            long initialCpu = metrics.isThreadCpuTimeEnabled() ? metrics.getThreadCpuTime(sender) : -1;
+            await(window.cutoff());
             long cpu = metrics.isThreadCpuTimeEnabled() ? metrics.getThreadCpuTime(sender) : -1;
-            return new SenderReading(System.nanoTime(), cpu < 0 || initialCpu < 0 ? -1 : cpu - initialCpu);
+            return new SenderReading(System.nanoTime(), cpu < 0 || initialCpu < 0 ? -1
+                    : cpu - initialCpu + atStart - window.start());
         });
         Thread.ofPlatform().daemon().name("sender-cutoff").start(sample);
         return sample;
@@ -76,6 +83,7 @@ final class RoomPeak {
 
     static final class PublishSlots {
         private final Semaphore slots;
+        private final AtomicLong warmupResponses = new AtomicLong();
         private final Map<String, PendingPublish> pending = new ConcurrentHashMap<>();
 
         PublishSlots(int depth) {
@@ -124,6 +132,7 @@ final class RoomPeak {
                 }
                 if (publish.seen().updateAndGet(flags -> flags | bit) == expected
                         && pending.remove(id, publish)) {
+                    if (MessageTemplate.isWarmup(id)) warmupResponses.incrementAndGet();
                     slots.release();
                 }
             } catch (JacksonException _) {
@@ -143,6 +152,7 @@ final class RoomPeak {
         private final PublishSlots publishSlots;
         private final int completionBit;
         private boolean awaitingSubscription;
+        private long captureStart;
         private long captureEnd = Long.MAX_VALUE;
         private boolean sealed;
 
@@ -171,8 +181,9 @@ final class RoomPeak {
             socket.sendText(body, true).orTimeout(timeoutNanos, TimeUnit.NANOSECONDS).join();
         }
 
-        synchronized void captureThrough(long end) {
-            captureEnd = end;
+        synchronized void capture(Window window) {
+            captureStart = window.start();
+            captureEnd = window.drainEnd();
         }
 
         synchronized void seal() {
@@ -192,7 +203,7 @@ final class RoomPeak {
                 if (publishSlots != null) {
                     publishSlots.accept(frame.text(), frame.receivedAt(), completionBit);
                 }
-                receipts.println(name + "\t" + time + "\t" + encode(text));
+                if (time >= captureStart) receipts.println(name + "\t" + time + "\t" + encode(text));
             }
         }
 
@@ -259,12 +270,13 @@ final class RoomPeak {
         try (var client = HttpClient.newHttpClient()) {
             try {
                 var warmup = new ConnectionWarmup(System.nanoTime(), spread);
-                peers.add(new Peer(client, endpoint, "observer", false, null, 0, directory));
-                var senders = connectSenders(client, endpoint, directory, peers, rooms, concurrency, warmup);
-                Files.writeString(directory.resolve("connection-warmup.tsv"),
-                        warmup.started() + "\t" + System.nanoTime() + "\t" + warmup.spread()
-                                + "\t" + peers.size() + "\n", UTF_8);
-                runSenders(directory, seconds, senders, peers, fixtures);
+                var start = warmup.started() + warmup.spread();
+                var cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
+                var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
+                var observer = new Peer(client, endpoint, "observer", false, null, 0, directory);
+                observer.capture(window);
+                peers.add(observer);
+                runSenders(client, endpoint, directory, concurrency, peers, rooms, fixtures, warmup, window);
             } finally {
                 peers.forEach(Peer::seal);
                 peers.forEach(peer -> peer.socket.abort());
@@ -284,31 +296,58 @@ final class RoomPeak {
         }
     }
 
-    private static List<Sender> connectSenders(HttpClient client, URI endpoint, Path directory,
-                                               Collection<Peer> peers, String[] rooms, int concurrency,
-                                               ConnectionWarmup warmup)
-            throws IOException, InterruptedException, ExecutionException {
+    private static List<RunningSender> startSenders(HttpClient client, URI endpoint, Path directory,
+                                                     Collection<Peer> peers, String[] rooms, int concurrency,
+                                                     ConnectionWarmup warmup, Window window, Path nativeFiles,
+                                                     List<Publish> fixtures, ExecutorService senders,
+                                                     AtomicLong connectFailures)
+            throws InterruptedException, ExecutionException {
         int publishers = Math.ceilDiv(concurrency, 8);
-        var senders = new ArrayList<Sender>();
-        var subscriptions = new ArrayList<String>();
-        try (var connections = Executors.newFixedThreadPool(Math.min(publishers, 32))) {
-            var pending = new ArrayList<Future<ConnectedSender>>();
+        var running = new ArrayList<RunningSender>();
+        try (var connections = Executors.newFixedThreadPool(Math.min(publishers, 64))) {
+            var pending = new ArrayList<Future<RunningSender>>();
             for (int index = 0; index < publishers; index++) {
                 int depth = concurrency / publishers + (index < concurrency % publishers ? 1 : 0);
                 var lane = new Lane(index, depth, publishers == 1 ? "" : "-" + index);
                 pending.add(connections.submit(() -> {
                     await(warmup.opening(lane.index(), publishers));
-                    return connectSender(client, endpoint, directory, peers, rooms, lane);
+                    while (System.nanoTime() < window.start()) {
+                        var cohort = new ArrayList<Peer>();
+                        try {
+                            var connected = connectSender(client, endpoint, directory, cohort, rooms, lane);
+                            if (System.nanoTime() >= window.start()) {
+                                closePeers(cohort);
+                                break;
+                            }
+                            cohort.forEach(peer -> peer.capture(window));
+                            peers.addAll(cohort);
+                            var future = senders.submit(() -> runSender(nativeFiles, connected.sender(), window, fixtures));
+                            return new RunningSender(connected, future);
+                        } catch (CompletionException failure) {
+                            connectFailures.incrementAndGet();
+                            closePeers(cohort);
+                            LOG.log(System.Logger.Level.DEBUG, "Unable to join room lane " + lane.index(), failure);
+                            await(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100));
+                        }
+                    }
+                    return null;
                 }));
             }
             for (var future : pending) {
-                var connected = future.get();
-                senders.add(connected.sender());
-                subscriptions.addAll(connected.subscriptions());
+                var sender = future.get();
+                if (sender != null) running.add(sender);
             }
         }
-        Files.write(directory.resolve("subscriptions.tsv"), subscriptions, UTF_8);
-        return senders;
+        return running;
+    }
+
+    private static void closePeers(Collection<Peer> peers) throws IOException {
+        for (var peer : peers) {
+            peer.seal();
+            peer.socket.abort();
+            peer.receipts.close();
+            Files.deleteIfExists(peer.receiptPath);
+        }
     }
 
     private static ConnectedSender connectSender(HttpClient client, URI endpoint, Path directory,
@@ -328,56 +367,63 @@ final class RoomPeak {
         return new ConnectedSender(new Sender(lane.index(), lane.suffix(), peer, slots), subscriptions);
     }
 
-    private static void runSenders(Path directory, int seconds, List<Sender> senders, Collection<Peer> peers,
-                                   List<Publish> fixtures)
+    private static void runSenders(HttpClient client, URI endpoint, Path directory, int concurrency,
+                                   Collection<Peer> peers, String[] rooms, List<Publish> fixtures,
+                                   ConnectionWarmup warmup, Window window)
             throws IOException, InterruptedException, ExecutionException {
         var nativeFiles = Files.createDirectory(directory.resolve("writers"));
-        try (var executor = Executors.newFixedThreadPool(senders.size())) {
-            long start = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250);
-            long cutoff = start + TimeUnit.SECONDS.toNanos(seconds);
-            var window = new Window(start, cutoff, cutoff + TimeUnit.SECONDS.toNanos(1));
-            peers.forEach(peer -> peer.captureThrough(window.drainEnd()));
+        try (var executor = Executors.newThreadPerTaskExecutor(Thread.ofPlatform().factory())) {
             Files.writeString(directory.resolve("window.tsv"),
                     window.start() + "\t" + window.cutoff() + "\t" + window.drainEnd() + "\n", UTF_8);
-            var futures = new ArrayList<Future<SenderResult>>();
-            for (var sender : senders) {
-                futures.add(executor.submit(() -> runSender(nativeFiles, sender, window, fixtures)));
-            }
+            var connectFailures = new AtomicLong();
+            var senders = startSenders(client, endpoint, directory, peers, rooms, concurrency,
+                    warmup, window, nativeFiles, fixtures, executor, connectFailures);
+            var subscriptions = senders.stream().flatMap(sender -> sender.connection().subscriptions().stream()).toList();
+            Files.write(directory.resolve("subscriptions.tsv"), subscriptions, UTF_8);
+            long warmupAdmissions = 0;
             try (var admissions = Files.newOutputStream(directory.resolve("admitted.tsv"));
+                 var warmupLog = Files.newOutputStream(directory.resolve("warmup-admitted.tsv"));
                  var outcomes = Files.newOutputStream(directory.resolve("send-outcomes.tsv"));
                  var resources = Files.newBufferedWriter(directory.resolve("sender.tsv"), UTF_8);
                  var terminals = Files.newBufferedWriter(directory.resolve("sender-loop.tsv"), UTF_8)) {
-                for (int lane = 0; lane < senders.size(); lane++) {
-                    var result = futures.get(lane).get();
+                for (var running : senders) {
+                    int lane = running.connection().sender().lane();
+                    var result = running.result().get();
+                    warmupAdmissions += result.warmupAdmissions();
                     String prefix = lane + "\t";
                     resources.write(prefix + result.resources());
                     terminals.write(prefix + result.terminal());
-                    Path admitted = nativeFiles.resolve("admitted-" + lane);
-                    Path written = nativeFiles.resolve("outcomes-" + lane);
-                    Files.copy(admitted, admissions);
-                    Files.copy(written, outcomes);
-                    Files.delete(admitted);
-                    Files.delete(written);
+                    copyRows(nativeFiles.resolve("admitted-" + lane), admissions);
+                    copyRows(nativeFiles.resolve("warmup-" + lane), warmupLog);
+                    copyRows(nativeFiles.resolve("outcomes-" + lane), outcomes);
                 }
             }
             await(window.drainEnd());
+            long responses = senders.stream().mapToLong(running -> running.connection().sender().slots()
+                    .warmupResponses.get()).sum();
+            Files.writeString(directory.resolve("traffic-warmup.tsv"), warmup.started() + "\t"
+                    + warmupAdmissions + "\t" + responses + "\t" + connectFailures.get() + "\n", UTF_8);
         }
         Files.delete(nativeFiles);
+    }
+
+    private static void copyRows(Path path, java.io.OutputStream destination) throws IOException {
+        Files.copy(path, destination);
+        Files.delete(path);
     }
 
     private static SenderResult runSender(Path directory, Sender sender, Window window,
                                            List<Publish> fixtures)
             throws IOException, InterruptedException, ExecutionException {
         try (var admissions = Files.newBufferedWriter(directory.resolve("admitted-" + sender.lane()), UTF_8);
-             var outcomes = Files.newBufferedWriter(directory.resolve("outcomes-" + sender.lane()), UTF_8)) {
-            await(window.start());
-            var metrics = ManagementFactory.getThreadMXBean();
-            long initialCpu = metrics.isThreadCpuTimeEnabled() ? metrics.getCurrentThreadCpuTime() : -1;
+             var outcomes = Files.newBufferedWriter(directory.resolve("outcomes-" + sender.lane()), UTF_8);
+             var warmupLog = Files.newBufferedWriter(directory.resolve("warmup-" + sender.lane()), UTF_8)) {
             long cutoff = window.cutoff();
-            var sample = sampleSenderAtCutoff(cutoff, Thread.currentThread().threadId(), initialCpu);
+            var sample = sampleSender(window, Thread.currentThread().threadId());
             long ackWait = 0;
             long writeWait = 0;
             long sequence = 0;
+            long warmupSequence = 0;
             String exitReason = "cutoff";
             long finalOperationStart = window.start();
             while (exitReason.equals("cutoff")) {
@@ -385,19 +431,25 @@ final class RoomPeak {
                 finalOperationStart = waiting;
                 boolean available = sender.slots().acquireBefore(cutoff);
                 long admittedAt = System.nanoTime();
-                ackWait += Math.max(0, Math.min(cutoff, admittedAt) - Math.min(cutoff, waiting));
+                ackWait += Math.max(0, Math.min(cutoff, admittedAt) - Math.max(window.start(), waiting));
                 if (!available || admittedAt >= cutoff) {
                     break;
                 }
-                var fixture = publishFixture(fixtures, sender, sequence++);
+                boolean warming = admittedAt < window.start();
+                long id = warming ? MessageTemplate.WARMUP_SEQUENCE + warmupSequence++ : sequence++;
+                var fixture = publishFixture(fixtures, sender, id);
                 sender.slots().admit(fixture, admittedAt);
                 long writing = System.nanoTime();
                 finalOperationStart = writing;
                 var outcome = send(sender.peer(), fixture, window, writing);
-                writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
-                admissions.write(fixture.id() + "\t" + admittedAt + "\n");
-                outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status()
-                        + "\t" + writing + "\n");
+                if (warming) {
+                    warmupLog.write(fixture.id() + "\t" + admittedAt + "\n");
+                } else {
+                    writeWait += Math.max(0, Math.min(cutoff, outcome.completedAt()) - writing);
+                    admissions.write(fixture.id() + "\t" + admittedAt + "\n");
+                    outcomes.write(fixture.id() + "\t" + outcome.completedAt() + "\t" + outcome.status()
+                            + "\t" + writing + "\n");
+                }
                 if (!outcome.status().equals("sent")) {
                     exitReason = "send_failed";
                 }
@@ -407,7 +459,8 @@ final class RoomPeak {
             return new SenderResult(
                     window.start() + "\t" + cutoff + "\t" + reading.sampledAt() + "\t" + reading.cpuNanos()
                             + "\t" + writeWait + "\t" + ackWait + "\n",
-                    exitReason + "\t" + finalOperationStart + "\t" + loopEnd + "\n");
+                    exitReason + "\t" + Math.max(window.start(), finalOperationStart) + "\t" + Math.max(window.start(), loopEnd) + "\n",
+                    warmupSequence);
         }
     }
 
